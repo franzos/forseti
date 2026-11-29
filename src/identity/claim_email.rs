@@ -30,19 +30,16 @@ use crate::backend::IdentityBackend;
 use crate::backend::identity::Identity;
 use crate::config::{ClaimEmailConfig, ProxyConfig};
 use crate::csrf::CsrfForm;
+use crate::db::DbPool;
 use crate::extractors::Csrf;
-use crate::flash::{self, SecretReveal};
+use crate::flash::{self, ClaimAttempt, SecretReveal};
 use crate::page_chrome::PageChrome;
 use crate::rate_limit;
 use crate::render::render;
 use crate::state::AppState;
 
-/// Maximum wrong-code submissions per minted claim before the
-/// `secret_reveals` row is hard-deleted and the user has to mint a fresh
-/// code. Bounded low because the codes are 6 digits (≈20-bit entropy) —
-/// without this an attacker can grind to ≈50% odds inside the TTL
-/// window. The user gets four genuine retries before reset (counter
-/// starts at 0, deletes when `attempts + 1 >= MAX`).
+/// Code submissions counted per minted claim, correct or not; past it the user has to mint a
+/// fresh code. Bounded low because the codes are 6 digits (about 20 bits).
 const MAX_CLAIM_CODE_ATTEMPTS: i32 = 5;
 
 /// Construct the claim-email sub-router with per-IP rate limits
@@ -273,27 +270,42 @@ async fn confirm_post(
     crate::page_chrome::ReqLocale(locale): crate::page_chrome::ReqLocale,
     CsrfForm(form): CsrfForm<ConfirmForm>,
 ) -> Response {
-    // Peek (don't consume yet) so a mistyped code doesn't waste the
-    // reveal — we want the user to be able to retry inside the same
-    // mint. The row is bumped + auto-deleted on repeated wrong attempts
-    // (see `MAX_CLAIM_CODE_ATTEMPTS`); only a correct submission
-    // consumes via `take_secret_reveal` below.
     let reveal_ttl = state.cfg.flash.reveal_ttl_seconds;
-    let (expected_code, target_identity) =
-        match flash::peek_secret_reveal(&state.db, reveal_ttl, &form.token).await {
-            Some((SecretReveal::ClaimEmailCode { code, identity_id }, _attempts)) => {
-                (code, identity_id)
-            }
-            Some(_) | None => {
-                return render_claim_confirm_error(
-                    &state,
-                    &csrf.0,
-                    locale.clone(),
-                    &form.token,
-                    &crate::i18n::lookup(&locale, "claim-error-code-expired"),
-                );
-            }
-        };
+    let attempt =
+        flash::claim_attempt(&state.db, reveal_ttl, &form.token, MAX_CLAIM_CODE_ATTEMPTS).await;
+    let (expected_code, target_identity) = match attempt {
+        Ok(ClaimAttempt::Payload(SecretReveal::ClaimEmailCode { code, identity_id })) => {
+            (code, identity_id)
+        }
+        Ok(ClaimAttempt::Exhausted) => {
+            return render_claim_confirm_error(
+                &state,
+                &csrf.0,
+                locale.clone(),
+                &form.token,
+                &crate::i18n::lookup(&locale, "claim-error-too-many-attempts"),
+            );
+        }
+        Ok(ClaimAttempt::Payload(_) | ClaimAttempt::Missing) => {
+            return render_claim_confirm_error(
+                &state,
+                &csrf.0,
+                locale.clone(),
+                &form.token,
+                &crate::i18n::lookup(&locale, "claim-error-code-expired"),
+            );
+        }
+        Err(e) => {
+            tracing::error!(error = ?e, "claim-email: attempt count failed");
+            return render_claim_confirm_error(
+                &state,
+                &csrf.0,
+                locale.clone(),
+                &form.token,
+                &crate::i18n::lookup(&locale, "claim-error-service-unavailable"),
+            );
+        }
+    };
     if expected_code.is_empty() || target_identity.is_empty() {
         // Fully consume the broken row before bouncing the user.
         let _ = flash::take_secret_reveal(&state.db, reveal_ttl, &form.token).await;
@@ -315,42 +327,7 @@ async fn confirm_post(
         presented_hash.as_slice(),
         expected_hash.as_slice(),
     )) {
-        // Wrong code. Bump the per-row attempt counter; the row is
-        // hard-deleted once `attempts + 1 >= MAX_CLAIM_CODE_ATTEMPTS`.
-        // Either way the user has to type the right code on the next
-        // try — but exhaustion forces them to mint a fresh claim.
-        //
-        // On DB failure we refuse the submission rather than fabricate
-        // "exhausted": the row is unchanged, so claiming exhaustion
-        // would let the same (correct) code be redeemed on a future
-        // submission once the DB recovers — even though we just told
-        // the user to start over. Better to surface the transient
-        // failure honestly.
-        let exhausted = match flash::bump_secret_reveal_attempts(
-            &state.db,
-            &form.token,
-            MAX_CLAIM_CODE_ATTEMPTS,
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::error!(error = ?e, "claim-email: attempt counter bump failed");
-                return render_claim_confirm_error(
-                    &state,
-                    &csrf.0,
-                    locale.clone(),
-                    &form.token,
-                    &crate::i18n::lookup(&locale, "claim-error-service-unavailable"),
-                );
-            }
-        };
-        let key = if exhausted {
-            "claim-error-too-many-attempts"
-        } else {
-            "claim-error-code-mismatch"
-        };
-        let msg = crate::i18n::lookup(&locale, key);
+        let msg = crate::i18n::lookup(&locale, "claim-error-code-mismatch");
         return render_claim_confirm_error(&state, &csrf.0, locale.clone(), &form.token, &msg);
     }
     // After the code match (no lookup oracle), before the take (outage keeps the code).
@@ -391,7 +368,15 @@ async fn confirm_post(
             );
         }
         ClaimGate::Proceed { email } => {
-            let _ = flash::take_secret_reveal(&state.db, reveal_ttl, &form.token).await;
+            if !take_claim(&state.db, reveal_ttl, &form.token).await {
+                return render_claim_confirm_error(
+                    &state,
+                    &csrf.0,
+                    locale.clone(),
+                    &form.token,
+                    &crate::i18n::lookup(&locale, "claim-error-code-expired"),
+                );
+            }
             email
         }
     };
@@ -446,6 +431,13 @@ async fn confirm_post(
         resp.headers_mut().append(axum::http::header::SET_COOKIE, v);
     }
     resp
+}
+
+/// Consumes the claim; only the caller that removed the row may delete the identity.
+async fn take_claim(db: &DbPool, reveal_ttl_seconds: u64, token: &str) -> bool {
+    flash::take_secret_reveal(db, reveal_ttl_seconds, token)
+        .await
+        .is_some()
 }
 
 /// Outcome of the Kratos re-check between a matched code and its consumption.
@@ -562,6 +554,19 @@ mod tests {
 
     fn admin(e: &str) -> bool {
         e == "admin@example.com"
+    }
+
+    #[tokio::test]
+    async fn only_the_first_take_proceeds() {
+        let db = crate::db::test_pool().await;
+        let reveal = SecretReveal::ClaimEmailCode {
+            code: "123456".to_string(),
+            identity_id: "id".to_string(),
+        };
+        let token = flash::store_secret_reveal(&db, 60, reveal).await.unwrap();
+        let (a, b) = tokio::join!(take_claim(&db, 60, &token), take_claim(&db, 60, &token));
+        assert!(a ^ b);
+        assert!(!take_claim(&db, 60, &token).await);
     }
 
     #[test]

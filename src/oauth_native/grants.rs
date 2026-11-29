@@ -30,7 +30,8 @@ pub(super) struct GrantRow {
     pub(super) handled_at: String,
     /// Accepted without a consent screen on the client's `skip_consent`; never a basis for skip.
     pub(super) auto_granted: i32,
-    /// When a refresh token of the grant was revoked; once set, none of its access tokens is active.
+    /// When a refresh token of the grant was revoked or its authorization code replayed; once set,
+    /// none of its access tokens is active.
     pub(super) tokens_revoked_at: Option<String>,
 }
 

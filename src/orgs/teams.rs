@@ -23,7 +23,7 @@ pub const MAX_ROWS_PER_LIST: i64 = 500;
 /// A macro, not a function: `db_interact!` monomorphizes the body for both
 /// connection types, and a shared helper would need full dual-backend bounds.
 macro_rules! team_in_org {
-    ($c:expr_2021, $team:expr_2021, $org:expr_2021) => {{
+    ($c:expr, $team:expr, $org:expr) => {{
         let owner: Option<String> = org_teams::table
             .filter(org_teams::id.eq($team))
             .select(org_teams::org_id)
@@ -440,17 +440,6 @@ pub async fn remove_identity_from_org_teams(
         )
         .execute(conn)
         .map(|_| ())
-    })?;
-    Ok(())
-}
-
-/// Purge ALL team memberships for an identity (identity delete).
-pub async fn remove_identity_from_all_teams(db: &DbPool, identity_id: &str) -> anyhow::Result<()> {
-    let id = identity_id.to_string();
-    db_interact!(db, |conn| {
-        diesel::delete(org_team_members::table.filter(org_team_members::identity_id.eq(&id)))
-            .execute(conn)
-            .map(|_| ())
     })?;
     Ok(())
 }

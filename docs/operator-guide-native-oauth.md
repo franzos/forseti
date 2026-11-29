@@ -177,6 +177,8 @@ Revoking an app at `/settings/authorized-apps` deletes the grant with its codes 
 
 **Revocation.** `POST /oauth2/revoke` (RFC 7009) takes `token` and authenticates the client as the token endpoint does; a public client sends its `client_id` and revokes its own tokens. `token_type_hint` is ignored. A refresh token of the calling client deletes its family (every refresh token descended from the same code exchange, a rotated one included) and ends the grant's access tokens at `/userinfo` and introspection. An access token of the calling client goes on a denylist by `jti` until it expires, which `/userinfo` and introspection honour. A resource server that validates the JWT locally sees neither and accepts the token until its `exp`, at most 5 minutes. Unknown, expired, malformed and other clients' tokens answer `200` and change nothing.
 
+**Code replay.** An authorization code presented a second time is refused, its refresh token family is deleted, and the access tokens of that grant end at `/userinfo` and introspection (RFC 6749 section 4.1.2). A replayed device code or refresh token deletes the family and leaves issued access tokens to expire.
+
 ### Introspection
 
 `POST /oauth2/introspect` (RFC 7662) is on the internal listener only and isn't advertised. Only confidential clients may call it, authenticated as at the token endpoint; a request without a secret is `401 invalid_client`. Any authenticated confidential client may introspect any token.

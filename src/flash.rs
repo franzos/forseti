@@ -15,9 +15,9 @@ use diesel::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::db::DbPool;
-use crate::db_interact;
 use crate::schema::secret_reveals;
 use crate::signed_cookie::{SignedCookie, unix_seconds_now};
+use crate::{db_interact, serialized_txn};
 
 /// Revealed-secret payload, serialised as a `"kind"`-tagged JSON object in `secret_reveals.payload`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,89 +104,57 @@ pub async fn store_secret_reveal(
     Ok(token)
 }
 
-/// Peek at the reveal for `token` without consuming it, returning the payload and current `attempts`.
-/// For one-time-code flows: peek to compare, then [`take_secret_reveal`] on success or
-/// [`bump_secret_reveal_attempts`] on failure. `None` for unknown / expired / failed tokens.
-pub async fn peek_secret_reveal(
-    db: &DbPool,
-    reveal_ttl_seconds: u64,
-    token: &str,
-) -> Option<(SecretReveal, i32)> {
-    let row = match peek_secret_reveal_inner(db, reveal_ttl_seconds, token).await {
-        Ok(r) => r?,
-        Err(e) => {
-            tracing::error!(error = ?e, "secret_reveal: peek failed");
-            return None;
-        }
-    };
-    match serde_json::from_str::<SecretReveal>(&row.0) {
-        Ok(r) => Some((r, row.1)),
-        Err(e) => {
-            tracing::error!(error = ?e, "secret_reveal: deserialise failed");
-            None
-        }
-    }
+/// What one counted attempt at a one-time-code reveal found.
+#[derive(Debug)]
+pub enum ClaimAttempt {
+    /// The attempt was within budget and counted.
+    Payload(SecretReveal),
+    /// The row exists and its attempts are at the cap.
+    Exhausted,
+    /// No row: unknown, expired, consumed, or unreadable.
+    Missing,
 }
 
-async fn peek_secret_reveal_inner(
+/// Counts one attempt at the reveal for `token` and returns its payload while fewer than `max`
+/// attempts were counted before. The conditional increment is the only gate, so concurrent callers
+/// get at most `max` payloads between them. The row is not consumed; see [`take_secret_reveal`].
+pub async fn claim_attempt(
     db: &DbPool,
     reveal_ttl_seconds: u64,
     token: &str,
-) -> anyhow::Result<Option<(String, i32)>> {
+    max: i32,
+) -> anyhow::Result<ClaimAttempt> {
     let token = token_hash(token);
     let prune = prune_cutoff(reveal_ttl_seconds);
-    let result: Option<(String, i32)> = db_interact!(db, |conn| {
-        conn.transaction::<_, diesel::result::Error, _>(|c| {
+    let found: Option<Option<String>> =
+        serialized_txn!(db, Option<Option<String>>, diesel::result::Error, |c| {
             diesel::delete(secret_reveals::table.filter(secret_reveals::created_at.lt(&prune)))
                 .execute(c)?;
-            let row: Option<(String, i32)> = secret_reveals::table
+            let counted = diesel::update(
+                secret_reveals::table
+                    .filter(secret_reveals::token.eq(&token))
+                    .filter(secret_reveals::attempts.lt(max)),
+            )
+            .set(secret_reveals::attempts.eq(secret_reveals::attempts + 1))
+            .execute(c)?;
+            secret_reveals::table
                 .filter(secret_reveals::token.eq(&token))
-                .select((secret_reveals::payload, secret_reveals::attempts))
-                .first(c)
-                .optional()?;
-            Ok(row)
-        })
-    })?;
-    Ok(result)
-}
-
-/// Increment the per-row attempt counter, deleting the row at `>= max_attempts`. Returns `Ok(true)` when
-/// exhausted (deleted), `Ok(false)` when still in budget. The atomic `SET attempts = attempts + 1` (not a
-/// read-modify-write) takes a row lock so two concurrent wrong-code submissions can't both write `N+1` under
-/// READ COMMITTED and double the grind budget.
-pub async fn bump_secret_reveal_attempts(
-    db: &DbPool,
-    token: &str,
-    max_attempts: i32,
-) -> anyhow::Result<bool> {
-    let token = token_hash(token);
-    let exhausted: bool = db_interact!(db, |conn| {
-        conn.transaction::<bool, diesel::result::Error, _>(|c| {
-            let updated =
-                diesel::update(secret_reveals::table.filter(secret_reveals::token.eq(&token)))
-                    .set(secret_reveals::attempts.eq(secret_reveals::attempts + 1))
-                    .execute(c)?;
-            if updated == 0 {
-                return Ok(true);
+                .select(secret_reveals::payload)
+                .first::<String>(c)
+                .optional()
+                .map(|payload| payload.map(|p| (counted == 1).then_some(p)))
+        })?;
+    Ok(match found {
+        None => ClaimAttempt::Missing,
+        Some(None) => ClaimAttempt::Exhausted,
+        Some(Some(payload)) => match serde_json::from_str::<SecretReveal>(&payload) {
+            Ok(r) => ClaimAttempt::Payload(r),
+            Err(e) => {
+                tracing::error!(error = ?e, "secret_reveal: deserialise failed");
+                ClaimAttempt::Missing
             }
-            let next: Option<i32> = secret_reveals::table
-                .filter(secret_reveals::token.eq(&token))
-                .select(secret_reveals::attempts)
-                .first(c)
-                .optional()?;
-            let Some(next) = next else {
-                return Ok(true);
-            };
-            if next >= max_attempts {
-                diesel::delete(secret_reveals::table.filter(secret_reveals::token.eq(&token)))
-                    .execute(c)?;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        })
-    })?;
-    Ok(exhausted)
+        },
+    })
 }
 
 /// Take the reveal for `token`, deleting it on success (single-use, enforced by SELECT + DELETE in one transaction).
@@ -228,11 +196,14 @@ async fn take_secret_reveal_inner(
                 .select(RevealRow::as_select())
                 .first(c)
                 .optional()?;
-            if row.is_some() {
+            if row.is_none() {
+                return Ok(None);
+            }
+            // Under READ COMMITTED a concurrent take sees the row too; only one delete removes it.
+            let removed =
                 diesel::delete(secret_reveals::table.filter(secret_reveals::token.eq(&token)))
                     .execute(c)?;
-            }
-            Ok(row.map(|r| r.payload))
+            Ok(row.filter(|_| removed == 1).map(|r| r.payload))
         })
     })?;
     Ok(payload)
@@ -394,6 +365,54 @@ mod tests {
         assert!(sc.contains("Secure"));
         let sc_plain = store_flash(SECRET, TTL, "/admin", "Saved.", false);
         assert!(!sc_plain.contains("Secure"));
+    }
+
+    async fn claim_token(db: &DbPool) -> String {
+        let reveal = SecretReveal::ClaimEmailCode {
+            code: "123456".to_string(),
+            identity_id: "id".to_string(),
+        };
+        store_secret_reveal(db, TTL, reveal).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn concurrent_claim_attempts_stop_at_the_cap() {
+        let db = crate::db::test_pool().await;
+        let token = claim_token(&db).await;
+        let attempts = (0..20).map(|_| claim_attempt(&db, TTL, &token, 5));
+        let results = futures_util::future::join_all(attempts).await;
+        let payloads = results
+            .iter()
+            .filter(|r| matches!(r, Ok(ClaimAttempt::Payload(_))))
+            .count();
+        let exhausted = results
+            .iter()
+            .filter(|r| matches!(r, Ok(ClaimAttempt::Exhausted)))
+            .count();
+        assert_eq!((payloads, exhausted), (5, 15));
+    }
+
+    #[tokio::test]
+    async fn exhausted_and_missing_are_told_apart() {
+        let db = crate::db::test_pool().await;
+        let token = claim_token(&db).await;
+        assert!(matches!(
+            claim_attempt(&db, TTL, &token, 1).await,
+            Ok(ClaimAttempt::Payload(SecretReveal::ClaimEmailCode { .. }))
+        ));
+        assert!(matches!(
+            claim_attempt(&db, TTL, &token, 1).await,
+            Ok(ClaimAttempt::Exhausted)
+        ));
+        assert!(matches!(
+            claim_attempt(&db, TTL, "unknown", 1).await,
+            Ok(ClaimAttempt::Missing)
+        ));
+        assert!(take_secret_reveal(&db, TTL, &token).await.is_some());
+        assert!(matches!(
+            claim_attempt(&db, TTL, &token, 1).await,
+            Ok(ClaimAttempt::Missing)
+        ));
     }
 
     #[test]

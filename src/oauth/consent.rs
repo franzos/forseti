@@ -288,11 +288,16 @@ pub(crate) async fn oauth_consent(
 
     // Resolved before the scope list, so the page never shows a registry
     // scope the grant would drop for this audience.
+    let request_url = req.request_url.as_deref().unwrap_or_default();
+    let client_audience =
+        client_audience_if_requested(&state, client_id_lookup, &requested_audience, request_url)
+            .await;
     let resolved_audience = resolve_consent_audience(
         &state,
         client_id_lookup,
         &requested_audience,
-        req.request_url.as_deref().unwrap_or_default(),
+        request_url,
+        &client_audience,
     )
     .await;
     let shown_scope = downscope_for_audience(
@@ -937,15 +942,11 @@ async fn resolve_consent_audience(
     client_id: &str,
     requested_audience: &[String],
     request_url: &str,
+    client_audience: &ClientAudience,
 ) -> Vec<String> {
-    if requested_audience.is_empty() && resource_params(request_url).is_empty() {
+    if !audience_requested(requested_audience, request_url) {
         return Vec::new();
     }
-    let client_audience = if client_id.is_empty() {
-        ClientAudience::default()
-    } else {
-        read_client_audience(state, client_id).await
-    };
     // Fail closed: an unreadable registry denies every requested audience.
     let allowed = crate::resource_registry::list_enabled(&state.db)
         .await
@@ -1029,6 +1030,25 @@ impl ClientAudience {
             },
             on_record,
         }
+    }
+}
+
+fn audience_requested(requested_audience: &[String], request_url: &str) -> bool {
+    !requested_audience.is_empty() || !resource_params(request_url).is_empty()
+}
+
+/// [`read_client_audience`], skipped when nothing was requested so a consent
+/// with no audience carrier costs no extra round-trips.
+async fn client_audience_if_requested(
+    state: &AppState,
+    client_id: &str,
+    requested_audience: &[String],
+    request_url: &str,
+) -> ClientAudience {
+    if client_id.is_empty() || !audience_requested(requested_audience, request_url) {
+        ClientAudience::default()
+    } else {
+        read_client_audience(state, client_id).await
     }
 }
 
@@ -1320,18 +1340,16 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
         consent_request_id,
     } = grant;
     let user_approved = path.user_approved();
-    // Both policy arms are fetched lazily: skipped entirely when nothing was
-    // requested, so a consent with no audience carrier costs no extra
-    // round-trips.
-    let audience_requested =
-        !requested_audience.is_empty() || !resource_params(request_url).is_empty();
-    let client_audience = if client_id.is_empty() || !audience_requested {
-        ClientAudience::default()
-    } else {
-        read_client_audience(state, client_id).await
-    };
-    let grant_audience =
-        resolve_consent_audience(state, client_id, &requested_audience, request_url).await;
+    let client_audience =
+        client_audience_if_requested(state, client_id, &requested_audience, request_url).await;
+    let grant_audience = resolve_consent_audience(
+        state,
+        client_id,
+        &requested_audience,
+        request_url,
+        &client_audience,
+    )
+    .await;
     let grant_scope = downscope_for_audience(state, client_id, grant_scope, &grant_audience).await;
     // On the interactive path the user was shown the resolved audience and
     // approved it, so healing it is recording a decision a human made — and

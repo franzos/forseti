@@ -144,7 +144,7 @@ pub(super) async fn live_grant(db: &DbPool, claims: &Value) -> Result<Option<Gra
     else {
         return Ok(None);
     };
-    // Nothing mints on a grant after a family revoke, so no clock comparison is needed.
+    // Nothing mints on a grant once its tokens are revoked, so no clock comparison is needed.
     if grant.tokens_revoked_at.is_some() || denied(db, jti).await? {
         return Ok(None);
     }

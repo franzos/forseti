@@ -4,9 +4,11 @@
 //! Every consume is a conditional `UPDATE ... WHERE used_at IS NULL AND expires_at > now`; its
 //! row count decides the outcome, so of two concurrent redeems exactly one wins on either backend.
 //! Used rows are kept so a replay can be told from an unknown value: a replayed code or refresh
-//! token deletes the refresh tokens of its family. Access tokens already issued are JWTs and run
-//! out within [`super::ACCESS_TOKEN_TTL_SECS`]. Every transaction that inserts or deletes refresh
-//! tokens locks the grant first, so a family delete sees the successor of any rotation before it.
+//! token deletes the refresh tokens of its family, and a replayed authorization code also sets the
+//! grant's `tokens_revoked_at`, which ends its access tokens. Access tokens issued before a device
+//! code or refresh token replay are JWTs and run out within [`super::ACCESS_TOKEN_TTL_SECS`]. Every
+//! transaction that inserts or deletes refresh tokens locks the grant first, so a family delete
+//! sees the successor of any rotation before it.
 
 use anyhow::Result;
 use base64::Engine as _;
@@ -261,7 +263,19 @@ pub(super) async fn revoke_refresh(
     if row.client_id != client_id || row.expires_at <= rfc3339(now) {
         return Ok(false);
     }
-    let (grant_id, family_id, revoked_at) = (row.grant_id, row.family_id, rfc3339(now));
+    revoke_family(db, &row.grant_id, &row.family_id, now).await?;
+    Ok(true)
+}
+
+/// Deletes the family's refresh tokens and sets the grant's `tokens_revoked_at`.
+async fn revoke_family(
+    db: &DbPool,
+    grant_id: &str,
+    family_id: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let (grant_id, family_id, revoked_at) =
+        (grant_id.to_string(), family_id.to_string(), rfc3339(now));
     serialized_txn!(db, (), DieselError, |c| {
         c.lock_grant(&grant_id)?;
         diesel::delete(
@@ -273,7 +287,7 @@ pub(super) async fn revoke_refresh(
             .execute(c)?;
         Ok(())
     })?;
-    Ok(true)
+    Ok(())
 }
 
 async fn delete_family(db: &DbPool, grant_id: &str, family_id: &str) -> Result<()> {
@@ -373,8 +387,9 @@ pub(super) async fn redeem_device_code(
     consume(db, row, hash, resource, refresh_allowed, now).await
 }
 
-/// A used code deletes its family's refresh tokens; an unused, unexpired one is consumed and
-/// yields the grant, with a refresh token when allowed and an offline scope was granted.
+/// A used authorization code revokes its family as [`revoke_refresh`] does and a used device code
+/// deletes its family's refresh tokens; an unused, unexpired one is consumed and yields the grant,
+/// with a refresh token when allowed and an offline scope was granted.
 async fn consume(
     db: &DbPool,
     row: CodeRow,
@@ -383,8 +398,14 @@ async fn consume(
     refresh_allowed: bool,
     now: DateTime<Utc>,
 ) -> Result<Issued> {
+    // A device code has no redirect URI; its duplicate polls land here and must not revoke.
+    let device = row.redirect_uri.is_empty();
     if row.used_at.is_some() {
-        delete_family(db, &row.grant_id, &row.family_id).await?;
+        if device {
+            delete_family(db, &row.grant_id, &row.family_id).await?;
+        } else {
+            revoke_family(db, &row.grant_id, &row.family_id, now).await?;
+        }
         return Err(Invalid::Grant.into());
     }
     let scope: Vec<String> = from_json(&row.scope)?;
@@ -418,6 +439,11 @@ async fn consume(
                             .filter(oauth_refresh_tokens::family_id.eq(&row.family_id)),
                     )
                     .execute(c)?;
+                    if !device {
+                        diesel::update(oauth_consent_grants::table.find(&row.grant_id))
+                            .set(oauth_consent_grants::tokens_revoked_at.eq(Some(&now_s)))
+                            .execute(c)?;
+                    }
                     return Ok((Consumed::Replayed, None));
                 }
                 return Ok((Consumed::Refused, None));

@@ -296,7 +296,7 @@ pub async fn backfill_legacy_admin(db: &DbPool, client_id: &str) -> anyhow::Resu
 /// A macro, not a function: `db_interact!` monomorphizes the body for both
 /// connection types, and a shared helper would need full dual-backend bounds.
 macro_rules! ensure_row_and_prior {
-    ($c:expr_2021, $id:expr_2021, $now:expr_2021, $source:expr_2021) => {{
+    ($c:expr, $id:expr, $now:expr, $source:expr) => {{
         let existing: Option<Row> = ocm::table
             .filter(ocm::client_id.eq($id))
             .select(Row::as_select())

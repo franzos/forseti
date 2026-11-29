@@ -17,33 +17,45 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    name: check + clippy
+  fmt:
+    name: rustfmt
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
-          components: clippy
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-      # Mirrors `make check` (cargo check + clippy -D warnings) over forseti,
-      # forseti-config and forseti-common. No fmt gate — the repo doesn't
-      # enforce rustfmt and the tree isn't fmt-clean; add a `cargo fmt --check`
-      # step once a one-time `cargo fmt` pass has landed.
-      - run: make check
-      - run: cargo test -p forseti-config -p forseti-common
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo fmt --all --manifest-path forseti-unix/Cargo.toml -- --check
 
-  check-native:
-    name: check + clippy + unit tests (identity-native)
+  check:
+    name: check + clippy + unit tests (${{ matrix.features }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - features: identity-ory,oauth-ory
+            check: make check
+            default: true
+          - features: identity-native,oauth-ory
+            check: make check-features FEATURES=identity-native,oauth-ory
+          - features: identity-ory,oauth-native
+            check: make check-features FEATURES=identity-ory,oauth-native
+          - features: identity-native,oauth-native
+            check: make check-features FEATURES=identity-native,oauth-native
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-      - run: make check-native
-      - run: cargo test --lib --no-default-features --features identity-native,oauth-ory
+        with:
+          key: ${{ matrix.features }}
+      - run: ${{ matrix.check }}
+      - run: cargo test --lib --no-default-features --features ${{ matrix.features }}
+      - if: matrix.default
+        run: cargo test -p forseti-config -p forseti-common
 
   audit:
     name: cargo-deny advisories

@@ -31,6 +31,36 @@ guix build -L ~/git/panther -L infra/guix forseti-unix
 > not — it left `#:cargo-inputs` empty and stopped at cargo's offline crate
 > resolution — which is why the package now lives in panther.
 
+## Host secret
+
+`forseti-unix-configuration` takes exactly one of two fields; setting both or
+neither is a configuration error at `guix system` time.
+
+- `host-secret-file` (recommended): path to a file holding the host secret.
+  The service writes only the path into `/etc/forseti/unixd.toml`
+  (`host_secret_file`), so the secret stays out of `/gnu/store`. Create the
+  file out of band at `/var/lib/forseti/host-secret` (the activation creates
+  `/var/lib/forseti` as `forseti:forseti 0700`; `/etc/forseti` is a link into
+  the read-only store and can't hold it), owned by `forseti:forseti` with mode
+  `0600`. The daemon strips trailing whitespace from the contents and refuses
+  to start when the file is empty or has any group or other permission bit.
+
+  ```sh
+  # as root, after the first reconfigure created /var/lib/forseti
+  install -m 0600 -o forseti -g forseti /dev/null /var/lib/forseti/host-secret
+  printf '%s\n' '<secret>' > /var/lib/forseti/host-secret
+  ls -l /var/lib/forseti/host-secret   # -rw------- forseti forseti
+  ```
+
+- `host-secret`: the secret inline. `unixd.toml` is built with `plain-file`,
+  so the secret is readable by every local user through `/gnu/store`.
+
+`host-secret-file` needs a `forseti-unix` package whose daemon reads
+`host_secret_file`; an older daemon ignores the key and starts with an empty
+secret, so every lookup fails authentication. A host that had its secret
+inline has it in the store: rotate it in **Admin → Hosts** and move the new
+one into the file.
+
 ## The service, in one diagram
 
 ```
@@ -112,7 +142,7 @@ server with an enrolled host. This is the deferred Layer-5 test.
              (forseti-unix-configuration
               (server-url "https://id.example.com")
               (host-id "host-abc")
-              (host-secret "REDACTED")
+              (host-secret-file "/var/lib/forseti/host-secret")
               (cache-ttl 300)))
 
     (service openssh-service-type
@@ -147,8 +177,9 @@ guix system vm -L infra/guix /path/to/this-config.scm
 ### 2. Enroll + provision (Forseti side, on the server)
 
 1. **Admin → Hosts → New**: enroll the VM as a host. Copy the one-time
-   `host_id:secret` and write it into the config's `host-id` / `host-secret`,
-   then rebuild the VM.
+   `host_id:secret`. Put `host_id` into the config's `host-id`, write the
+   secret into the VM's `/var/lib/forseti/host-secret` (`forseti:forseti`, mode
+   `0600`, see [Host secret](#host-secret)), then rebuild the VM.
 2. **Admin → POSIX**: provision a Kratos identity into a POSIX account
    (uid/gid/shell/home) and add an SSH public key for it.
 

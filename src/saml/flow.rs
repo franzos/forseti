@@ -894,21 +894,17 @@ async fn resolve_identity(
         LinkDecision::Refuse(reason) => {
             return Ok(blocked_resolution_for(reason, matched.map(|(i, _)| i.id)));
         }
-        LinkDecision::ConfirmCredential => {
-            let identity_id = matched
-                .expect("a match is what produced this decision")
-                .0
-                .id;
-            return Ok(Resolution::ConfirmCredential { identity_id });
-        }
-        // Unreachable from the callback: `credential_confirmed` is false here,
-        // so a match always yields `ConfirmCredential`. `confirm` does the link.
-        LinkDecision::LinkExisting => {
-            let identity_id = matched
-                .expect("a match is what produced this decision")
-                .0
-                .id;
-            return Ok(Resolution::ConfirmCredential { identity_id });
+        // `LinkExisting` is unreachable here: `credential_confirmed` is false, so
+        // a match always yields `ConfirmCredential`. `confirm` does the link.
+        LinkDecision::ConfirmCredential | LinkDecision::LinkExisting => {
+            let Some((identity, _)) = matched else {
+                anyhow::bail!(
+                    "saml link decision asked for confirmation without a matched identity"
+                );
+            };
+            return Ok(Resolution::ConfirmCredential {
+                identity_id: identity.id,
+            });
         }
         LinkDecision::JitCreate => {}
     }

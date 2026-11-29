@@ -808,7 +808,7 @@ pub async fn remove_member(db: &DbPool, org_id: &str, identity_id: &str) -> anyh
 /// with phantom owners). Returns the number of rows removed.
 //
 // Org-team membership lives in `org_team_members`, not `posix_group_members`,
-// so this also purges team rows via `teams::remove_identity_from_all_teams`.
+// so this also purges team rows.
 pub async fn remove_member_everywhere(db: &DbPool, identity_id: &str) -> anyhow::Result<usize> {
     let ident = identity_id.to_string();
     let affected = db_interact!(db, |conn| {
@@ -819,10 +819,13 @@ pub async fn remove_member_everywhere(db: &DbPool, identity_id: &str) -> anyhow:
             .execute(c)?;
             diesel::delete(saml_links::table.filter(saml_links::identity_id.eq(&ident)))
                 .execute(c)?;
+            diesel::delete(
+                org_team_members::table.filter(org_team_members::identity_id.eq(&ident)),
+            )
+            .execute(c)?;
             Ok(n)
         })
     })?;
-    super::teams::remove_identity_from_all_teams(db, identity_id).await?;
     Ok(affected)
 }
 
@@ -1755,9 +1758,21 @@ mod tests {
         add_member_race_safe(&db, "ident-1", "acme-id", Role::Member)
             .await
             .unwrap();
+        let team = crate::orgs::teams::create_team(&db, "acme-id", "Platform", None)
+            .await
+            .unwrap();
+        crate::orgs::teams::add_member(&db, "acme-id", &team.id, "ident-1")
+            .await
+            .unwrap();
         remove_member_everywhere(&db, "ident-1").await.unwrap();
         assert!(!in_default(&db, "ident-1").await);
         assert_eq!(crate::orgs::org_role(&db, "ident-1", "acme-id").await, None);
+        assert!(
+            crate::orgs::teams::teams_for_identity_any_org(&db, "ident-1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

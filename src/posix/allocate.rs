@@ -29,6 +29,47 @@ pub fn is_valid_username(s: &str) -> bool {
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
+const RESERVED_USERNAMES: &[&str] = &[
+    "root",
+    "daemon",
+    "bin",
+    "sys",
+    "sync",
+    "games",
+    "man",
+    "lp",
+    "mail",
+    "news",
+    "uucp",
+    "proxy",
+    "www-data",
+    "backup",
+    "list",
+    "irc",
+    "nobody",
+    "messagebus",
+    "sshd",
+    "adm",
+    "admin",
+    "wheel",
+    "sudo",
+    "operator",
+    "ftp",
+    "halt",
+    "shutdown",
+    "git",
+    "postgres",
+    "mysql",
+    "redis",
+    "nginx",
+    "forseti",
+];
+
+/// System account names a new POSIX account may not take.
+pub fn is_reserved_username(s: &str) -> bool {
+    s.starts_with("systemd-") || RESERVED_USERNAMES.contains(&s)
+}
+
 /// A login shell fit to hand the NSS resolver: an absolute path, no control
 /// characters, no whitespace, no `:` (the `passwd` field separator, which
 /// would let a shell smuggle extra fields into the entry). The NUL is the pointed one - the shell is a
@@ -51,6 +92,15 @@ pub fn is_valid_shell(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_usernames_are_refused() {
+        assert!(is_reserved_username("root"));
+        assert!(is_reserved_username("www-data"));
+        assert!(is_reserved_username("systemd-network"));
+        assert!(!is_reserved_username("alice"));
+        assert!(!is_reserved_username("rooter"));
+    }
 
     #[test]
     fn valid_shells_are_absolute_and_clean() {

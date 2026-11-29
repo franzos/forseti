@@ -60,7 +60,7 @@ pub struct PamConv {
             pam_message: &&PamMessage,
             pam_response: &mut *const PamResponse,
             appdata_ptr: *const AppDataPtr,
-        ) -> PamResultCode,
+        ) -> c_int,
     >,
     appdata_ptr: *const AppDataPtr,
 }
@@ -80,7 +80,7 @@ impl PamConv {
             msg: msg_cstr.as_ptr(),
         };
 
-        let ret = conv(NUM_MSG, &&msg, &mut resp_ptr, self.appdata_ptr);
+        let ret = PamResultCode::from_raw(conv(NUM_MSG, &&msg, &mut resp_ptr, self.appdata_ptr));
 
         // On failure the client allocated nothing we may free (pam_conv(3)).
         if PamResultCode::PAM_SUCCESS != ret {
@@ -135,9 +135,31 @@ mod tests {
         _pam_message: &&PamMessage,
         pam_response: &mut *const PamResponse,
         _appdata_ptr: *const AppDataPtr,
-    ) -> PamResultCode {
+    ) -> c_int {
         *pam_response = ptr::null();
-        PamResultCode::PAM_SUCCESS
+        PamResultCode::PAM_SUCCESS as c_int
+    }
+
+    extern "C" fn bogus_conv(
+        _num_msg: c_int,
+        _pam_message: &&PamMessage,
+        pam_response: &mut *const PamResponse,
+        _appdata_ptr: *const AppDataPtr,
+    ) -> c_int {
+        *pam_response = ptr::null();
+        99
+    }
+
+    #[test]
+    fn send_maps_unknown_conv_code_to_system_err() {
+        let conv = PamConv {
+            conv: Some(bogus_conv),
+            appdata_ptr: ptr::null(),
+        };
+        assert_eq!(
+            conv.send(PAM_TEXT_INFO, "hello"),
+            Err(PamResultCode::PAM_SYSTEM_ERR)
+        );
     }
 
     #[test]

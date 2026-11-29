@@ -183,6 +183,126 @@ async fn a_replayed_code_deletes_its_family() {
     );
 }
 
+/// An access token minted for `issued`, as the token endpoint would.
+async fn access_token(o: &NativeOAuth, client_id: &str, issued: &Issued) -> String {
+    let body = crate::oauth_native::token_endpoint::mint(o, client_id, issued, Utc::now())
+        .await
+        .unwrap();
+    body["access_token"].as_str().unwrap().to_string()
+}
+
+/// Whether userinfo and introspection would take `token` as in force.
+async fn in_force(o: &NativeOAuth, token: &str) -> bool {
+    use crate::oauth_native::{jwt::Typ, revocation};
+    let claims = o.verify_jwt(token, Typ::AccessToken, None).await.unwrap();
+    revocation::live_grant(&o.db, &claims)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+async fn tokens_revoked_at(db: &DbPool, grant_id: &str) -> Option<String> {
+    crate::oauth_native::grants::find(db, grant_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .tokens_revoked_at
+}
+
+#[tokio::test]
+async fn a_replayed_code_ends_the_access_tokens_of_its_grant() {
+    let o = offline_backend().await;
+    o.init().await.unwrap();
+    let (grant_id, code) = code_with(&o, "app", "alice", OFFLINE, &[API], "").await;
+    let (_, other) = code_with(&o, "app", "alice", OFFLINE, &[API], "").await;
+    let issued = redeem(&o, &exchange("app", &code)).await.unwrap();
+    let access = access_token(&o, "app", &issued).await;
+    let untouched = access_token(
+        &o,
+        "app",
+        &redeem(&o, &exchange("app", &other)).await.unwrap(),
+    )
+    .await;
+    assert!(in_force(&o, &access).await);
+
+    assert_eq!(
+        refused(redeem(&o, &exchange("app", &code)).await),
+        Invalid::Grant
+    );
+    assert!(!in_force(&o, &access).await);
+    assert!(tokens_revoked_at(&o.db, &grant_id).await.is_some());
+    assert!(in_force(&o, &untouched).await);
+}
+
+#[tokio::test]
+async fn a_second_redeem_read_before_the_first_ends_the_winners_access_token() {
+    let o = offline_backend().await;
+    o.init().await.unwrap();
+    let (grant_id, code) = code_with(&o, "app", "alice", OFFLINE, &[], "").await;
+    let hash = token_hash(&code);
+    let stale = find_code(&o.db, &hash).await.unwrap().unwrap();
+    let won = redeem(&o, &exchange("app", &code)).await.unwrap();
+    let access = access_token(&o, "app", &won).await;
+    assert!(in_force(&o, &access).await);
+
+    assert_eq!(
+        refused(consume(&o.db, stale, hash, &[], true, Utc::now()).await),
+        Invalid::Grant
+    );
+    assert!(!in_force(&o, &access).await);
+    assert!(tokens_revoked_at(&o.db, &grant_id).await.is_some());
+    assert!(refresh_rows(&o.db).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_replayed_device_code_keeps_the_access_tokens_of_its_grant() {
+    let o = offline_backend().await;
+    o.init().await.unwrap();
+    let device_code = approved_device_code(&o).await;
+    let hash = token_hash(&device_code);
+    let stale = find_code(&o.db, &hash).await.unwrap().unwrap();
+    let issued = redeem_device(&o, "dev", &device_code).await.unwrap();
+    assert!(issued.refresh_token.is_some());
+    let access = access_token(&o, "dev", &issued).await;
+
+    assert_eq!(
+        refused(redeem_device(&o, "dev", &device_code).await),
+        Invalid::Grant
+    );
+    assert!(refresh_rows(&o.db).await.is_empty());
+    assert!(tokens_revoked_at(&o.db, &issued.grant.id).await.is_none());
+    assert!(in_force(&o, &access).await);
+
+    // A poll read before the redemption reaches the replay check inside the transaction.
+    assert_eq!(
+        refused(consume(&o.db, stale, hash, &[], true, Utc::now()).await),
+        Invalid::Grant
+    );
+    assert!(tokens_revoked_at(&o.db, &issued.grant.id).await.is_none());
+    assert!(in_force(&o, &access).await);
+}
+
+#[tokio::test]
+async fn a_replayed_refresh_token_keeps_the_access_tokens_of_its_grant() {
+    let o = offline_backend().await;
+    o.init().await.unwrap();
+    let (grant_id, code) = code_with(&o, "app", "alice", OFFLINE, &[API], "").await;
+    let issued = redeem(&o, &exchange("app", &code)).await.unwrap();
+    let first = issued.refresh_token.clone().unwrap();
+    let from_code = access_token(&o, "app", &issued).await;
+    let rotated = rotate_now(&o, &rotate("app", &first)).await.unwrap();
+    let from_refresh = access_token(&o, "app", &rotated).await;
+
+    assert_eq!(
+        refused(rotate_now(&o, &rotate("app", &first)).await),
+        Invalid::Grant
+    );
+    assert!(refresh_rows(&o.db).await.is_empty());
+    assert!(tokens_revoked_at(&o.db, &grant_id).await.is_none());
+    assert!(in_force(&o, &from_code).await);
+    assert!(in_force(&o, &from_refresh).await);
+}
+
 #[tokio::test]
 async fn a_failed_earlier_check_leaves_the_code_redeemable() {
     let o = offline_backend().await;

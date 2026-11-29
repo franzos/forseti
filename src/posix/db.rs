@@ -937,6 +937,9 @@ pub async fn provision_account(
     shell: &str,
     home_dir: &str,
 ) -> anyhow::Result<PosixAccount> {
+    if crate::posix::allocate::is_reserved_username(username) {
+        anyhow::bail!("username '{username}' is reserved");
+    }
     if account_by_username(db, username).await?.is_some() {
         anyhow::bail!("username '{username}' is already taken");
     }
@@ -1582,6 +1585,19 @@ mod tests {
         provision_account(db, identity, username, 10_000, 20_000, "/bin/bash", "/home")
             .await
             .expect("provision");
+    }
+
+    #[tokio::test]
+    async fn provision_account_refuses_reserved_usernames() {
+        let db = temp_pool().await;
+        for name in ["root", "systemd-network"] {
+            let err = provision_account(&db, name, name, 10_000, 20_000, "/bin/bash", "/home")
+                .await
+                .expect_err("reserved name must be refused");
+            assert!(err.to_string().contains("is reserved"), "{name}: {err}");
+            assert!(account_by_username(&db, name).await.unwrap().is_none());
+        }
+        provision(&db, "alice", "alice").await;
     }
 
     #[tokio::test]

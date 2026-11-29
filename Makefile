@@ -15,7 +15,7 @@ else
 TAILWIND_RUN  := guix shell glibc gcc-toolchain -- bash -c 'export LD_LIBRARY_PATH=$$LIBRARY_PATH:$$LD_LIBRARY_PATH; $(TAILWIND) $$0 "$$@"' --
 endif
 
-.PHONY: css css-watch dev build check check-native check-matrix clean run run-native run-native-oauth \
+.PHONY: css css-watch dev build check check-native check-features check-matrix clean run run-native run-native-oauth \
 	test-integration test-integration-native test-integration-native-oauth fuzz stack-up stack-up-native \
 	stack-up-native-oauth stack-up-saml stack-up-native-saml stack-wait stack-down \
 	stack-reset stack-logs seed-admin seed-admin-native seed-admin-native-oauth \
@@ -67,6 +67,12 @@ NATIVE_FEATURES := --no-default-features --features identity-native,oauth-ory
 check-native: ## cargo check + clippy with the native identity backend
 	cargo check $(NATIVE_FEATURES)
 	cargo clippy --all-targets $(NATIVE_FEATURES) -- -D warnings
+
+FEATURES ?= identity-ory,oauth-ory
+
+check-features: ## cargo check + clippy for one backend pair (FEATURES=identity-ory,oauth-native)
+	cargo check --no-default-features --features $(FEATURES)
+	cargo clippy --all-targets --no-default-features --features $(FEATURES) -- -D warnings
 
 NATIVE_OAUTH_FEATURES := --no-default-features --features identity-ory,oauth-native
 ALL_NATIVE_FEATURES   := --no-default-features --features identity-native,oauth-native

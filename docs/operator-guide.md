@@ -880,7 +880,8 @@ Minimal `operating-system` wiring:
              (forseti-unix-configuration
               (server-url "https://id.example.com")
               (host-id "host-abc")          ; from `/admin/hosts` enrollment
-              (host-secret "REDACTED")))    ; the one-time secret reveal
+              ;; The one-time secret reveal, in a forseti:forseti 0600 file.
+              (host-secret-file "/var/lib/forseti/host-secret")))
     (service openssh-service-type
              (openssh-configuration
               ;; HARD PRECONDITION: pam_mkhomedir only runs under PAM. Without
@@ -898,7 +899,21 @@ Minimal `operating-system` wiring:
     )))
 ```
 
-The credential from step 3 above (`host_id` + `host_secret`, the one-time reveal at `/admin/hosts`) goes into the `forseti-unix-configuration`. The service renders `/etc/forseti/unixd.toml` from those fields (tightened to `0600`, owner `forseti`), runs `forseti-unixd` as the unprivileged `forseti` user, and adds the NSS module to nscd. See the header comment block in `infra/guix/forseti-unix-service.scm` for the full mechanism notes.
+The credential from step 3 above (`host_id` + `host_secret`, the one-time reveal at `/admin/hosts`) goes into the `forseti-unix-configuration`: `host_id` into `host-id`, the secret into a file named by `host-secret-file` (owned by `forseti`, mode `0600`). The service renders `/etc/forseti/unixd.toml` from those fields (tightened to `0600`, owner `forseti`), runs `forseti-unixd` as the unprivileged `forseti` user, and adds the NSS module to nscd. An inline `host-secret` field also works, but `unixd.toml` is a store item, so the secret is readable by every local user through `/gnu/store`; a host configured that way should rotate its secret and move to `host-secret-file`. `host-secret-file` needs a `forseti-unix` package whose daemon reads `host_secret_file`; an older daemon ignores the key. See [`infra/guix/README-linux-auth.md`](../infra/guix/README-linux-auth.md#host-secret) and the header comment block in `infra/guix/forseti-unix-service.scm` for the full mechanism notes.
+
+**Host config** — the daemon's flat TOML at `/etc/forseti/unixd.toml` (offline-auth keys are listed under [Offline authentication](#offline-authentication)):
+
+| Key                | Type   | Default                       | Description                                                                                                  |
+|--------------------|--------|-------------------------------|--------------------------------------------------------------------------------------------------------------|
+| `server_url`       | string | (required)                    | Forseti base URL. A plain `http://` URL to a non-loopback host is accepted but logged as an error at startup. |
+| `host_id`          | string | (required)                    | Host id from `/admin/hosts` enrollment.                                                                       |
+| `host_secret`      | string | `""`                          | Host secret inline. Exclusive with `host_secret_file`.                                                        |
+| `host_secret_file` | string | unset                         | Path to a file holding the host secret; trailing whitespace is stripped. The daemon refuses to start when the file is empty, has any group or other permission bit, or when `host_secret` is also set. On Guix System use `/var/lib/forseti/host-secret`; `/etc/forseti` is a link into the store. |
+| `socket_path`      | string | `/run/forseti/unixd.sock`     | Unix socket the NSS, PAM and `AuthorizedKeysCommand` clients connect to.                                      |
+| `cache_db`         | string | `/var/cache/forseti/unixd.db` | Lookup cache. Expired "not found" answers are pruned every 60 s and capped at 10,000 rows.                    |
+| `cache_ttl_secs`   | u64    | `3600`                        | How long a cached lookup is served.                                                                           |
+| `min_id`           | u32    | `1`                           | Lowest uid/gid accepted from the server; entries below it are dropped. The default only rejects uid/gid 0; setting it to the bottom of the deployment's id bands (`uid_base`, `gid_base`, `group_gid_base`) is recommended. |
+| `max_id`           | u32    | `0`                           | Highest uid/gid accepted from the server; `0` means no upper limit.                                           |
 
 **End-to-end (`getent` / `id` / key-based `ssh` landing in a `pam_mkhomedir` home) is the deferred Layer-5 test** — it needs a full `guix system vm` and a live enrolled host, so it isn't part of CI. The VM smoke procedure is in `infra/guix/README-linux-auth.md`.
 

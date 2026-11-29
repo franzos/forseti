@@ -82,6 +82,7 @@ async fn end_to_end_cache_failsoft_and_no_ssh_cache() {
         server_url: server.uri(),
         host_id: "host".into(),
         host_secret: "secret".into(),
+        host_secret_file: None,
         socket_path: socket_path.to_str().unwrap().to_string(),
         cache_db: cache_db.to_str().unwrap().to_string(),
         cache_ttl_secs: 3600,
@@ -92,6 +93,8 @@ async fn end_to_end_cache_failsoft_and_no_ssh_cache() {
         offline_lockout_max: 5,
         offline_poll_secs: 300,
         offline_max_lifetime_secs: 604_800,
+        min_id: 1,
+        max_id: 0,
     };
 
     let handle = tokio::spawn(forseti_unixd::run(cfg));

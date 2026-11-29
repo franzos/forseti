@@ -165,8 +165,7 @@ pub async fn receive(
         )
             .into_response();
     }
-    // Case-insensitive scheme match per RFC 6750 §2.1 — mirrors the DCR
-    // `parse_authorization` helper in `oauth/register/iat.rs`.
+    // Case-insensitive scheme match per RFC 6750 §2.1.
     let Some(presented) = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())

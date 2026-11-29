@@ -8,6 +8,19 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Ceiling on stored "absent" answers; keys come from world-callable lookups.
+pub const MAX_NEGATIVE_ROWS: i64 = 10_000;
+
+// Serialized forms of `Passwd(None)` / `Group(None)`; the table has no kind column.
+const NEGATIVE_VALUES_SQL: &str = r#"value IN ('{"Passwd":null}', '{"Group":null}')"#;
+
+fn is_negative(resp: &ClientResponse) -> bool {
+    matches!(
+        resp,
+        ClientResponse::Passwd(None) | ClientResponse::Group(None)
+    )
+}
+
 #[derive(Clone)]
 pub struct Cache {
     conn: Arc<Mutex<Connection>>,
@@ -88,6 +101,27 @@ impl Cache {
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("cache mutex poisoned"))?;
+        if is_negative(resp) {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM cache WHERE key = ?1)",
+                    [key],
+                    |r| r.get(0),
+                )
+                .context("checking cache key")?;
+            if !exists {
+                let negatives: i64 = conn
+                    .query_row(
+                        &format!("SELECT COUNT(*) FROM cache WHERE {NEGATIVE_VALUES_SQL}"),
+                        [],
+                        |r| r.get(0),
+                    )
+                    .context("counting negative cache rows")?;
+                if negatives >= MAX_NEGATIVE_ROWS {
+                    return Ok(());
+                }
+            }
+        }
         conn.execute(
             "INSERT INTO cache (key, value, fetched_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, fetched_at = excluded.fetched_at",
@@ -95,6 +129,32 @@ impl Cache {
         )
         .context("writing cache row")?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn row_count(&self) -> i64 {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT COUNT(*) FROM cache", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// Delete negative rows older than `ttl_secs`. Positive rows stay: the
+    /// offline account check reads them through `get_any` past their TTL.
+    pub fn prune_negative(&self, ttl_secs: u64) -> Result<usize> {
+        self.prune_negative_at(ttl_secs, now_secs())
+    }
+
+    fn prune_negative_at(&self, ttl_secs: u64, now: i64) -> Result<usize> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cache mutex poisoned"))?;
+        let cutoff = now.saturating_sub(i64::try_from(ttl_secs).unwrap_or(i64::MAX));
+        conn.execute(
+            &format!("DELETE FROM cache WHERE {NEGATIVE_VALUES_SQL} AND fetched_at < ?1"),
+            [cutoff],
+        )
+        .context("pruning negative cache rows")
     }
 }
 
@@ -158,5 +218,92 @@ mod tests {
         cache.put("k", &ClientResponse::Passwd(None)).unwrap();
         cache.put("k", &entry()).unwrap();
         assert_eq!(cache.get("k", 3600), Some(entry()));
+    }
+
+    fn negative_count(cache: &Cache) -> i64 {
+        let conn = cache.conn.lock().unwrap();
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM cache WHERE {NEGATIVE_VALUES_SQL}"),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn negative_values_sql_matches_serialized_form() {
+        let (_d, cache) = tmp_cache();
+        cache
+            .put("passwd_uid:1", &ClientResponse::Passwd(None))
+            .unwrap();
+        cache
+            .put("group_gid:1", &ClientResponse::Group(None))
+            .unwrap();
+        cache.put("passwd_name:alice", &entry()).unwrap();
+        cache
+            .put("passwd_all", &ClientResponse::PasswdList(Vec::new()))
+            .unwrap();
+        assert_eq!(negative_count(&cache), 2);
+    }
+
+    #[test]
+    fn negative_rows_stay_under_cap() {
+        let (_d, cache) = tmp_cache();
+        {
+            let mut conn = cache.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            for i in 0..MAX_NEGATIVE_ROWS {
+                tx.execute(
+                    "INSERT INTO cache (key, value, fetched_at) VALUES (?1, '{\"Passwd\":null}', 0)",
+                    [format!("passwd_uid:{i}")],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        cache
+            .put("passwd_uid:999999", &ClientResponse::Passwd(None))
+            .unwrap();
+        cache
+            .put("group_gid:999999", &ClientResponse::Group(None))
+            .unwrap();
+        assert_eq!(negative_count(&cache), MAX_NEGATIVE_ROWS);
+        assert_eq!(cache.get_any("passwd_uid:999999"), None);
+        // An existing key is still refreshed at the cap.
+        cache
+            .put_at("passwd_uid:0", &ClientResponse::Passwd(None), 50)
+            .unwrap();
+        assert_eq!(
+            cache.get_at("passwd_uid:0", 10, 55),
+            Some(ClientResponse::Passwd(None))
+        );
+        // Positive rows are never capped.
+        cache.put("passwd_name:alice", &entry()).unwrap();
+        assert_eq!(cache.get("passwd_name:alice", 3600), Some(entry()));
+    }
+
+    #[test]
+    fn prune_drops_expired_negative_keeps_positive() {
+        let (_d, cache) = tmp_cache();
+        cache
+            .put_at("passwd_name:ghost", &ClientResponse::Passwd(None), 1000)
+            .unwrap();
+        cache
+            .put_at("group_name:ghosts", &ClientResponse::Group(None), 1000)
+            .unwrap();
+        cache
+            .put_at("passwd_uid:7", &ClientResponse::Passwd(None), 1095)
+            .unwrap();
+        cache.put_at("passwd_name:alice", &entry(), 1000).unwrap();
+
+        assert_eq!(cache.prune_negative_at(10, 1100).unwrap(), 2);
+        assert_eq!(cache.get_any("passwd_name:ghost"), None);
+        assert_eq!(cache.get_any("group_name:ghosts"), None);
+        assert_eq!(
+            cache.get_any("passwd_uid:7"),
+            Some(ClientResponse::Passwd(None))
+        );
+        assert_eq!(cache.get_at("passwd_name:alice", 10, 1100), None);
+        assert_eq!(cache.get_any("passwd_name:alice"), Some(entry()));
     }
 }

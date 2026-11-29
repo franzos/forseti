@@ -5,7 +5,7 @@
 use std::ffi::CStr;
 use std::ptr;
 
-use libc::c_char;
+use libc::{c_char, c_int};
 
 use crate::pam::constants::{PAM_TTY, PamFlag, PamResultCode};
 use crate::pam::conv::PamConv;
@@ -37,13 +37,13 @@ unsafe extern "C" {
         pamh: *const PamHandle,
         item_type: PamItemType,
         item: &mut *const PamItemT,
-    ) -> PamResultCode;
+    ) -> c_int;
 
     fn pam_get_user(
         pamh: *const PamHandle,
         user: &mut *const c_char,
         prompt: *const c_char,
-    ) -> PamResultCode;
+    ) -> c_int;
 }
 
 pub type PamResult<T> = Result<T, PamResultCode>;
@@ -59,7 +59,7 @@ impl PamHandle {
     /// (only `PamConv` here).
     fn get_item<'a, T: PamItem>(&self) -> PamResult<&'a T> {
         let mut ptr: *const PamItemT = ptr::null();
-        let res = unsafe { pam_get_item(self, T::item_type(), &mut ptr) };
+        let res = PamResultCode::from_raw(unsafe { pam_get_item(self, T::item_type(), &mut ptr) });
         if PamResultCode::PAM_SUCCESS != res {
             return Err(res);
         }
@@ -77,7 +77,7 @@ impl PamHandle {
     /// item is unset (null) — the no-tty case the auth hook fast-fails on.
     fn get_item_string(&self, item_type: PamItemType) -> PamResult<Option<String>> {
         let mut ptr: *const PamItemT = ptr::null();
-        let res = unsafe { pam_get_item(self, item_type, &mut ptr) };
+        let res = PamResultCode::from_raw(unsafe { pam_get_item(self, item_type, &mut ptr) });
         if PamResultCode::PAM_SUCCESS != res {
             return Err(res);
         }
@@ -95,7 +95,7 @@ impl PamHandle {
     /// hasn't captured it yet.
     pub fn get_user(&self) -> PamResult<String> {
         let mut ptr: *const c_char = ptr::null();
-        let res = unsafe { pam_get_user(self, &mut ptr, ptr::null()) };
+        let res = PamResultCode::from_raw(unsafe { pam_get_user(self, &mut ptr, ptr::null()) });
         if PamResultCode::PAM_SUCCESS != res {
             return Err(res);
         }

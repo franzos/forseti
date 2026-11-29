@@ -383,6 +383,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn init_429_is_unavailable() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/posix/v1/device/init"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            dc(&server.uri()).init("alice").await,
+            InitOutcome::Unavailable
+        ));
+    }
+
+    #[tokio::test]
     async fn init_500_is_unavailable() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))

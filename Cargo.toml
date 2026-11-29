@@ -111,11 +111,11 @@ argon2 = { version = "0.5", features = ["std"] }
 # JWS encode + JWKS decode for tests; the `pkcs8` / `pem` /
 # `rand_core` features on `ed25519-dalek` cover on-disk PEM I/O and
 # fresh-key generation.
-# v10 splits crypto into backends; `aws_lc_rs` reuses the aws-lc-rs already
+# v11 splits crypto into backends; `aws_lc_rs` reuses the aws-lc-rs already
 # pulled by rustls (no new dep) and avoids the `rsa` crate's RUSTSEC-2023-0071.
 jsonwebtoken = { version = "11", default-features = false, features = ["use_pem", "aws_lc_rs"] }
 # NFKC normalisation for the DCR reserved-name denylist. Tiny dep, used
-# only by `oauth::register::normalise_for_reserved_check` to fold
+# only by `orgs::reserved_names::normalise_for_reserved_check` to fold
 # fullwidth / decomposed / wrapped-in-zero-width spoofs back into the
 # ASCII shape the substring match expects.
 unicode-normalization = "0.1"

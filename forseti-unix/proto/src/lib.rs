@@ -52,7 +52,7 @@ pub enum ClientResponse {
     Error(String),
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq)]
 pub enum PamRequest {
     AuthBegin {
         username: String,
@@ -70,6 +70,30 @@ pub enum PamRequest {
         username: String,
         secret: String,
     },
+}
+
+impl std::fmt::Debug for PamRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AuthBegin { username } => f
+                .debug_struct("AuthBegin")
+                .field("username", username)
+                .finish(),
+            Self::AuthPoll { session_id } => f
+                .debug_struct("AuthPoll")
+                .field("session_id", session_id)
+                .finish(),
+            Self::AccountAllowed { username } => f
+                .debug_struct("AccountAllowed")
+                .field("username", username)
+                .finish(),
+            Self::OfflineAuthStep { username, .. } => f
+                .debug_struct("OfflineAuthStep")
+                .field("username", username)
+                .field("secret", &format_args!("[redacted]"))
+                .finish(),
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
@@ -218,6 +242,29 @@ mod tests {
             let back: PamRequest = serde_json::from_str(&json).unwrap();
             assert_eq!(req, back);
         }
+    }
+
+    #[test]
+    fn pam_request_debug_redacts_secret() {
+        let req = PamRequest::OfflineAuthStep {
+            username: "carol".into(),
+            secret: "correct horse battery".into(),
+        };
+        let out = format!("{req:?}");
+        assert!(!out.contains("correct horse battery"));
+        assert_eq!(
+            out,
+            r#"OfflineAuthStep { username: "carol", secret: [redacted] }"#
+        );
+        assert_eq!(
+            format!(
+                "{:?}",
+                PamRequest::AuthBegin {
+                    username: "alice".into()
+                }
+            ),
+            r#"AuthBegin { username: "alice" }"#
+        );
     }
 
     #[test]

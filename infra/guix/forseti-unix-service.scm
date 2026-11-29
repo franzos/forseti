@@ -56,7 +56,9 @@
 ;;;                (forseti-unix-configuration
 ;;;                 (server-url "https://id.example.com")
 ;;;                 (host-id "host-abc")
-;;;                 (host-secret "REDACTED")))
+;;;                 ;; forseti:forseti 0600, created out of band.  Not under
+;;;                 ;; /etc/forseti: that directory is a link into the store.
+;;;                 (host-secret-file "/var/lib/forseti/host-secret")))
 ;;;       (service openssh-service-type
 ;;;                (openssh-configuration
 ;;;                 ;; HARD PRECONDITION: pam_mkhomedir runs only under PAM.
@@ -101,15 +103,19 @@
   #:use-module (gnu system shadow)
   #:use-module (gnu packages admin) ;shadow (nologin)
   #:use-module (gnu packages linux) ;linux-pam (pam_mkhomedir.so)
+  #:use-module (guix diagnostics)
   #:use-module (guix gexp)
+  #:use-module (guix i18n)
   #:use-module (guix records)
   #:use-module (guix modules)
   #:use-module (srfi srfi-1)
+  #:use-module (srfi srfi-34)
   #:export (forseti-unix-configuration forseti-unix-configuration?
                                        forseti-unix-configuration-package
                                        forseti-unix-configuration-server-url
                                        forseti-unix-configuration-host-id
                                        forseti-unix-configuration-host-secret
+                                       forseti-unix-configuration-host-secret-file
                                        forseti-unix-configuration-socket-path
                                        forseti-unix-configuration-cache-db
                                        forseti-unix-configuration-cache-ttl
@@ -132,7 +138,13 @@
     (default forseti-unix))
   (server-url forseti-unix-configuration-server-url) ;string (required)
   (host-id forseti-unix-configuration-host-id) ;string (required)
-  (host-secret forseti-unix-configuration-host-secret) ;string (required)
+  ;; Exactly one of host-secret / host-secret-file.  An inline host-secret
+  ;; lands in the world-readable store; host-secret-file names a forseti-owned
+  ;; 0600 file read by the daemon at startup.
+  (host-secret forseti-unix-configuration-host-secret ;string or #f
+               (default #f))
+  (host-secret-file forseti-unix-configuration-host-secret-file ;string or #f
+                    (default #f))
   (socket-path forseti-unix-configuration-socket-path
                (default "/run/forseti/unixd.sock"))
   (cache-db forseti-unix-configuration-cache-db
@@ -155,10 +167,25 @@
 ;;; /etc/forseti/unixd.toml -- rendered from the record.
 ;;;
 ;;; The daemon reads FORSETI_UNIXD_CONFIG, else /etc/forseti/unixd.toml.  We
-;;; place the file there via etc-service-type.  host-secret is a credential, so
-;;; the activation gexp tightens its mode to 0600 (the etc-service-type can't
-;;; set file modes -- same caveat the nslcd service notes).
+;;; place the file there via etc-service-type.  The file is a store item, so an
+;;; inline host-secret is readable by every local user through /gnu/store;
+;;; host-secret-file keeps the secret out of the store.
 ;;;
+
+(define (forseti-unix-host-secret-line config)
+  (let ((secret (forseti-unix-configuration-host-secret config))
+        (file (forseti-unix-configuration-host-secret-file config)))
+    (cond
+     ((and secret file)
+      (raise (formatted-message
+              (G_ "forseti-unix-configuration: host-secret and host-secret-file are both set; keep one"))))
+     (file
+      (string-append "host_secret_file = \"" file "\"\n"))
+     (secret
+      (string-append "host_secret = \"" secret "\"\n"))
+     (else
+      (raise (formatted-message
+              (G_ "forseti-unix-configuration: set host-secret-file (or host-secret)")))))))
 
 (define (forseti-unix-config-file config)
   (plain-file "unixd.toml"
@@ -171,9 +198,7 @@
                "host_id = \""
                (forseti-unix-configuration-host-id config)
                "\"\n"
-               "host_secret = \""
-               (forseti-unix-configuration-host-secret config)
-               "\"\n"
+               (forseti-unix-host-secret-line config)
                "socket_path = \""
                (forseti-unix-configuration-socket-path config)
                "\"\n"
@@ -243,7 +268,7 @@
                                ;; group/world-writable or not owned by the daemon.
                                (mkdir-p/perms #$creds-dir user 448)
                                (when (file-exists? "/etc/forseti/unixd.toml")
-                                 ;; host_secret lives here -- keep it off other users.
+                                 ;; May hold an inline host_secret -- keep it off other users.
                                  (chmod "/etc/forseti/unixd.toml" #o600)
                                  (chown "/etc/forseti/unixd.toml"
                                         (passwd:uid user)
@@ -446,7 +471,7 @@ get a home directory on first login.")
                              (service-extension shepherd-root-service-type
                                                 forseti-unix-shepherd-service)))
                 (default-value #f)))
-;server-url/host-id/host-secret are required
+;server-url/host-id and one of host-secret-file/host-secret are required
 
 ;;;
 ;;; name-service-switch value for the operating-system `name-service-switch'

@@ -130,6 +130,14 @@ pub(crate) fn serve_decision(public: bool, is_member: bool, has_logo: bool) -> S
     }
 }
 
+// `no-cache` lets a member's browser keep the private logo and revalidate it via the ETag.
+pub(crate) fn cache_control(outcome: &ServeOutcome) -> &'static str {
+    match outcome {
+        ServeOutcome::ServePublic => "public, max-age=3600",
+        ServeOutcome::ServePrivate | ServeOutcome::NotFound => "private, no-cache",
+    }
+}
+
 fn shared_not_found() -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
@@ -184,10 +192,7 @@ pub(crate) async fn serve(
         },
     };
 
-    let cache_control = match serve_decision(public, is_member, true) {
-        ServeOutcome::ServePublic => "public, max-age=3600",
-        _ => "private, no-store",
-    };
+    let cache_control = cache_control(&serve_decision(public, is_member, true));
 
     if let Some(inm) = headers.get(header::IF_NONE_MATCH)
         && inm.as_bytes() == logo.etag.as_bytes()
@@ -276,6 +281,18 @@ mod tests {
             .expect("org_by_id")
             .expect("org should exist");
         assert_eq!(org.has_logo, 0);
+    }
+
+    #[test]
+    fn cache_control_private_revalidates_public_is_shared() {
+        assert_eq!(
+            cache_control(&ServeOutcome::ServePublic),
+            "public, max-age=3600"
+        );
+        assert_eq!(
+            cache_control(&ServeOutcome::ServePrivate),
+            "private, no-cache"
+        );
     }
 
     // --- serve_decision ----------------------------------------------------

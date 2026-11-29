@@ -3,7 +3,7 @@ use crate::config::Config;
 use crate::device::{
     DeviceClient, DeviceFlowState, InitOutcome, SessionLookup, SessionStore, capped_expiry,
 };
-use crate::upstream::Upstream;
+use crate::upstream::{Upstream, is_valid_posix_name};
 use anyhow::{Context, Result};
 use forseti_unix_proto::{
     ClientRequest, ClientResponse, MAX_REQUEST_FRAME, PamRequest, PamResponse,
@@ -26,6 +26,8 @@ const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// lookups; acquisition awaits a permit rather than dropping, so a momentary
 /// burst queues instead of failing a lookup.
 const MAX_CONNECTIONS: usize = 128;
+
+const CACHE_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
 struct Handler {
     upstream: Upstream,
@@ -99,6 +101,14 @@ impl Handler {
     }
 
     async fn dispatch(&self, req: ClientRequest) -> ClientResponse {
+        if let ClientRequest::PasswdByName(n)
+        | ClientRequest::GroupByName(n)
+        | ClientRequest::SshKeys(n) = &req
+            && !is_valid_posix_name(n)
+        {
+            return empty_response(&req);
+        }
+
         let key = cache_key(&req);
 
         if let Some(k) = &key
@@ -458,6 +468,9 @@ fn check_parent_dir(path: &Path, label: &str) -> Result<()> {
 
 /// Bind the Unix socket and serve until a shutdown signal arrives.
 pub async fn run(config: Config) -> Result<()> {
+    // SAFETY: umask(2) only swaps the process file-mode mask and cannot fail.
+    unsafe { libc::umask(0o077) };
+
     // The network-facing, secret-holding process must never be root.
     if unsafe { libc::geteuid() } == 0 {
         anyhow::bail!("forseti-unixd refuses to run as root");
@@ -471,6 +484,8 @@ pub async fn run(config: Config) -> Result<()> {
         &config.host_id,
         &config.host_secret,
         config.request_timeout_secs,
+        config.min_id,
+        config.max_id,
     )?;
     let cache = Cache::open(Path::new(&config.cache_db))?;
     // Own client/timeout for the device path; never reuses the NSS Upstream.
@@ -501,6 +516,19 @@ pub async fn run(config: Config) -> Result<()> {
     let poller_handle = {
         let shutdown = shutdown.clone();
         tokio::spawn(async move { poller.run(shutdown).await })
+    };
+    let pruner_handle = {
+        let cache = cache.clone();
+        let ttl_secs = config.cache_ttl_secs;
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(CACHE_PRUNE_INTERVAL);
+            loop {
+                tick.tick().await;
+                if let Err(e) = cache.prune_negative(ttl_secs) {
+                    tracing::warn!(error = %e, "cache prune failed");
+                }
+            }
+        })
     };
 
     let handler = Arc::new(Handler {
@@ -575,6 +603,7 @@ pub async fn run(config: Config) -> Result<()> {
 
     drop(listener);
     let _ = std::fs::remove_file(&socket_path);
+    pruner_handle.abort();
 
     // Stop the poller cleanly so an in-flight pull/flush isn't aborted mid-write.
     shutdown.notify_one();
@@ -710,7 +739,7 @@ mod tests {
             crate::offline::Keystore::open(&ks_dir.path().join("creds.db"), 5, 604_800).unwrap();
         std::mem::forget(ks_dir);
         Handler {
-            upstream: Upstream::new(url, "host", "secret", 3).unwrap(),
+            upstream: Upstream::new(url, "host", "secret", 3, 1, 0).unwrap(),
             cache,
             ttl_secs: 3600,
             device: DeviceClient::new(url, "host", "secret", 5).unwrap(),
@@ -718,6 +747,25 @@ mod tests {
             session_cap_secs: 90,
             keystore,
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_names_leave_no_cache_rows() {
+        let server = MockServer::start().await;
+        let h = handler_for(&server.uri());
+        let long = "a".repeat(40_000);
+        for req in [
+            ClientRequest::PasswdByName("../passwd".into()),
+            ClientRequest::PasswdByName(long.clone()),
+            ClientRequest::GroupByName("Staff".into()),
+            ClientRequest::GroupByName(long),
+            ClientRequest::SshKeys("a b".into()),
+        ] {
+            let resp = h.dispatch(req.clone()).await;
+            assert_eq!(resp, empty_response(&req));
+        }
+        assert_eq!(h.cache.row_count(), 0);
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -961,6 +1009,35 @@ mod tests {
             )
             .unwrap();
         assert_eq!(h.auth_begin("alice").await, PamResponse::Unknown);
+    }
+
+    async fn auth_begin_with_cred(status: u16) -> PamResponse {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/posix/v1/device/init"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        let h = handler_for(&server.uri());
+        h.keystore
+            .upsert_cred(
+                "alice",
+                &mint_phc("correct horse battery"),
+                100_000,
+                now_secs(),
+                1,
+                now_secs(),
+            )
+            .unwrap();
+        h.auth_begin("alice").await
+    }
+
+    #[tokio::test]
+    async fn auth_begin_503_keeps_offline_path() {
+        assert_eq!(
+            auth_begin_with_cred(503).await,
+            PamResponse::OfflineAvailable
+        );
     }
 
     #[tokio::test]

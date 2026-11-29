@@ -363,7 +363,7 @@ impl SafeMetadata {
 /// ```
 #[macro_export]
 macro_rules! audit_metadata {
-    ($($k:literal => $v:expr_2021),* $(,)?) => {{
+    ($($k:literal => $v:expr),* $(,)?) => {{
         $crate::audit::SafeMetadata::from_pairs(&[
             $(($k, ::serde_json::json!($v))),*
         ])
@@ -1085,7 +1085,7 @@ pub async fn query(db: &DbPool, filter: AuditFilter) -> anyhow::Result<(Vec<Audi
         use crate::schema::audit_events::dsl as a;
 
         macro_rules! apply_filters {
-            ($q:expr_2021, $f:expr_2021) => {{
+            ($q:expr, $f:expr) => {{
                 let mut q = $q;
                 let f = $f;
                 if let Some(v) = f.actor_id.as_deref() {

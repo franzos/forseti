@@ -226,7 +226,7 @@ impl DbPool {
 /// ```
 #[macro_export]
 macro_rules! db_interact {
-    ($db:expr_2021, |$conn:ident| $body:block) => {{
+    ($db:expr, |$conn:ident| $body:block) => {{
         match &$db {
             $crate::db::DbPool::Sqlite(pool) => {
                 let conn = pool
@@ -274,7 +274,7 @@ macro_rules! db_interact {
 /// ```
 #[macro_export]
 macro_rules! serialized_txn {
-    ($db:expr_2021, $ok:ty, $err:ty, |$c:ident| $body:block) => {{
+    ($db:expr, $ok:ty, $err:ty, |$c:ident| $body:block) => {{
         match &$db {
             $crate::db::DbPool::Sqlite(pool) => {
                 let conn = pool

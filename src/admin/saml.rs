@@ -256,7 +256,7 @@ pub async fn create(
 
     // async render_new_page can't be awaited from a closure, hence the macro.
     macro_rules! rerender {
-        ($msg:expr_2021) => {
+        ($msg:expr) => {
             return render_new_page(
                 &state,
                 &ctx,

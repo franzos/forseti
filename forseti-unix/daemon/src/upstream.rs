@@ -10,6 +10,8 @@ pub struct Upstream {
     client: reqwest::Client,
     server_url: String,
     auth_header: String,
+    min_id: u32,
+    max_id: u32,
 }
 
 impl Upstream {
@@ -18,6 +20,8 @@ impl Upstream {
         host_id: &str,
         host_secret: &str,
         timeout_secs: u64,
+        min_id: u32,
+        max_id: u32,
     ) -> Result<Self> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(timeout_secs))
@@ -30,7 +34,30 @@ impl Upstream {
             client,
             server_url: server_url.trim_end_matches('/').to_string(),
             auth_header: format!("Basic {creds}"),
+            min_id,
+            max_id,
         })
+    }
+
+    fn id_in_range(&self, id: u32) -> bool {
+        id >= self.min_id && (self.max_id == 0 || id <= self.max_id)
+    }
+
+    fn accept_passwd(&self, e: PasswdEntry) -> Option<PasswdEntry> {
+        let ok = self.id_in_range(e.uid) && self.id_in_range(e.gid) && is_valid_posix_name(&e.name);
+        if !ok {
+            tracing::warn!(name = ?e.name, uid = e.uid, gid = e.gid, "dropping passwd entry from server");
+        }
+        ok.then_some(e)
+    }
+
+    fn accept_group(&self, mut g: GroupEntry) -> Option<GroupEntry> {
+        if !self.id_in_range(g.gid) || !is_nss_group_name(&g.name) {
+            tracing::warn!(name = ?g.name, gid = g.gid, "dropping group entry from server");
+            return None;
+        }
+        g.members.retain(|m| is_valid_posix_name(m));
+        Some(g)
     }
 
     /// GET `<server_url>/posix/v1/<segments...>`. Segments are pushed through
@@ -57,21 +84,31 @@ impl Upstream {
         }
         let resp = self.get(&["passwd", "name", name]).await?;
         Ok(ClientResponse::Passwd(
-            decode_single::<PasswdEntry>(resp).await?,
+            decode_single::<PasswdEntry>(resp)
+                .await?
+                .filter(|e| e.name == name)
+                .and_then(|e| self.accept_passwd(e)),
         ))
     }
 
     pub async fn passwd_by_uid(&self, uid: u32) -> Result<ClientResponse> {
         let resp = self.get(&["passwd", "uid", &uid.to_string()]).await?;
         Ok(ClientResponse::Passwd(
-            decode_single::<PasswdEntry>(resp).await?,
+            decode_single::<PasswdEntry>(resp)
+                .await?
+                .filter(|e| e.uid == uid)
+                .and_then(|e| self.accept_passwd(e)),
         ))
     }
 
     pub async fn passwd_all(&self) -> Result<ClientResponse> {
         let resp = self.get(&["passwd"]).await?;
         Ok(ClientResponse::PasswdList(
-            decode_list::<PasswdEntry>(resp).await?,
+            decode_list::<PasswdEntry>(resp)
+                .await?
+                .into_iter()
+                .filter_map(|e| self.accept_passwd(e))
+                .collect(),
         ))
     }
 
@@ -81,21 +118,31 @@ impl Upstream {
         }
         let resp = self.get(&["group", "name", name]).await?;
         Ok(ClientResponse::Group(
-            decode_single::<GroupEntry>(resp).await?,
+            decode_single::<GroupEntry>(resp)
+                .await?
+                .filter(|g| g.name == name)
+                .and_then(|g| self.accept_group(g)),
         ))
     }
 
     pub async fn group_by_gid(&self, gid: u32) -> Result<ClientResponse> {
         let resp = self.get(&["group", "gid", &gid.to_string()]).await?;
         Ok(ClientResponse::Group(
-            decode_single::<GroupEntry>(resp).await?,
+            decode_single::<GroupEntry>(resp)
+                .await?
+                .filter(|g| g.gid == gid)
+                .and_then(|g| self.accept_group(g)),
         ))
     }
 
     pub async fn group_all(&self) -> Result<ClientResponse> {
         let resp = self.get(&["group"]).await?;
         Ok(ClientResponse::GroupList(
-            decode_list::<GroupEntry>(resp).await?,
+            decode_list::<GroupEntry>(resp)
+                .await?
+                .into_iter()
+                .filter_map(|g| self.accept_group(g))
+                .collect(),
         ))
     }
 
@@ -138,6 +185,16 @@ async fn decode_list<T: serde::de::DeserializeOwned>(resp: reqwest::Response) ->
     }
 }
 
+/// Looser than `is_valid_posix_name`: the server emits `team-<uuid>` (41 bytes)
+/// for teams whose slug is not a valid username. Only rejects what would break
+/// the `name:x:gid:members` group line.
+fn is_nss_group_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s
+            .chars()
+            .any(|c| c == ':' || c == ',' || c.is_whitespace() || c.is_control())
+}
+
 /// Same shape Forseti enforces when it provisions a POSIX account
 /// (`[a-z_][a-z0-9_-]*`, at most 32 bytes). Names arrive over the
 /// world-connectable socket, so anything else is answered "absent" locally
@@ -163,7 +220,223 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn up(url: &str) -> Upstream {
-        Upstream::new(url, "host", "secret", 3).unwrap()
+        Upstream::new(url, "host", "secret", 3, 1, 0).unwrap()
+    }
+
+    fn passwd_json(name: &str, uid: u32, gid: u32, shell: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name, "uid": uid, "gid": gid,
+            "gecos": "", "dir": format!("/home/{name}"), "shell": shell
+        })
+    }
+
+    async fn serve(server: &MockServer, p: &str, body: serde_json::Value) {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    #[test]
+    fn nss_group_name_shape() {
+        assert!(is_nss_group_name("staff"));
+        assert!(is_nss_group_name(
+            "team-0b8f3c2e-4a1d-4e6b-9f7a-2c5d8e1f0a3b"
+        ));
+        assert!(!is_nss_group_name(""));
+        assert!(!is_nss_group_name("a:b"));
+        assert!(!is_nss_group_name("a,b"));
+        assert!(!is_nss_group_name("a b"));
+        assert!(!is_nss_group_name("a\nb"));
+        assert!(!is_nss_group_name("a\0"));
+    }
+
+    #[tokio::test]
+    async fn team_uuid_group_passes_by_gid_and_list() {
+        let server = MockServer::start().await;
+        let team = serde_json::json!({
+            "name": "team-0b8f3c2e-4a1d-4e6b-9f7a-2c5d8e1f0a3b",
+            "gid": 3_000_000,
+            "members": ["alice", "bob"]
+        });
+        serve(&server, "/posix/v1/group/gid/3000000", team.clone()).await;
+        serve(&server, "/posix/v1/group", serde_json::json!([team])).await;
+        let u = up(&server.uri());
+        match u.group_by_gid(3_000_000).await.unwrap() {
+            ClientResponse::Group(Some(g)) => {
+                assert_eq!(g.name, "team-0b8f3c2e-4a1d-4e6b-9f7a-2c5d8e1f0a3b");
+                assert_eq!(g.members, vec!["alice", "bob"]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match u.group_all().await.unwrap() {
+            ClientResponse::GroupList(v) => assert_eq!(v.len(), 1),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn passwd_with_uid_zero_is_dropped() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            "/posix/v1/passwd/name/alice",
+            passwd_json("alice", 0, 2_000_000, "/bin/sh"),
+        )
+        .await;
+        serve(
+            &server,
+            "/posix/v1/passwd/uid/0",
+            passwd_json("alice", 0, 2_000_000, "/bin/sh"),
+        )
+        .await;
+        let u = up(&server.uri());
+        assert_eq!(
+            u.passwd_by_name("alice").await.unwrap(),
+            ClientResponse::Passwd(None)
+        );
+        assert_eq!(
+            u.passwd_by_uid(0).await.unwrap(),
+            ClientResponse::Passwd(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn passwd_with_gid_zero_is_dropped() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            "/posix/v1/passwd/name/alice",
+            passwd_json("alice", 2_000_000, 0, "/bin/sh"),
+        )
+        .await;
+        let u = up(&server.uri());
+        assert_eq!(
+            u.passwd_by_name("alice").await.unwrap(),
+            ClientResponse::Passwd(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn group_with_gid_zero_is_dropped() {
+        let server = MockServer::start().await;
+        let root = serde_json::json!({"name": "wheel", "gid": 0, "members": ["alice"]});
+        serve(&server, "/posix/v1/group/gid/0", root.clone()).await;
+        serve(&server, "/posix/v1/group/name/wheel", root.clone()).await;
+        serve(&server, "/posix/v1/group", serde_json::json!([root])).await;
+        let u = up(&server.uri());
+        assert_eq!(
+            u.group_by_gid(0).await.unwrap(),
+            ClientResponse::Group(None)
+        );
+        assert_eq!(
+            u.group_by_name("wheel").await.unwrap(),
+            ClientResponse::Group(None)
+        );
+        assert_eq!(
+            u.group_all().await.unwrap(),
+            ClientResponse::GroupList(Vec::new())
+        );
+    }
+
+    #[tokio::test]
+    async fn mismatched_name_or_id_is_dropped() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            "/posix/v1/passwd/name/alice",
+            passwd_json("root", 2_000_000, 2_000_000, "/bin/sh"),
+        )
+        .await;
+        serve(
+            &server,
+            "/posix/v1/passwd/uid/2000000",
+            passwd_json("alice", 2_000_001, 2_000_000, "/bin/sh"),
+        )
+        .await;
+        serve(
+            &server,
+            "/posix/v1/group/name/staff",
+            serde_json::json!({"name": "admins", "gid": 3_000_000, "members": []}),
+        )
+        .await;
+        serve(
+            &server,
+            "/posix/v1/group/gid/3000000",
+            serde_json::json!({"name": "staff", "gid": 3_000_001, "members": []}),
+        )
+        .await;
+        let u = up(&server.uri());
+        assert_eq!(
+            u.passwd_by_name("alice").await.unwrap(),
+            ClientResponse::Passwd(None)
+        );
+        assert_eq!(
+            u.passwd_by_uid(2_000_000).await.unwrap(),
+            ClientResponse::Passwd(None)
+        );
+        assert_eq!(
+            u.group_by_name("staff").await.unwrap(),
+            ClientResponse::Group(None)
+        );
+        assert_eq!(
+            u.group_by_gid(3_000_000).await.unwrap(),
+            ClientResponse::Group(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn list_drops_invalid_name_keeps_legacy_shell() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            "/posix/v1/passwd",
+            serde_json::json!([
+                passwd_json("Root:x", 2_000_000, 2_000_000, "/bin/sh"),
+                passwd_json("bob", 2_000_001, 2_000_001, ""),
+            ]),
+        )
+        .await;
+        match up(&server.uri()).passwd_all().await.unwrap() {
+            ClientResponse::PasswdList(v) => {
+                assert_eq!(v.len(), 1);
+                assert_eq!(v[0].name, "bob");
+                assert_eq!(v[0].shell, "");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn max_id_caps_when_set() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            "/posix/v1/passwd/name/alice",
+            passwd_json("alice", 70_000, 70_000, "/bin/sh"),
+        )
+        .await;
+        let u = Upstream::new(&server.uri(), "host", "secret", 3, 1, 65_000).unwrap();
+        assert_eq!(
+            u.passwd_by_name("alice").await.unwrap(),
+            ClientResponse::Passwd(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_group_members_are_filtered() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            "/posix/v1/group/gid/3000000",
+            serde_json::json!({"name": "staff", "gid": 3_000_000, "members": ["alice", "Bad,root", "bob"]}),
+        )
+        .await;
+        match up(&server.uri()).group_by_gid(3_000_000).await.unwrap() {
+            ClientResponse::Group(Some(g)) => assert_eq!(g.members, vec!["alice", "bob"]),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]
@@ -255,7 +528,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/posix/v1/passwd"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-                {"name": "a", "uid": 1, "gid": 1, "gecos": "", "dir": "/", "shell": "/bin/sh"}
+                {"name": "a", "uid": 60001, "gid": 60001, "gecos": "", "dir": "/", "shell": "/bin/sh"}
             ])))
             .mount(&server)
             .await;

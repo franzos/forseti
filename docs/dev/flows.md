@@ -1253,10 +1253,10 @@ With `--features oauth-native`, `OAuthImpl` is `NativeOAuth` (`src/oauth_native/
 
 - **Authorize** (`authorize_get`, `src/oauth_native/routes.rs:179`; GET at `/oauth2/authorize` and `/oauth2/auth`, a POST is answered with a 303 to the same request as a GET, `authorize_post`, `:216`): a URL-shaped `client_id` first goes through `resolve_cimd` (`:200`), which admits it under the CIMD per-IP limit (`CimdIpLimit`, `:46`) and calls `oauth::cimd::resolve` (see [CIMD authorization shim](#cimd-authorization-shim-get-oauth2authorize)); a request with a repeated parameter skips it. Then `authorize_request` (`:223`): `validate` (`src/oauth_native/authorize.rs:194`) checks the client and redirect URI first (a failure there goes to `/error`), then everything else answers at the redirect URI with `iss`. `login_step` (`:544`) reads the `forseti_op` cookie's login session and decides skip, show login, `/oauth/register` (`prompt=create`) or `login_required`. `challenge::create` (`src/oauth_native/challenge.rs:288`) stores the request, and the browser gets a 303 to `/oauth/login?login_challenge=...` (or `/oauth/register`) plus a `forseti_flow` cookie with `Path=/oauth2/auth/resume/{flow_id}` binding that one request to it (`challenge::bind`, `:254`).
 - **Login accept** (`accept_login`, `src/oauth_native/challenge.rs:489`): moves the request to `login_accepted`, writes the login session for a fresh login, and returns `/oauth2/auth/resume/{flow_id}?verifier=...` as `redirect_to`.
-- **Resume** (`resume`, `src/oauth_native/routes.rs:322`; `challenge::resume`, `src/oauth_native/challenge.rs:776`): a path id that isn't the verifier's request is refused, and only a browser holding a valid binding cookie for that path (`challenge::is_bound`, `:263`) may consume the verifier; a refused resume consumes nothing. From `login_accepted`, `to_consent` (`:824`) computes the consent skip (`grants::consent_skip`, `src/oauth_native/grants.rs:111`, which ignores `auto_granted` grants), sets `forseti_op` for a fresh remembered login and redirects to `/oauth/consent?consent_challenge=...`. From `consent_accepted`, `issue_code` (`:873`) stores the code against the grant `accept_consent` (`:687`) wrote, and `response::success` (`src/oauth_native/response.rs:36`) delivers `code`, `state` and `iss` by query redirect or `form_post`. A rejected request goes back through `deliver_rejection` (`:928`). The code and error responses clear the binding cookie.
+- **Resume** (`resume`, `src/oauth_native/routes.rs:322`; `challenge::resume`, `src/oauth_native/challenge.rs:776`): a path id that isn't the verifier's request is refused, and only a browser holding a valid binding cookie for that path (`challenge::is_bound`, `:263`) may consume the verifier; a refused resume consumes nothing. From `login_accepted`, `to_consent` (`:824`) computes the consent skip (`grants::consent_skip`, `src/oauth_native/grants.rs:112`, which ignores `auto_granted` grants), sets `forseti_op` for a fresh remembered login and redirects to `/oauth/consent?consent_challenge=...`. From `consent_accepted`, `issue_code` (`:873`) stores the code against the grant `accept_consent` (`:687`) wrote, and `response::success` (`src/oauth_native/response.rs:36`) delivers `code`, `state` and `iss` by query redirect or `form_post`. A rejected request goes back through `deliver_rejection` (`:928`). The code and error responses clear the binding cookie.
 - **Consent accept** (`NativeOAuth::accept_consent_on`, `src/oauth_native/mod.rs:229`): `finalize_consent` passes the handler's `GrantPath`; a grant reached on the no-screen path without an earlier grant is stored with `auto_granted = 1` and never backs a later consent skip.
-- **Token** (`token`, `src/oauth_native/token_endpoint.rs:280`): `authenticate_client` (`:241`) authenticates the client by its registered method, then the code is redeemed (`redeem_code`, `src/oauth_native/tokens.rs:339`), the refresh token rotated (`refresh`, `:513`) or the device code redeemed (`redeem_device_code`, `:358`; both redemptions share `consume`, `:378`), then `mint` (`src/oauth_native/token_endpoint.rs:406`) signs the `at+jwt` access token and, with `openid`, the ID token. A replayed code or refresh token deletes the refresh tokens of its family.
-- **Revocation and introspection** (`src/oauth_native/revocation.rs`): `revoke` (`:61`, `POST /oauth2/revoke`) puts an access token of the caller on the `oauth_revoked_tokens` denylist by `jti` until `exp` plus 60 s, or hands anything else to `tokens::revoke_refresh` (`src/oauth_native/tokens.rs:252`), which deletes the caller's refresh token family and sets the grant's `tokens_revoked_at`. `introspect` (`revocation.rs:156`, `POST /oauth2/introspect`) is mounted on the internal listener (`routes::internal_router`, `src/oauth_native/routes.rs:162`) for confidential clients. Userinfo and introspection read both through `live_grant` (`revocation.rs:133`).
+- **Token** (`token`, `src/oauth_native/token_endpoint.rs:280`): `authenticate_client` (`:241`) authenticates the client by its registered method, then the code is redeemed (`redeem_code`, `src/oauth_native/tokens.rs:353`), the refresh token rotated (`refresh`, `:539`) or the device code redeemed (`redeem_device_code`, `:372`; both redemptions share `consume`, `:393`), then `mint` (`src/oauth_native/token_endpoint.rs:406`) signs the `at+jwt` access token and, with `openid`, the ID token. A replayed code or refresh token deletes the refresh tokens of its family; a replayed authorization code also sets the grant's `tokens_revoked_at`.
+- **Revocation and introspection** (`src/oauth_native/revocation.rs`): `revoke` (`:61`, `POST /oauth2/revoke`) puts an access token of the caller on the `oauth_revoked_tokens` denylist by `jti` until `exp` plus 60 s, or hands anything else to `tokens::revoke_refresh` (`src/oauth_native/tokens.rs:254`), which deletes the caller's refresh token family and sets the grant's `tokens_revoked_at`. `introspect` (`revocation.rs:156`, `POST /oauth2/introspect`) is mounted on the internal listener (`routes::internal_router`, `src/oauth_native/routes.rs:162`) for confidential clients. Userinfo and introspection read both through `live_grant` (`revocation.rs:133`).
 - **Keys** (`src/oauth_native/keys.rs`, `src/oauth_native/mod.rs`): the loaded `KeySet` sits in an `ArcSwapOption`. `reload_keys` (`mod.rs:122`) reloads at most once per 2 s; `verify_jwt` and `verify_hint` (`:146`, `:160`) reload once on an unknown `kid` and retry, `published_keys` (`:206`) reloads when the stored `kid` list differs, and the hourly maintenance pass reloads too. `keys::rotate` (`keys.rs:147`), behind `forseti rotate-oauth-key` (`src/lib.rs:196`), checks every row opens under the seal, then retires the active row and inserts a new one in one transaction.
 
 On `oauth-native` the ungated `src/oauth/cimd.rs` runs inside the authorize handler; the Hydra-only shim (`src/oauth/cimd_shim.rs`) is not mounted.
@@ -1462,7 +1462,7 @@ page posts to Forseti's own flow, which hops to the provider (see
 `GET /oauth/consent?consent_challenge=...` — handler `oauth_consent`
 (`src/oauth/consent.rs:79`), template `templates/consent.html`.
 
-`POST /oauth/consent` — `oauth_consent_submit` (`src/oauth/consent.rs:371`).
+`POST /oauth/consent` — `oauth_consent_submit` (`src/oauth/consent.rs:376`).
 
 Two paths through this handler:
 
@@ -1494,7 +1494,7 @@ auto-granting or rendering the page, the handler verifies the Kratos session
 subject matches Hydra's claimed subject — without this check a crafted
 consent link bound to identity A could be auto-granted while identity B is
 signed in, or show A's email and requested scopes to whoever holds the
-challenge. Mismatch (`reject_unless_session_subject`, `src/oauth/consent.rs:738`) → 302 to `/error` with a warning log; the challenge is left untouched, so its owner can still decide it, and on the Hydra build the client gets no `access_denied` (the request expires at Hydra if nobody decides). Same on both builds.
+challenge. Mismatch (`reject_unless_session_subject`, `src/oauth/consent.rs:743`) → 302 to `/error` with a warning log; the challenge is left untouched, so its owner can still decide it, and on the Hydra build the client gets no `access_denied` (the request expires at Hydra if nobody decides). Same on both builds.
 
 With `prompt=none`, a consent that isn't auto-granted is rejected with
 `consent_required` instead of rendering the page.
@@ -1524,14 +1524,14 @@ Submission decisions: the handler fetches the consent request once and
 checks the session subject owns it before acting on any decision, deny
 included, so a deny posted from another account's browser hits the subject
 gate (`/error`, request untouched) and is never recorded as the owner's
-decision. `switch_account` (`src/oauth/consent.rs:773`, both entry points)
+decision. `switch_account` (`src/oauth/consent.rs:778`, both entry points)
 runs the same gate before the session teardown, the audit event and the
 restart redirect, since the restart URL carries the owner's authorize
 parameters. A failed fetch answers `/error` and rejects nothing.
 
 - `decision = deny` → `HydraBackend::reject_consent_request` with
   `access_denied`. RP gets an OAuth2 error redirect.
-- `decision = accept` → `finalize_consent` (`src/oauth/consent.rs:1321`).
+- `decision = accept` → `finalize_consent` (`src/oauth/consent.rs:1341`).
   Resolves the audience policy (below), fetches the identity, folds
   traits into id_token claims by granted scope
   (`build_id_token_claims`, `src/oauth/consent.rs:1110`), copies the
@@ -1548,18 +1548,18 @@ parameters. A failed fetch answers `/error` and rejects nothing.
 Audience resolution (both grant paths go through `finalize_consent`, so
 neither can miss it):
 
-- `resolve_granted_audience` (`src/oauth/consent.rs:895`) unions both
+- `resolve_granted_audience` (`src/oauth/consent.rs:900`) unions both
   carriers — Hydra's `requested_access_token_audience` (its non-standard
   `audience=` parameter) and RFC 8707 `resource=` values parsed off the
   challenge's `request_url` — and default-denies anything that is not on
   one of two arms, comparing verbatim first and canonically second.
 - The `allowed` arm is the enabled **resource registry** rows
   (`resource_registry::list_enabled`, fetched lazily at
-  `src/oauth/consent.rs:910` only when an audience was actually
+  `src/oauth/consent.rs:915` only when an audience was actually
   requested; an unreadable registry fails closed and denies everything).
 - The `registered` arm is the client's own registered `audience`, but
   only when `oauth_client_metadata.source = 'admin'`
-  (`operator_written_audiences`, `src/oauth/consent.rs:761`) — CIMD/DCR
+  (`operator_written_audiences`, `src/oauth/consent.rs:766`) — CIMD/DCR
   rows and row-less clients never count.
 - Granted audiences are then healed onto the client record
   (`HydraBackend::add_client_audiences`, `src/ory/hydra.rs:969`) because fosite
@@ -1567,7 +1567,7 @@ neither can miss it):
   **refresh** grant, not the code exchange.
 - Scopes are then downscoped to the granted audience
   (`downscope_for_audience` / `downscope_registry`,
-  `src/oauth/consent.rs:1150`, RFC 8707 section 2.2): a scope listed only
+  `src/oauth/consent.rs:1170`, RFC 8707 section 2.2): a scope listed only
   by registry rows (not base, supported, `scope_descriptions` or
   `client_scope_extra`) stays only when a counted row in the granted
   audience lists it. Scopes in no registry list pass through. An
@@ -1577,7 +1577,7 @@ neither can miss it):
 
 Both decisions emit an audit row (`oauth.consent.granted` or
 `oauth.consent.denied`) with the user as actor. `actor_email` is resolved
-via `lookup_identity_email` (`src/oauth/consent.rs:314`) — a best-effort
+via `lookup_identity_email` (`src/oauth/consent.rs:319`) — a best-effort
 admin lookup that returns empty if Kratos is unreachable, in which case
 the row still carries `actor_id`.
 
@@ -1706,7 +1706,7 @@ sequenceDiagram
 
 Code references:
 
-- Forseti's login+consent handlers are unchanged for MCP — `src/oauth/login.rs:23` and `src/oauth/consent.rs:79`. The audience decision is the consent-time resolution documented in the [Consent](#consent) section (`resolve_granted_audience`, `src/oauth/consent.rs:705`, fed by `resource_registry::list_enabled`).
+- Forseti's login+consent handlers are unchanged for MCP — `src/oauth/login.rs:23` and `src/oauth/consent.rs:79`. The audience decision is the consent-time resolution documented in the [Consent](#consent) section (`resolve_granted_audience`, `src/oauth/consent.rs:710`, fed by `resource_registry::list_enabled`).
 - The Hydra config that makes this work (PKCE enforcement, DCR off) is in `infra/hydra/hydra.yml`. See [`operator-guide.md#mcp-support`](../operator-guide.md#mcp-support).
 - The admin UI's MCP preset (pre-registered non-CIMD clients) lives in `src/admin/clients/` — `Preset::Mcp`.
 
@@ -2031,7 +2031,7 @@ the only entry point (SP-initiated only — no IdP-initiated flow in v1).
    `src/saml/flow.rs:441`). It links **only** when the live
    session's identity id equals the one in the pending cookie, and that
    session signed in no earlier than the cookie was minted
-   (`authenticated_since`, `src/saml/flow.rs:937`, with 60 s of slack for
+   (`authenticated_since`, `src/saml/flow.rs:933`, with 60 s of slack for
    clock skew). The first check is what makes the assertion unable to
    impersonate. The second means a session the browser already held can't
    complete the link on its own, so a cross-site GET to `/sso/confirm`
@@ -2810,7 +2810,7 @@ sequenceDiagram
     end
 ```
 
-The reveal row is consumed on first read (`flash::take_secret_reveal`); a stale token returns the "code expired" error. The delete is the shared `identity::delete::delete_identity` (see [Identity deletion](#identity-deletion)) with `DeleteReason::Reclaim`: no sole-owner guard, and invites addressed to the email plus the email-matched references are kept for the person registering next.
+Each confirm POST counts one attempt on the reveal row before the code is compared (`flash::claim_attempt`, one conditional `UPDATE`), 5 per minted code, correct or not; past that the page shows "too many attempts" until the row expires. A correct code consumes the row (`flash::take_secret_reveal`), and only the request that removed it deletes the identity; a stale token returns the "code expired" error. The delete is the shared `identity::delete::delete_identity` (see [Identity deletion](#identity-deletion)) with `DeleteReason::Reclaim`: no sole-owner guard, and invites addressed to the email plus the email-matched references are kept for the person registering next.
 
 ### Org-scoped admin
 
@@ -3155,7 +3155,7 @@ host-side lockout below defends **live terminal guessing only**, not disk theft.
 
 - **Daemon-down is NOT offline-eligible.** Offline auth triggers only on
   *server-unreachable* with the **daemon still up** (`InitOutcome::Unavailable`,
-  `forseti-unix/daemon/src/server.rs:197`). The PAM daemon-unreachable case
+  `forseti-unix/daemon/src/server.rs:211`). The PAM daemon-unreachable case
   (`None`) is untouched — it stays M4 fail-closed for NSS-only users.
 - **`force_mfa` hosts refuse offline entirely.** The `offline_verifiers`
   endpoint returns an **empty set** for a `force_mfa` host, so it provisions
@@ -3246,7 +3246,7 @@ also drains the local audit queue to `POST /posix/v1/offline_audit`
 
 ### Offline login (host, server-unreachable)
 
-`auth_begin` (`forseti-unix/daemon/src/server.rs:189`): on
+`auth_begin` (`forseti-unix/daemon/src/server.rs:199`): on
 `InitOutcome::Unavailable`, if a usable non-expired cred exists it returns
 `OfflineAvailable`; otherwise it stays `PAM_AUTHINFO_UNAVAIL`. `Unknown`/`Denied`
 (a real server answer) never offer offline.
