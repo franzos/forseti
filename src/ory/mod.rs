@@ -181,11 +181,11 @@ impl OryClients {
         let http = hydra_http();
         OryClients {
             hydra_public: Endpoint {
-                base: public.to_string(),
+                base: public.trim_end_matches('/').to_string(),
                 http: http.clone(),
             },
             hydra_admin: Endpoint {
-                base: admin.to_string(),
+                base: admin.trim_end_matches('/').to_string(),
                 http,
             },
             issuer: public.to_string(),
@@ -243,11 +243,11 @@ impl KratosClients {
         let http = kratos_http();
         KratosClients {
             kratos_public: Endpoint {
-                base: public.to_string(),
+                base: public.trim_end_matches('/').to_string(),
                 http: http.clone(),
             },
             kratos_admin: Endpoint {
-                base: admin.to_string(),
+                base: admin.trim_end_matches('/').to_string(),
                 http,
             },
         }
@@ -357,5 +357,43 @@ mod tests {
         ] {
             assert_eq!(crate::web::urlencode(input), want, "input {input:?}");
         }
+    }
+
+    #[cfg(any(feature = "identity-ory", feature = "oauth-ory"))]
+    fn url_of(ep: &super::Endpoint, path: &str) -> String {
+        ep.request(reqwest::Method::GET, path)
+            .build()
+            .unwrap()
+            .url()
+            .to_string()
+    }
+
+    #[cfg(feature = "identity-ory")]
+    #[test]
+    fn kratos_trailing_slash_base_yields_a_single_slash() {
+        let c = super::KratosClients::new("http://kratos:4433/", "http://kratos:4434//");
+        assert_eq!(
+            url_of(&c.kratos_public, "/sessions/whoami"),
+            "http://kratos:4433/sessions/whoami"
+        );
+        assert_eq!(
+            url_of(&c.kratos_admin, "/admin/identities"),
+            "http://kratos:4434/admin/identities"
+        );
+    }
+
+    #[cfg(feature = "oauth-ory")]
+    #[test]
+    fn hydra_trailing_slash_base_yields_a_single_slash() {
+        let c = super::OryClients::new("http://hydra:4444/", "http://hydra:4445/");
+        assert_eq!(c.issuer, "http://hydra:4444/");
+        assert_eq!(
+            url_of(&c.hydra_public, "/oauth2/token"),
+            "http://hydra:4444/oauth2/token"
+        );
+        assert_eq!(
+            url_of(&c.hydra_admin, "/admin/clients"),
+            "http://hydra:4445/admin/clients"
+        );
     }
 }

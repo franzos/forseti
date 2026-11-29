@@ -64,6 +64,7 @@ impl SigningKey {
         let key = if path.exists() {
             let pem = std::fs::read_to_string(path)
                 .map_err(|e| anyhow::anyhow!("read webhook signing key {path:?}: {e}"))?;
+            warn_if_group_or_world_accessible(path);
             EdSigningKey::from_pkcs8_pem(&pem).map_err(|e| {
                 anyhow::anyhow!(
                     "webhook signing key {path:?} is not a valid Ed25519 PKCS#8 PEM ({e}); \
@@ -130,6 +131,26 @@ impl SigningKey {
         header.typ = Some("secevent+jwt".to_string());
         jsonwebtoken::encode(&header, claims, &self.encoding_key)
             .map_err(|e| anyhow::anyhow!("encode SET JWS: {e}"))
+    }
+}
+
+/// Whether a file mode grants any group or other permission bit.
+fn mode_is_group_or_world_accessible(mode: u32) -> bool {
+    mode & 0o077 != 0
+}
+
+/// Warn, never refuse: an operator-provisioned key with a loose mode still loads.
+fn warn_if_group_or_world_accessible(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mode = meta.permissions().mode();
+        if mode_is_group_or_world_accessible(mode) {
+            tracing::warn!(
+                path = %path.display(),
+                mode = %format_args!("{:o}", mode & 0o777),
+                "webhook signing key is accessible to group or others; chmod 600 it"
+            );
+        }
     }
 }
 
@@ -409,6 +430,34 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn group_or_world_bits_are_flagged() {
+        for (mode, flagged) in [
+            (0o600, false),
+            (0o400, false),
+            (0o100_600, false),
+            (0o640, true),
+            (0o644, true),
+            (0o604, true),
+            (0o100_644, true),
+        ] {
+            assert_eq!(mode_is_group_or_world_accessible(mode), flagged, "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn a_world_readable_key_still_loads() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempdir_path();
+        let path = dir.join("loose.pem");
+        let _ = std::fs::remove_file(&path);
+        let generated = SigningKey::load_or_generate(&path).expect("generate");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let loaded = SigningKey::load_or_generate(&path).expect("loose key loads");
+        assert_eq!(loaded.kid, generated.kid);
         let _ = std::fs::remove_file(&path);
     }
 

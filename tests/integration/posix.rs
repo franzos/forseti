@@ -2791,6 +2791,104 @@ async fn multi_org_user_sees_only_host_org_team() {
     eve.cleanup().await;
 }
 
+/// A team-scoped host serves only its allowed teams as groups.
+#[tokio::test]
+async fn team_scoped_host_hides_same_org_team_outside_scope() {
+    assert!(portal_reachable().await);
+
+    let seed = chrono::Utc::now().timestamp_millis() % 50_000;
+    let gid_in: i64 = 3_400_000 + seed;
+    let gid_out: i64 = 3_500_000 + seed;
+    let org_a1 = format!("iso8-a1-{seed}");
+    let team_in = format!("iso8-tin-{seed}");
+    let team_out = format!("iso8-tout-{seed}");
+    let slug_in = format!("iso8in{seed}");
+    let slug_out = format!("iso8out{seed}");
+
+    let alice = register_test_user("iso8-alice").await;
+    let alice_id = alice.identity_id.clone();
+    let alice_name = format!("iso8alice{seed}");
+    seed_posix_account(&alice_id, &alice_name, 110_000 + seed, 110_000 + seed);
+    seed_org_membership(&org_a1, &alice_id, "member");
+    seed_team(&team_in, &org_a1, "In Scope", &slug_in, Some(gid_in));
+    seed_team(&team_out, &org_a1, "Out Of Scope", &slug_out, Some(gid_out));
+    add_team_member(&team_in, &alice_id);
+    add_team_member(&team_out, &alice_id);
+
+    let host_id = format!("iso8-host-{seed}");
+    let secret = "s3cret-iso8";
+    seed_host_enrollment(&host_id, "iso8.example", secret, &org_a1);
+    set_host_allowed_team_ids(&host_id, &[team_in.as_str()]);
+
+    let client = reqwest::Client::new();
+
+    let res = client
+        .get(format!("{INTERNAL}/posix/v1/group/gid/{gid_out}"))
+        .basic_auth(&host_id, Some(secret))
+        .send()
+        .await
+        .expect("GET group/gid out-of-scope team");
+    assert_eq!(
+        res.status(),
+        StatusCode::NOT_FOUND,
+        "an out-of-scope team's gid must not resolve on the host"
+    );
+
+    let res = client
+        .get(format!("{INTERNAL}/posix/v1/group/name/{slug_out}"))
+        .basic_auth(&host_id, Some(secret))
+        .send()
+        .await
+        .expect("GET group/name out-of-scope team");
+    assert_eq!(
+        res.status(),
+        StatusCode::NOT_FOUND,
+        "an out-of-scope team's name must not resolve on the host"
+    );
+
+    let res = client
+        .get(format!("{INTERNAL}/posix/v1/group/gid/{gid_in}"))
+        .basic_auth(&host_id, Some(secret))
+        .send()
+        .await
+        .expect("GET group/gid in-scope team");
+    assert_eq!(
+        res.status(),
+        StatusCode::OK,
+        "the allowed team's gid must resolve"
+    );
+    let body: Value = res.json().await.expect("in-scope group json");
+    let members: Vec<&str> = body["members"]
+        .as_array()
+        .expect("members array")
+        .iter()
+        .filter_map(|m| m.as_str())
+        .collect();
+    assert_eq!(
+        members,
+        vec![alice_name.as_str()],
+        "in-scope roster is alice"
+    );
+
+    let res = client
+        .get(format!("{INTERNAL}/posix/v1/group/name/{slug_in}"))
+        .basic_auth(&host_id, Some(secret))
+        .send()
+        .await
+        .expect("GET group/name in-scope team");
+    assert_eq!(
+        res.status(),
+        StatusCode::OK,
+        "the allowed team's name must resolve"
+    );
+
+    delete_host_enrollment(&host_id);
+    delete_team(&team_in);
+    delete_team(&team_out);
+    delete_org_membership(&org_a1, &alice_id);
+    alice.cleanup().await;
+}
+
 /// The login shell reaches every `passwd` entry the NSS resolver hands to
 /// sshd and sudo, so a shell carrying a NUL or a newline is refused at the
 /// form rather than stored and dealt with downstream.

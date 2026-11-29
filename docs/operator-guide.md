@@ -245,7 +245,7 @@ Outbound webhook signing (today: account-deletion fan-out, signed as RFC 8417 Se
 
 | Key                | Type   | Default                          | Description                                                                                                                                                |
 |--------------------|--------|----------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `signing_key_path` | string | `"data/webhook-signing-key.pem"` | On-disk PEM (PKCS#8) Ed25519 key. When missing on boot, Forseti auto-generates a fresh Ed25519 key, writes it `0600`, and logs a warning — back it up. Forseti uses Ed25519 (RFC 8037) per NIST SP 800-131A Rev 3 §5.6.4; a file at this path that isn't a valid Ed25519 PKCS#8 PEM is a hard startup error — remove or replace it. |
+| `signing_key_path` | string | `"data/webhook-signing-key.pem"` | On-disk PEM (PKCS#8) Ed25519 key. When missing on boot, Forseti auto-generates a fresh Ed25519 key, writes it `0600`, and logs a warning — back it up. An existing key file with any group or other permission bit still loads, with a warning to `chmod 600` it. Forseti uses Ed25519 (RFC 8037) per NIST SP 800-131A Rev 3 §5.6.4; a file at this path that isn't a valid Ed25519 PKCS#8 PEM is a hard startup error — remove or replace it. |
 
 #### Rotating the webhook signing key
 
@@ -818,7 +818,7 @@ On the account page (`/admin/posix/{id}`):
 
 - **Add SSH keys** — paste a public key (`/admin/posix/{id}/keys`). The resolver serves these to sshd's `AuthorizedKeysCommand`. Remove a key from the same page (`/admin/posix/{id}/keys/{key_id}/delete`).
 - **Disable / enable** — toggle the account (`/admin/posix/{id}/disable`, `/admin/posix/{id}/enable`). A disabled account stops resolving (no login, no keys) but its row, uid/gid, and keys are retained, so enabling it again restores the same identifiers. **Disabling frees a seat** — a disabled account doesn't count against the cap.
-- **Delete** (`/admin/posix/{id}/delete`) — remove the account and its POSIX rows outright. Deleting the underlying Kratos identity also purges its POSIX rows at every delete path (the settings page, the admin page, `forseti delete-identity`, email reclaim, `unverified-prune`; see [Deleting an identity](#deleting-an-identity)), and an hourly reconcile sweep catches identities deleted out-of-band via the Kratos admin API — so an orphaned POSIX account can't keep a deleted identity's login alive.
+- **Delete** (`/admin/posix/{id}/delete`) — remove the account and its POSIX rows outright. Deleting the underlying Kratos identity also purges its POSIX rows at every delete path (the settings page, the admin page, `forseti delete-identity`, email reclaim, `unverified-prune`; see [Deleting an identity](#deleting-an-identity)), and an hourly reconcile sweep catches identities deleted out-of-band via the Kratos admin API (it removes an account only when the identity is missing from the identity list and a lookup by id returns not found) — so an orphaned POSIX account can't keep a deleted identity's login alive.
 
 ### Seat cap
 
@@ -911,7 +911,7 @@ The credential from step 3 above (`host_id` + `host_secret`, the one-time reveal
 | `host_secret_file` | string | unset                         | Path to a file holding the host secret; trailing whitespace is stripped. The daemon refuses to start when the file is empty, has any group or other permission bit, or when `host_secret` is also set. On Guix System use `/var/lib/forseti/host-secret`; `/etc/forseti` is a link into the store. |
 | `socket_path`      | string | `/run/forseti/unixd.sock`     | Unix socket the NSS, PAM and `AuthorizedKeysCommand` clients connect to.                                      |
 | `cache_db`         | string | `/var/cache/forseti/unixd.db` | Lookup cache. Expired "not found" answers are pruned every 60 s and capped at 10,000 rows.                    |
-| `cache_ttl_secs`   | u64    | `3600`                        | How long a cached lookup is served.                                                                           |
+| `cache_ttl_secs`   | u64    | `3600`                        | How long a cached lookup is served. When the server call fails with a transport error or a `5xx`, a cached entry is served for up to `offline_max_lifetime_secs` instead; a `4xx` answer (rate limit, revoked host) serves nothing stale. This only covers a server that fails fast (connection refused, `5xx`): when the connection hangs, the NSS client's 2 s timeout expires before the daemon's `request_timeout_secs` (default 3) and the lookup comes back absent. |
 | `min_id`           | u32    | `1`                           | Lowest uid/gid accepted from the server; entries below it are dropped. The default only rejects uid/gid 0; setting it to the bottom of the deployment's id bands (`uid_base`, `gid_base`, `group_gid_base`) is recommended. |
 | `max_id`           | u32    | `0`                           | Highest uid/gid accepted from the server; `0` means no upper limit.                                           |
 
@@ -923,7 +923,7 @@ The credential from step 3 above (`host_id` + `host_secret`, the one-time reveal
 
 The [device-auth login](#enabling-pam-login-device-auth) above needs the network — it drives a browser device grant against Forseti. **Offline authentication** is an opt-in fallback for the case where a host's daemon is *up but cannot reach Forseti* (a laptop on a plane, a datacenter partition, Forseti maintenance): the host authenticates the user at the terminal against a **dedicated offline passphrase** they set earlier while online. Online device-auth is always preferred and always wins; offline is only offered when the server is genuinely unreachable.
 
-This is **not** the same as the daemon being down. A `forseti-unixd` outage stays fail-closed (above) — offline auth needs the daemon running to verify the passphrase. It only kicks in on *server-unreachable, daemon-up*.
+This is **not** the same as the daemon being down. A `forseti-unixd` outage stays fail-closed (above) — offline auth needs the daemon running to verify the passphrase. It only kicks in on *server-unreachable, daemon-up*: a transport error, a `5xx`, or another unexpected status from the server's `device/init`. A `404` (not a Forseti user on this host) and a `429` (rate limited, denied with `rate_limited`) are server answers and never offer the offline prompt.
 
 **How a user enables it.** While online, the user sets a passphrase at `/settings/offline-access` in their dashboard. It must be **at least 8 characters** and is **separate from their Forseti account password** — it's a dedicated offline credential, never the primary one. Forseti stores only an Argon2id verifier (m=64 MiB, t=3, p=1); enrolled hosts pull it on an interval and re-pepper it locally. Clearing the passphrase there withdraws it from every host on their next sync.
 
@@ -953,7 +953,7 @@ The full mechanism (the server-unreachable trigger, the gate, the host keystore,
 | `credentials_db`           | string | `/var/lib/forseti/credentials.db`| Path to the `forseti-unixd`-owned `0600` offline keystore (re-peppered verifiers, lockout, audit queue, host pepper). |
 | `offline_lockout_max`      | u32    | `5`                              | Consecutive offline failures before a per-user lockout (live-guessing defence only).             |
 | `offline_poll_secs`        | u64    | `300`                            | How often the daemon pulls the current verifier set and flushes queued audit events.             |
-| `offline_max_lifetime_secs`| u64    | `604800`                         | Host-side hard ceiling (from the last successful online auth) on an offline credential's age. Mirror of the server's `offline_max_lifetime_hours`. |
+| `offline_max_lifetime_secs`| u64    | `604800`                         | Host-side hard ceiling (from the last successful online auth) on an offline credential's age. Mirror of the server's `offline_max_lifetime_hours`. Also the age limit for cached lookups served while the server is unreachable (see `cache_ttl_secs`). |
 
 ## Hydra configuration
 

@@ -3,7 +3,7 @@ use crate::config::Config;
 use crate::device::{
     DeviceClient, DeviceFlowState, InitOutcome, SessionLookup, SessionStore, capped_expiry,
 };
-use crate::upstream::{Upstream, is_valid_posix_name};
+use crate::upstream::{Upstream, UpstreamStatus, is_valid_posix_name};
 use anyhow::{Context, Result};
 use forseti_unix_proto::{
     ClientRequest, ClientResponse, MAX_REQUEST_FRAME, PamRequest, PamResponse,
@@ -33,6 +33,7 @@ struct Handler {
     upstream: Upstream,
     cache: Cache,
     ttl_secs: u64,
+    offline_max_lifetime_secs: u64,
     device: DeviceClient,
     sessions: SessionStore,
     session_cap_secs: u64,
@@ -127,10 +128,14 @@ impl Handler {
                 resp
             }
             Err(e) => {
-                // Fail-soft: serve an unexpired cache entry if one exists, else "absent".
                 tracing::warn!(error = %e, "upstream request failed");
-                if let Some(k) = &key
-                    && let Some(hit) = self.cache.get(k, self.ttl_secs)
+                // A 4xx is the server answering (rate limit, revoked host), so stale rows must not outlive their TTL.
+                let server_refused = e
+                    .downcast_ref::<UpstreamStatus>()
+                    .is_some_and(|s| s.0.is_client_error());
+                if !server_refused
+                    && let Some(k) = &key
+                    && let Some(hit) = self.cache.get(k, self.offline_max_lifetime_secs)
                 {
                     return hit;
                 }
@@ -201,6 +206,10 @@ impl Handler {
             // 404: not a Forseti account / not allowed here → PAM_IGNORE.
             // Server reached + denied here, so NO offline fallback.
             InitOutcome::Unknown => PamResponse::Unknown,
+            // Server reached and refused; offline fallback would bypass the limit.
+            InitOutcome::RateLimited => PamResponse::Denied {
+                reason: "rate_limited".into(),
+            },
             // Transport/server failure (server UNREACHABLE) is the only branch
             // eligible for offline auth: if a usable, non-expired cred exists,
             // signal OfflineAvailable; otherwise stay PAM_AUTHINFO_UNAVAIL.
@@ -535,6 +544,7 @@ pub async fn run(config: Config) -> Result<()> {
         upstream,
         cache,
         ttl_secs: config.cache_ttl_secs,
+        offline_max_lifetime_secs: config.offline_max_lifetime_secs,
         device,
         sessions: SessionStore::new(),
         session_cap_secs: config.device_session_cap_secs,
@@ -742,6 +752,7 @@ mod tests {
             upstream: Upstream::new(url, "host", "secret", 3, 1, 0).unwrap(),
             cache,
             ttl_secs: 3600,
+            offline_max_lifetime_secs: 604_800,
             device: DeviceClient::new(url, "host", "secret", 5).unwrap(),
             sessions: SessionStore::new(),
             session_cap_secs: 90,
@@ -1037,6 +1048,86 @@ mod tests {
         assert_eq!(
             auth_begin_with_cred(503).await,
             PamResponse::OfflineAvailable
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_begin_401_keeps_offline_path() {
+        assert_eq!(
+            auth_begin_with_cred(401).await,
+            PamResponse::OfflineAvailable
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_begin_429_is_denied_despite_offline_cred() {
+        assert_eq!(
+            auth_begin_with_cred(429).await,
+            PamResponse::Denied {
+                reason: "rate_limited".into()
+            }
+        );
+    }
+
+    async fn failing_upstream(status: u16) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn upstream_failure_serves_stale_positive_within_offline_lifetime() {
+        let server = failing_upstream(500).await;
+        let h = handler_for(&server.uri());
+        let age = i64::try_from(h.ttl_secs).unwrap() + 60;
+        let ClientResponse::Passwd(Some(alice)) = cached_passwd("alice") else {
+            unreachable!()
+        };
+        let list = ClientResponse::PasswdList(vec![alice]);
+        h.cache
+            .put_aged("passwd_name:alice", &cached_passwd("alice"), age)
+            .unwrap();
+        h.cache.put_aged("passwd_all", &list, age).unwrap();
+        assert_eq!(
+            h.dispatch(ClientRequest::PasswdByName("alice".into()))
+                .await,
+            cached_passwd("alice")
+        );
+        assert_eq!(h.dispatch(ClientRequest::PasswdAll).await, list);
+    }
+
+    #[tokio::test]
+    async fn upstream_429_skips_stale_entry() {
+        let server = failing_upstream(429).await;
+        let h = handler_for(&server.uri());
+        let age = i64::try_from(h.ttl_secs).unwrap() + 60;
+        let staff = ClientResponse::Group(Some(forseti_unix_proto::GroupEntry {
+            name: "staff".into(),
+            gid: 2_000_000,
+            members: vec!["alice".into()],
+        }));
+        h.cache.put_aged("group_name:staff", &staff, age).unwrap();
+        assert_eq!(
+            h.dispatch(ClientRequest::GroupByName("staff".into())).await,
+            ClientResponse::Group(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_failure_skips_entry_past_offline_lifetime() {
+        let server = failing_upstream(500).await;
+        let h = handler_for(&server.uri());
+        let age = i64::try_from(h.offline_max_lifetime_secs).unwrap() + 60;
+        h.cache
+            .put_aged("passwd_name:alice", &cached_passwd("alice"), age)
+            .unwrap();
+        assert_eq!(
+            h.dispatch(ClientRequest::PasswdByName("alice".into()))
+                .await,
+            ClientResponse::Passwd(None)
         );
     }
 

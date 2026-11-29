@@ -95,7 +95,7 @@ async fn set_verification(
     // state lives Forseti-side now, and the audit row's `target_id`
     // still resolves later via the same `get_client` call.
     let client_name = match state.oauth.get_client(id).await {
-        Ok(c) => c.client_name.clone().unwrap_or_default(),
+        Ok(c) => c.client_name.unwrap_or_default(),
         Err(e) => {
             tracing::warn!(error = ?e, id, "admin: get_client for verify audit failed; proceeding with empty client_name");
             String::new()

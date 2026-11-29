@@ -136,18 +136,16 @@ pub fn spawn_worker(
                 tracing::info!("webhook worker: shutdown received, exiting");
                 break;
             }
-            let full_batch = match drain_once(&db, &http, &cfg).await {
-                Ok(fetched) => fetched >= DRAIN_BATCH,
+            let again = match drain_once(&db, &http, &cfg).await {
+                Ok(d) => redrain_immediately(d),
                 Err(e) => {
                     tracing::warn!(error = %e, "webhook worker tick failed");
                     false
                 }
             };
             last_tick.store(Utc::now().timestamp(), Ordering::Relaxed);
-            // A full batch means there's likely backlog; drain again right
-            // away (the loop head re-checks the shutdown token) instead of
-            // capping throughput at one batch per tick.
-            if full_batch {
+            // The loop head re-checks the shutdown token before the next drain.
+            if again {
                 continue;
             }
             // Sleep, but wake immediately on shutdown so we don't
@@ -169,13 +167,27 @@ const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 const DRAIN_BATCH: usize = 32;
 
-/// Returns the number of candidate rows fetched, so the caller can tell a
-/// full batch (likely more backlog) from a partial one (queue drained).
+/// What one drain pass saw.
+#[derive(Clone, Copy, Debug)]
+struct Drained {
+    /// Candidate rows fetched.
+    fetched: usize,
+    /// Rows this worker actually claimed.
+    claimed: usize,
+}
+
+/// A full batch suggests more backlog, so drain again without sleeping, but
+/// only if a claim landed: a database that rejects every claim UPDATE would
+/// otherwise spin.
+fn redrain_immediately(d: Drained) -> bool {
+    d.fetched >= DRAIN_BATCH && d.claimed > 0
+}
+
 async fn drain_once(
     db: &DbPool,
     http: &reqwest::Client,
     cfg: &crate::config::WebhookConfig,
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<Drained> {
     let now = crate::db::now_rfc3339();
     let candidates: Vec<OutboxRow> = db_interact!(db, |conn| {
         webhook_outbox::table
@@ -190,27 +202,33 @@ async fn drain_once(
     let fetched = candidates.len();
 
     const DRAIN_CONCURRENCY: usize = 6;
-    futures_util::stream::iter(candidates)
-        .for_each_concurrent(DRAIN_CONCURRENCY, |row| {
-            process_outbox_row(db.clone(), http.clone(), row, cfg.clone())
-        })
+    let claimed = futures_util::stream::iter(candidates)
+        .map(|row| process_outbox_row(db.clone(), http.clone(), row, cfg.clone()))
+        .buffer_unordered(DRAIN_CONCURRENCY)
+        .filter(|claimed| std::future::ready(*claimed))
+        .count()
         .await;
-    Ok(fetched)
+    Ok(Drained { fetched, claimed })
 }
 
-/// Claim and deliver a single outbox row. A lost claim race or a claim
-/// error is logged and dropped — the row stays visible for the next tick.
+/// Claim and deliver a single outbox row; true iff the claim landed. A lost
+/// claim race or a claim error is logged and dropped; the row stays visible
+/// for the next tick.
 async fn process_outbox_row(
     db: DbPool,
     http: reqwest::Client,
     row: OutboxRow,
     cfg: crate::config::WebhookConfig,
-) {
+) -> bool {
     match try_claim(&db, &row, &cfg).await {
-        Ok(true) => deliver(&db, &http, row, &cfg).await,
-        Ok(false) => {}
+        Ok(true) => {
+            deliver(&db, &http, row, &cfg).await;
+            true
+        }
+        Ok(false) => false,
         Err(e) => {
             tracing::warn!(error = %e, row_id = %row.id, "webhook claim failed");
+            false
         }
     }
 }
@@ -425,6 +443,23 @@ fn backoff_seconds(attempt: i32, cap_secs: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redrains_only_after_a_full_batch_with_a_claim() {
+        for (fetched, claimed, again) in [
+            (DRAIN_BATCH, 1, true),
+            (DRAIN_BATCH, DRAIN_BATCH, true),
+            (DRAIN_BATCH, 0, false),
+            (DRAIN_BATCH - 1, DRAIN_BATCH - 1, false),
+            (0, 0, false),
+        ] {
+            assert_eq!(
+                redrain_immediately(Drained { fetched, claimed }),
+                again,
+                "{fetched} {claimed}"
+            );
+        }
+    }
 
     #[test]
     fn backoff_grows_with_attempt_and_caps() {

@@ -46,8 +46,8 @@ const RECONCILE_BATCH: usize = 100;
 /// Remove posix rows whose Kratos identity no longer exists (covers
 /// out-of-band Kratos admin-API deletes the per-site cascade can't see).
 ///
-/// A missing id is purged ONLY when the Kratos lookup for its batch succeeds
-/// and the id is absent: a "don't know" (Kratos outage) must never purge a
+/// An id is purged ONLY when the batch lookup succeeds without it AND a single
+/// lookup returns not-found: a "don't know" (Kratos outage) must never purge a
 /// live user's account. Returns the number of accounts removed.
 pub async fn reconcile_orphans(db: &DbPool, identity: &IdentityImpl) -> anyhow::Result<usize> {
     match db::lazy_prune_expired(db, &crate::db::now_rfc3339()).await {
@@ -96,6 +96,18 @@ pub async fn reconcile_orphans(db: &DbPool, identity: &IdentityImpl) -> anyhow::
         for id in batch {
             if present_ids.contains(id.as_str()) {
                 continue;
+            }
+            // The bulk list can omit live identities; confirm with a single lookup.
+            match identity.admin_get_identity_optional(id).await {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    tracing::warn!(identity_id = %id, "posix reconcile: identity missing from bulk list but present on single lookup; skipping (no purge)");
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, identity_id = %id, "posix reconcile: single kratos lookup failed; skipping (no purge)");
+                    continue;
+                }
             }
             match db::delete_account_rows(db, id).await {
                 Ok(()) => {
@@ -154,4 +166,78 @@ pub fn spawn_reconcile(
 #[cfg(test)]
 pub(crate) fn device_second_factor_amr() -> &'static [&'static str] {
     device::SECOND_FACTOR_AMR
+}
+
+#[cfg(all(test, feature = "identity-ory"))]
+mod tests {
+    use axum::extract::Path;
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::get;
+
+    const LIVE: &str = "live-identity";
+    const GONE: &str = "gone-identity";
+    const PHC: &str = "$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHQ$aGFzaGhhc2g";
+
+    async fn single_lookup(Path(id): Path<String>) -> Response {
+        if id == LIVE {
+            axum::Json(serde_json::json!({
+                "id": LIVE,
+                "schema_id": "default",
+                "schema_url": "http://kratos:4434/schemas/default",
+                "traits": {}
+            }))
+            .into_response()
+        } else {
+            StatusCode::NOT_FOUND.into_response()
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_confirms_absence_before_purging() {
+        // The bulk list omits both ids; only the single lookup tells them apart.
+        let app = axum::Router::new()
+            .route(
+                "/admin/identities",
+                get(|| async { axum::Json(serde_json::json!([])) }),
+            )
+            .route("/admin/identities/{id}", get(single_lookup));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let identity = crate::ory::test_kratos_backend(&admin, &admin);
+
+        let db = crate::db::test_pool().await;
+        for (id, name) in [(LIVE, "live"), (GONE, "gone")] {
+            super::db::provision_account(&db, id, name, 10_000, 20_000, "/bin/bash", "/home")
+                .await
+                .expect("provision");
+            super::db::upsert_offline_secret(&db, id, PHC, 1)
+                .await
+                .expect("offline secret");
+        }
+
+        let removed = super::reconcile_orphans(&db, &identity)
+            .await
+            .expect("reconcile");
+        assert_eq!(removed, 1);
+        assert!(
+            super::db::account_by_identity(&db, LIVE)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            super::db::account_by_identity(&db, GONE)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let secrets =
+            super::db::offline_secrets_for_identities(&db, vec![LIVE.into(), GONE.into()])
+                .await
+                .unwrap();
+        let ids: Vec<&str> = secrets.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(ids, vec![LIVE]);
+    }
 }

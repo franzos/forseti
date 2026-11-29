@@ -188,29 +188,50 @@ pub async fn list_memberships_limited(
     Ok(out)
 }
 
-/// Both facts the Default floor decision needs, in a single query: whether the
-/// identity already holds the Default membership, and how many non-default
-/// memberships it holds. Count is over `organization_members` only, never team
-/// membership. Capped read + in-memory split (this runs on every authenticated
-/// request for the whole Default-only population).
+/// Both facts the Default floor decision needs, in a single query: the
+/// identity's Default role (`None` without a Default row), and how many
+/// non-default memberships it holds. Count is over `organization_members`
+/// only, never team membership. Capped read + in-memory split (this runs on
+/// every authenticated request for the whole Default-only population).
 pub async fn floor_membership_facts(
     db: &DbPool,
     identity_id: &str,
-) -> anyhow::Result<(bool, usize)> {
+) -> anyhow::Result<(Option<String>, usize)> {
     let i = identity_id.to_string();
-    let org_ids: Vec<String> = db_interact!(db, |conn| {
+    let rows: Vec<(String, String)> = db_interact!(db, |conn| {
         organization_members::table
             .filter(organization_members::identity_id.eq(&i))
             .limit(MAX_ROWS_PER_LIST)
-            .select(organization_members::org_id)
-            .load::<String>(conn)
+            .select((organization_members::org_id, organization_members::role))
+            .load::<(String, String)>(conn)
     })?;
-    let default_present = org_ids.iter().any(|id| id == super::DEFAULT_ORG_ID);
-    let non_default_count = org_ids
-        .iter()
-        .filter(|id| id.as_str() != super::DEFAULT_ORG_ID)
-        .count();
-    Ok((default_present, non_default_count))
+    let mut default_role = None;
+    let mut non_default_count = 0;
+    for (org_id, role) in rows {
+        if org_id == super::DEFAULT_ORG_ID {
+            default_role = Some(role);
+        } else {
+            non_default_count += 1;
+        }
+    }
+    Ok((default_role, non_default_count))
+}
+
+/// Promote an existing Default row to `owner`; no write when already owner.
+pub async fn promote_default_owner(db: &DbPool, identity_id: &str) -> anyhow::Result<()> {
+    let ident = identity_id.to_string();
+    db_interact!(db, |conn| {
+        diesel::update(
+            organization_members::table
+                .filter(organization_members::org_id.eq(super::DEFAULT_ORG_ID))
+                .filter(organization_members::identity_id.eq(&ident))
+                .filter(organization_members::role.ne(super::Role::Owner.as_str())),
+        )
+        .set(organization_members::role.eq(super::Role::Owner.as_str()))
+        .execute(conn)
+        .map(|_| ())
+    })?;
+    Ok(())
 }
 
 pub async fn find_member(
@@ -290,7 +311,10 @@ pub async fn list_member_profiles(
     let identities = identity
         .admin_list_identities_by_ids(ids)
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = ?e, org_id, "list_member_profiles: identity lookup failed; emails omitted");
+            Vec::new()
+        });
     let by_id: std::collections::HashMap<&str, &serde_json::Value> = identities
         .iter()
         .filter_map(|id| id.traits.as_ref().map(|t| (id.id.as_str(), t)))
@@ -673,7 +697,7 @@ pub async fn add_default_floor_member_txn(db: &DbPool, identity_id: &str) -> any
             .count()
             .get_result(c)?;
         if non_default == 0 {
-            match diesel::insert_into(organization_members::table)
+            diesel::insert_into(organization_members::table)
                 .values(NewMember {
                     org_id: super::DEFAULT_ORG_ID,
                     identity_id: &ident,
@@ -681,15 +705,12 @@ pub async fn add_default_floor_member_txn(db: &DbPool, identity_id: &str) -> any
                     added_at: now.clone(),
                     added_by: None,
                 })
-                .execute(c)
-            {
-                Ok(_) => {}
-                Err(diesel::result::Error::DatabaseError(
-                    diesel::result::DatabaseErrorKind::UniqueViolation,
-                    _,
-                )) => {}
-                Err(e) => return Err(e),
-            }
+                .on_conflict((
+                    organization_members::org_id,
+                    organization_members::identity_id,
+                ))
+                .do_nothing()
+                .execute(c)?;
         }
         Ok(())
     })?;
@@ -714,7 +735,7 @@ pub async fn join_org_race_safe(
     let role_s = role.as_str();
     let now = crate::db::now_rfc3339();
     crate::serialized_txn!(db, (), diesel::result::Error, |c| {
-        match diesel::insert_into(organization_members::table)
+        diesel::insert_into(organization_members::table)
             .values(NewMember {
                 org_id: &org,
                 identity_id: &ident,
@@ -722,15 +743,12 @@ pub async fn join_org_race_safe(
                 added_at: now.clone(),
                 added_by: None,
             })
-            .execute(c)
-        {
-            Ok(_) => {}
-            Err(diesel::result::Error::DatabaseError(
-                diesel::result::DatabaseErrorKind::UniqueViolation,
-                _,
-            )) => {}
-            Err(e) => return Err(e),
-        }
+            .on_conflict((
+                organization_members::org_id,
+                organization_members::identity_id,
+            ))
+            .do_nothing()
+            .execute(c)?;
         if drop_default && org != super::DEFAULT_ORG_ID {
             diesel::delete(
                 organization_members::table
@@ -1116,9 +1134,7 @@ pub async fn finalize_invite_txn(
     let now = crate::db::now_rfc3339();
     let outcome = db_interact!(db, |conn| {
         conn.transaction::<InviteFinalizeOutcome, diesel::result::Error, _>(|c| {
-            // Swallow the unique-constraint violation (ON CONFLICT DO NOTHING
-            // equivalent) so the txn doesn't abort when already a member.
-            match diesel::insert_into(organization_members::table)
+            diesel::insert_into(organization_members::table)
                 .values(NewMember {
                     org_id: &org,
                     identity_id: &ident,
@@ -1126,17 +1142,12 @@ pub async fn finalize_invite_txn(
                     added_at: now.clone(),
                     added_by: None,
                 })
-                .execute(c)
-            {
-                Ok(_) => {}
-                Err(diesel::result::Error::DatabaseError(
-                    diesel::result::DatabaseErrorKind::UniqueViolation,
-                    _,
-                )) => {
-                    // Already a member; proceed to stamp the invite accepted.
-                }
-                Err(e) => return Err(e),
-            }
+                .on_conflict((
+                    organization_members::org_id,
+                    organization_members::identity_id,
+                ))
+                .do_nothing()
+                .execute(c)?;
 
             // Maintain the Default floor: a non-allowlisted invitee joining a
             // tenant org drops Default in the same txn (insert-then-delete).
@@ -1622,9 +1633,87 @@ mod tests {
         add_member_race_safe(&db, "ident-1", "acme-id", Role::Member)
             .await
             .unwrap();
-        let (default_present, non_default) = floor_membership_facts(&db, "ident-1").await.unwrap();
-        assert!(default_present);
+        let (default_role, non_default) = floor_membership_facts(&db, "ident-1").await.unwrap();
+        assert_eq!(default_role.as_deref(), Some(Role::Member.as_str()));
         assert_eq!(non_default, 1);
+    }
+
+    #[tokio::test]
+    async fn add_default_floor_member_txn_twice_leaves_one_row() {
+        let db = test_pool().await;
+        add_default_floor_member_txn(&db, "ident-1").await.unwrap();
+        add_default_floor_member_txn(&db, "ident-1").await.unwrap();
+        let rows = list_members(&db, DEFAULT_ORG_ID).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].role, Role::Member.as_str());
+    }
+
+    #[tokio::test]
+    async fn join_org_race_safe_rejoin_is_noop() {
+        let db = test_pool().await;
+        create_org(&db, "acme-id", "acme", "Acme", None)
+            .await
+            .unwrap();
+        join_org_race_safe(&db, "ident-1", "acme-id", Role::Owner, true)
+            .await
+            .unwrap();
+        join_org_race_safe(&db, "ident-1", "acme-id", Role::Member, true)
+            .await
+            .unwrap();
+        let rows = list_members(&db, "acme-id").await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].role, Role::Owner.as_str());
+        assert!(!in_default(&db, "ident-1").await);
+    }
+
+    #[tokio::test]
+    async fn finalize_invite_txn_existing_member_accepts_without_role_change() {
+        let db = test_pool().await;
+        create_org(&db, "acme-id", "acme", "Acme", None)
+            .await
+            .unwrap();
+        add_member_race_safe(&db, "ident-1", "acme-id", Role::Owner)
+            .await
+            .unwrap();
+        insert_invite(&db, "tok", "acme-id", "u@acme.com", Role::Member, None, 7)
+            .await
+            .unwrap();
+        let stored = invite_token_hash("tok");
+        let outcome = finalize_invite_txn(&db, &stored, "acme-id", "ident-1", Role::Member, true)
+            .await
+            .unwrap();
+        assert_eq!(outcome, InviteFinalizeOutcome::Accepted);
+        assert_eq!(
+            crate::orgs::org_role(&db, "ident-1", "acme-id").await,
+            Some(Role::Owner)
+        );
+        let invite = fetch_invite(&db, "tok").await.unwrap().unwrap();
+        assert!(invite.is_accepted());
+        assert_eq!(invite.accepted_by.as_deref(), Some("ident-1"));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    async fn duplicate_member_does_not_abort_the_transaction_on_postgres() {
+        let db = crate::db::test_postgres_pool().await;
+        let org = format!("test-{}", uuid::Uuid::new_v4());
+        let ident = format!("ident-{}", uuid::Uuid::new_v4());
+        let token = format!("tok-{}", uuid::Uuid::new_v4());
+        create_org(&db, &org, &org, "Acme", None).await.unwrap();
+        add_member_race_safe(&db, &ident, &org, Role::Owner)
+            .await
+            .unwrap();
+        insert_invite(&db, &token, &org, "u@acme.test", Role::Member, None, 7)
+            .await
+            .unwrap();
+        let stored = invite_token_hash(&token);
+        let rejoin = join_org_race_safe(&db, &ident, &org, Role::Member, true).await;
+        let accept = finalize_invite_txn(&db, &stored, &org, &ident, Role::Member, true).await;
+        let role = crate::orgs::org_role(&db, &ident, &org).await;
+        delete_org(&db, &org).await.unwrap();
+        rejoin.unwrap();
+        assert_eq!(accept.unwrap(), InviteFinalizeOutcome::Accepted);
+        assert_eq!(role, Some(Role::Owner));
     }
 
     #[tokio::test]

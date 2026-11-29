@@ -132,6 +132,11 @@ impl Cache {
     }
 
     #[cfg(test)]
+    pub(crate) fn put_aged(&self, key: &str, resp: &ClientResponse, age_secs: i64) -> Result<()> {
+        self.put_at(key, resp, now_secs() - age_secs)
+    }
+
+    #[cfg(test)]
     pub fn row_count(&self) -> i64 {
         let conn = self.conn.lock().unwrap();
         conn.query_row("SELECT COUNT(*) FROM cache", [], |r| r.get(0))

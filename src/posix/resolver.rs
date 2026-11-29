@@ -121,6 +121,14 @@ async fn resolve_scope(state: &AppState, host: &RequirePosixHost) -> Result<Host
     }
 }
 
+/// Whether a team of the host's org may be served as a group on this host.
+fn team_in_scope(scope: &HostScope, team_id: &str) -> bool {
+    match scope {
+        HostScope::WholeOrg(_) => true,
+        HostScope::Teams(_, ids) => ids.iter().any(|t| t == team_id),
+    }
+}
+
 async fn passwd_all(State(state): State<AppState>, host: RequirePosixHost) -> Response {
     let accounts = match resolve_scope(&state, &host).await {
         Ok(HostScope::WholeOrg(org)) => db::accounts_in_org(&state.db, &org).await,
@@ -215,7 +223,13 @@ async fn group_by_gid(
     Path(gid): Path<u32>,
 ) -> Response {
     match db::team_by_gid_in_org(&state.db, &host.org_id, gid).await {
-        Ok(Some(team)) => return serve_team_group(&state, &host.org_id, &team).await,
+        Ok(Some(team)) => match resolve_scope(&state, &host).await {
+            Ok(s) if team_in_scope(&s, &team.id) => {
+                return serve_team_group(&state, &host.org_id, &team).await;
+            }
+            Ok(_) => {}
+            Err(r) => return r,
+        },
         Ok(None) => {}
         Err(e) => return db_error(e, "group_by_gid team lookup failed"),
     }
@@ -277,7 +291,14 @@ async fn group_by_name(
     Path(name): Path<String>,
 ) -> Response {
     match db::team_by_posix_name_in_org(&state.db, &host.org_id, &name).await {
-        Ok(Some(team)) => return serve_team_group(&state, &host.org_id, &team).await,
+        // Out-of-scope teams fall through: a team slug can equal a username.
+        Ok(Some(team)) => match resolve_scope(&state, &host).await {
+            Ok(s) if team_in_scope(&s, &team.id) => {
+                return serve_team_group(&state, &host.org_id, &team).await;
+            }
+            Ok(_) => {}
+            Err(r) => return r,
+        },
         Ok(None) => {}
         Err(e) => return db_error(e, "group_by_name team lookup failed"),
     }
@@ -602,6 +623,16 @@ mod tests {
         assert!(offline_pull_suppressed(false, false));
         assert!(offline_pull_suppressed(false, true));
         assert!(!offline_pull_suppressed(true, false));
+    }
+
+    #[test]
+    fn team_scope_admits_only_allowed_teams() {
+        let whole = HostScope::WholeOrg("org".into());
+        assert!(team_in_scope(&whole, "t1"));
+        let scoped = HostScope::Teams("org".into(), vec!["t1".into(), "t2".into()]);
+        assert!(team_in_scope(&scoped, "t1"));
+        assert!(team_in_scope(&scoped, "t2"));
+        assert!(!team_in_scope(&scoped, "t3"));
     }
 
     #[test]

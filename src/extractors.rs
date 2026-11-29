@@ -81,14 +81,7 @@ where
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let app_state = app_state(parts, state).await;
-        // Keep the query (e.g. `?flow=`) so a step-up return_to restores the exact
-        // URL, since the post-recovery settings hand-off needs `?flow=` to survive.
-        let path = parts
-            .uri
-            .path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or_else(|| parts.uri.path())
-            .to_string();
+        let path = return_to_target(&parts.uri);
         let session = match resolve_session_from_parts(&app_state, parts, &path).await {
             Ok(s) => *s,
             Err(SessionFailure::InsufficientAal(r)) | Err(SessionFailure::NoSession(r)) => {
@@ -119,6 +112,14 @@ where
             email,
         })
     }
+}
+
+/// The `return_to` for a login or step-up redirect: path plus query, so `?flow=` (post-recovery settings
+/// hand-off) and `?org=` (org-scoped admin) survive the round trip.
+fn return_to_target(uri: &axum::http::Uri) -> String {
+    uri.path_and_query()
+        .map_or_else(|| uri.path(), |pq| pq.as_str())
+        .to_string()
 }
 
 /// Pull the middleware-cached whoami out of request extensions; `None` means fall back to a direct whoami call.
@@ -259,8 +260,9 @@ where
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let app_state = app_state(parts, state).await;
+        let return_to = return_to_target(&parts.uri);
         let path = parts.uri.path().to_string();
-        let ctx = require_admin(&app_state, parts, &path).await?;
+        let ctx = require_admin(&app_state, parts, &return_to, &path).await?;
         Ok(RequireAdmin { ctx })
     }
 }
@@ -282,6 +284,7 @@ where
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let app_state = app_state(parts, state).await;
+        let return_to = return_to_target(&parts.uri);
         let path = parts.uri.path().to_string();
         let org_slug = parts.uri.query().and_then(|q| {
             url::form_urlencoded::parse(q.as_bytes())
@@ -293,9 +296,15 @@ where
             .get::<csrf::CsrfToken>()
             .map(|t| t.0.clone())
             .unwrap_or_default();
-        let (ctx, scope) =
-            require_admin_with_scope(&app_state, parts, &path, org_slug.as_deref(), &csrf_token)
-                .await?;
+        let (ctx, scope) = require_admin_with_scope(
+            &app_state,
+            parts,
+            &return_to,
+            &path,
+            org_slug.as_deref(),
+            &csrf_token,
+        )
+        .await?;
         Ok(RequireAdminScoped { ctx, scope })
     }
 }
@@ -355,4 +364,56 @@ pub(crate) fn verify_csrf_or_forbid(
         return Some(forbid_response());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use tower::ServiceExt as _;
+
+    use crate::backend::identity::WhoamiOutcome;
+    use crate::config::AppConfig;
+    use crate::orgs::middleware::CachedWhoami;
+    use crate::state::AppState;
+
+    async fn location(uri: &str, outcome: WhoamiOutcome) -> String {
+        let cfg = AppConfig::test_fixture();
+        let db = crate::db::test_pool().await;
+        let identity = crate::backend::build_identity(&cfg, &db, &[0x42; 32]);
+        let router =
+            crate::admin::router().with_state(AppState::for_test(cfg, db, identity, &[0x42; 32]));
+        let mut req = Request::get(uri).body(Body::empty()).unwrap();
+        req.extensions_mut().insert(CachedWhoami(outcome));
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{uri}");
+        resp.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn scoped_admin_login_redirect_keeps_the_org_query() {
+        assert_eq!(
+            location("/admin/clients?org=acme", WhoamiOutcome::None).await,
+            "/login?return_to=%2Fadmin%2Fclients%3Forg%3Dacme"
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_admin_step_up_redirect_keeps_the_org_query() {
+        assert_eq!(
+            location("/admin/clients?org=acme", WhoamiOutcome::InsufficientAal).await,
+            "/login?aal=aal2&return_to=%2Fadmin%2Fclients%3Forg%3Dacme"
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_login_redirect_keeps_the_query() {
+        assert_eq!(
+            location("/admin/status?org=acme", WhoamiOutcome::None).await,
+            "/login?return_to=%2Fadmin%2Fstatus%3Forg%3Dacme"
+        );
+    }
 }

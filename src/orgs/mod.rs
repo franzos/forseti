@@ -315,37 +315,48 @@ pub async fn ensure_default_floor(
     email: &str,
     addrs: Option<&[crate::backend::identity::VerifiableAddress]>,
 ) {
-    let (default_present, non_default_count) =
-        match db::floor_membership_facts(db, identity_id).await {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(
-                    error = ?e,
-                    identity_id,
-                    "ensure_default_floor: membership probe failed (will retry on next request)"
-                );
-                return;
-            }
-        };
-    if admin_cfg.is_admin_actor(email, addrs) {
-        if !default_present
-            && let Err(e) =
-                db::add_member_race_safe(db, identity_id, DEFAULT_ORG_ID, Role::Owner).await
-        {
+    let (default_role, non_default_count) = match db::floor_membership_facts(db, identity_id).await
+    {
+        Ok(v) => v,
+        Err(e) => {
             tracing::warn!(
                 error = ?e,
                 identity_id,
-                "ensure_default_floor: operator Default owner insert failed (will retry on next request)"
+                "ensure_default_floor: membership probe failed (will retry on next request)"
             );
+            return;
+        }
+    };
+    if admin_cfg.is_admin_actor(email, addrs) {
+        match default_role.as_deref() {
+            None => {
+                if let Err(e) =
+                    db::add_member_race_safe(db, identity_id, DEFAULT_ORG_ID, Role::Owner).await
+                {
+                    tracing::warn!(
+                        error = ?e,
+                        identity_id,
+                        "ensure_default_floor: operator Default owner insert failed (will retry on next request)"
+                    );
+                }
+            }
+            Some(role) if role != Role::Owner.as_str() => {
+                if let Err(e) = db::promote_default_owner(db, identity_id).await {
+                    tracing::warn!(
+                        error = ?e,
+                        identity_id,
+                        "ensure_default_floor: operator Default owner promotion failed (will retry on next request)"
+                    );
+                }
+            }
+            Some(_) => {}
         }
         return;
     }
-    if decide_membership_action(default_present, non_default_count)
+    if decide_membership_action(default_role.is_some(), non_default_count)
         == MembershipAction::AddDefaultFloor
         && let Err(e) = db::add_default_floor_member_txn(db, identity_id).await
     {
-        // Diesel collapses unique-constraint violations into a generic
-        // error string; "already a member" is the expected loser-of-race.
         tracing::warn!(
             error = ?e,
             identity_id,
@@ -791,6 +802,24 @@ mod tests {
         assert_eq!(
             org_role(&db, "ident-1", DEFAULT_ORG_ID).await,
             Some(Role::Member)
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_default_floor_allowlisted_member_promoted_once_verified() {
+        let db = db::test_pool().await;
+        let cfg = admin_cfg(&["boss@example.com"]);
+        let unverified = addrs("boss@example.com", false);
+        ensure_default_floor(&db, &cfg, "ident-1", "boss@example.com", Some(&unverified)).await;
+        assert_eq!(
+            org_role(&db, "ident-1", DEFAULT_ORG_ID).await,
+            Some(Role::Member)
+        );
+        let verified = addrs("boss@example.com", true);
+        ensure_default_floor(&db, &cfg, "ident-1", "boss@example.com", Some(&verified)).await;
+        assert_eq!(
+            org_role(&db, "ident-1", DEFAULT_ORG_ID).await,
+            Some(Role::Owner)
         );
     }
 

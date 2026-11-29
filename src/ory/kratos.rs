@@ -584,8 +584,8 @@ fn update_body(
 
 /// Set the `preferred_language` trait on an identity without clobbering other
 /// fields. Round-trips schema_id + full traits (mirroring
-/// [`admin_update_identity_state`]) and defaults to `Active` since a
-/// self-service caller is by definition active.
+/// [`admin_update_identity_state`]) and keeps the current state, `Active`
+/// only when Kratos reports none.
 pub async fn admin_set_identity_language(
     clients: &KratosClients,
     id: &str,
@@ -599,7 +599,10 @@ pub async fn admin_set_identity_language(
     if let serde_json::Value::Object(ref mut map) = traits {
         map.insert("preferred_language".to_string(), serde_json::json!(lang));
     }
-    let body = update_body(current, IdentityState::Active, traits);
+    let state = current
+        .state
+        .map_or(IdentityState::Active, IdentityState::from);
+    let body = update_body(current, state, traits);
     update_identity(clients, id, &body)
         .await
         .map_err(|e| anyhow::anyhow!("kratos admin set_identity_language failed: {e}"))

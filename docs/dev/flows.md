@@ -2941,11 +2941,15 @@ mirror. Access-control policy:
 - **Team-scoped** — restricted to provisioned members of the listed teams
   (`is_team_member_provisioned`), each team re-asserted to belong to the host's
   org (cross-org teams fail closed). `group`/`group/*` return those teams as
-  Unix groups; `authorized_keys` serves keys only for visible members.
+  Unix groups; a team of the org outside the host's set resolves as not found
+  on `group/gid` and `group/name` (`team_in_scope`). `authorized_keys` serves
+  keys only for visible members.
 - **User-private groups** — `group/gid` and `group/name` also resolve an
   account's own primary (`kind='user'`) group as a single-member group, but only
   when that account is visible on the host (so `id`/`ls -l` show a name, not a
-  bare number); these are never enumerated by `group`.
+  bare number); these are never enumerated by `group`. On a team-scoped host a
+  `group/name` that matches an out-of-scope team still serves the user-private
+  group of that name.
 
 `authorized_keys` resolves name → enabled account → `authorized_keys_for`,
 **drops any key whose `expires_at` is non-null and `<= now`** (serve-time
@@ -3155,15 +3159,19 @@ host-side lockout below defends **live terminal guessing only**, not disk theft.
 
 - **Daemon-down is NOT offline-eligible.** Offline auth triggers only on
   *server-unreachable* with the **daemon still up** (`InitOutcome::Unavailable`,
-  `forseti-unix/daemon/src/server.rs:211`). The PAM daemon-unreachable case
+  `forseti-unix/daemon/src/server.rs:216`). The PAM daemon-unreachable case
   (`None`) is untouched — it stays M4 fail-closed for NSS-only users.
 - **`force_mfa` hosts refuse offline entirely.** The `offline_verifiers`
   endpoint returns an **empty set** for a `force_mfa` host, so it provisions
   zero offline credentials and always requires the network — closing the
   AAL2-downgrade where going offline would skip the second factor.
 - **Server-reached-denied never falls back.** The daemon distinguishes
-  `Unavailable` (transport) from `Denied`/`Unknown` (a real server answer); only
-  `Unavailable` offers offline. A reached-but-denied login stays denied.
+  `Unavailable` (transport error, undecodable `200`, or any `device/init`
+  status other than `200`/`404`/`429`) from `Unknown` (`404`) and
+  `RateLimited` (`429`), which are real server answers; only `Unavailable`
+  offers offline. A `429` answers `Denied{reason: "rate_limited"}`, so the
+  offline prompt can't bypass the server's rate limit. A reached-but-denied
+  login stays denied.
 
 ```mermaid
 sequenceDiagram
@@ -3246,16 +3254,17 @@ also drains the local audit queue to `POST /posix/v1/offline_audit`
 
 ### Offline login (host, server-unreachable)
 
-`auth_begin` (`forseti-unix/daemon/src/server.rs:199`): on
+`auth_begin` (`forseti-unix/daemon/src/server.rs:204`): on
 `InitOutcome::Unavailable`, if a usable non-expired cred exists it returns
-`OfflineAvailable`; otherwise it stays `PAM_AUTHINFO_UNAVAIL`. `Unknown`/`Denied`
-(a real server answer) never offer offline.
+`OfflineAvailable`; otherwise it stays `PAM_AUTHINFO_UNAVAIL`. `Unknown` (`404`)
+and `RateLimited` (`429`, answered as `Denied{reason: "rate_limited"}`) are real
+server answers and never offer offline.
 
 `pam_forseti.so` (`forseti-unix/pam/src/core.rs:236`, `run_offline_auth`): after
 `run_device_auth` returns `PAM_AUTHINFO_UNAVAIL` *and* the daemon signalled
 `OfflineAvailable`, it prompts `PAM_PROMPT_ECHO_OFF` "Offline passphrase:" and
 sends `OfflineAuthStep{username, secret}`. The daemon
-(`offline_auth_step:148`) runs the pure precondition gate
+(`offline_auth_step:163`) runs the pure precondition gate
 `evaluate_offline_gate` (`offline.rs:108` — refuse reasons `Expired`,
 `ClockRollback`, `LockedOut`, `MaxLifetime`, `UnknownAlgo`), then the
 KDF+HMAC `verify_offline` (`offline.rs:229`) constant-time-compared against the
@@ -3277,7 +3286,7 @@ Three independent bounds, all stated honestly:
   `offline_ttl_hours`.
 - **Max lifetime** — the host also refuses any cred older than
   `offline_max_lifetime_secs` (default 168h) from the **last successful online
-  auth** (stamped on a genuine online login, `server.rs:257`), so TTL refreshes
+  auth** (stamped on a genuine online login, `server.rs:280`), so TTL refreshes
   can't extend a stale cred indefinitely.
 - **Server purge** — deleting an identity purges its `offline_secrets` row via
   the reconcile sweep (`src/posix/mod.rs`); clearing the passphrase in the

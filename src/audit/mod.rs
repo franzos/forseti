@@ -60,7 +60,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::{
     extract::{Request, State},
-    http::HeaderMap,
     middleware::Next,
     response::Response,
 };
@@ -472,42 +471,36 @@ fn accept_request_id(raw: &str) -> Option<String> {
 /// Axum middleware that derives the per-request audit context once and
 /// stashes it in request extensions. Mounted globally in `app::run` so
 /// every handler sees the same shape.
-pub async fn middleware(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    req: Request,
-    next: Next,
-) -> Response {
-    if crate::client_ip::forwarded_for_ignored(&headers, &state.cfg.proxy) {
+pub async fn middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if crate::client_ip::forwarded_for_ignored(req.headers(), &state.cfg.proxy) {
         crate::client_ip::warn_forwarded_for_ignored_once();
     }
-    with_ctx(&state, &state.cfg.proxy, headers, req, next).await
+    with_ctx(&state, &state.cfg.proxy, req, next).await
 }
 
 /// [`middleware`] for the internal listener, under `[internal]` proxy trust.
 pub async fn internal_middleware(
     State(state): State<AppState>,
-    headers: HeaderMap,
     req: Request,
     next: Next,
 ) -> Response {
     let proxy = state.cfg.internal_proxy();
-    with_ctx(&state, &proxy, headers, req, next).await
+    with_ctx(&state, &proxy, req, next).await
 }
 
 async fn with_ctx(
     state: &AppState,
     proxy: &crate::config::ProxyConfig,
-    headers: HeaderMap,
     mut req: Request,
     next: Next,
 ) -> Response {
     let salt = &state.ip_salt;
+    let headers = req.headers();
     let peer_ip = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|ci| ci.0.ip());
-    let ip = crate::client_ip::client_ip(&headers, proxy, peer_ip);
+    let ip = crate::client_ip::client_ip(headers, proxy, peer_ip);
     let ip_hash = ip.map(|ip| hash_ip(&ip.to_string(), salt));
     let user_agent = headers
         .get("user-agent")

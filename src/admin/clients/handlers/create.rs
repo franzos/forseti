@@ -321,7 +321,7 @@ pub async fn create(
         return rerender(lookup_with_error(
             &ctx.locale,
             "flash-client-account-deletion-url-rejected",
-            &e.to_string(),
+            &e,
         ));
     }
 

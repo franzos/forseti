@@ -372,7 +372,7 @@ async fn invite_accept_get(
         }
         let chrome = theme(PageChrome::from_parts(
             &state,
-            session_email.clone(),
+            session_email,
             addrs,
             csrf_token.clone(),
             locale.clone(),

@@ -12,7 +12,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
-/// Query the daemon once (with a single reconnect on immediate failure).
+/// Query the daemon once (with a single retry on a connect or send failure).
 /// Returns `None` on any error so the caller can fail open.
 pub fn query(
     socket_path: &str,
@@ -35,38 +35,53 @@ pub fn query_pam(
 }
 
 /// Generic one-shot round-trip over the shared length-prefixed codec, with a
-/// single reconnect on immediate failure. `None` on any error (no daemon, reset,
-/// timeout, malformed/short frame, decode error) so callers fail open.
+/// single retry if the connect or send failed. `None` on any error (no daemon,
+/// reset, timeout, malformed/short frame, decode error) so callers fail open.
 fn query_msg<Req, Resp>(socket_path: &str, req: &Req, timeout: Duration) -> Option<Resp>
 where
     Req: serde::Serialize,
     Resp: serde::de::DeserializeOwned,
 {
     match attempt(socket_path, req, timeout) {
-        Some(resp) => Some(resp),
-        // One reconnect: covers a daemon that dropped a previously-pooled conn.
-        // For this one-shot helper it's just a fresh connect; harmless and cheap.
-        None => attempt(socket_path, req, timeout),
+        Ok(resp) => Some(resp),
+        Err(e) if should_retry(e) => attempt(socket_path, req, timeout).ok(),
+        Err(_) => None,
     }
 }
 
-fn attempt<Req, Resp>(socket_path: &str, req: &Req, timeout: Duration) -> Option<Resp>
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptError {
+    Connect,
+    Send,
+    Read,
+}
+
+/// A failed read may follow a request the daemon already acted on.
+fn should_retry(e: AttemptError) -> bool {
+    matches!(e, AttemptError::Connect | AttemptError::Send)
+}
+
+fn attempt<Req, Resp>(socket_path: &str, req: &Req, timeout: Duration) -> Result<Resp, AttemptError>
 where
     Req: serde::Serialize,
     Resp: serde::de::DeserializeOwned,
 {
-    let mut stream = UnixStream::connect(socket_path).ok()?;
-    stream.set_read_timeout(Some(timeout)).ok()?;
-    stream.set_write_timeout(Some(timeout)).ok()?;
+    let mut stream = UnixStream::connect(socket_path).map_err(|_| AttemptError::Connect)?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|_| AttemptError::Connect)?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|_| AttemptError::Connect)?;
 
     // Encode the frame (u32-BE len + JSON) via proto, then push it with
     // MSG_NOSIGNAL — a dead socket must raise EPIPE, not SIGPIPE (whose default
     // disposition would KILL sshd/sudo). We can't SIG_IGN globally from a lib.
     let mut frame = Vec::new();
-    proto::write_message(&mut frame, req).ok()?;
-    send_all(&stream, &frame)?;
+    proto::write_message(&mut frame, req).map_err(|_| AttemptError::Send)?;
+    send_all(&stream, &frame).ok_or(AttemptError::Send)?;
 
-    proto::read_message(&mut stream).ok()
+    proto::read_message(&mut stream).map_err(|_| AttemptError::Read)
 }
 
 /// Write the whole buffer via `send(.., MSG_NOSIGNAL)`, looping over short
@@ -216,14 +231,53 @@ mod tests {
         );
         let elapsed = start.elapsed();
         assert_eq!(resp, None);
-        // query does one reconnect, so allow a couple of timeout cycles, but it
-        // must be bounded — proving it can't wedge sshd indefinitely.
+        // Bounded, proving it can't wedge sshd indefinitely.
         assert!(
             elapsed < timeout * 8,
             "timed out too slowly: {elapsed:?} (timeout {timeout:?})"
         );
         // Detach the server thread; it's sleeping and we don't want to block.
         drop(server);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn retries_only_before_request_delivered() {
+        assert!(should_retry(AttemptError::Connect));
+        assert!(should_retry(AttemptError::Send));
+        assert!(!should_retry(AttemptError::Read));
+    }
+
+    #[test]
+    fn read_timeout_does_not_retry() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let path = tmp_socket("noreply");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        let server = thread::spawn(move || {
+            let mut held = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Ok((conn, _)) = listener.accept() {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    held.push(conn);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let resp = query(
+            path.to_str().unwrap(),
+            &ClientRequest::SshKeys("alice".into()),
+            Duration::from_millis(300),
+        );
+        assert_eq!(resp, None);
+        server.join().unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -14,7 +14,7 @@ pub async fn jwks_endpoint(
 ) -> axum::response::Response {
     use axum::http::header;
     use axum::response::IntoResponse;
-    let body = json!({ "keys": [state.signing_key.jwk.clone()] });
+    let body = json!({ "keys": [state.signing_key.jwk] });
     (
         axum::http::StatusCode::OK,
         [

@@ -250,10 +250,11 @@ impl AdminCtx {
 async fn gate_admin_prefix(
     state: &AppState,
     parts: &mut Parts,
+    return_to: &str,
     path: &str,
 ) -> Result<(Session, String, String), Response> {
     use crate::extractors::{SessionFailure, resolve_session_from_parts};
-    let session = match resolve_session_from_parts(state, parts, path).await {
+    let session = match resolve_session_from_parts(state, parts, return_to).await {
         Ok(s) => *s,
         Err(SessionFailure::InsufficientAal(r)) | Err(SessionFailure::NoSession(r)) => {
             return Err(r.into_response());
@@ -273,7 +274,7 @@ async fn gate_admin_prefix(
     let (identity_id, email) = session.principal();
 
     if !session.satisfies_aal2() {
-        return Err(Redirect::to(&crate::auth::aal2_step_up_url(path)).into_response());
+        return Err(Redirect::to(&crate::auth::aal2_step_up_url(return_to)).into_response());
     }
 
     Ok((session, identity_id, email))
@@ -295,12 +296,13 @@ async fn gate_admin_prefix(
 pub async fn require_admin_with_scope(
     state: &AppState,
     parts: &mut Parts,
+    return_to: &str,
     path: &str,
     org_slug: Option<&str>,
     csrf_token: &str,
 ) -> Result<(AdminCtx, crate::orgs::AdminScope), Response> {
     use crate::orgs::{AdminScope, AdminScopeOutcome};
-    let (session, identity_id, email) = gate_admin_prefix(state, parts, path).await?;
+    let (session, identity_id, email) = gate_admin_prefix(state, parts, return_to, path).await?;
 
     let scope = crate::orgs::resolve_admin_scope(&state.db, &identity_id, org_slug).await;
     let scope = match scope {
@@ -363,14 +365,15 @@ pub async fn require_admin_with_scope(
 }
 
 /// Tier 1 admin gate. On failure returns the redirect / forbidden page to hand
-/// back to axum. `path` is used as `return_to` so a `/login` redirect lands
-/// back on the target after re-authing.
+/// back to axum. `return_to` (path and query) is where a `/login` or step-up
+/// redirect lands after re-authing; `path` is the bare path for log fields.
 pub async fn require_admin(
     state: &AppState,
     parts: &mut Parts,
+    return_to: &str,
     path: &str,
 ) -> Result<AdminCtx, Response> {
-    let (session, identity_id, email) = gate_admin_prefix(state, parts, path).await?;
+    let (session, identity_id, email) = gate_admin_prefix(state, parts, return_to, path).await?;
 
     if !state.cfg.admin.is_admin_actor(&email, session.addresses()) {
         tracing::warn!(

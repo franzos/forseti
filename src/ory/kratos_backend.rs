@@ -436,6 +436,44 @@ mod tests {
         assert_eq!(body["expires_in"], "1m");
     }
 
+    #[tokio::test]
+    async fn setting_the_language_keeps_an_inactive_identity_inactive() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::extract::State;
+        use axum::routing::get;
+
+        const INACTIVE: &str = r#"{"id":"id-1","schema_id":"default","schema_url":"","state":"inactive","traits":{"email":"a@example.test"}}"#;
+        type Seen = Arc<Mutex<Vec<serde_json::Value>>>;
+        let seen: Seen = Arc::default();
+        let app =
+            axum::Router::new()
+                .route(
+                    "/admin/identities/id-1",
+                    get(|| async { ([("content-type", "application/json")], INACTIVE) }).put(
+                        |State(seen): State<Seen>,
+                         axum::Json(body): axum::Json<serde_json::Value>| async move {
+                            seen.lock().unwrap().push(body);
+                            ([("content-type", "application/json")], INACTIVE)
+                        },
+                    ),
+                )
+                .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let backend = crate::ory::test_kratos_backend(KRATOS, &admin);
+        backend
+            .admin_set_identity_language("id-1", "de")
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["state"], "inactive");
+        assert_eq!(seen[0]["traits"]["preferred_language"], "de");
+    }
+
     #[test]
     fn clear_session_cookie_attributes() {
         let backend = kratos();

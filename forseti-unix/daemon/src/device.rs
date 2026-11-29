@@ -27,6 +27,8 @@ pub enum InitOutcome {
     Started(InitResponse),
     /// 404: username is not enabled/visible on this host.
     Unknown,
+    /// 429: the server was reached and refused the attempt.
+    RateLimited,
     /// Daemon→Forseti failure; PAM should fall through to the next module.
     Unavailable,
 }
@@ -77,6 +79,7 @@ impl DeviceClient {
                 }
             },
             Ok(r) if r.status() == StatusCode::NOT_FOUND => InitOutcome::Unknown,
+            Ok(r) if r.status() == StatusCode::TOO_MANY_REQUESTS => InitOutcome::RateLimited,
             Ok(r) => {
                 tracing::warn!(status = %r.status(), "device/init unexpected status");
                 InitOutcome::Unavailable
@@ -383,7 +386,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn init_429_is_unavailable() {
+    async fn init_429_is_rate_limited() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/posix/v1/device/init"))
@@ -392,7 +395,7 @@ mod tests {
             .await;
         assert!(matches!(
             dc(&server.uri()).init("alice").await,
-            InitOutcome::Unavailable
+            InitOutcome::RateLimited
         ));
     }
 

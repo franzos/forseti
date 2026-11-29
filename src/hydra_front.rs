@@ -123,7 +123,7 @@ async fn passthrough(
         },
     );
     if !body.is_empty() {
-        req = req.body(body.to_vec());
+        req = req.body(body);
     }
 
     let resp = match req.send().await {

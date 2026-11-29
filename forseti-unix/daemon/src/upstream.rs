@@ -168,20 +168,32 @@ impl Upstream {
     }
 }
 
+/// The resolver answered with a status other than the ones it decodes.
+#[derive(Debug)]
+pub(crate) struct UpstreamStatus(pub(crate) StatusCode);
+
+impl std::fmt::Display for UpstreamStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "upstream status {}", self.0)
+    }
+}
+
+impl std::error::Error for UpstreamStatus {}
+
 async fn decode_single<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
 ) -> Result<Option<T>> {
     match resp.status() {
         StatusCode::OK => Ok(Some(resp.json::<T>().await.context("decoding entry JSON")?)),
         StatusCode::NOT_FOUND => Ok(None),
-        other => anyhow::bail!("upstream status {other}"),
+        other => Err(UpstreamStatus(other).into()),
     }
 }
 
 async fn decode_list<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<Vec<T>> {
     match resp.status() {
         StatusCode::OK => Ok(resp.json::<Vec<T>>().await.context("decoding list JSON")?),
-        other => anyhow::bail!("upstream status {other}"),
+        other => Err(UpstreamStatus(other).into()),
     }
 }
 

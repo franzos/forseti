@@ -63,6 +63,21 @@ const RESERVED_USERNAMES: &[&str] = &[
     "redis",
     "nginx",
     "forseti",
+    "ubuntu",
+    "debian",
+    "ec2-user",
+    "centos",
+    "fedora",
+    "rocky",
+    "almalinux",
+    "cloud-user",
+    "azureuser",
+    "opc",
+    "core",
+    "pi",
+    "vagrant",
+    "deploy",
+    "ansible",
 ];
 
 /// System account names a new POSIX account may not take.
@@ -98,6 +113,25 @@ mod tests {
         assert!(is_reserved_username("root"));
         assert!(is_reserved_username("www-data"));
         assert!(is_reserved_username("systemd-network"));
+        for name in [
+            "ubuntu",
+            "debian",
+            "ec2-user",
+            "centos",
+            "fedora",
+            "rocky",
+            "almalinux",
+            "cloud-user",
+            "azureuser",
+            "opc",
+            "core",
+            "pi",
+            "vagrant",
+            "deploy",
+            "ansible",
+        ] {
+            assert!(is_reserved_username(name), "{name}");
+        }
         assert!(!is_reserved_username("alice"));
         assert!(!is_reserved_username("rooter"));
     }
