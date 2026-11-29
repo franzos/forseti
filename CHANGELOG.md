@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.2.34] - 2026-11-29
+
+### Changed
+- forseti-unix: a rate-limited device login is denied, without the offline prompt
+- forseti-unix: cached lookups keep resolving while the server is down
+- More reserved names for new POSIX accounts (`ubuntu`, `ec2-user`, `deploy`, ...)
+- Warning when the webhook signing key file is group- or world-readable
+- Static assets no longer hashed on every request
+
+### Fixed
+- Team-scoped hosts could look up groups of teams outside their scope
+- Accepting an invite or re-joining as an existing member failed on Postgres
+- POSIX reconcile could purge accounts of identities that still exist
+- forseti-unix: a timed-out request was sent to the daemon twice
+- Verified operators with a Default membership were not promoted to owner
+- Admin sign-in and step-up dropped `?org=` from the return URL
+- Changing the language could re-enable a disabled identity
+- A trailing slash on a Kratos or Hydra URL broke some requests
+- Webhook worker could spin when the database rejected writes
+- Member list hid identity lookup failures from the log
+
 ## [0.2.33] - 2026-11-29
 
 ### Added
