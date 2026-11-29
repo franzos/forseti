@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.2.33] - 2026-11-29
+
+### Added
+- forseti-unix: `host_secret_file` reads the host secret from a file
+- forseti-unix: `min_id` and `max_id` limit the ids accepted from the server
+- Guix service: `host-secret-file` keeps the host secret out of the store
+
+### Changed
+- Built-in OAuth: a replayed authorization code ends the grant's access tokens
+- Claim-email codes count every submission, 5 per code
+- New POSIX accounts cannot take reserved system names
+- Private org logos revalidate instead of downloading on every view
+- CI builds and tests all four backend combinations, with a format check
+
+### Fixed
+- Concurrent claim-email submissions could pass the attempt cap
+- One-shot secret reveals could be read twice on Postgres
+- Removing a member could leave team memberships behind
+- forseti-unix: local users could grow the daemon cache without bound
+- forseti-unix: server entries with uid 0 or gid 0 were accepted
+- forseti-unix: daemon files were created with the process umask
+- forseti-unix: out-of-range PAM return codes were undefined behaviour
+- SAML callback could panic on an unexpected link decision
+
 ## [0.2.32] - 2026-11-26
 
 ### Added
