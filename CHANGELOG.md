@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.35] - 2026-12-03
+
+### Changed
+- forseti-unix: names in the host's `/etc/passwd` are never served
+- forseti-unix: offline lifetime counts from the last online login, not the last sync
+- Linux auth docs: do not set `broken_shadow` on pam_unix
+
+### Security
+- curve25519-dalek 5.1.0 via ed25519-dalek 3 and signetlib 0.2 (RUSTSEC-2026-0620)
+- Bundled SQLite via diesel 2.4 and libsqlite3-sys 0.39 (RUSTSEC-2026-0459)
+
 ## [0.2.34] - 2026-11-29
 
 ### Changed
