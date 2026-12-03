@@ -592,7 +592,7 @@ mfa_auth_time_window_secs = 300  # force_mfa hosts: AAL2 session older than this
 # passphrase entropy. force_mfa hosts are provisioned zero offline verifiers.
 offline_auth_enabled = true       # master switch for offline auth
 offline_ttl_hours = 24            # TTL on each provisioned verifier; bounds the offline window since last poll
-offline_max_lifetime_hours = 168  # hard cap (from last successful online auth) regardless of TTL refreshes
+offline_max_lifetime_hours = 168  # hard cap from the user's last device login on the host; syncs and offline logins don't extend it
 offline_min_len = 8               # passphrase length floor (never below the hard wall of 8)
 # Setting an offline passphrase runs Argon2id at m=64MiB/t=3, so the endpoint is
 # a memory-and-CPU amplifier if it is callable in a loop. Two independent caps:

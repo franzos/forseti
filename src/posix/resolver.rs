@@ -376,9 +376,10 @@ fn offline_pull_suppressed(offline_auth_enabled: bool, force_mfa: bool) -> bool 
 /// compromised or decommissioned-but-unrevoked host from walking off with an
 /// offline-crackable corpus for the whole org. The cost is that a user's FIRST
 /// login on a given host must happen online; every later one can be offline.
-/// Login records never age out by themselves: expiring one would lock a
-/// returning user out of a partitioned host, and revoking the host (or the
-/// account, or the scope) is the intended withdrawal.
+/// Login records never age out on the server; revoking the host (or the
+/// account, or the scope) is the intended withdrawal. The host itself refuses
+/// an offline login once `offline_max_lifetime_secs` has passed since the
+/// user's last online login there.
 fn project_verifiers(
     candidates: Vec<db::PosixAccount>,
     secrets: &std::collections::HashMap<String, (String, i32)>,

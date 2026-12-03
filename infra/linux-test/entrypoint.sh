@@ -11,8 +11,11 @@
 #   TEST_GID     expected gid
 #   TEST_HOME    expected home dir
 #   TEST_SHELL   expected login shell (must exist in the container)
+#   COLLIDE_USER second seeded posix username; appended to /etc/passwd here too
+#   COLLIDE_UID  its central uid
 # Mounts:
 #   /test/id_key   the private ssh key whose pubkey was seeded for TEST_USER
+#                  and COLLIDE_USER
 set -euo pipefail
 
 step()  { printf '\n=== %s\n' "$*"; }
@@ -21,6 +24,7 @@ fail()  { printf 'FAIL: %s\n' "$*"; exit 1; }
 
 : "${SERVER_URL:?}" "${HOST_ID:?}" "${HOST_SECRET:?}"
 : "${TEST_USER:?}" "${TEST_UID:?}" "${TEST_GID:?}" "${TEST_HOME:?}" "${TEST_SHELL:?}"
+: "${COLLIDE_USER:?}" "${COLLIDE_UID:?}"
 
 # --- runtime dirs the daemon insists on (owned by forseti, not world-writable)
 step "Preparing runtime dirs"
@@ -159,22 +163,74 @@ HOME_OWNER="$(stat -c '%U' "${TEST_HOME}")"
 pass "ssh logged in; pam_mkhomedir created ${TEST_HOME} (owner ${HOME_OWNER})"
 
 #############################################################################
-# Assertion 4: fail-open. Stop the daemon, then:
+# Assertion 4: local account guard. COLLIDE_USER is a central account with
+#   the same key as TEST_USER; once a local account of that name exists:
+#   a) the AuthorizedKeysCommand helper prints nothing for it
+#   b) ssh as it with that key is refused
+#   c) control: the same key still logs TEST_USER in
+#############################################################################
+step "Assertion 4: local account guard for ${COLLIDE_USER}"
+SSH_OPTS=(-i /tmp/id_key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+          -o BatchMode=yes -o ConnectTimeout=10)
+PUBKEY_B64="$(ssh-keygen -y -f /tmp/id_key | cut -d' ' -f2)"
+
+# Pre-state proves the seed, so (a) and (b) cannot pass vacuously.
+if grep -q "^${COLLIDE_USER}:" /etc/passwd; then
+  fail "${COLLIDE_USER} already exists in /etc/passwd before the test creates it"
+fi
+nscd_invalidate
+CENTRAL_ENT="$(getent passwd "${COLLIDE_USER}" || true)"
+[ "$(printf '%s' "${CENTRAL_ENT}" | cut -d: -f3)" = "${COLLIDE_UID}" ] \
+  || fail "central ${COLLIDE_USER} did not resolve to uid ${COLLIDE_UID} (got '${CENTRAL_ENT}'); check the seed"
+CENTRAL_KEYS="$(runuser -u forseti -- /usr/local/bin/forseti_ssh_authorizedkeys "${COLLIDE_USER}")"
+printf '%s\n' "${CENTRAL_KEYS}" | grep -qF "${PUBKEY_B64}" \
+  || fail "central ${COLLIDE_USER} is not served the seeded key; check the seed"
+pass "central ${COLLIDE_USER} resolves (uid ${COLLIDE_UID}) with the seeded key"
+
+# useradd refuses: it checks the name through NSS, where the central account resolves.
+LOCAL_COLLIDE_UID=60010
+printf '%s:x:%s:65534::/nonexistent:/bin/sh\n' "${COLLIDE_USER}" "${LOCAL_COLLIDE_UID}" >> /etc/passwd
+nscd_invalidate
+LOCAL_UID="$(getent passwd "${COLLIDE_USER}" | cut -d: -f3)"
+[ "${LOCAL_UID}" = "${LOCAL_COLLIDE_UID}" ] || fail "${COLLIDE_USER} resolves to uid ${LOCAL_UID}, not the local ${LOCAL_COLLIDE_UID}"
+echo "  local ${COLLIDE_USER} created (uid ${LOCAL_UID})"
+
+# 4a: helper prints nothing for the local name
+LOCAL_KEYS="$(runuser -u forseti -- /usr/local/bin/forseti_ssh_authorizedkeys "${COLLIDE_USER}")"
+[ -z "${LOCAL_KEYS}" ] || fail "helper printed keys for local ${COLLIDE_USER}: ${LOCAL_KEYS}"
+pass "helper prints no keys for local ${COLLIDE_USER}"
+
+# 4b: ssh as the local name with the central key is refused
+if ssh "${SSH_OPTS[@]}" "${COLLIDE_USER}@localhost" true 2>/tmp/ssh-collide.log; then
+  echo "--- sshd log ---"; cat /tmp/sshd.log || true
+  fail "ssh as local ${COLLIDE_USER} succeeded with the central account's key"
+fi
+pass "ssh as local ${COLLIDE_USER} refused"
+
+# 4c: control, the same key on TEST_USER still logs in
+ssh "${SSH_OPTS[@]}" "${TEST_USER}@localhost" true 2>/tmp/ssh-control.log || {
+  echo "--- ssh client log ---"; cat /tmp/ssh-control.log || true
+  fail "control: ssh as ${TEST_USER} with the same key failed"
+}
+pass "control: ssh as ${TEST_USER} with the same key still logs in"
+
+#############################################################################
+# Assertion 5: fail-open. Stop the daemon, then:
 #   - local getent passwd root still works
 #   - getent passwd <user> returns empty (no hang)
 #   - ssh fails fast (no hang)
 #############################################################################
-step "Assertion 4: fail-open with the daemon stopped"
+step "Assertion 5: fail-open with the daemon stopped"
 kill "${DAEMON_PID}" 2>/dev/null || true
 wait "${DAEMON_PID}" 2>/dev/null || true
 rm -f /run/forseti/unixd.sock
 nscd_invalidate
 
-# 4a: local account still resolves (NSS fell through to `files`)
+# 5a: local account still resolves (NSS fell through to `files`)
 getent passwd root | grep -q '^root:' || fail "local getent passwd root broke with daemon down"
 pass "local getent passwd root still works"
 
-# 4b: forseti user returns empty, bounded in time (must not hang)
+# 5b: forseti user returns empty, bounded in time (must not hang)
 START=$(date +%s)
 FORSETI_ENT="$(getent passwd "${TEST_USER}" || true)"
 ELAPSED=$(( $(date +%s) - START ))
@@ -182,7 +238,7 @@ ELAPSED=$(( $(date +%s) - START ))
 [ "${ELAPSED}" -le 8 ] || fail "getent passwd ${TEST_USER} hung ${ELAPSED}s with daemon down"
 pass "getent passwd ${TEST_USER} returned empty in ${ELAPSED}s (no hang)"
 
-# 4c: ssh fails fast (AuthorizedKeysCommand returns no keys → pubkey rejected)
+# 5c: ssh fails fast (AuthorizedKeysCommand returns no keys → pubkey rejected)
 START=$(date +%s)
 if ssh -i /tmp/id_key \
      -o StrictHostKeyChecking=no \

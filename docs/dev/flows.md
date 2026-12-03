@@ -3131,6 +3131,18 @@ shadow-backed local accounts through `pam_unix` (`decide_account_unreachable`,
 `has_local_shadow_entry` in `core.rs:78`) so an outage can't lock out local
 admins. See `infra/guix/README-linux-auth.md` for the PAM control-map.
 
+The daemon serves no central data for a name present in the host's
+`/etc/passwd` (`LocalAccounts`, `forseti-unix/daemon/src/local_accounts.rs`;
+`refuse_name` and `strip_local`, `server.rs:120` and `server.rs:96`): passwd
+lookups by name or uid come back empty, enumeration and group member lists
+drop the name, `SshKeys` returns no keys, `AuthBegin` and `AccountAllowed`
+answer `Unknown`, `AuthPoll` answers `Denied`, and `OfflineAuthStep` answers
+`no_cred`. `PasswdByName`, `SshKeys` and the PAM requests for a local name
+never reach the server. The comparison is by name. The file is read directly,
+never through NSS, and re-parsed when its inode, size or mtime changes. While
+it can't be read or holds no entries, keys and logins are refused for every
+name and NSS answers go out unfiltered.
+
 ### Audit
 
 `POSIX_DEVICE_AUTH_INITIATED` at init, `POSIX_DEVICE_AUTH_APPROVED` on a bound
@@ -3159,7 +3171,7 @@ host-side lockout below defends **live terminal guessing only**, not disk theft.
 
 - **Daemon-down is NOT offline-eligible.** Offline auth triggers only on
   *server-unreachable* with the **daemon still up** (`InitOutcome::Unavailable`,
-  `forseti-unix/daemon/src/server.rs:216`). The PAM daemon-unreachable case
+  `forseti-unix/daemon/src/server.rs:275`). The PAM daemon-unreachable case
   (`None`) is untouched — it stays M4 fail-closed for NSS-only users.
 - **`force_mfa` hosts refuse offline entirely.** The `offline_verifiers`
   endpoint returns an **empty set** for a `force_mfa` host, so it provisions
@@ -3233,29 +3245,33 @@ with a fresh random salt per call.
 
 ### Provisioning (host pull, wholesale-replace)
 
-`GET /posix/v1/offline_verifiers` (`src/posix/resolver.rs:321`, `RequirePosixHost`)
+`GET /posix/v1/offline_verifiers` (`src/posix/resolver.rs:409`, `RequirePosixHost`)
 returns the *complete current* set of `{username, verifier, ttl_secs,
 algo_version}` for the users enabled and scoped on this host. `force_mfa` (or
 `offline_auth_enabled = false`) short-circuits to an empty list before any DB
-work (`resolver.rs:322`). Unlike `passwd_all`, an **unscoped** host does get the
+work (`resolver.rs:410`). Unlike `passwd_all`, an **unscoped** host does get the
 offline set — it can already resolve and authenticate those users online.
 
 The host poller (`forseti-unix/daemon/src/provision.rs`) runs on a
 `offline_poll_secs` tokio interval: it pulls the set and **wholesale-replaces**
-its keystore (`Keystore::replace_all`, `forseti-unix/daemon/src/offline.rs:412`)
+its keystore (`Keystore::replace_all`, `forseti-unix/daemon/src/offline.rs:417`)
 — inserting/refreshing present users, deleting absent ones. Withdrawal
 (disable, de-scope, `force_mfa`-flip, passphrase-clear) is therefore just
 absence from the next pull; no tombstones. Each cred is re-peppered with a
 host-local HMAC key generated once and kept in the same `forseti-unixd`-owned
-`0600` keystore (`get_or_create_pepper:311`) — the bare server verifier is never
-stored; only `verify_tag = HMAC(pepper, Argon2id_raw(verifier))`. The poller
+`0600` keystore (`get_or_create_pepper:316`) — the bare server verifier is never
+stored; only `verify_tag = HMAC(pepper, Argon2id_raw(verifier))`. A new row's
+`last_online_auth` is the pull time (the server ships a verifier only after a
+device login on this host); a refresh keeps the existing value, so only a
+withdrawn-then-reshipped cred starts over. The poller
 also drains the local audit queue to `POST /posix/v1/offline_audit`
-(`resolver.rs:405`).
+(`resolver.rs:490`).
 
 ### Offline login (host, server-unreachable)
 
-`auth_begin` (`forseti-unix/daemon/src/server.rs:204`): on
-`InitOutcome::Unavailable`, if a usable non-expired cred exists it returns
+`auth_begin` (`forseti-unix/daemon/src/server.rs:260`): on
+`InitOutcome::Unavailable`, if a cred exists within both its TTL and the
+max-lifetime cap (`has_usable_cred`, `offline.rs:455`) it returns
 `OfflineAvailable`; otherwise it stays `PAM_AUTHINFO_UNAVAIL`. `Unknown` (`404`)
 and `RateLimited` (`429`, answered as `Denied{reason: "rate_limited"}`) are real
 server answers and never offer offline.
@@ -3264,15 +3280,15 @@ server answers and never offer offline.
 `run_device_auth` returns `PAM_AUTHINFO_UNAVAIL` *and* the daemon signalled
 `OfflineAvailable`, it prompts `PAM_PROMPT_ECHO_OFF` "Offline passphrase:" and
 sends `OfflineAuthStep{username, secret}`. The daemon
-(`offline_auth_step:163`) runs the pure precondition gate
+(`offline_auth_step:215`) runs the pure precondition gate
 `evaluate_offline_gate` (`offline.rs:108` — refuse reasons `Expired`,
 `ClockRollback`, `LockedOut`, `MaxLifetime`, `UnknownAlgo`), then the
-KDF+HMAC `verify_offline` (`offline.rs:229`) constant-time-compared against the
+KDF+HMAC `verify_offline` (`offline.rs:234`) constant-time-compared against the
 stored tag. Wrong passphrase → `OfflineDenied{reason: "bad_passphrase"}` →
 "Incorrect offline passphrase", incrementing a per-user lockout with exponential
-backoff (`bump_lockout:543`, hard cap `offline_lockout_max`). A success resets
+backoff (`bump_lockout:551`, hard cap `offline_lockout_max`). A success resets
 the lockout. The separate `account` phase is answered from the **M1 cache's**
-last-known passwd entry (`account_allowed:295`): a user present in the cache was
+last-known passwd entry (`account_allowed:384`): a user present in the cache was
 last-seen enabled+visible, so the account phase clears offline; absent → Unknown
 (fail-safe).
 
@@ -3284,10 +3300,14 @@ Three independent bounds, all stated honestly:
   offline_ttl_hours` (default 24). The gate refuses an expired cred. On a
   fully-partitioned host the worst-case disable-to-revocation latency is ≈
   `offline_ttl_hours`.
-- **Max lifetime** — the host also refuses any cred older than
-  `offline_max_lifetime_secs` (default 168h) from the **last successful online
-  auth** (stamped on a genuine online login, `server.rs:280`), so TTL refreshes
-  can't extend a stale cred indefinitely.
+- **Max lifetime** — the host also refuses any cred once
+  `offline_max_lifetime_secs` (default 168h) has passed since the user's **last
+  approved device login on this host** (`last_online_auth`, stamped only in
+  `auth_poll` on `approved`, `server.rs:350`), and stops offering the offline
+  prompt. A pull does not restamp an existing row and an offline login never
+  restamps, so neither TTL refreshes nor offline use extend it; a user who
+  only logs in with SSH keys needs a device login within the window to keep the
+  passphrase usable.
 - **Server purge** — deleting an identity purges its `offline_secrets` row via
   the reconcile sweep (`src/posix/mod.rs`); clearing the passphrase in the
   dashboard withdraws it on the next poll.

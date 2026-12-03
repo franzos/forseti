@@ -314,12 +314,13 @@
 ;;; ACCOUNT (M4 -- fail closed).  M1 prepended a `sufficient' pam_succeed_if.so
 ;;; gated on `uid >= 1000'.  M2 used a bare `account sufficient pam_forseti.so'
 ;;; and leaned on the inherited `required pam_unix.so' to deny the shadow-less
-;;; NSS user when the daemon was down.  That assumption is FALSE: pam_unix's
-;;; acct_mgmt returns PAM_SUCCESS for a user whose passwd field is not a shadow
-;;; placeholder (it never consults shadow), so a Forseti user could clear the
-;;; account stack with the daemon down -- a fail-open.  Also, a bare
-;;; `sufficient' never terminates on PAM_PERM_DENIED, so a daemon-DENIED user
-;;; would have fallen through too.
+;;; NSS user when the daemon was down.  pam_unix does deny that user (the NSS
+;;; module emits `x', there is no shadow entry, so acct_mgmt returns
+;;; PAM_AUTHINFO_UNAVAIL; PAM_USER_UNKNOWN once NSS no longer resolves the
+;;; name), but only while the base stack does not set `broken_shadow', which
+;;; turns PAM_AUTHINFO_UNAVAIL into success.  Also, a bare `sufficient' never
+;;; terminates on PAM_PERM_DENIED, so a daemon-DENIED user was left to the same
+;;; pam_unix check.
 ;;;
 ;;; M4 makes pam_forseti the SOLE arbiter via an explicit control map:
 ;;;
@@ -387,9 +388,9 @@
     ;;   perm_denied=die        denied Forseti user is hard-denied here (a bare
     ;;                          `sufficient' would NOT terminate on deny)
     ;;   authinfo_unavail=die   daemon unreachable -> FAIL CLOSED (the inherited
-    ;;                          `required pam_unix.so' does NOT reliably deny an
-    ;;                          NSS-only user: pam_unix returns PAM_SUCCESS when
-    ;;                          the passwd field is not a shadow placeholder)
+    ;;                          `required pam_unix.so' denies an NSS-only user
+    ;;                          only while the base stack does not set
+    ;;                          `broken_shadow')
     ;;   default=ignore         PAM_IGNORE (daemon up, NOT a Forseti user) falls
     ;;                          through to pam_unix so local users are unaffected
     ;; Requires pam_forseti to emit PAM_AUTHINFO_UNAVAIL (not PAM_IGNORE) on a
@@ -477,7 +478,8 @@ get a home directory on first login.")
 ;;; name-service-switch value for the operating-system `name-service-switch'
 ;;; field (E2 point 2).  Inherits %mdns-host-lookup-nss for host resolution
 ;;; and overrides passwd/group to chain `files' then the forseti module.
-;;; `files' first so local /etc/passwd accounts always win.
+;;; `files' first so local /etc/passwd accounts always win; the daemon also
+;;; serves no central data for a name present in /etc/passwd.
 ;;;
 
 (define %forseti-name-service-switch

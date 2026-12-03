@@ -1140,8 +1140,8 @@
                                                       "@localhost 'id -un' 2>&1")))
 
                                ;; THE WATCH ITEM (M4 update).  In M1 this canaried the ACCOUNT-stack
-                               ;; gap (NSS-only user with no /etc/shadow -> pam_unix PAM_USER_UNKNOWN
-                               ;; -> deny).  The account module is now pam_forseti.so under the M4
+                               ;; gap (NSS-only user with no /etc/shadow -> pam_unix
+                               ;; PAM_AUTHINFO_UNAVAIL -> deny).  The account module is now pam_forseti.so under the M4
                                ;; control map `[success=done perm_denied=die authinfo_unavail=die
                                ;; default=ignore]', the SOLE arbiter for Forseti users: with the daemon
                                ;; UP the mock answers passwd/name 200 -> PAM_SUCCESS (success=done),
@@ -1169,8 +1169,8 @@
                                                          "@localhost")
                                           "id -un"))))
 
-                               ;; Dump sshd/PAM syslog lines so the PAM verdict (e.g. pam_unix
-                               ;; "account ... user_unknown") is captured in the test log.  This is
+                               ;; Dump sshd/PAM syslog lines so the PAM verdict (e.g. a pam_unix
+                               ;; account-phase authinfo_unavail) is captured in the test log.  This is
                                ;; what disambiguates a PAM ACCOUNT denial (the watch item) from a key
                                ;; or transport failure.
                                (pk 'sshd-pam-log

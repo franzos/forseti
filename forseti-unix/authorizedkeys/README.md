@@ -35,6 +35,8 @@ The helper **always exits 0**. If the daemon is down, returns an unexpected
 response, or the user has no Forseti keys, it prints nothing and lets sshd fall
 through to other auth methods (`AuthorizedKeysFile`, etc.). Forseti keys are
 simply unavailable when the daemon is down; other auth methods still apply.
+The daemon returns no keys for a name present in the host's `/etc/passwd`, and
+for every name while it can't read that file.
 
 A one-line note is written to stderr on the failure path; stderr does not affect
 `AuthorizedKeysCommand` parsing.

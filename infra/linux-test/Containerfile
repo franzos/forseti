@@ -72,8 +72,9 @@ RUN mkdir -p /run/sshd \
 
 # PAM wiring for NSS-only (no /etc/passwd) Forseti accounts:
 #  - The account stack's common-account runs pam_unix, which returns
-#    user_unknown for a user that lives only in the forseti NSS module and
-#    then trips pam_deny -> "Access denied by PAM account configuration".
+#    authinfo_unavail for a user that lives only in the forseti NSS module (no
+#    shadow entry) and then trips pam_deny -> "Access denied by PAM account
+#    configuration".
 #    Permit the account phase for NSS-resolved (uid >= 1000) users up front;
 #    pubkey-only auth (AuthorizedKeysCommand) is the real gate. A dedicated
 #    forseti PAM account module is future work (M2).

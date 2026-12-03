@@ -157,12 +157,7 @@ fn warn_if_group_or_world_accessible(path: &Path) {
 /// Generate a fresh Ed25519 key and persist it to `path`. Returns the
 /// in-memory key so the caller can derive the public half + JWK.
 fn generate_and_persist(path: &Path) -> anyhow::Result<EdSigningKey> {
-    // `ed25519-dalek` 2's `SigningKey::generate` expects a
-    // `rand_core::CryptoRngCore` (rand_core 0.6). Forseti pins
-    // `rand = "0.10"` which ships rand_core 0.10 — trait-incompatible.
-    // Bypass the version mismatch by drawing a 32-byte seed from the OS
-    // CSPRNG explicitly and feeding it to `from_bytes`, which is what
-    // `generate` does internally anyway.
+    // Fallible seed draw so an OS RNG failure is an error, not a panic.
     use rand::TryRng;
     use rand::rngs::SysRng;
     let mut seed = [0u8; 32];
@@ -458,6 +453,31 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
         let loaded = SigningKey::load_or_generate(&path).expect("loose key loads");
         assert_eq!(loaded.kid, generated.kid);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Written by ed25519-dalek 2.2.0 `to_pkcs8_pem(LineEnding::LF)` from seed `0..32`.
+    const DALEK2_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+        MFECAQEwBQYDK2VwBCIEIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\n\
+        gSEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=\n\
+        -----END PRIVATE KEY-----\n";
+
+    #[test]
+    fn key_file_written_by_dalek2_loads_unchanged() {
+        let dir = tempdir_path();
+        let path = dir.join("dalek2.pem");
+        std::fs::write(&path, DALEK2_PEM).expect("write golden pem");
+        let loaded = SigningKey::load_or_generate(&path).expect("dalek 2 key loads");
+        assert_eq!(loaded.kid, "Vkdap1RjR0wChd9d");
+        assert_eq!(
+            loaded.jwk["x"],
+            "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+        );
+        let reencoded = EdSigningKey::from_pkcs8_pem(DALEK2_PEM)
+            .expect("decode golden pem")
+            .to_pkcs8_pem(LineEnding::LF)
+            .expect("re-encode");
+        assert_eq!(reencoded.as_str(), DALEK2_PEM);
         let _ = std::fs::remove_file(&path);
     }
 

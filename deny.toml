@@ -13,18 +13,8 @@ ignore = [
   # not in the shipped binary and parses no untrusted input. Drops when
   # askama releases a version that moves off it.
   "RUSTSEC-2026-0374",
-  # Bundled SQLite before 3.54.0 leaks page-cache memory on a crafted
-  # db/-wal pair. Forseti opens only its own 0600 database; writing it is
-  # already full compromise. diesel 2.3.14 caps libsqlite3-sys below the
-  # fixed 0.39. Drops when diesel allows 0.39.
-  "RUSTSEC-2026-0459",
   # chrono is unmaintained; the advisory names no vulnerability. Forseti
   # uses it for timestamps and diesel's date columns. Drops when both
   # move to diesel's `time` integration.
   "RUSTSEC-2026-0543",
-  # curve25519-dalek 4.1.3 picks its AVX-512 backend only when built on
-  # nightly; release, container and Guix builds use stable. The fix is
-  # 5.1.0, which needs ed25519-dalek 3 here and in signetlib. Drops with
-  # that upgrade.
-  "RUSTSEC-2026-0620",
 ]

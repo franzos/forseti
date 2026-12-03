@@ -82,6 +82,11 @@ operating-system
    └─ nscd-service-type override (caches = %forseti-nscd-caches, TTL 60s)
 ```
 
+`files` comes before `forseti`, so a local `/etc/passwd` account wins name
+resolution. The daemon also refuses every name present in `/etc/passwd`: no
+passwd entry, no group membership, no SSH keys, no device or offline login, so
+a central account that shares a local name is never served on that host.
+
 ## Account-stack invariant (fail-closed on daemon outage)
 
 The service prepends `pam_forseti.so` onto each target's `account` stack with an
@@ -97,14 +102,18 @@ account required pam_unix.so   # inherited tail
 - **Daemon unreachable** → `PAM_AUTHINFO_UNAVAIL` → `die` (**fails closed** — a
   Forseti user cannot log in while `forseti-unixd` is down).
 - **Not a Forseti user** (daemon up) → `PAM_IGNORE` → falls through to
-  `pam_unix.so`, so **local accounts are unaffected**.
+  `pam_unix.so`, so **local accounts are unaffected**. A name present in the
+  host's `/etc/passwd` always gets this answer.
 
-The service no longer relies on the inherited `required pam_unix.so` to deny the
-shadow-less NSS-only user: `pam_unix`'s `acct_mgmt` returns `PAM_SUCCESS` when
-the passwd field is not a shadow placeholder, which would let a Forseti user
-clear the stack with the daemon down. The fail-closed decision is now enforced
-by this service, not assumed of the base stack. You do **not** need to add any
-trailing deny module of your own.
+The fail-closed decision on a daemon outage is made by `pam_forseti.so`, not
+left to the inherited `required pam_unix.so`. `pam_unix` still denies a central
+account that `pam_forseti.so` passes over with `PAM_IGNORE` (a removed or
+out-of-scope account): a name NSS cannot resolve gives `PAM_USER_UNKNOWN`, and
+a name NSS resolves (the forseti NSS module emits `x` in the passwd field) with
+no `/etc/shadow` entry gives `PAM_AUTHINFO_UNAVAIL`. The stack must not set
+`broken_shadow` on `pam_unix.so`: it turns that `PAM_AUTHINFO_UNAVAIL` into
+success, so a removed central account would pass the account phase. You do
+**not** need to add any trailing deny module of your own.
 
 ## Layer-5 VM smoke test (deferred — needs `guix system vm`)
 
@@ -216,6 +225,10 @@ getent passwd <user>          # → no result; resolution has stopped
   (`herd status nscd`; the package must be in nscd's `name-services`).
 - `ssh` accepts the key but `$HOME` missing → `use-pam?` is not `#t`, so
   `pam_mkhomedir` never ran. `sshd -T | grep usepam` confirms.
+- a central user resolves to a local uid and gets no keys or login → the name
+  is in `/etc/passwd`; the daemon serves nothing for it. Keys and logins
+  refused for every user → the daemon can't read `/etc/passwd` (log line
+  `local passwd file unusable`).
 - daemon won't start → it refuses to run as root and refuses a
   group/world-writable socket dir. `herd status forseti-unixd` and the log at
   `/var/log/forseti-unixd.log`; the activation gexp must have created

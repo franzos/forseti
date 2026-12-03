@@ -19,7 +19,8 @@ no secret material** in the `.so` itself — the daemon owns all of that.
 ## nsswitch.conf
 
 List `forseti` after `files` so local accounts always win and Forseti supplies
-the rest:
+the rest (the daemon also returns nothing for a name in the host's
+`/etc/passwd` and drops it from group member lists):
 
 ```
 passwd: files forseti

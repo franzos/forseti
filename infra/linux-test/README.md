@@ -16,7 +16,15 @@ glibc and init" case. Guix-System wiring (nscd-dlopen, the Shepherd service,
 2. `id <user>` works.
 3. `ssh -i <key> <user>@localhost` succeeds via `AuthorizedKeysCommand`, landing
    in a `$HOME` that `pam_mkhomedir` created.
-4. **Fail-open:** stop the daemon → local `getent passwd root` still works,
+4. **Local account guard:** a second seeded central account (`linuxclash`)
+   carries the same key as the first. Before a local account of that name
+   exists it resolves and is served the key; after the entrypoint appends
+   `linuxclash` to `/etc/passwd`, `forseti_ssh_authorizedkeys linuxclash` prints
+   nothing, `ssh` as `linuxclash` with that key is refused, and the same key
+   still logs `linuxtester` in (control). The image has no `pam_forseti.so`,
+   so this covers the keys path only, not device login or the PAM account
+   check.
+5. **Fail-open:** stop the daemon → local `getent passwd root` still works,
    `getent passwd <user>` returns empty (no hang), and `ssh` fails fast.
 
 ## Topology
@@ -48,17 +56,17 @@ Wait for `http://localhost:3000/healthz`.
 guix shell make -- make test-linux-host
 ```
 
-That target: seeds `forseti.db` (host enrollment + POSIX account + ssh key,
-ephemeral keypair), builds the image, runs the container with the privkey
-mounted and host_id/secret/user in env, captures the exit code, then unseeds
-and removes the container. Exit 0 means all four assertions passed.
+That target: seeds `forseti.db` (host enrollment + two POSIX accounts sharing
+one ssh key, ephemeral keypair), builds the image, runs the container with the
+privkey mounted and host_id/secret/users in env, captures the exit code, then
+unseeds and removes the container. Exit 0 means all five assertions passed.
 
 ## Pieces
 
 | File | Runs | Does |
 |---|---|---|
 | `Containerfile` | build | stage1 builds `forseti-unix/` (Debian glibc); stage2 = Debian + sshd + PAM + nscd, the 3 artifacts installed, NSS/PAM/sshd wired, `forseti` user created |
-| `entrypoint.sh` | container | runtime dirs + config, start nscd/daemon/sshd, run the 4 assertions (PASS/FAIL per step, non-zero on any failure) |
+| `entrypoint.sh` | container | runtime dirs + config, start nscd/daemon/sshd, create the colliding local user, run the 5 assertions (PASS/FAIL per step, non-zero on any failure) |
 | `seed.sh` | host | ephemeral ed25519 key; random secret; `sha256_hex(secret)`; `INSERT OR REPLACE` the rows via `guix shell sqlite`; write `.seed.env` |
 | `unseed.sh` | host | delete the seeded rows + ephemeral keys |
 
@@ -87,7 +95,8 @@ guix shell make -- make linux-test-unseed    # just clean up
   1000000+ production base. For a rootful run, or with an extended `--gidmap`,
   override `TEST_UID`/`TEST_GID` to the real range.
 - **PAM account stack.** Debian's `common-account` runs `pam_unix`, which
-  returns `user_unknown` for an NSS-only account and then trips `pam_deny`
+  returns `authinfo_unavail` for an NSS-only account (resolved by NSS, no
+  shadow entry) and then trips `pam_deny`
   ("Access denied by PAM account configuration"). The image prepends
   `account sufficient pam_succeed_if.so uid >= 1000 quiet` to `/etc/pam.d/sshd`
   so NSS-resolved users clear the account phase; pubkey-only auth via

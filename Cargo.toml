@@ -78,10 +78,10 @@ clap = { version = "4", features = ["derive", "env"] }
 figment = { version = "0.10", features = ["toml", "env"] }
 rand = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
-diesel = { version = "2.2", features = ["sqlite", "postgres", "chrono"] }
-diesel_migrations = { version = "2.2", features = ["sqlite", "postgres"] }
+diesel = { version = "2.4", features = ["sqlite", "postgres", "chrono"] }
+diesel_migrations = { version = "2.4", features = ["sqlite", "postgres"] }
 deadpool-diesel = { version = "0.6", features = ["sqlite", "postgres", "rt_tokio_1"] }
-libsqlite3-sys = { version = "0.37", features = ["bundled"] }
+libsqlite3-sys = { version = "0.39", features = ["bundled"] }
 url = "2"
 percent-encoding = "2"
 # CIMD document cache (`oauth::cimd_fetch`): bounded, per-entry TTL,
@@ -132,11 +132,11 @@ unicode-security = "0.1"
 #     generate + PKCS#8 PEM I/O + sign.
 # `pkcs8` + `pem` give us PKCS#8 PEM read/write for the on-disk key;
 # `rand_core` exposes `SigningKey::generate` for fresh-key minting.
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize", "fast", "pkcs8", "pem", "rand_core"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize", "fast", "pkcs8", "pem", "rand_core"] }
 # Commercial license wire-format decode/verify (OPLB envelope + CBOR claims
 # + Ed25519). MIT-licensed, same author; `src/commercial/` keeps only the
 # entitlement policy (typed features, expiry/grace) on top of its claims.
-signetlib = "0.1"
+signetlib = "0.2"
 arc-swap = "1"
 # Provider-agnostic send for Forseti-originated mail (invite + claim-email).
 # Kratos's courier doesn't expose a one-off POST endpoint, so Forseti sends
@@ -231,7 +231,7 @@ forseti-unix-proto = { path = "forseti-unix/proto" }
 # DCR integration tests reach into the Forseti-owned sqlite DB to mint IATs
 # and flip verification state without driving the admin UI. `bundled` mirrors
 # the main `libsqlite3-sys` choice so we don't need system sqlite headers.
-rusqlite = { version = "0.39", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 # Sibling to Forseti's `sha2` — used to hash IATs before INSERT. Pulled in
 # as a dev-dep so the test surface doesn't accidentally start depending on
 # the main crate's hashing helpers.

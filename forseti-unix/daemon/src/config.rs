@@ -29,7 +29,7 @@ pub struct Config {
     pub offline_lockout_max: u32,
     /// How often the provisioning poller pulls verifiers / flushes audit.
     pub offline_poll_secs: u64,
-    /// Refuse an offline cred older than this since the last successful online pull.
+    /// Refuse an offline login once this long has passed since the user's last online login on this host.
     pub offline_max_lifetime_secs: u64,
     /// Lowest uid/gid accepted from the server.
     pub min_id: u32,

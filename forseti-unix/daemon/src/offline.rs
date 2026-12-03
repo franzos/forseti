@@ -394,7 +394,6 @@ impl Keystore {
                  params = excluded.params,
                  verify_tag = excluded.verify_tag,
                  ttl_expires_at = excluded.ttl_expires_at,
-                 last_online_auth = excluded.last_online_auth,
                  algo_version = excluded.algo_version,
                  synced_at = excluded.synced_at",
             rusqlite::params![
@@ -418,7 +417,7 @@ impl Keystore {
         let mut conn = self.lock()?;
         let tx = conn.transaction().context("begin replace_all tx")?;
         for c in creds {
-            // last_online_auth = now: a successful pull proves recent online contact.
+            // The server ships a verifier only after a device login on this host, so a new row starts at the pull time.
             Self::upsert_cred_inner(
                 &tx,
                 &c.username,
@@ -449,18 +448,19 @@ impl Keystore {
         Ok(())
     }
 
-    /// A non-expired credential row exists for `username` (the OfflineAvailable
-    /// signal). Cheap pre-check; full gating happens in [`verify`].
+    /// TTL and lifetime cap only, so `AuthBegin` never offers a prompt the gate must refuse.
     pub fn has_usable_cred(&self, username: &str, now: i64) -> bool {
         let Ok(conn) = self.lock() else {
             return false;
         };
         conn.query_row(
-            "SELECT 1 FROM offline_cred WHERE username = ?1 AND ttl_expires_at > ?2",
-            rusqlite::params![username, now],
-            |_| Ok(()),
+            "SELECT ttl_expires_at, last_online_auth FROM offline_cred WHERE username = ?1",
+            rusqlite::params![username],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         )
-        .is_ok()
+        .is_ok_and(|(ttl_expires_at, last_online_auth)| {
+            now < ttl_expires_at && now < last_online_auth.saturating_add(self.max_lifetime_secs)
+        })
     }
 
     /// Run the precondition gate, then the KDF+HMAC verify, updating lockout.
@@ -501,9 +501,7 @@ impl Keystore {
             )
             .unwrap_or(0);
 
-        // last_online_auth is stamped to the last successful pull; the gate
-        // refuses a cred older than max_lifetime since then (TTL is the tighter
-        // revocation knob, this is the hard ceiling on a partitioned host).
+        // last_online_auth is the last approved device login on this host.
         let inputs = OfflineGateInputs {
             now,
             synced_at: row.synced_at,
@@ -578,10 +576,7 @@ impl Keystore {
         Ok(())
     }
 
-    /// Stamp `last_online_auth = now` for `username` after a genuine ONLINE
-    /// auth, so the `offline_max_lifetime` ceiling tracks the last real online
-    /// login rather than just the last verifier pull. No-op if the user has no
-    /// row yet — the next pull provisions it.
+    /// The only restamp: the lifetime cap counts from the last approved device login.
     pub fn set_last_online_auth(&self, username: &str, now: i64) -> Result<()> {
         let conn = self.lock()?;
         conn.execute(
@@ -1018,6 +1013,92 @@ mod tests {
             )
             .unwrap();
         assert_eq!(loa, 5000);
+    }
+
+    fn pulled(username: &str, phc: &str) -> ProvisionedCred {
+        ProvisionedCred {
+            username: username.into(),
+            verifier_phc: phc.into(),
+            ttl_secs: 1_000_000,
+            algo_version: 1,
+        }
+    }
+
+    fn last_online_auth(ks: &Keystore, username: &str) -> i64 {
+        let conn = ks.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT last_online_auth FROM offline_cred WHERE username = ?1",
+            rusqlite::params![username],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn replace_all_stamps_new_row_with_pull_time() {
+        let (_d, ks) = store();
+        ks.replace_all(&[pulled("alice", &mint("pw"))], 1000)
+            .unwrap();
+        assert_eq!(last_online_auth(&ks, "alice"), 1000);
+    }
+
+    #[test]
+    fn later_pull_keeps_last_online_auth() {
+        let (_d, ks) = store();
+        let phc = mint("pw");
+        ks.replace_all(&[pulled("alice", &phc)], 1000).unwrap();
+        ks.replace_all(&[pulled("alice", &phc)], 5000).unwrap();
+        assert_eq!(last_online_auth(&ks, "alice"), 1000);
+    }
+
+    #[test]
+    fn withdrawn_then_reshipped_row_starts_fresh() {
+        let (_d, ks) = store();
+        let phc = mint("pw");
+        ks.replace_all(&[pulled("alice", &phc)], 1000).unwrap();
+        ks.replace_all(&[pulled("bob", &phc)], 2000).unwrap();
+        ks.replace_all(&[pulled("alice", &phc)], 3000).unwrap();
+        assert_eq!(last_online_auth(&ks, "alice"), 3000);
+    }
+
+    #[test]
+    fn cap_counts_from_last_online_login_not_last_pull() {
+        let dir = tempfile::tempdir().unwrap();
+        let ks = Keystore::open(&dir.path().join("creds.db"), 5, 1000).unwrap();
+        let phc = mint("correct horse battery");
+        ks.replace_all(&[pulled("alice", &phc)], 1000).unwrap();
+        // A pull just succeeded and the TTL is fresh, but the last online login is 1000s old.
+        ks.replace_all(&[pulled("alice", &phc)], 2000).unwrap();
+        assert!(!ks.has_usable_cred("alice", 2000));
+        assert_eq!(
+            ks.verify("alice", "correct horse battery", 2000),
+            OfflineVerifyOutcome::Denied(OfflineRefuseReason::MaxLifetime)
+        );
+        ks.set_last_online_auth("alice", 2000).unwrap();
+        assert!(ks.has_usable_cred("alice", 2001));
+        assert_eq!(
+            ks.verify("alice", "correct horse battery", 2001),
+            OfflineVerifyOutcome::Ok
+        );
+    }
+
+    #[test]
+    fn offline_login_does_not_restamp() {
+        let (_d, ks) = store();
+        ks.upsert_cred(
+            "alice",
+            &mint("correct horse battery"),
+            10_000,
+            1000,
+            1,
+            1000,
+        )
+        .unwrap();
+        assert_eq!(
+            ks.verify("alice", "correct horse battery", 2000),
+            OfflineVerifyOutcome::Ok
+        );
+        assert_eq!(last_online_auth(&ks, "alice"), 1000);
     }
 
     #[test]

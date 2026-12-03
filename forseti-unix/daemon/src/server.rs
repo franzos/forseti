@@ -3,11 +3,13 @@ use crate::config::Config;
 use crate::device::{
     DeviceClient, DeviceFlowState, InitOutcome, SessionLookup, SessionStore, capped_expiry,
 };
+use crate::local_accounts::{DEFAULT_PASSWD_PATH, LocalAccounts};
 use crate::upstream::{Upstream, UpstreamStatus, is_valid_posix_name};
 use anyhow::{Context, Result};
 use forseti_unix_proto::{
     ClientRequest, ClientResponse, MAX_REQUEST_FRAME, PamRequest, PamResponse,
 };
+use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -38,6 +40,7 @@ struct Handler {
     sessions: SessionStore,
     session_cap_secs: u64,
     keystore: crate::offline::Keystore,
+    local: LocalAccounts,
 }
 
 /// A frame is unambiguously one protocol or the other — `ClientRequest` (NSS,
@@ -88,7 +91,34 @@ fn empty_response(req: &ClientRequest) -> ClientResponse {
     }
 }
 
+/// Group members are stripped too: glibc derives supplementary groups from member lists.
+fn strip_local(resp: ClientResponse, local: &HashSet<String>) -> ClientResponse {
+    match resp {
+        ClientResponse::Passwd(Some(e)) if local.contains(&e.name) => ClientResponse::Passwd(None),
+        ClientResponse::PasswdList(mut v) => {
+            v.retain(|e| !local.contains(&e.name));
+            ClientResponse::PasswdList(v)
+        }
+        ClientResponse::Group(Some(mut g)) => {
+            g.members.retain(|m| !local.contains(m));
+            ClientResponse::Group(Some(g))
+        }
+        ClientResponse::GroupList(mut v) => {
+            for g in &mut v {
+                g.members.retain(|m| !local.contains(m));
+            }
+            ClientResponse::GroupList(v)
+        }
+        other => other,
+    }
+}
+
 impl Handler {
+    /// Fails closed for every name while the passwd file is unusable.
+    fn refuse_name(&self, name: &str) -> bool {
+        self.local.names().is_none_or(|n| n.contains(name))
+    }
+
     async fn fetch_upstream(&self, req: &ClientRequest) -> Result<ClientResponse> {
         match req {
             ClientRequest::PasswdByName(n) => self.upstream.passwd_by_name(n).await,
@@ -110,7 +140,27 @@ impl Handler {
             return empty_response(&req);
         }
 
-        let key = cache_key(&req);
+        let local = self.local.names();
+        let refused = match &req {
+            ClientRequest::SshKeys(n) => local.as_ref().is_none_or(|l| l.contains(n)),
+            ClientRequest::PasswdByName(n) => local.as_ref().is_some_and(|l| l.contains(n)),
+            _ => false,
+        };
+        if refused {
+            return empty_response(&req);
+        }
+
+        let resp = self.lookup(&req).await;
+        match local {
+            Some(l) => strip_local(resp, &l),
+            // Unfiltered so name resolution keeps working; keys and login refuse every name.
+            None => resp,
+        }
+    }
+
+    /// Cache, then upstream, then the stale-cache fallback.
+    async fn lookup(&self, req: &ClientRequest) -> ClientResponse {
+        let key = cache_key(req);
 
         if let Some(k) = &key
             && let Some(hit) = self.cache.get(k, self.ttl_secs)
@@ -118,7 +168,7 @@ impl Handler {
             return hit;
         }
 
-        match self.fetch_upstream(&req).await {
+        match self.fetch_upstream(req).await {
             Ok(resp) => {
                 if let Some(k) = &key
                     && let Err(e) = self.cache.put(k, &resp)
@@ -139,7 +189,7 @@ impl Handler {
                 {
                     return hit;
                 }
-                empty_response(&req)
+                empty_response(req)
             }
         }
     }
@@ -163,14 +213,18 @@ impl Handler {
     async fn offline_auth_step(&self, username: &str, secret: &str) -> PamResponse {
         use crate::offline::OfflineVerifyOutcome;
         let now = now_secs();
-        let ks = self.keystore.clone();
-        let user = username.to_string();
-        let pass = secret.to_string();
-        let outcome = tokio::task::spawn_blocking(move || ks.verify(&user, &pass, now))
-            .await
-            .unwrap_or(OfflineVerifyOutcome::Denied(
-                crate::offline::OfflineRefuseReason::LockedOut,
-            ));
+        let outcome = if self.refuse_name(username) {
+            OfflineVerifyOutcome::NoCred
+        } else {
+            let ks = self.keystore.clone();
+            let user = username.to_string();
+            let pass = secret.to_string();
+            tokio::task::spawn_blocking(move || ks.verify(&user, &pass, now))
+                .await
+                .unwrap_or(OfflineVerifyOutcome::Denied(
+                    crate::offline::OfflineRefuseReason::LockedOut,
+                ))
+        };
         let (resp, result, reason) = match outcome {
             OfflineVerifyOutcome::Ok => (PamResponse::OfflineSuccess, "ok", "ok".to_string()),
             OfflineVerifyOutcome::NoCred => (
@@ -202,6 +256,9 @@ impl Handler {
     }
 
     async fn auth_begin(&self, username: &str) -> PamResponse {
+        if self.refuse_name(username) {
+            return PamResponse::Unknown;
+        }
         match self.device.init(username).await {
             // 404: not a Forseti account / not allowed here → PAM_IGNORE.
             // Server reached + denied here, so NO offline fallback.
@@ -261,6 +318,17 @@ impl Handler {
                 };
             }
         };
+        // The name can turn local between AuthBegin and this poll.
+        if state
+            .username
+            .as_deref()
+            .is_some_and(|u| self.refuse_name(u))
+        {
+            self.sessions.remove(session_id);
+            return PamResponse::Denied {
+                reason: "denied".into(),
+            };
+        }
 
         match self.device.poll(&state.device_code).await {
             Ok(poll) => match poll.status.as_str() {
@@ -312,6 +380,9 @@ impl Handler {
     /// cache → Unknown (fail-safe: a Forseti-only user is still denied downstream
     /// by pam_unix). A passwd lookup is cheap enough to run on the NSS upstream.
     async fn account_allowed(&self, username: &str) -> PamResponse {
+        if self.refuse_name(username) {
+            return PamResponse::Unknown;
+        }
         match self.upstream.passwd_by_name(username).await {
             Ok(ClientResponse::Passwd(Some(_))) => PamResponse::Success,
             // Clean 404: the server is reachable and says no — never fall back.
@@ -549,6 +620,7 @@ pub async fn run(config: Config) -> Result<()> {
         sessions: SessionStore::new(),
         session_cap_secs: config.device_session_cap_secs,
         keystore: keystore.clone(),
+        local: LocalAccounts::new(DEFAULT_PASSWD_PATH),
     });
 
     // Remove a stale socket from a previous run before binding.
@@ -738,7 +810,20 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    // carol exists locally; alice and ghost are central only.
+    const LOCAL_PASSWD: &str =
+        "root:x:0:0:root:/root:/bin/sh\ncarol:x:1000:1000::/home/carol:/bin/sh\n";
+
     fn handler_for(url: &str) -> Handler {
+        let dir = tempfile::tempdir().unwrap();
+        let passwd = dir.path().join("passwd");
+        std::fs::write(&passwd, LOCAL_PASSWD).unwrap();
+        let h = handler_with_passwd(url, &passwd);
+        std::mem::forget(dir);
+        h
+    }
+
+    fn handler_with_passwd(url: &str, passwd: &Path) -> Handler {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(&dir.path().join("c.db")).unwrap();
         // Keep the tempdir alive for the duration of the test process; leaking
@@ -757,6 +842,7 @@ mod tests {
             sessions: SessionStore::new(),
             session_cap_secs: 90,
             keystore,
+            local: LocalAccounts::new(passwd),
         }
     }
 
@@ -1161,5 +1247,312 @@ mod tests {
             .put("passwd_name:alice", &cached_passwd("alice"))
             .unwrap();
         assert_eq!(h.account_allowed("alice").await, PamResponse::Unknown);
+    }
+
+    // --- local account guard ---
+
+    use forseti_unix_proto::{GroupEntry, PasswdEntry};
+
+    fn entry(name: &str, uid: u32) -> PasswdEntry {
+        PasswdEntry {
+            name: name.into(),
+            uid,
+            gid: uid,
+            gecos: String::new(),
+            dir: format!("/home/{name}"),
+            shell: "/bin/sh".into(),
+        }
+    }
+
+    fn staff(members: &[&str]) -> GroupEntry {
+        GroupEntry {
+            name: "staff".into(),
+            gid: 3_000_000,
+            members: members.iter().map(|m| (*m).to_string()).collect(),
+        }
+    }
+
+    /// Central directory where both alice and carol exist and share a group.
+    async fn central_directory() -> MockServer {
+        let server = MockServer::start().await;
+        let alice = serde_json::to_value(entry("alice", 2_000_000)).unwrap();
+        let carol = serde_json::to_value(entry("carol", 2_000_001)).unwrap();
+        let group = serde_json::to_value(staff(&["alice", "carol"])).unwrap();
+        for (p, body) in [
+            ("/posix/v1/passwd/name/alice", alice.clone()),
+            ("/posix/v1/passwd/name/carol", carol.clone()),
+            ("/posix/v1/passwd/uid/2000000", alice.clone()),
+            ("/posix/v1/passwd/uid/2000001", carol.clone()),
+            ("/posix/v1/passwd", serde_json::json!([alice, carol])),
+            ("/posix/v1/group/name/staff", group.clone()),
+            ("/posix/v1/group/gid/3000000", group.clone()),
+            ("/posix/v1/group", serde_json::json!([group])),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        for name in ["alice", "carol"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/posix/v1/authorized_keys/{name}")))
+                .respond_with(ResponseTemplate::new(200).set_body_string("ssh-ed25519 AAAA key\n"))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/posix/v1/device/init"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "device_code": "dc-1", "user_code": "WDJB-MJHT",
+                "verification_uri": "https://idp.example/device",
+                "interval": 5, "expires_in": 600
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn requested(server: &MockServer, p: &str) -> bool {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.url.path() == p)
+    }
+
+    async fn no_requests(server: &MockServer) -> bool {
+        server.received_requests().await.unwrap().is_empty()
+    }
+
+    #[tokio::test]
+    async fn nss_answers_drop_local_names() {
+        let server = central_directory().await;
+        let h = handler_for(&server.uri());
+        let alice = entry("alice", 2_000_000);
+        assert_eq!(
+            h.dispatch(ClientRequest::PasswdByName("carol".into()))
+                .await,
+            ClientResponse::Passwd(None)
+        );
+        assert!(!requested(&server, "/posix/v1/passwd/name/carol").await);
+        assert_eq!(
+            h.dispatch(ClientRequest::PasswdByName("alice".into()))
+                .await,
+            ClientResponse::Passwd(Some(alice.clone()))
+        );
+        assert_eq!(
+            h.dispatch(ClientRequest::PasswdByUid(2_000_001)).await,
+            ClientResponse::Passwd(None)
+        );
+        assert_eq!(
+            h.dispatch(ClientRequest::PasswdByUid(2_000_000)).await,
+            ClientResponse::Passwd(Some(alice.clone()))
+        );
+        assert_eq!(
+            h.dispatch(ClientRequest::PasswdAll).await,
+            ClientResponse::PasswdList(vec![alice])
+        );
+        let stripped = staff(&["alice"]);
+        assert_eq!(
+            h.dispatch(ClientRequest::GroupByName("staff".into())).await,
+            ClientResponse::Group(Some(stripped.clone()))
+        );
+        assert_eq!(
+            h.dispatch(ClientRequest::GroupByGid(3_000_000)).await,
+            ClientResponse::Group(Some(stripped.clone()))
+        );
+        assert_eq!(
+            h.dispatch(ClientRequest::GroupAll).await,
+            ClientResponse::GroupList(vec![stripped])
+        );
+    }
+
+    #[tokio::test]
+    async fn ssh_keys_for_local_name_never_reach_upstream() {
+        let server = central_directory().await;
+        let h = handler_for(&server.uri());
+        assert_eq!(
+            h.dispatch(ClientRequest::SshKeys("carol".into())).await,
+            ClientResponse::SshKeys(Vec::new())
+        );
+        assert!(no_requests(&server).await);
+        assert_eq!(
+            h.dispatch(ClientRequest::SshKeys("alice".into())).await,
+            ClientResponse::SshKeys(vec!["ssh-ed25519 AAAA key".into()])
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_and_account_for_local_name_never_reach_upstream() {
+        let server = central_directory().await;
+        let h = handler_for(&server.uri());
+        assert_eq!(h.auth_begin("carol").await, PamResponse::Unknown);
+        assert_eq!(h.account_allowed("carol").await, PamResponse::Unknown);
+        assert!(no_requests(&server).await);
+        assert!(matches!(
+            h.auth_begin("alice").await,
+            PamResponse::ShowDeviceCode { .. }
+        ));
+        assert_eq!(h.account_allowed("alice").await, PamResponse::Success);
+    }
+
+    #[tokio::test]
+    async fn auth_poll_for_local_name_is_denied_without_upstream() {
+        let server = central_directory().await;
+        let h = handler_for(&server.uri());
+        let session_id = h
+            .sessions
+            .insert(DeviceFlowState {
+                device_code: "dc-1".into(),
+                interval: 5,
+                expires_at: Instant::now() + Duration::from_secs(60),
+                username: Some("carol".into()),
+            })
+            .unwrap();
+        assert_eq!(
+            h.auth_poll(&session_id).await,
+            PamResponse::Denied {
+                reason: "denied".into()
+            }
+        );
+        assert!(no_requests(&server).await);
+        assert_eq!(
+            h.auth_poll(&session_id).await,
+            PamResponse::Denied {
+                reason: "expired".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_step_for_local_name_is_no_cred() {
+        let server = MockServer::start().await;
+        let h = handler_for(&server.uri());
+        let phc = mint_phc("correct horse battery");
+        for user in ["alice", "carol"] {
+            h.keystore
+                .upsert_cred(user, &phc, 100_000, now_secs(), 1, now_secs())
+                .unwrap();
+        }
+        assert_eq!(
+            h.offline_auth_step("carol", "correct horse battery").await,
+            PamResponse::OfflineDenied {
+                reason: "no_cred".into()
+            }
+        );
+        assert_eq!(
+            h.offline_auth_step("alice", "correct horse battery").await,
+            PamResponse::OfflineSuccess
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_and_stale_rows_for_local_name_are_not_served() {
+        let server = failing_upstream(500).await;
+        let h = handler_for(&server.uri());
+        let carol = entry("carol", 2_000_001);
+        let alice = entry("alice", 2_000_000);
+        h.cache
+            .put(
+                "passwd_uid:2000001",
+                &ClientResponse::Passwd(Some(carol.clone())),
+            )
+            .unwrap();
+        let age = i64::try_from(h.ttl_secs).unwrap() + 60;
+        h.cache
+            .put_aged("passwd_name:carol", &cached_passwd("carol"), age)
+            .unwrap();
+        h.cache
+            .put_aged(
+                "passwd_all",
+                &ClientResponse::PasswdList(vec![carol, alice.clone()]),
+                age,
+            )
+            .unwrap();
+        h.cache
+            .put_aged(
+                "group_gid:3000000",
+                &ClientResponse::Group(Some(staff(&["alice", "carol"]))),
+                age,
+            )
+            .unwrap();
+        assert_eq!(
+            h.dispatch(ClientRequest::PasswdByUid(2_000_001)).await,
+            ClientResponse::Passwd(None)
+        );
+        assert_eq!(
+            h.dispatch(ClientRequest::PasswdByName("carol".into()))
+                .await,
+            ClientResponse::Passwd(None)
+        );
+        assert_eq!(
+            h.dispatch(ClientRequest::PasswdAll).await,
+            ClientResponse::PasswdList(vec![alice])
+        );
+        assert_eq!(
+            h.dispatch(ClientRequest::GroupByGid(3_000_000)).await,
+            ClientResponse::Group(Some(staff(&["alice"])))
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_passwd_fails_closed_for_keys_and_login_only() {
+        let server = central_directory().await;
+        let dir = tempfile::tempdir().unwrap();
+        let h = handler_with_passwd(&server.uri(), &dir.path().join("missing"));
+        h.keystore
+            .upsert_cred(
+                "alice",
+                &mint_phc("correct horse battery"),
+                100_000,
+                now_secs(),
+                1,
+                now_secs(),
+            )
+            .unwrap();
+        assert_eq!(
+            h.dispatch(ClientRequest::SshKeys("alice".into())).await,
+            ClientResponse::SshKeys(Vec::new())
+        );
+        assert_eq!(h.auth_begin("alice").await, PamResponse::Unknown);
+        assert_eq!(h.account_allowed("alice").await, PamResponse::Unknown);
+        assert_eq!(
+            h.offline_auth_step("alice", "correct horse battery").await,
+            PamResponse::OfflineDenied {
+                reason: "no_cred".into()
+            }
+        );
+        assert!(no_requests(&server).await);
+        assert_eq!(
+            h.dispatch(ClientRequest::PasswdByName("carol".into()))
+                .await,
+            ClientResponse::Passwd(Some(entry("carol", 2_000_001)))
+        );
+        assert_eq!(
+            h.dispatch(ClientRequest::GroupByGid(3_000_000)).await,
+            ClientResponse::Group(Some(staff(&["alice", "carol"])))
+        );
+    }
+
+    #[tokio::test]
+    async fn passwd_change_applies_without_restart() {
+        let server = central_directory().await;
+        let dir = tempfile::tempdir().unwrap();
+        let passwd = dir.path().join("passwd");
+        std::fs::write(&passwd, "root:x:0:0:root:/root:/bin/sh\n").unwrap();
+        let h = handler_with_passwd(&server.uri(), &passwd);
+        assert_eq!(
+            h.dispatch(ClientRequest::SshKeys("carol".into())).await,
+            ClientResponse::SshKeys(vec!["ssh-ed25519 AAAA key".into()])
+        );
+        let tmp = dir.path().join("passwd.new");
+        std::fs::write(&tmp, LOCAL_PASSWD).unwrap();
+        std::fs::rename(&tmp, &passwd).unwrap();
+        assert_eq!(
+            h.dispatch(ClientRequest::SshKeys("carol".into())).await,
+            ClientResponse::SshKeys(Vec::new())
+        );
     }
 }

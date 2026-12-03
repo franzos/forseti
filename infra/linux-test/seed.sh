@@ -34,6 +34,11 @@ TEST_SHELL="${TEST_SHELL:-/bin/sh}"
 IDENTITY_ID="${IDENTITY_ID:-00000000-0000-0000-0000-0000linuxtest}"
 ORG_ID="${ORG_ID:-00000000-0000-0000-0000-00000linuxorg}"
 ORG_SLUG="${ORG_SLUG:-linux-test-org}"
+# Also a local user in the container; shares TEST_USER's key so only the guard can refuse it.
+COLLIDE_USER="${COLLIDE_USER:-linuxclash}"
+COLLIDE_UID="${COLLIDE_UID:-60003}"
+COLLIDE_GID="${COLLIDE_GID:-60004}"
+COLLIDE_IDENTITY_ID="${COLLIDE_IDENTITY_ID:-00000000-0000-0000-0000-000linuxclash}"
 
 [ -f "$DB" ] || { echo "seed: forseti.db not found at $DB" >&2; exit 1; }
 
@@ -60,6 +65,7 @@ SECRET_HASH="$(printf '%s' "$HOST_SECRET" | sha256sum | cut -d' ' -f1)"
 
 NOW="$(date -u +%Y-%m-%dT%H:%M:%S+00:00)"
 KEY_ID="linux-test-key"
+COLLIDE_KEY_ID="linux-test-key-collide"
 
 # --- insert the rows. Whole-org host: no host_allowed_groups rows, so every
 # provisioned member of the host's org resolves.
@@ -104,6 +110,32 @@ INSERT OR REPLACE INTO ssh_authorized_keys
   (id, identity_id, public_key, comment, created_at, expires_at)
 VALUES
   ('${KEY_ID}', '${IDENTITY_ID}', '${PUBKEY}', 'linux-test', '${NOW}', NULL);
+
+-- The colliding account: same rows as above, same public key.
+INSERT OR REPLACE INTO organization_members
+  (org_id, identity_id, role, added_at, added_by)
+VALUES
+  ('${ORG_ID}', '${COLLIDE_IDENTITY_ID}', 'member', '${NOW}', 'linux-test-seed');
+
+INSERT OR REPLACE INTO posix_accounts
+  (identity_id, username, uid, gid, gecos, shell, home_dir, enabled, created_at, updated_at)
+VALUES
+  ('${COLLIDE_IDENTITY_ID}', '${COLLIDE_USER}', ${COLLIDE_UID}, ${COLLIDE_GID}, '', '${TEST_SHELL}', '/home/${COLLIDE_USER}', 1, '${NOW}', '${NOW}');
+
+INSERT OR REPLACE INTO posix_groups
+  (gid, name, kind, created_at)
+VALUES
+  (${COLLIDE_GID}, '${COLLIDE_USER}', 'user', '${NOW}');
+
+INSERT OR REPLACE INTO posix_group_members
+  (gid, identity_id, added_at)
+VALUES
+  (${COLLIDE_GID}, '${COLLIDE_IDENTITY_ID}', '${NOW}');
+
+INSERT OR REPLACE INTO ssh_authorized_keys
+  (id, identity_id, public_key, comment, created_at, expires_at)
+VALUES
+  ('${COLLIDE_KEY_ID}', '${COLLIDE_IDENTITY_ID}', '${PUBKEY}', 'linux-test', '${NOW}', NULL);
 SQL
 
 cat > "$ENV_OUT" <<EOF
@@ -115,9 +147,13 @@ TEST_GID=${TEST_GID}
 TEST_HOME=${TEST_HOME}
 TEST_SHELL=${TEST_SHELL}
 IDENTITY_ID=${IDENTITY_ID}
+COLLIDE_USER=${COLLIDE_USER}
+COLLIDE_UID=${COLLIDE_UID}
+COLLIDE_IDENTITY_ID=${COLLIDE_IDENTITY_ID}
 PRIVKEY_PATH=${KEY}
 EOF
 
 echo "seed: enrolled host '${HOST_ID}', account '${TEST_USER}' (uid ${TEST_UID}/gid ${TEST_GID})"
+echo "seed: colliding account '${COLLIDE_USER}' (uid ${COLLIDE_UID}/gid ${COLLIDE_GID})"
 echo "seed: ephemeral key  ${KEY}"
 echo "seed: env written to  ${ENV_OUT}"
