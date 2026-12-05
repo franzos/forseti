@@ -33,16 +33,13 @@ pub(crate) struct Settings2faTemplate {
     pub(crate) totp_secret: Option<String>,
     pub(crate) totp_enrolled: bool,
     pub(crate) lookup_nodes: Vec<InputView>,
-    /// Present only on the render right after regeneration; Kratos discards
-    /// them on subsequent fetches.
+    /// Codes returned by the current settings flow after generation or reveal.
     pub(crate) lookup_codes: Vec<String>,
     pub(crate) lookup_enrolled: bool,
     /// Device factor enrolled but no recovery codes: the lone state where
     /// losing the device means permanent lockout. Drives the warning banner.
     pub(crate) needs_recovery_codes: bool,
-    /// True only on the render right after regenerating lookup codes;
-    /// distinguishes "show new codes" from "lookup is configured".
-    pub(crate) lookup_just_regenerated: bool,
+    pub(crate) show_lookup_codes: bool,
     /// Empty when the operator hasn't enabled webauthn in `kratos.yml`.
     pub(crate) webauthn_nodes: Vec<InputView>,
     pub(crate) webauthn_enabled: bool,
@@ -126,7 +123,7 @@ fn render_2fa(
     let PageFlags {
         totp_enrolled,
         lookup_enrolled,
-        lookup_just_regenerated,
+        show_lookup_codes,
         needs_recovery_codes,
     } = page_flags(flow);
     let lookup_codes = flow.lookup_codes.clone();
@@ -157,7 +154,7 @@ fn render_2fa(
         lookup_codes,
         lookup_enrolled,
         needs_recovery_codes,
-        lookup_just_regenerated,
+        show_lookup_codes,
         webauthn_nodes,
         webauthn_enabled,
         webauthn_scripts,
@@ -170,22 +167,15 @@ fn render_2fa(
 pub(crate) struct PageFlags {
     pub(crate) totp_enrolled: bool,
     pub(crate) lookup_enrolled: bool,
-    pub(crate) lookup_just_regenerated: bool,
+    pub(crate) show_lookup_codes: bool,
     pub(crate) needs_recovery_codes: bool,
 }
 
 pub(crate) fn page_flags(flow: &Flow) -> PageFlags {
     let totp_enrolled = flow.has_node("totp", "totp_unlink");
-    // `lookup_enrolled`: Kratos emits `lookup_secret_disable` when there's an
-    // enrolment to tear down. `lookup_just_regenerated`: the one render where
-    // Kratos emits `lookup_secret_reveal` plus the plaintext codes.
     let lookup_enrolled = flow.has_node("lookup_secret", "lookup_secret_disable");
-    #[cfg(feature = "identity-ory")]
-    let lookup_just_regenerated =
-        flow.has_node("lookup_secret", "lookup_secret_reveal") && !flow.lookup_codes.is_empty();
-    // Native flows carry generated codes, shown to the owning session, until confirm or flow expiry.
-    #[cfg(feature = "identity-native")]
-    let lookup_just_regenerated = !flow.lookup_codes.is_empty();
+    // Kratos offers the reveal button before disclosure, not alongside the codes.
+    let show_lookup_codes = !flow.lookup_codes.is_empty();
     // Enrolment (vs merely-enabled) is signalled by the per-credential remove
     // node Kratos emits for each registered authenticator.
     #[cfg(feature = "identity-ory")]
@@ -197,7 +187,7 @@ pub(crate) fn page_flags(flow: &Flow) -> PageFlags {
     PageFlags {
         totp_enrolled,
         lookup_enrolled,
-        lookup_just_regenerated,
+        show_lookup_codes,
         needs_recovery_codes: (totp_enrolled || webauthn_enrolled) && !lookup_enrolled,
     }
 }

@@ -1516,7 +1516,7 @@ mod tests {
                 PageFlags {
                     totp_enrolled: totp,
                     lookup_enrolled: lookup,
-                    lookup_just_regenerated: regenerated,
+                    show_lookup_codes: regenerated,
                     needs_recovery_codes: needs_codes,
                 },
                 "{file}"
