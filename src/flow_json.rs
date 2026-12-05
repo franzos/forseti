@@ -295,10 +295,8 @@ fn totp_qr_and_secret(flow: &Value) -> (Option<String>, Option<String>) {
     (qr, secret)
 }
 
-/// Freshly generated lookup-secret codes from the flow's text nodes. Kratos
-/// returns them once, in `attributes.text.context.secrets[]` of a
-/// `node.type=="text"` whose `attributes.id == "lookup_secret_codes"`; later
-/// renders of the flow don't include them.
+/// Lookup codes returned by the flow after generation or reveal. Kratos puts
+/// them in the text node whose `attributes.id` is `lookup_secret_codes`.
 fn lookup_codes(flow: &Value) -> Vec<String> {
     let mut out = Vec::new();
     for node in nodes(flow) {
@@ -309,10 +307,6 @@ fn lookup_codes(flow: &Value) -> Vec<String> {
         if attrs.get("id").and_then(|v| v.as_str()) != Some("lookup_secret_codes") {
             continue;
         }
-        // The codes may arrive as a comma-joined string or as an array under
-        // `text.context.secrets` (which can be either array of strings or
-        // array of `{secret, used_at}` objects). Handle every shape Kratos
-        // has used across recent versions.
         let text_obj = attrs.get("text").and_then(|t| t.as_object());
         if let Some(text) = text_obj {
             if let Some(arr) = text
@@ -321,21 +315,19 @@ fn lookup_codes(flow: &Value) -> Vec<String> {
                 .and_then(|s| s.as_array())
             {
                 for item in arr {
-                    if let Some(s) = item.as_str() {
-                        if !s.is_empty() {
-                            out.push(s.to_string());
-                        }
-                    } else if let Some(s) = item.get("secret").and_then(|v| v.as_str())
-                        && !s.is_empty()
+                    // Kratos v26 wraps each entry in a UI message. A spent code
+                    // carries a used_at timestamp instead of a usable secret.
+                    let entry = item.get("context").unwrap_or(item);
+                    if entry.get("used_at").is_some_and(|v| !v.is_null()) {
+                        continue;
+                    }
+                    if let Some(code) = entry.as_str().or_else(|| entry.get("secret")?.as_str())
+                        && !code.is_empty()
                     {
-                        out.push(s.to_string());
+                        out.push(code.to_owned());
                     }
                 }
-            }
-            // Fallback: comma-joined plain text.
-            if out.is_empty()
-                && let Some(s) = text.get("text").and_then(|v| v.as_str())
-            {
+            } else if let Some(s) = text.get("text").and_then(|v| v.as_str()) {
                 for code in s.split(|c: char| c == ',' || c.is_whitespace()) {
                     let code = code.trim();
                     if !code.is_empty() {
@@ -802,6 +794,27 @@ mod tests {
             },
         });
         assert_eq!(project(&flow).lookup_codes, vec!["aaa", "bbb"]);
+    }
+
+    #[test]
+    fn lookup_codes_omit_used_entries_without_falling_back_to_the_summary() {
+        let used =
+            json!({"text": "Secret was used", "context": {"used_at": "2026-01-01T00:00:00Z"}});
+        let unused = json!({"text": "unused", "context": {"secret": "unused"}});
+        let flat_used = json!({"secret": "spent", "used_at": "2026-01-01T00:00:00Z"});
+        for (entries, expected) in [
+            (
+                vec![used.clone(), unused, flat_used.clone()],
+                vec!["unused"],
+            ),
+            (vec![used, flat_used], vec![]),
+        ] {
+            let flow = json!({"ui": {"nodes": [{"attributes": {
+                "id": "lookup_secret_codes",
+                "text": {"context": {"secrets": entries}, "text": "Secret was used"}
+            }}]}});
+            assert_eq!(project(&flow).lookup_codes, expected);
+        }
     }
 
     #[test]
@@ -1395,6 +1408,11 @@ mod kratos_fixtures {
                 "{file}"
             );
             assert_eq!(flow.lookup_codes.len(), codes, "{file}");
+            assert_eq!(
+                crate::settings::two_factor::page_flags(&flow).show_lookup_codes,
+                codes > 0,
+                "show recovery codes for {file}"
+            );
             assert_eq!(
                 flow.has_node("lookup_secret", "lookup_secret_codes"),
                 codes > 0,

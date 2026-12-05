@@ -954,10 +954,9 @@ its own card on the page:
   `totp_enrolled = flow.has_node("totp", "totp_unlink")`.
 - **Recovery codes** (`lookup_secret` group) — Kratos emits
   `lookup_secret_regenerate` / `lookup_secret_disable` / `lookup_secret_reveal`
-  + a `lookup_secret_confirm` button. The single render-pass right after
-  regeneration carries the plaintext codes in `flow.lookup_codes`
-  (`lookup_codes`, `src/flow_json.rs:303`) — `lookup_just_regenerated` distinguishes this
-  render-once state. Subsequent fetches drop the plaintext.
+  or a `lookup_secret_confirm` button, depending on the flow state. After
+  generation or reveal, the page lists the codes returned in `flow.lookup_codes`.
+  A flow offering the reveal button does not yet contain codes to display.
 - **WebAuthn / Passkeys** (`webauthn` + `passkey` groups merged) — Kratos
   emits a `webauthn_register_displayname` text input and a `button`-typed
   trigger node that fires the WebAuthn JS via `onclickTrigger`. The flow

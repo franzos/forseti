@@ -139,7 +139,7 @@ pub(crate) struct Flow {
     pub(crate) node_keys: Vec<(String, String)>,
     pub(crate) totp_qr: Option<String>,
     pub(crate) totp_secret: Option<String>,
-    /// Plaintext lookup codes, present only right after regeneration.
+    /// Plaintext lookup codes supplied by the current settings flow.
     pub(crate) lookup_codes: Vec<String>,
 }
 
