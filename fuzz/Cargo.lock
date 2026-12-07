@@ -1273,12 +1273,13 @@ dependencies = [
 
 [[package]]
 name = "forseti"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "anyhow",
  "arc-swap",
  "argon2",
  "askama",
+ "aws-lc-rs",
  "axum",
  "axum-extra",
  "base64 0.23.1",
@@ -1309,6 +1310,7 @@ dependencies = [
  "polymail",
  "rand 0.10.3",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -1329,14 +1331,14 @@ dependencies = [
 
 [[package]]
 name = "forseti-common"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "url",
 ]
 
 [[package]]
 name = "forseti-config"
-version = "0.2.35"
+version = "0.2.36"
 dependencies = [
  "anyhow",
  "clap",
@@ -1345,6 +1347,7 @@ dependencies = [
  "rand 0.10.3",
  "reqwest",
  "rpassword",
+ "rustls",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -2751,15 +2754,16 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "polymail"
-version = "0.1.6"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6575ce3a49b88cb0674979f148ccbe22619867ebc1fff9d406afd7a11e7509d"
+checksum = "6942dd23a6248daa110b7c752886b8a2313a4ec436b97c88fbb237c2056fa8ce"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "lettermint",
  "lettre",
  "postmark",
+ "rustls",
  "sendgrid",
  "serde",
  "thiserror 2.0.21",
@@ -3197,7 +3201,6 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",

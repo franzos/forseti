@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.2.36] - 2026-12-07
+
+### Added
+- `[webhook].signing_alg`: account-deletion events can be signed with ES384
+- `[webhook].verification_jwks_path` publishes extra verification keys in the webhook JWKS
+- Upstream ID tokens: RS384, RS512, PS256, PS384, PS512 and ES384
+- `id_token_signed_response_alg` pins one algorithm per upstream provider
+- Hydra ID tokens for Linux login: RS384, RS512, PS256, PS384, PS512 and ES384
+
+### Changed
+- Outbound TLS prefers post-quantum key exchange (X25519MLKEM768)
+- Native OAuth signing keys are RSA-3072; run `rotate-oauth-key` on existing deployments
+- Retired native OAuth keys leave the JWKS after 30 days
+- `ssh-dss` keys are refused
+- The example `cookie_secret` is refused at startup
+- Startup stops when a queued deletion event has an unpublished key id
+
+### Fixed
+- Verification reset, the prune guard, invites and host auth
+
+### Security
+- polymail 0.1.8 (lettre RUSTSEC-2026-0560, RUSTSEC-2026-0561)
+
 ## [0.2.35] - 2026-12-03
 
 ### Changed
