@@ -1644,7 +1644,7 @@ dependencies = [
 
 [[package]]
 name = "forseti"
-version = "0.2.36"
+version = "0.2.37"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1712,14 +1712,14 @@ dependencies = [
 
 [[package]]
 name = "forseti-common"
-version = "0.2.36"
+version = "0.2.37"
 dependencies = [
  "url",
 ]
 
 [[package]]
 name = "forseti-config"
-version = "0.2.36"
+version = "0.2.37"
 dependencies = [
  "anyhow",
  "clap",
@@ -4374,10 +4374,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
  "indexmap 2.14.0",
  "itoa",
  "memchr",
