@@ -511,7 +511,6 @@ fn looks_like_ssh_key(s: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "ssh-ed25519",
         "ssh-rsa",
-        "ssh-dss",
         "ecdsa-sha2-",
         "sk-ssh-ed25519@openssh.com",
         "sk-ecdsa-sha2-nistp256@openssh.com",
@@ -747,6 +746,9 @@ mod tests {
         ));
         assert!(looks_like_ssh_key(
             "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29t"
+        ));
+        assert!(!looks_like_ssh_key(
+            "ssh-dss AAAAB3NzaC1kc3MAAACBAP1/U4EddRIpUt9KnC7s5Of2EbdSPO9EAMMeP4C2"
         ));
         assert!(!looks_like_ssh_key("-----BEGIN OPENSSH PRIVATE KEY-----"));
         assert!(!looks_like_ssh_key("not a key"));

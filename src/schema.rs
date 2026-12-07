@@ -389,6 +389,7 @@ diesel::table! {
         self_service_client_id -> Text,
         self_service_template -> Text,
         scopes_supported -> Text,
+        self_service_id_token_signed_response_alg -> Text,
     }
 }
 

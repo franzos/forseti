@@ -8,7 +8,7 @@
 //! the SSRF target-URL guard in [`validate`].
 //!
 //! Every payload is a compact-serialised RFC 8417 Security Event Token
-//! (SET) signed EdDSA (RFC 8037, Ed25519) against the Forseti-owned key,
+//! (SET) signed EdDSA (RFC 8037, Ed25519) or ES384 against the Forseti-owned key,
 //! following the Google Cross-Account Protection / RISC convention so
 //! integrators can reuse existing RISC handlers. See [`signing`] for the
 //! claims shape.
@@ -28,10 +28,10 @@ pub mod event_type {
         "https://schemas.openid.net/secevent/risc/event-type/account-purged";
 }
 
-pub use jwks::jwks_endpoint;
+pub use jwks::{jwks_endpoint, load_verification_jwks};
 pub use outbox::{
-    WebhookTarget, abort_event, confirm_event, dead_letter_count, discard_dead, enqueue_pending,
-    find_by_id, list_dead, reconcile_pending, requeue_dead,
+    WebhookTarget, abort_event, check_queued_kids, confirm_event, dead_letter_count, discard_dead,
+    enqueue_pending, find_by_id, list_dead, reconcile_pending, requeue_dead,
 };
 pub use signing::{SetIssuers, SigningKey};
 pub use validate::{guarded_resolver, is_blocked_ip, validate_webhook_url};

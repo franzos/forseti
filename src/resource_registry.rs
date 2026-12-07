@@ -51,6 +51,7 @@ pub struct Row {
     pub self_service_issuer: String,
     pub self_service_client_id: String,
     pub self_service_template: String,
+    pub self_service_id_token_signed_response_alg: String,
 }
 
 /// Upstream OIDC public client through which users prove the value of one of
@@ -61,6 +62,8 @@ pub struct SelfService {
     pub issuer: String,
     pub client_id: String,
     pub template: String,
+    /// The only ID token `alg` accepted; empty accepts the default set.
+    pub id_token_signed_response_alg: String,
 }
 
 impl Row {
@@ -73,6 +76,7 @@ impl Row {
             issuer: self.self_service_issuer.clone(),
             client_id: self.self_service_client_id.clone(),
             template: self.self_service_template.clone(),
+            id_token_signed_response_alg: self.self_service_id_token_signed_response_alg.clone(),
         })
     }
 }
@@ -534,6 +538,7 @@ pub async fn set_claims_and_self_service(
         issuer: String::new(),
         client_id: String::new(),
         template: String::new(),
+        id_token_signed_response_alg: String::new(),
     });
     let ss_claim = ss.claim.clone();
     let result = serialized_txn!(db, (), TxnError, |c| {
@@ -547,6 +552,7 @@ pub async fn set_claims_and_self_service(
                 rr::self_service_issuer.eq(&ss.issuer),
                 rr::self_service_client_id.eq(&ss.client_id),
                 rr::self_service_template.eq(&ss.template),
+                rr::self_service_id_token_signed_response_alg.eq(&ss.id_token_signed_response_alg),
             ))
             .execute(c)?;
         Ok(())
@@ -1145,6 +1151,7 @@ mod tests {
             issuer: "https://git.example.com".to_string(),
             client_id: "client-1".to_string(),
             template: "u:{sub}:{uuid}".to_string(),
+            id_token_signed_response_alg: "PS256".to_string(),
         }
     }
 

@@ -1,6 +1,6 @@
 //! Hourly cleanup of authorization requests, login sessions, codes, refresh tokens, grants,
-//! revoked access tokens, device authorizations and logout requests, and a reload of the signing
-//! keys. Signing keys are never deleted here.
+//! revoked access tokens, device authorizations, logout requests and retired signing keys, and a
+//! reload of the signing keys. The active signing key is never deleted here.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,12 +10,14 @@ use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use tokio_util::sync::CancellationToken;
 
-use super::NativeOAuth;
+use super::jwt::LOGOUT_TOKEN_TTL_SECS;
+use super::{ACCESS_TOKEN_TTL_SECS, ID_TOKEN_TTL_SECS, NativeOAuth, REFRESH_TOKEN_TTL_SECS, keys};
 use crate::db::{DbPool, rfc3339};
 use crate::db_interact;
 use crate::schema::{
     oauth_authorization_codes, oauth_authorize_requests, oauth_consent_grants, oauth_device_codes,
     oauth_login_sessions, oauth_logout_requests, oauth_refresh_tokens, oauth_revoked_tokens,
+    oauth_signing_keys,
 };
 
 const FIRST_RUN_DELAY: Duration = Duration::from_secs(60);
@@ -30,6 +32,14 @@ const CODE_GRACE: chrono::Duration = chrono::Duration::hours(1);
 const USED_REFRESH_GRACE: chrono::Duration = chrono::Duration::days(7);
 /// Denylisted access tokens stay this long past the expiry stored with them.
 const REVOKED_TOKEN_GRACE: chrono::Duration = chrono::Duration::hours(1);
+/// Retired signing keys stay as long as a refresh-token session, so its ID token still works as `id_token_hint`.
+const RETIRED_KEY_GRACE: chrono::Duration = chrono::Duration::seconds(REFRESH_TOKEN_TTL_SECS);
+const _: () = assert!(
+    REFRESH_TOKEN_TTL_SECS >= ID_TOKEN_TTL_SECS + INTERVAL.as_secs().cast_signed()
+        && ID_TOKEN_TTL_SECS >= ACCESS_TOKEN_TTL_SECS
+        && ID_TOKEN_TTL_SECS >= LOGOUT_TOKEN_TTL_SECS,
+    "RETIRED_KEY_GRACE must outlast every JWT signed before an instance reloads its keys"
+);
 
 /// Rows deleted by one [`prune`], per table.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -42,6 +52,7 @@ pub(crate) struct Pruned {
     pub revoked_tokens: usize,
     pub device_codes: usize,
     pub logout_requests: usize,
+    pub signing_keys: usize,
 }
 
 /// Run [`prune`] and reload the signing keys a minute after boot, then hourly, until `shutdown`.
@@ -67,6 +78,7 @@ pub(crate) fn spawn(
                             revoked_tokens = p.revoked_tokens,
                             device_codes = p.device_codes,
                             logout_requests = p.logout_requests,
+                            signing_keys = p.signing_keys,
                             "oauth maintenance: rows deleted"
                         ),
                         Err(e) => tracing::warn!(error = %e, "oauth maintenance: prune failed"),
@@ -90,6 +102,7 @@ pub(crate) async fn prune(db: &DbPool, now: DateTime<Utc>) -> Result<Pruned> {
     let code_grace = rfc3339(now - CODE_GRACE);
     let used_refresh_grace = rfc3339(now - USED_REFRESH_GRACE);
     let revoked_grace = rfc3339(now - REVOKED_TOKEN_GRACE);
+    let retired_key_grace = rfc3339(now - RETIRED_KEY_GRACE);
     Ok(db_interact!(db, |c| {
         let flows = diesel::delete(
             oauth_authorize_requests::table.filter(oauth_authorize_requests::expires_at.lt(&grace)),
@@ -144,6 +157,12 @@ pub(crate) async fn prune(db: &DbPool, now: DateTime<Utc>) -> Result<Pruned> {
             oauth_logout_requests::table.filter(oauth_logout_requests::expires_at.lt(&grace)),
         )
         .execute(c)?;
+        let signing_keys = diesel::delete(
+            oauth_signing_keys::table
+                .filter(oauth_signing_keys::status.eq(keys::RETIRED))
+                .filter(oauth_signing_keys::retired_at.lt(&retired_key_grace)),
+        )
+        .execute(c)?;
         Ok::<_, diesel::result::Error>(Pruned {
             flows,
             sessions,
@@ -153,6 +172,7 @@ pub(crate) async fn prune(db: &DbPool, now: DateTime<Utc>) -> Result<Pruned> {
             revoked_tokens,
             device_codes,
             logout_requests,
+            signing_keys,
         })
     })?)
 }
@@ -457,6 +477,13 @@ mod tests {
             Some(&t(-days(400))),
         )
         .await;
+        assert_eq!(RETIRED_KEY_GRACE, days(30));
+        for (kid, retired_at) in [
+            ("k-retired-30d-ago-plus-1m", t(-days(30) - mins(1))),
+            ("k-retired-30d-ago-minus-1m", t(-days(30) + mins(1))),
+        ] {
+            signing_key(&db, kid, "retired", &t(-days(60)), Some(&retired_at)).await;
+        }
 
         assert_eq!(
             prune(&db, now).await.unwrap(),
@@ -469,6 +496,7 @@ mod tests {
                 revoked_tokens: 1,
                 device_codes: 1,
                 logout_requests: 2,
+                signing_keys: 2,
             }
         );
         assert_eq!(
@@ -525,7 +553,7 @@ mod tests {
         );
         assert_eq!(
             ids(&db, "oauth_signing_keys", "kid").await,
-            ["k-active", "k-retired"]
+            ["k-active", "k-retired-30d-ago-minus-1m"]
         );
 
         assert_eq!(prune(&db, now).await.unwrap(), Pruned::default());

@@ -174,6 +174,7 @@ mod tests {
             client_secret: Some("s".into()),
             client_secret_env: None,
             scopes: None,
+            id_token_signed_response_alg: None,
         };
         let identity = IdentityConfig {
             oidc_providers: vec![

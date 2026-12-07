@@ -58,8 +58,8 @@ url = "http://localhost:3000"
 # Operator-supplied secret material. `cookie_secret` seeds the HMAC keys for
 # every Forseti-signed cookie (one-shot flash, active-org switcher, handoff
 # referrer, CSRF double-submit). Supply a LONG random secret — generate with
-# `openssl rand -hex 32` (hex string) or pass raw bytes. Short secrets are a
-# hard startup error. On the Ory build an unset secret becomes a per-boot
+# `openssl rand -hex 32` (hex string) or pass raw bytes. Short secrets and the
+# example value below are a hard startup error. On the Ory build an unset secret becomes a per-boot
 # ephemeral key, so every restart invalidates all Forseti-signed cookies and
 # separate instances can't share them (Kratos sessions are unaffected). SET
 # THIS IN PRODUCTION.
@@ -329,7 +329,9 @@ support_email = "support@example.com"
 # "github" (no `issuer`). Give the secret as `client_secret` or as
 # `client_secret_env`, the name of an environment variable, not both.
 # Default `scopes`: ["openid", "email", "profile"] for oidc,
-# ["read:user", "user:email"] for github. Links are stored by (id, subject):
+# ["read:user", "user:email"] for github. Optional `id_token_signed_response_alg`
+# (oidc only) accepts only that ID token algorithm; unset accepts RS256, RS384,
+# RS512, PS256, PS384, PS512, ES256 and ES384. Links are stored by (id, subject):
 # never point an existing `id` at another issuer or kind, add a new entry.
 # [[identity.oidc_providers]]
 # id = "google"
@@ -446,19 +448,23 @@ support_email = "support@example.com"
 
 # Outbound webhook signing. Forseti signs every account-lifecycle
 # webhook (today: account-purged) as an RFC 8417 Security Event Token
-# (EdDSA / Ed25519 JWS, RFC 8037) with the key at `signing_key_path`.
+# (EdDSA / Ed25519, RFC 8037, or ES384 / P-384 with `signing_alg = "ES384"`)
+# with the key at `signing_key_path`.
 # Receivers verify against the JWKS published at
 # `/.well-known/webhook-jwks.json` — same shape and verification path
 # as Hydra-issued id_tokens.
 #
-# When the file is missing at boot, Forseti generates a fresh
-# Ed25519 key, writes it as a PKCS#8 PEM with `0600` permissions,
+# When the file is missing at boot, Forseti generates a fresh key of
+# the `signing_alg` type, writes it as a PKCS#8 PEM with `0600` permissions,
 # and logs a warning. Back up that file with the rest of your Forseti
 # state — losing it forces every integrator to reload their JWKS cache
-# on the next delivery. A file at this path that isn't a valid Ed25519
-# PKCS#8 PEM is a hard startup error: remove or replace it.
+# on the next delivery. A file at this path that isn't a valid PKCS#8
+# PEM key of the `signing_alg` type is a hard startup error: remove or
+# replace it.
 # [webhook]
 # signing_key_path = "data/webhook-signing-key.pem"
+# signing_alg = "EdDSA"         # or "ES384"
+# verification_jwks_path = "data/webhook-old-keys.jwks.json"  # public keys published beside the signing key
 # tick_seconds = 5              # how often the worker polls the outbox (1 to 3600)
 # max_attempts = 12             # delivery attempts before dead-lettering (1 to 64)
 # max_age_hours = 72            # hard age cap — older rows dead-letter (at least 1)

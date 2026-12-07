@@ -81,7 +81,7 @@ Discovery lists `idp_hints_supported` from the identity backend's providers, as 
 
 ## `cookie_secret` and the signing key
 
-`[security].cookie_secret` is required on every build with a native backend. On this build the RS256 signing key (RSA 2048, `kid` is its RFC 7638 thumbprint) is generated on first boot and stored in `oauth_signing_keys`, its private half sealed under a key derived from the secret. The secret also signs the `forseti_op` and `forseti_flow` cookies.
+`[security].cookie_secret` is required on every build with a native backend. On this build the RS256 signing key (RSA 3072, `kid` is its RFC 7638 thumbprint) is generated on first boot and stored in `oauth_signing_keys`, its private half sealed under a key derived from the secret. The secret also signs the `forseti_op` and `forseti_flow` cookies.
 
 A stored key that doesn't open under the current secret is a hard boot error:
 
@@ -98,7 +98,9 @@ Back the secret up with the database.
 
 `forseti rotate-oauth-key` retires the active key and stores a new one in one transaction. It prints `rotate-oauth-key: retired <kid>, active <kid>` and a line saying running instances switch at their next key reload, within an hour, and exits 0; on failure it prints the reason to stderr and exits 1. It refuses when a stored key doesn't open under the current secret, when there is no active key, and when another rotation changed the active key first; nothing changes then.
 
-Rotation is not revocation. Retired keys stay published in the JWKS and keep verifying the tokens they signed, and nothing deletes them. To remove a leaked key, rotate, then delete its row from `oauth_signing_keys`; running instances drop it at their next reload.
+Every new key is RSA 3072. A key generated as RSA 2048 keeps signing and verifying until it is rotated, so an existing deployment should run `forseti rotate-oauth-key` once; `/.well-known/jwks.json` then keeps publishing the 2048-bit key beside the new one until the maintenance run deletes it, 30 days after the rotation.
+
+Rotation is not revocation. Retired keys stay published in the JWKS and keep verifying the tokens they signed for 30 days after their retirement, the refresh token lifetime, so an ID token a client keeps for its whole session still works as `id_token_hint` at logout; then the maintenance run deletes them. To remove a leaked key sooner, rotate, then delete its row from `oauth_signing_keys`; running instances drop it at their next reload. A logout request whose `id_token_hint` was signed by a deleted key is refused as an invalid hint.
 
 Running instances pick up a rotation without a restart. Each reloads the keys from the database hourly, on a JWKS request whose stored key list differs from the loaded one, and on a token whose `kid` it doesn't know, at most once per 2 seconds. Until an instance reloads, it signs with the retired key, for up to an hour. An instance that reloaded less than 2 seconds before the rotation refuses tokens signed with the new key for about those 2 seconds, and its JWKS lacks the new key for as long.
 
@@ -217,9 +219,10 @@ A minute after boot and then hourly, Forseti reloads the signing keys and delete
 - authorization codes an hour after they expired, used ones included, so a replay is still recognised until then;
 - refresh tokens once they expire unused, and used ones 7 days after their use. A used token replayed after those 7 days is refused as unknown and no longer ends the rest of its chain;
 - denylisted access tokens an hour after their stored expiry;
-- grants that were not remembered or came from a skipped consent, a day after they were given, once no refresh token refers to them and their login session is gone.
+- grants that were not remembered or came from a skipped consent, a day after they were given, once no refresh token refers to them and their login session is gone;
+- retired signing keys 30 days after their retirement.
 
-Remembered grants stay until revoked, and signing keys are never deleted.
+Remembered grants stay until revoked, and the active signing key is never deleted.
 
 ## Admin status and configuration
 

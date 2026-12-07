@@ -31,9 +31,9 @@ result_large_err = "allow"
 [features]
 default = ["identity-ory", "oauth-ory"]
 identity-ory = []
-identity-native = ["dep:aws-lc-rs", "dep:qrcode", "dep:base32", "dep:webauthn-rs"]
+identity-native = ["dep:qrcode", "dep:base32", "dep:webauthn-rs"]
 oauth-ory = []
-oauth-native = ["dep:aws-lc-rs"]
+oauth-native = []
 
 [dependencies]
 axum = { version = "0.8", features = ["macros", "multipart"] }
@@ -77,6 +77,8 @@ forseti-unix-proto = { path = "forseti-unix/proto" }
 # since the target is owner-submitted and attacker-influenceable.
 # `query` builds the Kratos and Hydra API query strings (`src/ory/`).
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "query", "rustls", "stream"] }
+# Installed as the process-default provider in `main` so reqwest and lettre offer X25519MLKEM768 first.
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 anyhow = "1"
@@ -110,8 +112,9 @@ base64 = "0.23"
 # applies its own HMAC pepper. `std` pulls in `password_hash` + `OsRng`.
 argon2 = { version = "0.5", features = ["std"] }
 # Account-deletion webhooks ship as RFC 8417 Security Event Tokens —
-# compact JWS bodies signed with the Forseti-owned Ed25519 key
-# (`[webhook] signing_key_path` in config). EdDSA per RFC 8037; chosen
+# compact JWS bodies signed with the Forseti-owned Ed25519 key, or a P-384
+# key with `[webhook] signing_alg = "ES384"` (`signing_key_path` in config).
+# EdDSA per RFC 8037; chosen
 # over RSA-2048 because NIST SP 800-131A Rev 3 §5.6.4 retires 2048-bit
 # RSA after 2030 for persistent signing keys. `jsonwebtoken` does the
 # JWS encode + JWKS decode for tests; the `pkcs8` / `pem` /
@@ -149,7 +152,7 @@ arc-swap = "1"
 # directly. The `config` feature supplies the deserializable `ProviderConfig`
 # schema flattened under `[email]`; `lettermint-reqwest-013` matches our
 # reqwest 0.13 (enabling the `-012` backend too would be a compile error).
-polymail = { version = "0.1.6", default-features = false, features = [
+polymail = { version = "0.1.8", default-features = false, features = [
     "config",
     "lettermint-reqwest-013",
     "postmark",
@@ -172,11 +175,11 @@ hickory-resolver = "0.26"
 # markdown is dropped, never emitted, so the output is safe to `|safe` into the
 # themed page even though this app ships no CSP `script-src` backstop.
 comrak = { version = "0.54", default-features = false }
-# Native identity backend (`identity-native`): AES-256-GCM sealing, HMAC-SHA1
-# for TOTP and SHA-1 for the breach-check prefix, from the aws-lc-rs rustls
-# already pulls in; `qrcode` renders the TOTP enrolment QR as SVG only (no
+# The aws-lc-rs rustls already pulls in: P-384 webhook keys (`[webhook].signing_alg = "ES384"`)
+# on every build; on `identity-native` also AES-256-GCM sealing, HMAC-SHA1 for TOTP and SHA-1
+# for the breach-check prefix. `qrcode` renders the TOTP enrolment QR as SVG only (no
 # `image`); `base32` encodes TOTP secrets and lookup codes.
-aws-lc-rs = { version = "1.18", optional = true }
+aws-lc-rs = "1.18"
 qrcode = { version = "0.14", default-features = false, features = ["svg"], optional = true }
 base32 = { version = "0.5", optional = true }
 # `conditional-ui` gates `start_discoverable_authentication`.

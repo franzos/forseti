@@ -1,4 +1,5 @@
-//! RS256 signing keys, generated on first boot and stored sealed in `oauth_signing_keys`.
+//! RS256 signing keys (RSA-3072), generated on first boot and stored sealed in
+//! `oauth_signing_keys`.
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use aws_lc_rs::encoding::AsDer as _;
@@ -20,7 +21,7 @@ use crate::seal::SealKey;
 pub(crate) const ALG: &str = "RS256";
 const SEAL_PURPOSE: &str = "oauth-signing-key";
 const ACTIVE: &str = "active";
-const RETIRED: &str = "retired";
+pub(crate) const RETIRED: &str = "retired";
 const NO_ACTIVE_KEY: &str = "oauth_signing_keys has no active key";
 
 #[derive(Queryable, Insertable)]
@@ -187,10 +188,10 @@ async fn swap_active(db: &DbPool, retired: String, row: Row) -> Result<()> {
 }
 
 async fn generate() -> Result<KeyPair> {
-    tokio::task::spawn_blocking(|| KeyPair::generate(KeySize::Rsa2048))
+    tokio::task::spawn_blocking(|| KeyPair::generate(KeySize::Rsa3072))
         .await
         .context("RSA key generation task")?
-        .map_err(|_| anyhow!("generate an RSA-2048 signing key"))
+        .map_err(|_| anyhow!("generate an RSA-3072 signing key"))
 }
 
 async fn load_rows(db: &DbPool) -> Result<Vec<Row>> {
@@ -436,6 +437,57 @@ mod tests {
         let data = jsonwebtoken::decode::<Value>(&token, &key, &Validation::new(Algorithm::RS256))
             .unwrap();
         assert_eq!(data.claims, claims);
+    }
+
+    fn modulus_bits(jwk: &Value) -> usize {
+        URL_SAFE_NO_PAD
+            .decode(jwk["n"].as_str().unwrap())
+            .unwrap()
+            .len()
+            * 8
+    }
+
+    #[tokio::test]
+    async fn bootstrap_and_rotate_generate_rsa_3072_keys() {
+        let db = test_pool().await;
+        let keys = load_or_bootstrap(&db, &seal_key(1)).await.unwrap();
+        let [jwk] = keys.public_jwks().try_into().unwrap();
+        assert_eq!(modulus_bits(&jwk), 3072);
+        let rotated = rotate(&db, &seal_key(1)).await.unwrap();
+        let keys = load(&db, &seal_key(1)).await.unwrap();
+        let active = keys
+            .public_jwks()
+            .into_iter()
+            .find(|k| k["kid"] == rotated.active.as_str())
+            .unwrap();
+        assert_eq!(modulus_bits(&active), 3072);
+    }
+
+    #[tokio::test]
+    async fn a_stored_rsa_2048_key_keeps_signing_until_rotated() {
+        let db = test_pool().await;
+        let mut row = retired_row(&seal_key(1));
+        row.status = ACTIVE.to_string();
+        row.retired_at = None;
+        let old_kid = row.kid.clone();
+        insert(&db, row).await;
+        let keys = load_or_bootstrap(&db, &seal_key(1)).await.unwrap();
+        assert_eq!(keys.signing().kid, old_kid);
+        let claims = json!({ "sub": "s", "exp": 4_000_000_000_u64 });
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(old_kid.clone());
+        let token = jsonwebtoken::encode(&header, &claims, &keys.signing().key).unwrap();
+
+        let rotated = rotate(&db, &seal_key(1)).await.unwrap();
+        assert_eq!(rotated.retired, old_kid);
+        let keys = load(&db, &seal_key(1)).await.unwrap();
+        let decoded = jsonwebtoken::decode::<Value>(
+            &token,
+            keys.verifying(&old_kid).unwrap(),
+            &Validation::new(Algorithm::RS256),
+        )
+        .unwrap();
+        assert_eq!(decoded.claims, claims);
     }
 
     #[tokio::test]
@@ -786,6 +838,29 @@ mod tests {
             assert_eq!(claims["sub"], "s-1");
             assert_eq!(verifying.keys().unwrap().signing().kid, rotated.active);
             assert_eq!(published(&verifying).await.len(), 2);
+        }
+
+        #[tokio::test]
+        async fn a_pruned_retired_key_leaves_the_jwks() {
+            let db = test_pool().await;
+            let oauth = instance(&db).await;
+            let rotated = oauth.rotate_key().await.unwrap();
+            age_last_reload(&oauth).await;
+            assert_eq!(published(&oauth).await.len(), 2);
+
+            let thirty_days = chrono::Duration::days(30);
+            let soon = chrono::Utc::now() + thirty_days - chrono::Duration::minutes(10);
+            let pruned = crate::oauth_native::maintenance::prune(&db, soon).await;
+            assert_eq!(pruned.unwrap().signing_keys, 0);
+            let later = chrono::Utc::now() + thirty_days + chrono::Duration::minutes(10);
+            let pruned = crate::oauth_native::maintenance::prune(&db, later).await;
+            assert_eq!(pruned.unwrap().signing_keys, 1);
+            age_last_reload(&oauth).await;
+            assert_eq!(
+                published(&oauth).await,
+                std::slice::from_ref(&rotated.active)
+            );
+            assert!(oauth.keys().unwrap().verifying(&rotated.retired).is_none());
         }
 
         #[tokio::test]

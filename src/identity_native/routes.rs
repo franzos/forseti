@@ -2539,6 +2539,7 @@ mod tests {
             client_secret: Some("secret".into()),
             client_secret_env: None,
             scopes: None,
+            id_token_signed_response_alg: None,
         };
         let mut cfg = AppConfig::test_fixture();
         cfg.identity.oidc_providers = vec![

@@ -1149,6 +1149,7 @@ mod tests {
             client_secret: Some("secret".into()),
             client_secret_env: None,
             scopes: None,
+            id_token_signed_response_alg: None,
         }];
         let backend = NativeBackend::new(&cfg, &db, &[0x42; 32]);
         let identity = identity_with_password(&db, "gh@x.test", true).await;

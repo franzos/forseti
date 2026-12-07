@@ -12,6 +12,8 @@ forseti-unix-proto = { path = "../proto" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time", "signal"] }
 # rustls-tls to mirror the main `forseti` crate and avoid a system-openssl link.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+# Installed as the process-default provider in `main` so reqwest offers X25519MLKEM768 first.
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 # 0.41 bundles SQLite 3.54.1 (RUSTSEC-2026-0459); needs rustc >= 1.89.
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

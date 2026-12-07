@@ -363,10 +363,10 @@ All admin pages require AAL2 + Forseti-admin allowlist or org ownership.
 - [ ] With `forgejo_aud` on a row and in an identity's `metadata_admin`: a consent granting that resource puts the claim in the access token (top level when Hydra lists it in `allowed_top_level_claims`), a consent for another resource does not, and the refresh grant keeps it
 - [ ] Org-scoped admin: no claims field on create, no **Edit** link, `/admin/resources/{id}/claims` → "Not found", a crafted create POST with claims → error
 - [ ] Self-service section on the claims page: claim `<one of the row's claims>`, issuer `http://host.containers.internal:8092/default`, any client ID, template `u:{sub}:{uuid}` → saved, **Self-service** badge in the list, fields read back on **Edit**
-- [ ] Self-service refusals, each inline with all fields echoed: claim not in the row's claims, `http://` issuer with `allow_private_targets` off, issuer with a query, client ID with a space, template without `{sub}` or with two `{uuid}`, only some of the four fields filled
+- [ ] Self-service refusals, each inline with all fields echoed: claim not in the row's claims, `http://` issuer with `allow_private_targets` off, issuer with a query, client ID with a space, template without `{sub}` or with two `{uuid}`, an ID token algorithm outside RS256/384/512, PS256/384/512, ES256, ES384 (e.g. `HS256`), only some of the four required fields filled (an ID token algorithm alone counts)
 - [ ] Global claim rule: another row listing the self-service claim (on **Edit** or on create) → `claim "<name>" is already used by another resource`, and the create leaves no row behind; making a claim self-service that another row already lists → same error
-- [ ] Clearing all four fields turns self-service off: badge gone, row gone from `/settings/resource-claims`, an already linked value still in `metadata_admin`
-- [ ] Audit: `admin.resource.claims_updated` (critical) carries `self_service_*` and `previous_self_service_*`
+- [ ] Clearing all five fields turns self-service off: badge gone, row gone from `/settings/resource-claims`, an already linked value still in `metadata_admin`
+- [ ] Audit: `admin.resource.claims_updated` (critical) carries `self_service_*` and `previous_self_service_*`, the ID token algorithm as `self_service_alg` / `previous_self_service_alg`
 - [ ] Scopes on create + **Re-check**: a corroborated RFC 9728 document's `scopes_supported` is stored on the row (invalid entries and `*` skipped); a change writes `resource.scopes_changed` with added/removed; `mismatch`/`unreachable` keep the stored list
 - [ ] Scope discovery: a CIMD request with `resource=<row>` and a scope the MCP server just added to `scopes_supported` gets it onto the client ceiling on the first request; a second new scope within 60 s stays off; without `resource=` the scope is dropped
 - [ ] Org row scopes count only while the row's host is a verified domain of its org; disabling the row cuts its scopes off every consent
@@ -463,8 +463,8 @@ These are all anonymous GETs — fine to drive with `curl`, this section is veri
 
 - [ ] `GET /.well-known/forseti-configuration` → 200 JSON; required fields present (issuer, version, capabilities, etc. — compare against `src/discovery.rs`)
 - [ ] Content-Type is `application/json`; pretty-printing or compact, both fine
-- [ ] `GET /.well-known/webhook-jwks.json` → 200 JSON; exactly one RSA key with `kty=RSA`, `use=sig`, `alg=RS256`, `kid` set
-- [ ] Trigger an account-deletion event (re-use the §7.8 setup) → captured webhook payload is a compact JWS; header has `typ=secevent+jwt`, `alg=RS256`, `kid` matches the JWKS
+- [ ] `GET /.well-known/webhook-jwks.json` → 200 JSON; the signing key first: with the default `[webhook].signing_alg` one key with `kty=OKP`, `crv=Ed25519`, `use=sig`, `alg=EdDSA`, `kid` set; with `signing_alg = "ES384"` `kty=EC`, `crv=P-384`, `alg=ES384`. Any keys from `verification_jwks_path` follow it
+- [ ] Trigger an account-deletion event (re-use the §7.8 setup) → captured webhook payload is a compact JWS; header has `typ=secevent+jwt`, `alg` equal to the signing key's (`EdDSA` or `ES384`), `kid` matches the first JWKS key
 - [ ] Decoded payload is a RFC 8417 SET: `iss`, `iat`, `jti`, `events` map with the RISC `account-purged` URI, `subject_type=email` or `iss-sub`, `subject.sub` matches the deleted identity id
 - [ ] Signature verifies against the JWKS key (use `jose`, `step crypto jwt verify`, or equivalent)
 - [ ] OIDC `.well-known/openid-configuration` (served by Hydra at `:4444`) reachable; `issuer` matches the value Forseti advertises in `id_token`

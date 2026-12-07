@@ -53,7 +53,7 @@ pub struct AppConfig {
     /// Forseti-owned member profiles. Off by default; leave off where org-mates shouldn't see each other's data.
     #[serde(default)]
     pub profiles: ProfilesConfig,
-    /// Outbound webhook signing (account-deletion fan-out). Payloads are RFC 8417 SETs (EdDSA/Ed25519); key auto-generated on first boot.
+    /// Outbound webhook signing (account-deletion fan-out). Payloads are RFC 8417 SETs (EdDSA or ES384); key auto-generated on first boot.
     #[serde(default)]
     pub webhook: WebhookConfig,
     /// Per-IP rate limits for `/claim-email` + `/claim-email/confirm`.
@@ -1143,6 +1143,9 @@ pub struct OidcProviderConfig {
     /// Requested scopes; defaults per kind.
     #[serde(default)]
     pub scopes: Option<Vec<String>>,
+    /// The only ID token `alg` accepted, `oidc` only; unset accepts the default set.
+    #[serde(default)]
+    pub id_token_signed_response_alg: Option<String>,
 }
 
 impl Default for IdentityConfig {
@@ -1221,13 +1224,31 @@ fn default_login_identifier_rate_per_15m() -> u32 {
     10
 }
 
-/// Outbound-webhook signing. One Ed25519 key signs every account-lifecycle SET (`src/webhook.rs`);
+/// `[webhook].signing_alg`; any other value fails the config load.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub enum WebhookSigningAlg {
+    /// Ed25519 (RFC 8037).
+    #[default]
+    #[serde(rename = "EdDSA")]
+    EdDsa,
+    /// ECDSA on P-384 with SHA-384.
+    #[serde(rename = "ES384")]
+    Es384,
+}
+
+/// Outbound-webhook signing. One key (Ed25519 or P-384) signs every account-lifecycle SET (`src/webhook/`);
 /// receivers verify via `/.well-known/webhook-jwks.json`. A missing `signing_key_path` is auto-generated `0600` on boot.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebhookConfig {
     #[serde(default = "default_webhook_signing_key_path")]
     pub signing_key_path: String,
+    /// Algorithm of the key at `signing_key_path`.
+    #[serde(default)]
+    pub signing_alg: WebhookSigningAlg,
+    /// JWKS file of public keys published beside the signing key, for overlap during a key change.
+    #[serde(default)]
+    pub verification_jwks_path: Option<String>,
     /// Worker poll interval (seconds); trades delivery latency against DB pressure.
     #[serde(default = "default_webhook_tick_seconds")]
     pub tick_seconds: u64,
@@ -1249,6 +1270,8 @@ impl Default for WebhookConfig {
     fn default() -> Self {
         Self {
             signing_key_path: default_webhook_signing_key_path(),
+            signing_alg: WebhookSigningAlg::default(),
+            verification_jwks_path: None,
             tick_seconds: default_webhook_tick_seconds(),
             max_attempts: default_webhook_max_attempts(),
             max_age_hours: default_webhook_max_age_hours(),
@@ -2588,6 +2611,30 @@ mod tests {
             .merge(Toml::string(BASE_TOML))
             .merge(Toml::string(extra))
             .extract()
+    }
+
+    #[test]
+    fn webhook_signing_alg_accepts_eddsa_and_es384_only() {
+        assert_eq!(
+            parse_with("").unwrap().webhook.signing_alg,
+            WebhookSigningAlg::EdDsa
+        );
+        for (value, alg) in [
+            ("EdDSA", WebhookSigningAlg::EdDsa),
+            ("ES384", WebhookSigningAlg::Es384),
+        ] {
+            let cfg = parse_with(&format!("[webhook]\nsigning_alg = \"{value}\"")).unwrap();
+            assert_eq!(cfg.webhook.signing_alg, alg);
+        }
+        for value in ["RS256", "ES256", "es384", ""] {
+            let err = parse_with(&format!("[webhook]\nsigning_alg = \"{value}\""))
+                .expect_err(value)
+                .to_string();
+            assert!(
+                err.contains("`EdDSA` or `ES384`") && err.contains("webhook.signing_alg"),
+                "{value}: {err}"
+            );
+        }
     }
 
     #[test]

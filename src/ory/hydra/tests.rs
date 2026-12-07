@@ -277,6 +277,103 @@ fn id_token_unknown_kid_rejected() {
     assert!(err.contains("kid"), "got: {err}");
 }
 
+fn mint_with(claims: &TestClaims, alg: jsonwebtoken::Algorithm, pem: &str) -> String {
+    use jsonwebtoken::{EncodingKey, Header, encode};
+    let mut header = Header::new(alg);
+    header.kid = Some(TEST_KID.into());
+    let key = match alg {
+        jsonwebtoken::Algorithm::ES256 | jsonwebtoken::Algorithm::ES384 => {
+            EncodingKey::from_ec_pem(pem.as_bytes()).unwrap()
+        }
+        _ => EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap(),
+    };
+    encode(&header, claims, &key).unwrap()
+}
+
+fn rsa_jwks(alg: &str) -> JsonWebKeySet {
+    serde_json::from_value(json!({"keys": [{
+        "alg": alg, "kid": TEST_KID, "kty": "RSA", "use": "sig", "n": TEST_N, "e": TEST_E,
+    }]}))
+    .unwrap()
+}
+
+fn ec_jwks(alg: &str, crv: &str, x: &str, y: &str) -> JsonWebKeySet {
+    serde_json::from_value(json!({"keys": [{
+        "alg": alg, "kid": TEST_KID, "kty": "EC", "use": "sig", "crv": crv, "x": x, "y": y,
+    }]}))
+    .unwrap()
+}
+
+fn p384_jwks() -> JsonWebKeySet {
+    use crate::oidc_rp::id_token::tests::{P384_X, P384_Y};
+    ec_jwks("ES384", "P-384", P384_X, P384_Y)
+}
+
+#[test]
+fn id_token_accepted_algs_verify_with_a_matching_key() {
+    use crate::oidc_rp::id_token::tests::P384_PEM;
+    use jsonwebtoken::Algorithm;
+    let claims = TestClaims::default();
+    for (alg, name) in [
+        (Algorithm::RS256, "RS256"),
+        (Algorithm::RS384, "RS384"),
+        (Algorithm::RS512, "RS512"),
+        (Algorithm::PS256, "PS256"),
+        (Algorithm::PS384, "PS384"),
+        (Algorithm::PS512, "PS512"),
+    ] {
+        let tok = mint_with(&claims, alg, TEST_PRIV_PEM);
+        let out = verify_id_token_with_jwks(&tok, &rsa_jwks(name), TEST_ISS, TEST_CLIENT, 120);
+        assert_eq!(out.expect(name).sub, "ident-123");
+    }
+    let tok = mint_with(&claims, Algorithm::ES384, P384_PEM);
+    let out = verify_id_token_with_jwks(&tok, &p384_jwks(), TEST_ISS, TEST_CLIENT, 120);
+    assert_eq!(out.expect("ES384").sub, "ident-123");
+}
+
+#[test]
+fn id_token_es256_and_eddsa_rejected() {
+    use crate::oidc_rp::id_token::tests::{EC_PEM, EC_X, EC_Y};
+    use base64::Engine;
+    let claims = TestClaims::default();
+    let tok = mint_with(&claims, jsonwebtoken::Algorithm::ES256, EC_PEM);
+    let p256 = ec_jwks("ES256", "P-256", EC_X, EC_Y);
+    let err = verify_id_token_with_jwks(&tok, &p256, TEST_ISS, TEST_CLIENT, 120).unwrap_err();
+    assert!(err.to_string().contains("ES256 rejected"), "got: {err}");
+
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let header = b64(br#"{"alg":"EdDSA","kid":"test-kid","typ":"JWT"}"#);
+    let payload = b64(serde_json::to_vec(&claims).unwrap().as_slice());
+    let tok = format!("{header}.{payload}.{}", b64(&[0; 64]));
+    let err = verify(&tok).unwrap_err();
+    assert!(err.to_string().contains("EdDSA rejected"), "got: {err}");
+}
+
+#[test]
+fn id_token_key_type_must_match_the_alg() {
+    use crate::oidc_rp::id_token::tests::{EC_X, EC_Y, P384_PEM};
+    use jsonwebtoken::Algorithm;
+    let claims = TestClaims::default();
+    let es384 = mint_with(&claims, Algorithm::ES384, P384_PEM);
+    let ps256 = mint_with(&claims, Algorithm::PS256, TEST_PRIV_PEM);
+    let rs256 = mint_with(&claims, Algorithm::RS256, TEST_PRIV_PEM);
+    let p256_as_es384 = ec_jwks("ES384", "P-256", EC_X, EC_Y);
+    let unlabelled_rsa = rsa_jwks("");
+    let cases = [
+        (&es384, rsa_jwks("ES384"), "not EC P-384"),
+        (&es384, p256_as_es384, "not EC P-384"),
+        (&ps256, rsa_jwks("RS256"), "does not match"),
+        (&rs256, p384_jwks(), "does not match"),
+        (&es384, unlabelled_rsa, "not EC P-384"),
+    ];
+    for (tok, jwks, want) in cases {
+        let err = verify_id_token_with_jwks(tok, &jwks, TEST_ISS, TEST_CLIENT, 120).unwrap_err();
+        assert!(err.to_string().contains(want), "want {want}, got: {err}");
+    }
+    let ok = verify_id_token_with_jwks(&ps256, &rsa_jwks(""), TEST_ISS, TEST_CLIENT, 120);
+    assert!(ok.is_ok(), "an RSA key without alg serves any RSA alg");
+}
+
 // --- client audience patch --------------------------------------------
 
 const MCP: &str = "https://stackpit.gofranz.com/mcp";

@@ -250,6 +250,9 @@ struct JsonWebKey {
     use_: String,
     n: Option<String>,
     e: Option<String>,
+    crv: Option<String>,
+    x: Option<String>,
+    y: Option<String>,
 }
 
 pub struct HydraBackend {
@@ -614,7 +617,8 @@ mod device_grant {
         }
 
         /// Verify a device id_token against Hydra's JWKS and the configured
-        /// security set. Pins **RS256** (rejects `none` and every other alg),
+        /// security set. Accepts RS256/384/512, PS256/384/512 and ES384 only
+        /// (rejects `none`, HS*, ES256 and EdDSA), with a JWK whose type matches,
         /// validates `iss`/`aud`/`exp` via jsonwebtoken, then cross-checks
         /// `azp == client_id` and a tight `iat` freshness window on top of `exp`.
         ///
@@ -659,16 +663,23 @@ mod device_grant {
     ) -> Result<IdTokenClaims> {
         use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 
-        // Pin the alg from our side BEFORE trusting the header's. We still read
-        // the header's `kid` to select the key, but reject anything whose
-        // declared alg isn't RS256 (defeats the `alg: none` / alg-confusion
-        // family; the header can't downgrade us).
+        const ACCEPTED: [Algorithm; 7] = [
+            Algorithm::RS256,
+            Algorithm::RS384,
+            Algorithm::RS512,
+            Algorithm::PS256,
+            Algorithm::PS384,
+            Algorithm::PS512,
+            Algorithm::ES384,
+        ];
+
+        // The header's alg is trusted only after it passes ACCEPTED and matches the key's type.
         let header =
             decode_header(id_token).map_err(|e| anyhow::anyhow!("id_token header decode: {e}"))?;
-        if header.alg != Algorithm::RS256 {
+        let alg = header.alg;
+        if !ACCEPTED.contains(&alg) {
             return Err(anyhow::anyhow!(
-                "id_token alg {:?} rejected (only RS256 accepted)",
-                header.alg
+                "id_token alg {alg:?} rejected (accepted: RS256, RS384, RS512, PS256, PS384, PS512, ES384)"
             ));
         }
         let kid = header
@@ -680,24 +691,44 @@ mod device_grant {
             .as_ref()
             .and_then(|ks| ks.iter().find(|k| k.kid == kid))
             .ok_or_else(|| anyhow::anyhow!("id_token kid {kid} not in Hydra JWKS"))?;
-        if jwk.kty != "RSA" {
+        if !jwk.alg.is_empty() && jwk.alg.parse::<Algorithm>().ok() != Some(alg) {
             return Err(anyhow::anyhow!(
-                "id_token signing key kty {} not RSA",
-                jwk.kty
+                "id_token alg {alg:?} does not match the signing key's alg {}",
+                jwk.alg
             ));
         }
-        let n = jwk
-            .n
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("JWKS RSA key missing modulus"))?;
-        let e = jwk
-            .e
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("JWKS RSA key missing exponent"))?;
-        let key = DecodingKey::from_rsa_components(n, e)
-            .map_err(|e| anyhow::anyhow!("JWKS RSA key invalid: {e}"))?;
+        let key = if alg == Algorithm::ES384 {
+            if jwk.kty != "EC" || jwk.crv.as_deref() != Some("P-384") {
+                return Err(anyhow::anyhow!(
+                    "id_token signing key kty {} is not EC P-384",
+                    jwk.kty
+                ));
+            }
+            let (Some(x), Some(y)) = (jwk.x.as_deref(), jwk.y.as_deref()) else {
+                return Err(anyhow::anyhow!("JWKS EC key missing coordinates"));
+            };
+            DecodingKey::from_ec_components(x, y)
+                .map_err(|e| anyhow::anyhow!("JWKS EC key invalid: {e}"))?
+        } else {
+            if jwk.kty != "RSA" {
+                return Err(anyhow::anyhow!(
+                    "id_token signing key kty {} not RSA",
+                    jwk.kty
+                ));
+            }
+            let n = jwk
+                .n
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("JWKS RSA key missing modulus"))?;
+            let e = jwk
+                .e
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("JWKS RSA key missing exponent"))?;
+            DecodingKey::from_rsa_components(n, e)
+                .map_err(|e| anyhow::anyhow!("JWKS RSA key invalid: {e}"))?
+        };
 
-        let mut validation = Validation::new(Algorithm::RS256);
+        let mut validation = Validation::new(alg);
         validation.set_issuer(&[issuer]);
         validation.set_audience(&[client_id]);
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);

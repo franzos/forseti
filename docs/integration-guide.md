@@ -62,7 +62,7 @@ The issuer is the operator's Forseti URL, without a path or trailing slash. The 
 
 Point your library at the discovery URL and pin `iss` to the `issuer` it returns. Introspection exists only on the operator's internal listener and isn't in discovery (see [Logout, revocation, introspection, device grant, CIMD](#logout-revocation-introspection-device-grant-cimd)).
 
-The JWKS answers `Cache-Control: no-store` and is rate limited per IP (by default 300 per minute and 3000 per hour; the operator can change both). Cache it and refetch when a token names a `kid` you don't have; fetching it on every validation, or from many processes behind one address, gets `429`. Retired keys stay in it after a rotation.
+The JWKS answers `Cache-Control: no-store` and is rate limited per IP (by default 300 per minute and 3000 per hour; the operator can change both). Cache it and refetch when a token names a `kid` you don't have; fetching it on every validation, or from many processes behind one address, gets `429`. Retired keys stay in it for 30 days after a rotation.
 
 ### Client registration
 
@@ -1076,7 +1076,7 @@ If you store a local copy of user data keyed by the `sub` claim, Forseti will te
 When a signed-in user deletes their account from `/settings/account/delete`, Forseti:
 
 1. Enumerates every OAuth2 client they have an active consent grant with.
-2. For each client whose `metadata.forseti.account_deletion_url` is set, Forseti POSTs an RFC 8417 [Security Event Token](https://datatracker.ietf.org/doc/html/rfc8417) (a signed JWT, EdDSA / Ed25519 per [RFC 8037](https://datatracker.ietf.org/doc/html/rfc8037)) carrying a single RISC `account-purged` event to that URL.
+2. For each client whose `metadata.forseti.account_deletion_url` is set, Forseti POSTs an RFC 8417 [Security Event Token](https://datatracker.ietf.org/doc/html/rfc8417) (a signed JWT, EdDSA / Ed25519 per [RFC 8037](https://datatracker.ietf.org/doc/html/rfc8037) by default, or ES384 / P-384 when the operator sets `[webhook].signing_alg = "ES384"`) carrying a single RISC `account-purged` event to that URL.
 3. Retries on failure with exponential backoff (`1m × 2^attempt`, ±25 % jitter, capped at 6 h). Up to 12 attempts or 72 h total — whichever fires first marks the row dead-lettered.
 
 Direction is one-way: portal → app. Apps cannot initiate identity deletion; only the user (from Forseti) or an operator (via `/admin/identities`) can.
@@ -1091,7 +1091,7 @@ The wire format and event vocabulary match Google's [Cross-Account Protection](h
    - Reads the body as a compact JWS (`Content-Type: application/secevent+jwt`), verifies the signature against Forseti's JWKS, and validates the claims (see below).
    - Returns 2xx on success. Anything else triggers a retry. 3xx responses are not followed — the worker disables redirects.
 
-There's no shared secret to mint or exchange. Forseti owns one Ed25519 signing key per installation; receivers verify with the matching public JWK, exactly like Hydra-issued id_tokens.
+There's no shared secret to mint or exchange. Forseti owns one signing key per installation (Ed25519, or P-384 with ES384); receivers verify with the matching public JWK, exactly like Hydra-issued id_tokens. Accept both `EdDSA` and `ES384` so an algorithm change on the operator's side needs nothing from you.
 
 ### Payload shape
 
@@ -1100,6 +1100,8 @@ The body is a compact JWS. Header:
 ```json
 { "alg": "EdDSA", "typ": "secevent+jwt", "kid": "<stable per-portal>" }
 ```
+
+With `[webhook].signing_alg = "ES384"` the header's `alg` is `ES384`.
 
 Decoded claims:
 
@@ -1130,7 +1132,7 @@ Two issuers appear here and they are not the same value when Forseti front-proxi
 On each delivery:
 
 1. Fetch Forseti's signing JWKS from `https://portal.example.com/.well-known/webhook-jwks.json` (also advertised as `webhook_jwks_uri` on the [Forseti discovery document](#forseti-discovery-document)). The endpoint advertises `Cache-Control: max-age=86400`; cache locally by `kid` and refetch on miss.
-2. Read the `kid` from the incoming JWT header, look it up in your cached JWKS, and verify the signature with EdDSA (Ed25519).
+2. Read the `kid` from the incoming JWT header, look it up in your cached JWKS, and verify the signature with the algorithm that key's `alg` names: `EdDSA` (Ed25519) or `ES384` (P-384). Refuse any other `alg`, and a header `alg` that differs from the key's.
 3. Check claims:
    - `iss` equals Forseti's URL you've configured (pin this string; don't trust the JWT body to tell you who it's from).
    - `aud` equals your OAuth2 client_id.
@@ -1140,7 +1142,7 @@ On each delivery:
 
 ### Verifying the SET (Node example)
 
-Use a library. The example below uses [`jose`](https://github.com/panva/jose), which ships JWKS fetching, caching, and JWT verification in a single function call:
+Use a library. The example below uses [`jose`](https://github.com/panva/jose), which ships JWKS fetching, caching, key selection by the header's `kid`, and JWT verification in a single function call:
 
 ```javascript
 import * as jose from "jose";
@@ -1159,7 +1161,7 @@ export async function handleAccountPurged(req, body) {
     issuer: PORTAL,
     audience: AUDIENCE,
     typ: "secevent+jwt",
-    algorithms: ["EdDSA"],
+    algorithms: ["EdDSA", "ES384"],
   });
   const event = payload.events?.[ACCOUNT_PURGED];
   if (!event) throw new Error("not an account-purged SET");
@@ -1173,7 +1175,7 @@ export async function handleAccountPurged(req, body) {
 }
 ```
 
-Every other ecosystem has a comparable library — Python's [`PyJWT`](https://pyjwt.readthedocs.io/) with `PyJWKClient`, Go's [`github.com/golang-jwt/jwt`](https://github.com/golang-jwt/jwt) plus a JWKS fetcher, Java's `nimbus-jose-jwt`. Match the same shape: fetch JWKS by URL, cache by `kid`, verify EdDSA (Ed25519), validate `iss` + `aud` + the RISC event URI.
+Every other ecosystem has a comparable library — Python's [`PyJWT`](https://pyjwt.readthedocs.io/) with `PyJWKClient`, Go's [`github.com/golang-jwt/jwt`](https://github.com/golang-jwt/jwt) plus a JWKS fetcher, Java's `nimbus-jose-jwt`. Match the same shape: fetch JWKS by URL, cache by `kid`, select the key by the header's `kid`, verify with `EdDSA` (Ed25519) or `ES384` (P-384) and nothing else, validate `iss` + `aud` + the RISC event URI.
 
 ### Headers
 
@@ -1191,7 +1193,7 @@ The body itself is the compact JWS; there's no separate transport-level signatur
 
 ### Signing key rotation
 
-Forseti-side signing key is operator-managed — drop a fresh PEM at `[webhook].signing_key_path` and restart. Receivers don't need to do anything special: cache JWKS by `kid` and refetch on miss. Same pattern you already use for id_token JWKS.
+Forseti-side signing key is operator-managed — drop a fresh PEM at `[webhook].signing_key_path` and restart. The operator can publish the next key in the JWKS before switching to it and keep the old one there until no queued SET needs it. The JWKS can therefore hold more than one key, of different types; pick the key by the header's `kid`. Receivers don't need to do anything special: cache JWKS by `kid` and refetch on miss. Same pattern you already use for id_token JWKS.
 
 ### Eventual-consistency fallback
 

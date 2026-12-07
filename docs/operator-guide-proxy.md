@@ -190,6 +190,8 @@ Fine — it's a navigation, not an XHR. Token/userinfo CORS is per-client via `a
 
 **Throttle password logins at the proxy.** The login form posts straight to Kratos, so none of Forseti's limiters see it, and Kratos has no brute-force protection of its own. Cap `POST /kratos/self-service/login` per client IP at the proxy, as the Shape (1) sketch does. The same sketch answers `/kratos/admin/*` with a 404: Kratos's public port redirects admin paths to its internal admin URL, which leaks that hostname.
 
+**Offer the hybrid post-quantum key exchange.** Add `ssl-default-bind-curves X25519MLKEM768:X25519:P-256` to the `global` section so browsers that support X25519MLKEM768 get it and the rest fall back to X25519 or P-256. It needs HAProxy built against OpenSSL 3.5 or later, or AWS-LC.
+
 ### Shape (1) — path-prefixed
 
 ```haproxy

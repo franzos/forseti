@@ -76,6 +76,16 @@
                  class="font-mono text-sm bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">
           <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-resources-self-service-field-template-hint") }}</span>
         </label>
+
+        <label class="flex flex-col gap-stack-xs">
+          <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-resources-self-service-field-id-token-alg") }}</span>
+          <input type="text"
+                 name="self_service_id_token_signed_response_alg"
+                 value="{{ self_service.id_token_alg }}"
+                 placeholder="RS256"
+                 class="font-mono text-sm bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">
+          <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-resources-self-service-field-id-token-alg-hint") }}</span>
+        </label>
       </div>
 
       <div class="flex items-center gap-stack-md mt-stack-sm">

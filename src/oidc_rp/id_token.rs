@@ -30,16 +30,45 @@ struct Claims {
     nonce: Option<String>,
 }
 
+/// ID token signing algorithms accepted from a provider that pins none.
+pub(crate) const ACCEPTED_ALGS: [Algorithm; 8] = [
+    Algorithm::RS256,
+    Algorithm::RS384,
+    Algorithm::RS512,
+    Algorithm::PS256,
+    Algorithm::PS384,
+    Algorithm::PS512,
+    Algorithm::ES256,
+    Algorithm::ES384,
+];
+
+pub(crate) const ACCEPTED_ALG_NAMES: &str =
+    "RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384";
+
+/// An `id_token_signed_response_alg` value; `None` unless it names one of [`ACCEPTED_ALGS`].
+pub(crate) fn parse_alg(name: &str) -> Option<Algorithm> {
+    name.parse().ok().filter(|a| ACCEPTED_ALGS.contains(a))
+}
+
 fn usable(jwk: &Jwk, alg: Algorithm) -> bool {
-    let (kty, crv, name) = match alg {
-        Algorithm::RS256 => ("RSA", None, "RS256"),
-        Algorithm::ES256 => ("EC", Some("P-256"), "ES256"),
+    let (kty, crv) = match alg {
+        Algorithm::RS256
+        | Algorithm::RS384
+        | Algorithm::RS512
+        | Algorithm::PS256
+        | Algorithm::PS384
+        | Algorithm::PS512 => ("RSA", None),
+        Algorithm::ES256 => ("EC", Some("P-256")),
+        Algorithm::ES384 => ("EC", Some("P-384")),
         _ => return false,
     };
     jwk.kty == kty
         && (crv.is_none() || jwk.crv.as_deref() == crv)
         && jwk.use_.as_deref().is_none_or(|u| u == "sig")
-        && jwk.alg.as_deref().is_none_or(|a| a == name)
+        && jwk
+            .alg
+            .as_deref()
+            .is_none_or(|a| a.parse::<Algorithm>().is_ok_and(|a| a == alg))
 }
 
 fn select_key<'a>(
@@ -59,31 +88,33 @@ fn select_key<'a>(
     }
 }
 
-fn decoding_key(jwk: &Jwk, alg: Algorithm) -> Result<DecodingKey, &'static str> {
-    let key = match alg {
-        Algorithm::RS256 => match (jwk.n.as_deref(), jwk.e.as_deref()) {
+fn decoding_key(jwk: &Jwk) -> Result<DecodingKey, &'static str> {
+    let key = if jwk.kty == "RSA" {
+        match (jwk.n.as_deref(), jwk.e.as_deref()) {
             (Some(n), Some(e)) => DecodingKey::from_rsa_components(n, e),
             _ => return Err("signing key is incomplete"),
-        },
-        _ => match (jwk.x.as_deref(), jwk.y.as_deref()) {
+        }
+    } else {
+        match (jwk.x.as_deref(), jwk.y.as_deref()) {
             (Some(x), Some(y)) => DecodingKey::from_ec_components(x, y),
             _ => return Err("signing key is incomplete"),
-        },
+        }
     };
     key.map_err(|_| "signing key is invalid")
 }
 
 /// Validate `id_token` against the issuer's `jwks` and return its `sub`.
-/// Accepts RS256 and ES256 (P-256) only; `now` is unix seconds.
+/// Accepts [`ACCEPTED_ALGS`], or only `pinned` when set; `now` is unix seconds.
 pub(crate) fn verify(
     id_token: &str,
     jwks: &Jwks,
+    pinned: Option<Algorithm>,
     issuer: &str,
     client_id: &str,
     nonce: &str,
     now: i64,
 ) -> Result<String, &'static str> {
-    validate(id_token, jwks, issuer, client_id, nonce, now).map(|(claims, _)| claims.sub)
+    validate(id_token, jwks, pinned, issuer, client_id, nonce, now).map(|(claims, _)| claims.sub)
 }
 
 /// Profile claims of a validated ID token (OIDC Core 5.1). Values of an
@@ -106,13 +137,14 @@ pub(crate) struct IdClaims {
 pub(crate) fn verify_claims(
     id_token: &str,
     jwks: &Jwks,
+    pinned: Option<Algorithm>,
     issuer: &str,
     client_id: &str,
     nonce: &str,
     now: i64,
 ) -> Result<IdClaims, &'static str> {
     use serde_json::Value;
-    let (claims, raw) = validate(id_token, jwks, issuer, client_id, nonce, now)?;
+    let (claims, raw) = validate(id_token, jwks, pinned, issuer, client_id, nonce, now)?;
     let text = |name: &str| match raw.get(name) {
         Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
         _ => None,
@@ -136,17 +168,22 @@ pub(crate) fn verify_claims(
 fn validate(
     id_token: &str,
     jwks: &Jwks,
+    pinned: Option<Algorithm>,
     issuer: &str,
     client_id: &str,
     nonce: &str,
     now: i64,
 ) -> Result<(Claims, serde_json::Value), &'static str> {
     let header = decode_header(id_token).map_err(|_| "ID token header is malformed")?;
-    if !matches!(header.alg, Algorithm::RS256 | Algorithm::ES256) {
+    let accepted = match pinned {
+        Some(alg) => header.alg == alg,
+        None => ACCEPTED_ALGS.contains(&header.alg),
+    };
+    if !accepted {
         return Err("ID token algorithm not accepted");
     }
     let jwk = select_key(jwks, header.alg, header.kid.as_deref())?;
-    let key = decoding_key(jwk, header.alg)?;
+    let key = decoding_key(jwk)?;
 
     // Time and audience checks run below against the caller's `now`.
     let mut validation = Validation::new(header.alg);
@@ -249,6 +286,18 @@ RllZIfBDxQA0QAiej2PmjYzxYaJLFFsvDIdaQqr3CcBwMr1yqVlXpwUZ
     pub(crate) const EC_X: &str = "7lefW6F-gLV_ZHxyN8pVhK66EpuXKkZZWSHwQ8UANEA";
     pub(crate) const EC_Y: &str = "CJ6PY-aNjPFhoksUWy8Mh1pCqvcJwHAyvXKpWVenBRk";
 
+    pub(crate) const P384_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDARAYAudObi/fsQv/qn
+MrSy1C+yXlzYKeU1W16vVvlNSuqtBBm9e+Yw9HAogZDmTw+hZANiAAQ+tZUla3GI
+XEH6zw62Un2IKQvFhYpW5WvWhJckGsdZ8NLQEYOVgwD9dN/LPiXeKLchPJ/xsRXH
+0VdlA/GVD71igYURtu3Rpkt0kLkYrAf3fRhQDOYqNm75CpJps/AV2gM=
+-----END PRIVATE KEY-----
+";
+    pub(crate) const P384_X: &str =
+        "PrWVJWtxiFxB-s8OtlJ9iCkLxYWKVuVr1oSXJBrHWfDS0BGDlYMA_XTfyz4l3ii3";
+    pub(crate) const P384_Y: &str =
+        "ITyf8bEVx9FXZQPxlQ-9YoGFEbbt0aZLdJC5GKwH930YUAzmKjZu-QqSabPwFdoD";
+
     fn jwks(keys: Value) -> Jwks {
         serde_json::from_value(json!({ "keys": keys })).unwrap()
     }
@@ -292,15 +341,92 @@ RllZIfBDxQA0QAiej2PmjYzxYaJLFFsvDIdaQqr3CcBwMr1yqVlXpwUZ
         let mut header = Header::new(alg);
         header.kid = kid.map(str::to_string);
         let key = match alg {
-            Algorithm::RS256 => EncodingKey::from_rsa_pem(RSA_PEM.as_bytes()).unwrap(),
+            Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512 => EncodingKey::from_rsa_pem(RSA_PEM.as_bytes()).unwrap(),
             Algorithm::ES256 => EncodingKey::from_ec_pem(EC_PEM.as_bytes()).unwrap(),
+            Algorithm::ES384 => EncodingKey::from_ec_pem(P384_PEM.as_bytes()).unwrap(),
             _ => EncodingKey::from_secret(b"shared-secret"),
         };
         encode(&header, claims, &key).unwrap()
     }
 
     fn check(token: &str) -> Result<String, &'static str> {
-        verify(token, &default_jwks(), ISS, CLIENT, NONCE, NOW)
+        verify(token, &default_jwks(), None, ISS, CLIENT, NONCE, NOW)
+    }
+
+    fn p384_jwk(kid: &str) -> Value {
+        json!({"kty": "EC", "kid": kid, "crv": "P-384", "x": P384_X, "y": P384_Y})
+    }
+
+    /// One unlabelled RSA key, the P-256 key and the P-384 key.
+    fn all_jwks() -> Jwks {
+        jwks(json!([
+            {"kty": "RSA", "kid": "rsa", "n": RSA_N, "e": RSA_E},
+            ec_jwk("p256"),
+            p384_jwk("p384"),
+        ]))
+    }
+
+    #[test]
+    fn every_accepted_algorithm_verifies_with_a_matching_key() {
+        for alg in ACCEPTED_ALGS {
+            let token = mint(alg, None, &claims());
+            assert_eq!(
+                verify(&token, &all_jwks(), None, ISS, CLIENT, NONCE, NOW),
+                Ok("42".to_string()),
+                "{alg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn key_of_the_wrong_type_or_alg_refused() {
+        let cases = [
+            (Algorithm::ES384, rsa_jwk("k")),
+            (Algorithm::ES384, ec_jwk("k")),
+            (Algorithm::ES256, p384_jwk("k")),
+            (Algorithm::PS256, rsa_jwk("k")),
+            (Algorithm::RS384, rsa_jwk("k")),
+            (Algorithm::PS512, ec_jwk("k")),
+        ];
+        for (alg, key) in cases {
+            let token = mint(alg, Some("k"), &claims());
+            assert_eq!(
+                verify(&token, &jwks(json!([key])), None, ISS, CLIENT, NONCE, NOW).unwrap_err(),
+                "no matching signing key",
+                "{alg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_algorithm_refuses_the_others() {
+        for pin in ACCEPTED_ALGS {
+            for alg in ACCEPTED_ALGS {
+                let token = mint(alg, None, &claims());
+                let result = verify(&token, &all_jwks(), Some(pin), ISS, CLIENT, NONCE, NOW);
+                if alg == pin {
+                    assert_eq!(result.unwrap(), "42");
+                } else {
+                    assert_eq!(result.unwrap_err(), "ID token algorithm not accepted");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parse_alg_names_only_accepted_algorithms() {
+        assert_eq!(parse_alg("PS384"), Some(Algorithm::PS384));
+        assert_eq!(parse_alg("ES384"), Some(Algorithm::ES384));
+        for name in ["HS256", "none", "EdDSA", "rs256", "", "ES512"] {
+            assert_eq!(parse_alg(name), None, "{name}");
+        }
+        let named: Vec<_> = ACCEPTED_ALG_NAMES.split(", ").map(parse_alg).collect();
+        assert_eq!(named, ACCEPTED_ALGS.map(Some));
     }
 
     #[test]
@@ -336,11 +462,14 @@ RllZIfBDxQA0QAiej2PmjYzxYaJLFFsvDIdaQqr3CcBwMr1yqVlXpwUZ
         let set = jwks(json!([rsa_jwk("rsa-1"), rsa_jwk("rsa-2"), ec_jwk("ec-1")]));
         let token = mint(Algorithm::RS256, None, &claims());
         assert_eq!(
-            verify(&token, &set, ISS, CLIENT, NONCE, NOW).unwrap_err(),
+            verify(&token, &set, None, ISS, CLIENT, NONCE, NOW).unwrap_err(),
             "signing key is ambiguous"
         );
         let token = mint(Algorithm::RS256, Some("rsa-2"), &claims());
-        assert_eq!(verify(&token, &set, ISS, CLIENT, NONCE, NOW).unwrap(), "42");
+        assert_eq!(
+            verify(&token, &set, None, ISS, CLIENT, NONCE, NOW).unwrap(),
+            "42"
+        );
     }
 
     #[test]
@@ -359,10 +488,10 @@ RllZIfBDxQA0QAiej2PmjYzxYaJLFFsvDIdaQqr3CcBwMr1yqVlXpwUZ
     fn encryption_key_or_other_curve_not_used() {
         let enc = jwks(json!([{"kty": "RSA", "kid": "k", "use": "enc", "n": RSA_N, "e": RSA_E}]));
         let token = mint(Algorithm::RS256, Some("k"), &claims());
-        assert!(verify(&token, &enc, ISS, CLIENT, NONCE, NOW).is_err());
+        assert!(verify(&token, &enc, None, ISS, CLIENT, NONCE, NOW).is_err());
         let p384 = jwks(json!([{"kty": "EC", "kid": "k", "crv": "P-384", "x": EC_X, "y": EC_Y}]));
         let token = mint(Algorithm::ES256, Some("k"), &claims());
-        assert!(verify(&token, &p384, ISS, CLIENT, NONCE, NOW).is_err());
+        assert!(verify(&token, &p384, None, ISS, CLIENT, NONCE, NOW).is_err());
     }
 
     #[test]
@@ -503,7 +632,7 @@ RllZIfBDxQA0QAiej2PmjYzxYaJLFFsvDIdaQqr3CcBwMr1yqVlXpwUZ
     fn verify_claims_reads_profile() {
         let claims_of = |c: Value| {
             let token = mint(Algorithm::RS256, Some("rsa-1"), &with(c));
-            verify_claims(&token, &default_jwks(), ISS, CLIENT, NONCE, NOW)
+            verify_claims(&token, &default_jwks(), None, ISS, CLIENT, NONCE, NOW)
         };
         let c = claims_of(json!({
             "email": "ada@example.com",
@@ -551,7 +680,7 @@ RllZIfBDxQA0QAiej2PmjYzxYaJLFFsvDIdaQqr3CcBwMr1yqVlXpwUZ
             &with(json!({"nonce": "other"})),
         );
         assert_eq!(
-            verify_claims(&token, &default_jwks(), ISS, CLIENT, NONCE, NOW).unwrap_err(),
+            verify_claims(&token, &default_jwks(), None, ISS, CLIENT, NONCE, NOW).unwrap_err(),
             "ID token nonce does not match"
         );
         let token = mint(
@@ -560,7 +689,7 @@ RllZIfBDxQA0QAiej2PmjYzxYaJLFFsvDIdaQqr3CcBwMr1yqVlXpwUZ
             &with(json!({"aud": "other"})),
         );
         assert_eq!(
-            verify_claims(&token, &default_jwks(), ISS, CLIENT, NONCE, NOW).unwrap_err(),
+            verify_claims(&token, &default_jwks(), None, ISS, CLIENT, NONCE, NOW).unwrap_err(),
             "ID token audience does not include the client"
         );
     }

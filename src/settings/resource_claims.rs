@@ -526,9 +526,17 @@ async fn finish_link(
     };
     let now = i64::try_from(unix_seconds_now()).unwrap_or(i64::MAX);
     let nonce = oidc_rp::derive_nonce(&key, &link.state);
+    let pinned = match ss.id_token_signed_response_alg.as_str() {
+        "" => None,
+        name => match oidc_rp::id_token::parse_alg(name) {
+            Some(alg) => Some(alg),
+            None => return fail(attempt, "id_token_invalid", "flash-claim-failed").await,
+        },
+    };
     let sub = match oidc_rp::id_token::verify(
         &id_token,
         &jwks,
+        pinned,
         &provider.issuer,
         &ss.client_id,
         &nonce,

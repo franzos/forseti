@@ -250,7 +250,7 @@ sequenceDiagram
 
 On the Ory build Kratos runs the provider round trip (see [OIDC / social registration](#oidc--social-registration) and [OIDC login](#oidc-login)). On the native build Forseti does, for the providers in `[[identity.oidc_providers]]`.
 
-`Upstream` (`src/identity_native/upstream.rs:82`) is built at boot by `from_config` (`:127`) without network I/O. `authorize_url` (`:269`) derives the PKCE verifier and the nonce from `state` under the `upstream-pkce` key, so the browser carries nothing secret; `exchange` (`:305`) redeems the code: `oidc` through `discovery::exchange_code_with` and `id_token::verify_claims` (the address is kept only with `email_verified`), GitHub through its token endpoint, `/user` and `/user/emails` (the address marked primary and verified). Discovery is cached for an hour and the JWKS for 10 minutes, with one forced key refresh per minute on an unknown `kid` and the stale copy served for 60 s after a failed refresh; each outbound request times out after 5 s. Links live in `identity_oidc_links`, primary key `(provider, subject)`, `UNIQUE (identity_id, provider)`.
+`Upstream` (`src/identity_native/upstream.rs:82`) is built at boot by `from_config` (`:129`) without network I/O. `authorize_url` (`:292`) derives the PKCE verifier and the nonce from `state` under the `upstream-pkce` key, so the browser carries nothing secret; `exchange` (`:328`) redeems the code: `oidc` through `discovery::exchange_code_with` and `id_token::verify_claims` (the provider's `id_token_signed_response_alg` when set, else RS256/384/512, PS256/384/512, ES256, ES384; the address is kept only with `email_verified`), GitHub through its token endpoint, `/user` and `/user/emails` (the address marked primary and verified). Discovery is cached for an hour and the JWKS for 10 minutes, with one forced key refresh per minute on an unknown `kid` and the stale copy served for 60 s after a failed refresh; each outbound request times out after 5 s. Links live in `identity_oidc_links`, primary key `(provider, subject)`, `UNIQUE (identity_id, provider)`.
 
 **Start** (`start`, `src/identity_native/flows/upstream.rs:189`). `dispatch` sends here a submit with `method=oidc`, or without `method` but with `provider`, `link` or `unlink` (`is_upstream_submit`, `:82`):
 
@@ -894,9 +894,9 @@ Self-service values for registry rows that name an upstream issuer, client id an
 
 `POST /settings/resource-claims/{id}/start`: `settings_resource_claims_start` (`src/settings/resource_claims.rs:308`), CSRF-checked, behind a per-IP bucket of 30 per 10 minutes (`resource_claims_router`, `src/settings/mod.rs:130`) and a per-identity `KeyedQuota` of 10 per 10 minutes. `usable_row` (`src/settings/resource_claims.rs:203`) re-checks enabled, configured and visible. The submitted value must match the template (`claim_template::Template::matches`, `src/claim_template.rs:80`). Discovery (`oidc_rp::discovery::discover`, `src/oidc_rp/discovery.rs:152`) requires the document's `issuer` to equal the configured one and every endpoint on the issuer's origin. A fresh `state` goes into the signed `forseti_claim_link` cookie (`{s,i,r,v}`: state, identity, row, value; 10 minutes, `Path=/settings/resource-claims`, `SameSite=Lax`); the PKCE verifier and nonce are HMACs of `state` under `oidc_rp::link_key(cookie_secret)` (`src/oidc_rp/mod.rs:25`), so the cookie carries no secret.
 
-`GET /settings/resource-claims/callback`: `settings_resource_claims_callback` (`src/settings/resource_claims.rs:397`) and `finish_link` (`src/settings/resource_claims.rs:415`), per-IP bucket of 60 per 10 minutes (`src/settings/mod.rs:145`). Every outcome clears the link cookie. A missing or invalid cookie is logged (`link_missing`) and not audited; with a verified cookie, every failure writes `resource.claim.link_failed` with its reason, in check order: `no_session` (no bounce through login, the code would sit in the return URL), `state_mismatch`, `identity_mismatch`, `upstream_error`, `code_missing`, `not_available` / `template_invalid` / `invalid_value` (the row is re-read; nothing about it is taken from the cookie), `discovery_failed`, `issuer_mismatch` (RFC 9207 `iss`), `exchange_failed`, `jwks_failed`, `id_token_invalid` (`oidc_rp::id_token::verify`, `src/oidc_rp/id_token.rs:78`: RS256/ES256, `iss`, `aud`, `azp`, `exp`, `iat`, nonce), `sub_unrenderable`, `value_mismatch`, `write_failed`. Success writes the key with `kratos::admin_set_metadata_admin_key` (`src/ory/kratos.rs:687`) and audits `resource.claim.linked` (critical).
+`GET /settings/resource-claims/callback`: `settings_resource_claims_callback` (`src/settings/resource_claims.rs:397`) and `finish_link` (`src/settings/resource_claims.rs:415`), per-IP bucket of 60 per 10 minutes (`src/settings/mod.rs:145`). Every outcome clears the link cookie. A missing or invalid cookie is logged (`link_missing`) and not audited; with a verified cookie, every failure writes `resource.claim.link_failed` with its reason, in check order: `no_session` (no bounce through login, the code would sit in the return URL), `state_mismatch`, `identity_mismatch`, `upstream_error`, `code_missing`, `not_available` / `template_invalid` / `invalid_value` (the row is re-read; nothing about it is taken from the cookie), `discovery_failed`, `issuer_mismatch` (RFC 9207 `iss`), `exchange_failed`, `jwks_failed`, `id_token_invalid` (`oidc_rp::id_token::verify`, `src/oidc_rp/id_token.rs:108`: the row's pinned algorithm or RS256/384/512, PS256/384/512, ES256, ES384, `iss`, `aud`, `azp`, `exp`, `iat`, nonce), `sub_unrenderable`, `value_mismatch`, `write_failed`. Success writes the key with `kratos::admin_set_metadata_admin_key` (`src/ory/kratos.rs:687`) and audits `resource.claim.linked` (critical).
 
-`POST /settings/resource-claims/{id}/remove`: `settings_resource_claims_remove` (`src/settings/resource_claims.rs:570`), CSRF-checked, not rate-limited, same `usable_row` gate. `kratos::admin_remove_metadata_admin_key` (`src/ory/kratos.rs:699`) patches out the key and reports whether it held a value: if so, `resource.claim.removed` (critical); if not, "nothing to remove" and no audit row. Failures are logged, not audited.
+`POST /settings/resource-claims/{id}/remove`: `settings_resource_claims_remove` (`src/settings/resource_claims.rs:578`), CSRF-checked, not rate-limited, same `usable_row` gate. `kratos::admin_remove_metadata_admin_key` (`src/ory/kratos.rs:699`) patches out the key and reports whether it held a value: if so, `resource.claim.removed` (critical); if not, "nothing to remove" and no audit row. Failures are logged, not audited.
 
 ```mermaid
 sequenceDiagram
@@ -938,7 +938,7 @@ sequenceDiagram
     P-->>U: 303 /settings/resource-claims (flash)
 ```
 
-The admin side is the claims page, `claims_update` (`src/admin/resources.rs:688`): `validate_self_service` (`src/admin/resources.rs:572`), then `resource_registry::set_claims_and_self_service` (`src/resource_registry.rs:320`) runs the both-direction claim conflict check and the UPDATE in one transaction.
+The admin side is the claims page, `claims_update` (`src/admin/resources.rs:698`): `validate_self_service` (`src/admin/resources.rs:567`), then `resource_registry::set_claims_and_self_service` (`src/resource_registry.rs:529`) runs the both-direction claim conflict check and the UPDATE in one transaction.
 
 ### 2FA / Passkeys
 
@@ -1003,10 +1003,7 @@ deletion endpoint. Handlers in `src/settings/account.rs`; the deletion
 itself is `identity::delete::delete_identity` (`src/identity/delete.rs`),
 shared with the admin page, the `delete-identity` CLI, email reclaim and
 `unverified-prune` (see [Identity deletion](#identity-deletion)); saga
-state in `src/webhook/`; the outbox is `webhook_outbox`. Payloads are
-RFC 8417 Security Event Tokens signed EdDSA (Ed25519) by the Forseti-owned
-key at `[webhook].signing_key_path` and published as JWKS at
-`/.well-known/webhook-jwks.json`.
+state in `src/webhook/`; the outbox is `webhook_outbox`. Payloads are RFC 8417 Security Event Tokens signed EdDSA (Ed25519) or ES384 (P-384), per `[webhook].signing_alg`, by the Forseti-owned key at `[webhook].signing_key_path`, whose public half is published as JWKS at `/.well-known/webhook-jwks.json`.
 
 Direction is one-way: **Forseti → apps**. Apps can clear their local
 copy of user data, but they can't initiate identity deletion — that's
@@ -1051,7 +1048,7 @@ sequenceDiagram
         Hydra--xPortal: error
         Forseti-->>User: error page; identity untouched, no outbox rows
     end
-    Forseti->>DB: enqueue PENDING outbox row per (client, URL) with EdDSA-signed SET as payload
+    Forseti->>DB: enqueue PENDING outbox row per (client, URL) with signed SET as payload
     Forseti->>Hydra: end the subject's OP sessions (best-effort)
     Forseti->>Kratos: admin_delete_identity(user_id)
     alt Kratos delete OK
@@ -1082,27 +1079,11 @@ Key invariants (`TODO.md` §1):
   removed the identity.
 - Crash window between writing PENDING rows and the Kratos delete is
   resolved by `webhook::reconcile_pending` at startup
-  (`src/webhook.rs`): rows older than 5 minutes still in `PENDING`
+  (`src/webhook/outbox.rs`): rows older than 5 minutes still in `PENDING`
   are reconciled against Kratos — if the identity is gone, flip to
   `CONFIRMED`; if it still exists, flip to `ABORTED`.
-- The outbox `payload` column stores a compact JWS — an RFC 8417
-  Security Event Token signed EdDSA (Ed25519, RFC 8037) by the
-  Forseti-owned key loaded at boot
-  (`webhook::SigningKey::load_or_generate`, `src/webhook.rs`).
-  Claims follow Google's Cross-Account Protection / RISC
-  convention: `iss` = Forseti self URL, `aud` = receiver client_id,
-  `jti` = event_id UUID, and a single entry under `events` at the
-  RISC URI
-  `https://schemas.openid.net/secevent/risc/event-type/account-purged`
-  carrying the deleted subject. Header `typ` is `secevent+jwt`
-  per RFC 8417 §2.3 and `kid` is the deterministic
-  `SHA-256(public_key_bytes)[..16]` so receivers' JWKS caches
-  survive Forseti restarts.
-- Receivers verify against the public JWK published at
-  `GET /.well-known/webhook-jwks.json`
-  (handler `webhook::jwks_endpoint`). Cache-Control is set to a
-  day; with the deterministic `kid`, a Forseti restart doesn't
-  invalidate any caches.
+- The outbox `payload` column stores a compact JWS: an RFC 8417 Security Event Token signed EdDSA (Ed25519, RFC 8037) or ES384 (P-384) by the Forseti-owned key loaded at boot (`webhook::SigningKey::load_or_generate`, `src/webhook/signing.rs`). Claims follow Google's Cross-Account Protection / RISC convention: `iss` = Forseti self URL, `aud` = receiver client_id, `jti` = event_id UUID, and a single entry under `events` at the RISC URI `https://schemas.openid.net/secevent/risc/event-type/account-purged` carrying the deleted subject. Header `typ` is `secevent+jwt` per RFC 8417 §2.3 and `kid` is deterministic (Ed25519: base64url(SHA-256(public key))[..16]; P-384: the RFC 7638 thumbprint) so receivers' JWKS caches survive Forseti restarts.
+- Receivers verify against the JWKS published at `GET /.well-known/webhook-jwks.json` (handler `webhook::jwks_endpoint`): the signing key first, then any verification-only keys from `[webhook].verification_jwks_path` (`webhook::load_verification_jwks`, `src/webhook/jwks.rs`). Cache-Control is set to a day; with the deterministic `kid`, a Forseti restart doesn't invalidate any caches.
 - Each delivery carries one Forseti-specific header,
   `X-Forseti-Event: <event_id>`, for body-less dedupe across
   retries. There's no separate transport-level signature — the
@@ -1113,11 +1094,7 @@ Key invariants (`TODO.md` §1):
   save time to reject `http://`, loopback, link-local, RFC1918,
   IMDS, CGNAT, and unique-local IPv6 targets — defence in depth
   against SSRF through a confused-deputy admin action.
-- Signing key rotation is operator-driven: drop a fresh PEM at
-  `[webhook].signing_key_path` and restart. Because the public
-  JWK shape is served from the Forseti-owned file, receivers'
-  JWKS caches refetch on the next `kid` miss with no shared-
-  secret-style coordination needed.
+- Signing key rotation is operator-driven: drop a fresh PEM at `[webhook].signing_key_path` and restart. Because the public JWK shape is served from the Forseti-owned file, receivers' JWKS caches refetch on the next `kid` miss with no shared-secret-style coordination needed. At boot `webhook::check_queued_kids` (`src/webhook/outbox.rs`) refuses to start while a `PENDING` or undelivered `CONFIRMED` row carries a `kid` the JWKS would not publish.
 - Retry: `1m * 2^attempt` with ±25 % jitter, capped at 6 h. Max 12
   attempts or 72 h max age, whichever fires first → `DEAD`.
 - Empty consent-grant set → no outbox writes; only the Kratos delete
@@ -3076,7 +3053,7 @@ one NAT exhaust the poll bucket. The real backoff is Forseti owning the
   token it runs the binding.
 - **`handle_token`** (`src/posix/device.rs:328`) — validates the id_token
   (`OAuthBackend::verify_id_token`; issuer from `[posix].hydra_issuer` ?? the backend issuer on the Hydra build, the backend issuer (`[self].url`) on the built-in OAuth build,
-  audience pinned to `pam_client_id`, `iat` within `id_token_iat_window_secs`),
+  audience pinned to `pam_client_id`, `iat` within `id_token_iat_window_secs`; on the Hydra build `verify_id_token_with_jwks` in `src/ory/hydra.rs` accepts RS256/384/512, PS256/384/512 and ES384 with a JWK of matching type, and refuses ES256 and EdDSA),
   resolves the approver's account by the token `sub`, runs the pure
   `evaluate_binding`, then **atomically** approves (the `WHERE status='pending'`
   guard means a replay after approval never re-approves).

@@ -504,8 +504,11 @@ mod tests {
             .unwrap();
         let key_path =
             std::env::temp_dir().join(format!("forseti-prune-{}.pem", uuid::Uuid::new_v4()));
-        let signing_key =
-            crate::webhook::SigningKey::load_or_generate(&key_path).expect("signing key");
+        let signing_key = crate::webhook::SigningKey::load_or_generate(
+            &key_path,
+            crate::config::WebhookSigningAlg::EdDsa,
+        )
+        .expect("signing key");
         let env = DeleteEnv {
             db: &db,
             identity: &backend,
@@ -622,8 +625,11 @@ mod tests {
         let oauth = crate::backend::build_oauth(&cfg, &db, &[]);
         let key_path =
             std::env::temp_dir().join(format!("forseti-prune-{}.pem", uuid::Uuid::new_v4()));
-        let signing_key =
-            crate::webhook::SigningKey::load_or_generate(&key_path).expect("signing key");
+        let signing_key = crate::webhook::SigningKey::load_or_generate(
+            &key_path,
+            crate::config::WebhookSigningAlg::EdDsa,
+        )
+        .expect("signing key");
         let env = DeleteEnv {
             db: &db,
             identity: &backend,
@@ -718,8 +724,11 @@ mod tests {
     ) -> Result<delete::DeletionReport, DeleteError> {
         let key_path =
             std::env::temp_dir().join(format!("forseti-delete-{}.pem", uuid::Uuid::new_v4()));
-        let signing_key =
-            crate::webhook::SigningKey::load_or_generate(&key_path).expect("signing key");
+        let signing_key = crate::webhook::SigningKey::load_or_generate(
+            &key_path,
+            crate::config::WebhookSigningAlg::EdDsa,
+        )
+        .expect("signing key");
         let env = DeleteEnv {
             db,
             identity,
@@ -933,8 +942,11 @@ mod tests {
         let oauth = crate::ory::test_hydra_backend(&hydra_admin, &hydra_admin);
         let db = crate::orgs::db::test_pool().await;
         let key_path = std::env::temp_dir().join(format!("forseti-prune-{}.pem", Uuid::new_v4()));
-        let signing_key =
-            crate::webhook::SigningKey::load_or_generate(&key_path).expect("signing key");
+        let signing_key = crate::webhook::SigningKey::load_or_generate(
+            &key_path,
+            crate::config::WebhookSigningAlg::EdDsa,
+        )
+        .expect("signing key");
         let env = DeleteEnv {
             db: &db,
             identity: &identity,

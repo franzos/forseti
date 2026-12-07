@@ -147,7 +147,7 @@ Hydra build only; the built-in OAuth build does not read it (see [Built-in OAuth
 
 `cookie_secret` is the root key behind the HMAC for Forseti's signed cookies (one-shot flash, `active_org` switcher, `forseti_app_referrer` handoff, `forseti_claim_link` resource-claim link, CSRF double-submit). Each cookie derives its own key from this secret plus a per-use domain-separation salt (see `src/flash.rs`, `src/orgs/cookie.rs`, `src/handoff/cookie.rs`).
 
-Generate one with `openssl rand -hex 32` (a hex string is decoded to bytes; anything that isn't valid hex is taken as raw UTF-8 bytes). The decoded key must be at least 32 bytes or Forseti hard-fails at boot. Override via `FORSETI_SECURITY__COOKIE_SECRET`.
+Generate one with `openssl rand -hex 32` (a hex string is decoded to bytes; anything that isn't valid hex is taken as raw UTF-8 bytes). The decoded key must be at least 32 bytes or Forseti hard-fails at boot, and so does the commented example value from `config.example.toml`. Override via `FORSETI_SECURITY__COOKIE_SECRET`.
 
 On the default build (Kratos and Hydra), when unset, Forseti generates a 32-byte ephemeral key per process and logs a warning. That means flash, active-org, and app-referrer cookies don't survive a restart, and separate instances can't validate each other's cookies, so **set `cookie_secret` in production** and on any multi-instance deployment. On that build none of these are the session cookie (that's Kratos's), and none are catastrophic on their own (the flash banner is short-lived, the org cookie's selection is re-validated at use, the handoff cookie's `referrer_uri` is re-checked against the Hydra client), but a stable secret avoids the restart churn.
 
@@ -247,7 +247,9 @@ Outbound webhook signing (today: account-deletion fan-out, signed as RFC 8417 Se
 
 | Key                | Type   | Default                          | Description                                                                                                                                                |
 |--------------------|--------|----------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `signing_key_path` | string | `"data/webhook-signing-key.pem"` | On-disk PEM (PKCS#8) Ed25519 key. When missing on boot, Forseti auto-generates a fresh Ed25519 key, writes it `0600`, and logs a warning — back it up. An existing key file with any group or other permission bit still loads, with a warning to `chmod 600` it. Forseti uses Ed25519 (RFC 8037) per NIST SP 800-131A Rev 3 §5.6.4; a file at this path that isn't a valid Ed25519 PKCS#8 PEM is a hard startup error — remove or replace it. |
+| `signing_key_path` | string | `"data/webhook-signing-key.pem"` | On-disk PEM (PKCS#8) private key of the `signing_alg` type: Ed25519 for `EdDSA`, P-384 for `ES384`. When missing on boot, Forseti auto-generates a fresh key of that type, writes it `0600`, and logs a warning — back it up. An existing key file with any group or other permission bit still loads, with a warning to `chmod 600` it. A file at this path that isn't a valid PKCS#8 PEM key of that type is a hard startup error, and so is a valid key of the other type (the message names both) — remove or replace it. |
+| `signing_alg` | string | `"EdDSA"` | `"EdDSA"` (Ed25519, RFC 8037) or `"ES384"` (ECDSA on P-384 with SHA-384); any other value stops the server at boot. The SET header carries this `alg`. With `EdDSA` the `kid` is the first 16 characters of base64url(SHA-256(public key)); with `ES384` it is the RFC 7638 thumbprint of the public JWK, and the JWKS publishes the key as `{"kty": "EC", "crv": "P-384", "x", "y", "use": "sig", "alg": "ES384", "kid"}`. |
+| `verification_jwks_path` | string | unset | A JWKS file (`{"keys": [...]}`) of public keys published at `/.well-known/webhook-jwks.json` after the signing key; nothing is signed with them. Each key needs a unique `kid` other than the signing key's, a `kty` of `RSA`, `EC` or `OKP`, and no private members (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`); anything else is a hard startup error. Unset publishes the signing key alone. |
 | `tick_seconds`        | u64 | `5`     | How often the delivery worker polls the outbox. 1 to 3600. |
 | `max_attempts`        | i32 | `12`    | Delivery attempts before a row is dead-lettered. 1 to 64. |
 | `max_age_hours`       | i64 | `72`    | A row older than this is dead-lettered regardless of attempts. At least 1. |
@@ -258,14 +260,42 @@ A value outside its range stops the server at boot.
 
 #### Rotating the webhook signing key
 
-Rotation is a stop-replace-restart procedure today. There's no key-rollover window — Forseti signs every SET with whatever key it loaded at boot, and `kid` is derived deterministically from the public key, so a key swap means a new `kid`.
+Rotation is a stop-replace-restart procedure. Forseti signs every SET with whatever key it loaded at boot, and `kid` is derived deterministically from the public key, so a key swap means a new `kid`. To keep the old key verifiable while receivers catch up, put its public JWK (copy it from `/.well-known/webhook-jwks.json` before the swap) in the file named by `verification_jwks_path`; remove it once the outbox holds no SET signed with it.
 
-1. Generate a new PEM (Ed25519, PKCS#8) out-of-band, or just delete the existing file and let Forseti regenerate on boot.
+SETs are signed when the event is queued, and a retry sends the stored token unchanged. At boot Forseti reads the `kid` of every queued, undelivered SET (`PENDING` or `CONFIRMED`, not yet delivered) and refuses to start when one isn't published by the signing key or `verification_jwks_path`, naming the `kid`. So a swap can't leave a queued SET whose key receivers can't find: publish the old key, or go back to it until the outbox drains.
+
+Moving to another key or algorithm (for example from `EdDSA` to `ES384`) without a gap for receivers:
+
+1. Generate the new key as a PKCS#8 PEM (ES384: `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out new.pem`; EdDSA: `openssl genpkey -algorithm ed25519 -out new.pem`; then `chmod 600 new.pem`), and publish its public JWK through `verification_jwks_path`. Its `kid` must be the one Forseti will derive once it signs with the key, or receivers' cached JWKS won't match. Forseti has no command that prints a key's JWK, and `/.well-known/webhook-jwks.json` only shows the key it signs with, so build the JWK from the PEM with OpenSSL and coreutils' `basenc`:
+
+   ```sh
+   b64u() { basenc --base64url -w0 | tr -d '='; }
+
+   # ES384: the public point is the last 96 bytes of the DER public key; kid is the RFC 7638 thumbprint
+   openssl pkey -in new.pem -pubout -outform DER | tail -c 96 > pub.bin
+   x=$(head -c 48 pub.bin | b64u); y=$(tail -c 48 pub.bin | b64u)
+   kid=$(printf '{"crv":"P-384","kty":"EC","x":"%s","y":"%s"}' "$x" "$y" | openssl dgst -sha256 -binary | b64u)
+   printf '{"kty":"EC","crv":"P-384","x":"%s","y":"%s","use":"sig","alg":"ES384","kid":"%s"}\n' "$x" "$y" "$kid"
+
+   # EdDSA: the public key is the last 32 bytes; kid is the first 16 characters of base64url(SHA-256(key))
+   openssl pkey -in new.pem -pubout -outform DER | tail -c 32 > pub.bin
+   kid=$(openssl dgst -sha256 -binary pub.bin | b64u | cut -c1-16)
+   printf '{"kty":"OKP","crv":"Ed25519","x":"%s","use":"sig","alg":"EdDSA","kid":"%s"}\n' "$(b64u < pub.bin)" "$kid"
+   ```
+
+   Put the printed object in the file's `keys` array.
+2. Restart Forseti and wait out the JWKS cache time receivers use (the endpoint sends `max-age=86400`, a day).
+3. Switch `signing_alg` and `signing_key_path` to the new key, move the old key's public JWK into `verification_jwks_path` in place of the new one, and restart.
+4. Remove the old JWK from `verification_jwks_path` once no outbox row signed with it remains (rows are delivered or dead-lettered within `max_age_hours`, 72 by default), and restart.
+
+A plain swap of the same algorithm, without publishing the new key first:
+
+1. Generate a new PEM (PKCS#8, of the `signing_alg` type) out-of-band, or just delete the existing file and let Forseti regenerate on boot.
 2. Stop Forseti.
 3. Replace `data/webhook-signing-key.pem` (mode `0600`, owned by the service user).
-4. Start Forseti. It logs the new `kid` and serves the new public key at `/.well-known/webhook-jwks.json`.
+4. Start Forseti. It serves the new public key and its `kid` at `/.well-known/webhook-jwks.json`.
 
-**In-flight deliveries** queued before the swap are already signed with the old `kid` and stay in the outbox. They'll deliver successfully against receivers that re-fetch JWKS on `kid` miss (the integration guide recommends this — see *Idempotency and retries*). Receivers that cache JWKS aggressively and don't refetch on miss will reject them; if you have such integrators, drain `webhook_outbox` (wait for `CONFIRMED` count to reach 0) before rotating.
+**In-flight deliveries** queued before the swap are already signed with the old `kid` and stay in the outbox; Forseti starts only with the old public JWK in `verification_jwks_path`, or after `webhook_outbox` has drained (`SELECT count(*) FROM webhook_outbox WHERE state IN ('PENDING', 'CONFIRMED') AND delivered_at IS NULL` returns 0; delivered rows keep the `CONFIRMED` state). Receivers that cache JWKS aggressively and don't refetch on a `kid` miss reject SETs under the new `kid` until their cache expires; use the four-step order above for them.
 
 Keep at least one backup of the previous key for forensic verification of historical SETs. Don't reuse `kid`s.
 
@@ -360,7 +390,7 @@ The case it's built for is forgejo-mcp. It reads the audience of the user's Forg
 
 **Register a public OAuth2 application at the issuer.** In Forgejo, create an OAuth2 application (user **Settings > Applications**, or the site administration for an instance-wide one) with **Confidential client** unticked and the redirect URI `<self.url>/settings/resource-claims/callback`, e.g. `https://id.example.com/settings/resource-claims/callback`. One redirect URI covers every row that uses the application. There is no client secret to copy: Forseti is a public client with PKCE (S256). Forgejo requires PKCE for public clients and shows its consent screen, with the account name, on every link. Issuers that only allow confidential clients don't work.
 
-**Configure the row.** On the row's claims page (**Edit** in the list, Forseti-wide admins only), the **Self-service** section takes four fields. All four empty turns self-service off; otherwise all four must be valid.
+**Configure the row.** On the row's claims page (**Edit** in the list, Forseti-wide admins only), the **Self-service** section takes five fields. All five empty turns self-service off; otherwise the first four must be valid and the fifth is optional.
 
 | Field | Value |
 |-------|-------|
@@ -368,8 +398,9 @@ The case it's built for is forgejo-mcp. It reads the audience of the user's Forg
 | Issuer URL | Exactly as the issuer's discovery document states `issuer`, character for character, trailing slash or not. Forgejo's is its `ROOT_URL` without the trailing slash, e.g. `https://git.example.com`. `https://` only, no credentials, query or fragment, no `localhost` or loopback/private IP literal, at most 2048 characters. |
 | Client ID | The application's client id. Printable ASCII without spaces, at most 255 characters. |
 | Value template | Letters, digits, `_`, `.`, `:` and `-`, with exactly one `{sub}` (the upstream subject) and at most one `{uuid}` (a canonical lowercase UUID the user enters), at most 128 characters. Forgejo: `u:{sub}:{uuid}`. A template without `{uuid}` needs no input; the user just signs in. |
+| ID token algorithm | Optional, the issuer's `id_token_signed_response_alg`: the one ID token signing algorithm accepted, one of `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`. Empty accepts all eight. |
 
-The save writes one critical `admin.resource.claims_updated` audit row with the previous and new values of all fields, and the list shows a **Self-service** badge on the row. At every link Forseti fetches `<issuer>/.well-known/openid-configuration`; the document's `issuer` must equal the configured value byte for byte, its authorization, token and JWKS endpoints must sit on the issuer's origin, and when it lists `code_challenge_methods_supported` that list must include `S256`. ID tokens must be signed RS256 or ES256. The settings page adds each listed issuer's origin to its CSP `form-action`, so no `[security].extra_form_action` entry is needed.
+The save writes one critical `admin.resource.claims_updated` audit row with the previous and new values of all fields, and the list shows a **Self-service** badge on the row. At every link Forseti fetches `<issuer>/.well-known/openid-configuration`; the document's `issuer` must equal the configured value byte for byte, its authorization, token and JWKS endpoints must sit on the issuer's origin, and when it lists `code_challenge_methods_supported` that list must include `S256`. ID tokens must be signed with the row's ID token algorithm, or with one of the eight when it is empty; the key's `kty`, `crv` (P-256 for ES256, P-384 for ES384) and any `alg` must match. The settings page adds each listed issuer's origin to its CSP `form-action`, so no `[security].extra_form_action` entry is needed.
 
 **A self-service claim is global.** Consent copies a claim by name into tokens for every resource that lists it, so a self-service claim may appear on no other row, neither as that row's self-service claim nor in its access-token claims. Forseti checks both directions on the claims page and the create form (`claim "<name>" is already used by another resource`), and a partial unique index backs it. Ordinary claims can still be shared between rows.
 
@@ -838,7 +869,7 @@ Enrolling a host gives it the *right* to resolve; provisioning is what creates s
 
 On the account page (`/admin/posix/{id}`):
 
-- **Add SSH keys** — paste a public key (`/admin/posix/{id}/keys`). The resolver serves these to sshd's `AuthorizedKeysCommand`. Remove a key from the same page (`/admin/posix/{id}/keys/{key_id}/delete`).
+- **Add SSH keys** — paste a public key (`/admin/posix/{id}/keys`): one OpenSSH line of type `ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-*`, `sk-ssh-ed25519@openssh.com` or `sk-ecdsa-sha2-nistp256@openssh.com`; `ssh-dss` keys are refused. The resolver serves these to sshd's `AuthorizedKeysCommand`. Remove a key from the same page (`/admin/posix/{id}/keys/{key_id}/delete`).
 - **Disable / enable** — toggle the account (`/admin/posix/{id}/disable`, `/admin/posix/{id}/enable`). A disabled account stops resolving (no login, no keys) but its row, uid/gid, and keys are retained, so enabling it again restores the same identifiers. **Disabling frees a seat** — a disabled account doesn't count against the cap.
 - **Delete** (`/admin/posix/{id}/delete`) — remove the account and its POSIX rows outright. Deleting the underlying Kratos identity also purges its POSIX rows at every delete path (the settings page, the admin page, `forseti delete-identity`, email reclaim, `unverified-prune`; see [Deleting an identity](#deleting-an-identity)), and an hourly reconcile sweep catches identities deleted out-of-band via the Kratos admin API (it removes an account only when the identity is missing from the identity list and a lookup by id returns not found) — so an orphaned POSIX account can't keep a deleted identity's login alive.
 
@@ -1224,7 +1255,7 @@ Each row carries:
 - **`resource`** — the canonical resource URI (canonicalised on create; matched across a trailing slash or fragment), or a verbatim non-URI identifier for legacy audiences like `stackpit-web`.
 - **`display_name`**, **`org_id`**, **`enabled`** (the toggle consent actually checks), **`created_by`**, **`created_at`**.
 - **`access_token_claims`** — `metadata_admin` keys copied into tokens for this resource; Forseti-wide admins only. See [Access-token claims from `metadata_admin`](#access-token-claims-from-metadata_admin).
-- **Self-service** (claim, issuer URL, client ID, value template): lets users link the value of one of those claims themselves; Forseti-wide admins only. See [Self-service resource claims](#self-service-resource-claims).
+- **Self-service** (claim, issuer URL, client ID, value template, ID token algorithm): lets users link the value of one of those claims themselves; Forseti-wide admins only. See [Self-service resource claims](#self-service-resource-claims).
 - **Corroboration badge** — an advisory RFC 9728 check, run on create and via the per-row "re-check" button: Forseti fetches `https://{host}/.well-known/oauth-protected-resource{path}` through the same SSRF guard as the CIMD fetcher and compares the document's `resource` and `authorization_servers` against the row and the configured issuer. Statuses: `unchecked` / `corroborated` / `unreachable` / `mismatch`. It **never gates** creation (the app may not be deployed yet) and never binds an audience; non-URI identifiers have nothing to fetch and stay `unchecked`.
 - **Stored scopes** - the document's `scopes_supported`, kept on the row and refreshed on create, on re-check and by the CIMD shim's on-demand re-fetch. Only a `corroborated` document replaces the list; a corroborated document that drops a scope shrinks it, a missing or non-array `scopes_supported` leaves it as it is. On `mismatch` or `unreachable` the stored list stays, so an MCP server outage doesn't refuse scopes that worked a minute ago; disable the row to cut it off. Entries must be RFC 6749 scope tokens without `*`, at most 128 characters, at most 30 per row; anything else is skipped. Every change writes a `resource.scopes_changed` audit row with the added and removed names.
 
@@ -1528,7 +1559,7 @@ Generate fresh values with `openssl rand -base64 64` (cookie/session secrets) or
 - **Kratos's Postgres database** holds every identity, credential hash, and active session. Restoring it restores user accounts.
 - **Hydra's Postgres database** holds OAuth2 client registrations, consent grants, refresh tokens, and the JWKS used to sign id_tokens. Losing the JWKS invalidates every previously-issued id_token's signature.
 - **Forseti's own database** holds organizations, the audit log, the webhook outbox, the resource registry, client trust metadata, and POSIX accounts; on the native build also every identity, credential and session, and on the built-in OAuth build every client, grant, refresh token and the sealed signing keys. Restore a native database with the same `[security].cookie_secret`, or its stored TOTP secrets stay unreadable and the built-in OAuth server refuses to boot. On the default sqlite backend that's `forseti.db` next to the binary: copy it while Forseti is stopped, or use `sqlite3 forseti.db ".backup backup.db"` online (a plain file copy of a live WAL-mode database can be inconsistent). On Postgres, include it in the `pg_dump` routine.
-- **Forseti's webhook signing key** (`[webhook].signing_key_path`, default `data/webhook-signing-key.pem`, created `0600`) signs outbound Security Event Tokens. Without a backup, a rebuilt host mints a fresh key and `kid`, and receivers that pinned the old JWKS reject deliveries (see [Rotating the webhook signing key](#rotating-the-webhook-signing-key)).
+- **Forseti's webhook signing key** (`[webhook].signing_key_path`, default `data/webhook-signing-key.pem`, created `0600`) signs outbound Security Event Tokens. Without a backup, a rebuilt host mints a fresh key and `kid`, receivers that pinned the old JWKS reject deliveries, and Forseti refuses to start while a restored outbox holds undelivered SETs under the old `kid` and that key's public JWK isn't in `verification_jwks_path` (see [Rotating the webhook signing key](#rotating-the-webhook-signing-key)).
 - Take daily logical backups (`pg_dump`) at minimum. Streaming replication or PITR is preferable for production.
 - Test restore quarterly. A backup you have never restored is not a backup.
 

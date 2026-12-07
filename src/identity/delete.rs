@@ -57,7 +57,7 @@ impl<'a> DeleteEnv<'a> {
 pub(crate) fn signing_key_from_config(cfg: &AppConfig) -> anyhow::Result<(SigningKey, bool)> {
     let path = std::path::Path::new(&cfg.webhook.signing_key_path);
     let existed = path.exists();
-    let key = SigningKey::load_or_generate(path)?;
+    let key = SigningKey::load_or_generate(path, cfg.webhook.signing_alg)?;
     Ok((key, !existed))
 }
 

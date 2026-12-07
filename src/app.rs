@@ -145,8 +145,15 @@ pub(crate) async fn run() -> anyhow::Result<()> {
     import_config_resources(&db, &cfg.oauth.allowed_resource_audiences).await;
 
     // Load before the worker spins up so the JWKS endpoint is queryable by the first delivery.
-    let signing_key =
-        webhook::SigningKey::load_or_generate(std::path::Path::new(&cfg.webhook.signing_key_path))?;
+    let mut signing_key = webhook::SigningKey::load_or_generate(
+        std::path::Path::new(&cfg.webhook.signing_key_path),
+        cfg.webhook.signing_alg,
+    )?;
+    if let Some(path) = &cfg.webhook.verification_jwks_path {
+        signing_key.verification_jwks =
+            webhook::load_verification_jwks(std::path::Path::new(path), &signing_key.kid)?.into();
+    }
+    webhook::check_queued_kids(&db, &signing_key).await?;
 
     // One Ctrl+C / SIGTERM fans out to the HTTP listeners and the webhook background tasks.
     let shutdown = CancellationToken::new();
@@ -694,6 +701,11 @@ pub(crate) fn native_cookie_secret(cfg: &AppConfig) -> Arc<[u8]> {
     resolve_cookie_secret(cfg.security.cookie_secret.as_deref(), &cfg.self_.url)
 }
 
+/// Whether `key` is the commented example `cookie_secret` in config.example.toml.
+fn is_example_cookie_secret(key: &[u8]) -> bool {
+    hex::encode(key) == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+
 /// Materialise the master cookie-signing secret. Hex string preferred (`openssl rand -hex 32`);
 /// a 64-char value that isn't valid hex hard-fails boot (typo guard), other lengths fall back
 /// to raw UTF-8 bytes; under 32 bytes hard-fails boot. Missing config falls back to 32
@@ -732,6 +744,14 @@ pub(crate) fn resolve_cookie_secret(configured: Option<&str>, self_url: &str) ->
                  bytes is required for a strong HMAC key. Generate one with `openssl rand -hex \
                  32` (or via FORSETI_SECURITY__COOKIE_SECRET) and restart.",
                 key.len()
+            );
+            std::process::exit(1);
+        }
+        if is_example_cookie_secret(&key) {
+            eprintln!(
+                "config error: [security].cookie_secret is the example value from \
+                 config.example.toml, which anyone can read. Generate one with `openssl rand \
+                 -hex 32` (or via FORSETI_SECURITY__COOKIE_SECRET) and restart."
             );
             std::process::exit(1);
         }
@@ -937,7 +957,8 @@ pub(crate) async fn strict_frame_for_sensitive(
 mod tests {
     use super::{
         ExtraFormAction, MAX_EXTRA_FORM_ACTION, allow_form_action_to, build_csp, csp_form_action,
-        csp_origin_source, resolve_cookie_secret, worker_stale_threshold_secs,
+        csp_origin_source, is_example_cookie_secret, resolve_cookie_secret,
+        worker_stale_threshold_secs,
     };
 
     #[cfg(feature = "identity-native")]
@@ -973,6 +994,7 @@ mod tests {
             client_secret: Some("s".into()),
             client_secret_env: None,
             scopes: None,
+            id_token_signed_response_alg: None,
         }];
         let err = check_native_identity(&cfg).unwrap_err();
         assert!(err.contains("issuer URL must use https://"), "{err}");
@@ -1027,6 +1049,18 @@ mod tests {
         let raw = "x".repeat(40);
         let key = resolve_cookie_secret(Some(&raw), "http://localhost:3000");
         assert_eq!(&*key, raw.as_bytes());
+    }
+
+    #[test]
+    fn example_cookie_secret_is_recognised_after_decoding() {
+        let example = "0123456789abcdef".repeat(4);
+        assert!(is_example_cookie_secret(&hex::decode(&example).unwrap()));
+        assert!(is_example_cookie_secret(
+            &hex::decode(example.to_uppercase()).unwrap()
+        ));
+        let ci = "6369206e61746976652074657374206b6579206e6f742061207365637265742e";
+        assert!(!is_example_cookie_secret(&hex::decode(ci).unwrap()));
+        assert!(!is_example_cookie_secret(example.as_bytes()));
     }
 
     #[test]

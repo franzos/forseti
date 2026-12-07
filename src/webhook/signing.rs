@@ -1,10 +1,10 @@
-//! Ed25519 signing key load/generate, JWS signing, SET minting, subject extraction.
+//! Ed25519 or P-384 signing key load/generate, JWS signing, SET minting, subject extraction.
 //!
 //! ## Signing
 //!
 //! Every payload is a compact-serialised RFC 8417 Security Event Token
-//! (SET) signed EdDSA (RFC 8037) against the Forseti-owned key at
-//! `[webhook].signing_key_path`. Receivers verify with the matching JWK
+//! (SET) signed EdDSA (RFC 8037, the default) or ES384 against the
+//! Forseti-owned key at `[webhook].signing_key_path`. Receivers verify with the matching JWK
 //! served from `/.well-known/webhook-jwks.json` — same library + pattern
 //! they already use for id_token validation.
 //!
@@ -16,10 +16,11 @@
 
 use std::path::Path;
 
+use aws_lc_rs::signature::{ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
 use base64::Engine;
 use chrono::{DateTime, Utc};
-use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
-use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePrivateKey};
+use ed25519_dalek::pkcs8::spki::der::pem::{self, LineEnding};
+use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePrivateKey, SecretDocument};
 use ed25519_dalek::{SigningKey as EdSigningKey, VerifyingKey};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde::Serialize;
@@ -28,8 +29,24 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::event_type;
+use crate::config::WebhookSigningAlg;
 
-/// Forseti-owned Ed25519 signing key + the pre-derived public JWK we hand
+fn alg_name(alg: WebhookSigningAlg) -> &'static str {
+    match alg {
+        WebhookSigningAlg::EdDsa => "EdDSA",
+        WebhookSigningAlg::Es384 => "ES384",
+    }
+}
+
+/// The PKCS#8 DER of `pem` when it holds a P-384 private key.
+fn p384_der(pem: &str) -> Option<SecretDocument> {
+    let (label, doc) = SecretDocument::from_pem(pem).ok()?;
+    (label == "PRIVATE KEY"
+        && EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, doc.as_bytes()).is_ok())
+    .then_some(doc)
+}
+
+/// Forseti-owned Ed25519 or P-384 signing key + the pre-derived public JWK we hand
 /// out at `/.well-known/webhook-jwks.json`. Cloned around via `Arc` (held
 /// in `AppState`) so handlers don't have to re-parse the PEM on every
 /// request.
@@ -38,12 +55,16 @@ pub struct SigningKey {
     /// Pre-parsed `EncodingKey` built once at load time. `EncodingKey` is
     /// opaque but `Clone`, so cloning a `SigningKey` is cheap.
     encoding_key: EncodingKey,
-    /// Deterministic JWK `kid`: base64url(SHA-256(public key bytes))[..16].
+    alg: Algorithm,
+    /// Deterministic JWK `kid`: base64url(SHA-256(public key bytes))[..16] for Ed25519, the
+    /// RFC 7638 thumbprint for P-384.
     pub kid: String,
     /// Pre-serialised JWK ready for the JWKS endpoint. `serde_json::Value`
     /// rather than the typed `jsonwebtoken::jwk::Jwk` because the endpoint
     /// just splats the value into a `{ "keys": [...] }` envelope.
     pub jwk: serde_json::Value,
+    /// Verification-only public JWKs published after [`Self::jwk`]; see `load_verification_jwks`.
+    pub verification_jwks: std::sync::Arc<[serde_json::Value]>,
 }
 
 impl std::fmt::Debug for SigningKey {
@@ -55,33 +76,92 @@ impl std::fmt::Debug for SigningKey {
 }
 
 impl SigningKey {
-    /// Load the Ed25519 private key from `path`, generating + persisting a
+    /// Load the `alg` private key from `path`, generating + persisting a
     /// fresh key when the file is missing. The file is created with `0600`
     /// permissions from the start. An existing file that isn't a valid
-    /// Ed25519 PKCS#8 PEM is a hard error — the operator must remove or
-    /// replace it deliberately.
-    pub fn load_or_generate(path: &Path) -> anyhow::Result<Self> {
-        let key = if path.exists() {
-            let pem = std::fs::read_to_string(path)
-                .map_err(|e| anyhow::anyhow!("read webhook signing key {path:?}: {e}"))?;
-            warn_if_group_or_world_accessible(path);
-            EdSigningKey::from_pkcs8_pem(&pem).map_err(|e| {
-                anyhow::anyhow!(
-                    "webhook signing key {path:?} is not a valid Ed25519 PKCS#8 PEM ({e}); \
-                     remove or replace it with a valid key, or delete it to have Forseti \
-                     generate a fresh one"
-                )
-            })?
-        } else {
+    /// PKCS#8 PEM key of that algorithm is a hard error — the operator must
+    /// remove or replace it deliberately.
+    pub fn load_or_generate(path: &Path, alg: WebhookSigningAlg) -> anyhow::Result<Self> {
+        let name = alg_name(alg);
+        if !path.exists() {
             tracing::warn!(
                 path = %path.display(),
-                "webhook signing key not found; generating a fresh Ed25519 key. \
+                alg = name,
+                "webhook signing key not found; generating a fresh key. \
                  Back up this file with the rest of your Forseti state — losing it \
                  forces every integrator to reload their JWKS cache."
             );
-            generate_and_persist(path)?
+            return match alg {
+                WebhookSigningAlg::EdDsa => Self::from_key(&generate_and_persist(path)?),
+                WebhookSigningAlg::Es384 => {
+                    let pkcs8 = EcdsaKeyPair::generate(&ECDSA_P384_SHA384_FIXED_SIGNING)
+                        .and_then(|pair| pair.to_pkcs8v1())
+                        .map_err(|_| anyhow::anyhow!("generate a P-384 webhook signing key"))?;
+                    let pem = pem::encode_string("PRIVATE KEY", LineEnding::LF, pkcs8.as_ref())
+                        .map_err(|e| anyhow::anyhow!("encode webhook signing key: {e}"))?;
+                    persist_new_key(path, &pem)?;
+                    Self::from_p384_der(pkcs8.as_ref())
+                }
+            };
+        }
+        let pem = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("read webhook signing key {path:?}: {e}"))?;
+        warn_if_group_or_world_accessible(path);
+        let ed = EdSigningKey::from_pkcs8_pem(&pem).ok();
+        let p384 = p384_der(&pem);
+        match (alg, ed, p384) {
+            (WebhookSigningAlg::EdDsa, Some(key), _) => Self::from_key(&key),
+            (WebhookSigningAlg::Es384, _, Some(der)) => Self::from_p384_der(der.as_bytes()),
+            (_, Some(_), _) | (_, _, Some(_)) => {
+                let found = if alg == WebhookSigningAlg::EdDsa {
+                    "ES384"
+                } else {
+                    "EdDSA"
+                };
+                Err(anyhow::anyhow!(
+                    "webhook signing key {path:?} holds an {found} key but [webhook].signing_alg is \
+                     \"{name}\"; set signing_alg = \"{found}\" or point signing_key_path at an \
+                     {name} key"
+                ))
+            }
+            _ => Err(anyhow::anyhow!(
+                "webhook signing key {path:?} is not a valid {name} PKCS#8 PEM; remove or \
+                 replace it with a valid key, or delete it to have Forseti generate a fresh one"
+            )),
+        }
+    }
+
+    /// The `kid` is the RFC 7638 thumbprint of the public JWK.
+    fn from_p384_der(pkcs8: &[u8]) -> anyhow::Result<Self> {
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, pkcs8)
+            .map_err(|_| anyhow::anyhow!("webhook signing key is not a P-384 PKCS#8 key"))?;
+        let point = pair.public_key().as_ref();
+        let [0x04, coords @ ..] = point else {
+            anyhow::bail!("webhook signing key has no uncompressed P-384 public point");
         };
-        Self::from_key(&key)
+        if coords.len() != 96 {
+            anyhow::bail!("webhook signing key has no uncompressed P-384 public point");
+        }
+        let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let (x, y) = (b64(&coords[..48]), b64(&coords[48..]));
+        let canonical = format!(r#"{{"crv":"P-384","kty":"EC","x":"{x}","y":"{y}"}}"#);
+        let kid = b64(&Sha256::digest(canonical.as_bytes()));
+        let jwk = json!({
+            "kty": "EC",
+            "crv": "P-384",
+            "use": "sig",
+            "alg": "ES384",
+            "kid": kid,
+            "x": x,
+            "y": y,
+        });
+        Ok(Self {
+            encoding_key: EncodingKey::from_ec_der(pkcs8),
+            alg: Algorithm::ES384,
+            kid,
+            jwk,
+            verification_jwks: std::sync::Arc::new([]),
+        })
     }
 
     /// A key that lives only in memory.
@@ -118,15 +198,26 @@ impl SigningKey {
 
         Ok(Self {
             encoding_key,
+            alg: Algorithm::EdDSA,
             kid,
             jwk,
+            verification_jwks: std::sync::Arc::new([]),
         })
     }
 
+    /// Every `kid` the JWKS endpoint publishes: this key's, then the verification-only ones.
+    pub fn published_kids(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.kid.as_str()).chain(
+            self.verification_jwks
+                .iter()
+                .filter_map(|k| k["kid"].as_str()),
+        )
+    }
+
     /// Encode a SET as a compact JWS using this key. Headers carry
-    /// `alg=EdDSA`, `kid=<this key>`, `typ=secevent+jwt` (RFC 8417 §2.3).
+    /// `alg=<EdDSA|ES384>`, `kid=<this key>`, `typ=secevent+jwt` (RFC 8417 §2.3).
     fn sign<T: Serialize>(&self, claims: &T) -> anyhow::Result<String> {
-        let mut header = Header::new(Algorithm::EdDSA);
+        let mut header = Header::new(self.alg);
         header.kid = Some(self.kid.clone());
         header.typ = Some("secevent+jwt".to_string());
         jsonwebtoken::encode(&header, claims, &self.encoding_key)
@@ -165,15 +256,18 @@ fn generate_and_persist(path: &Path) -> anyhow::Result<EdSigningKey> {
         .try_fill_bytes(&mut seed)
         .map_err(|e| anyhow::anyhow!("draw Ed25519 key seed from SysRng: {e}"))?;
     let key = EdSigningKey::from_bytes(&seed);
-    persist_new_key(path, &key)?;
+    let pem = key
+        .to_pkcs8_pem(LineEnding::LF)
+        .map_err(|e| anyhow::anyhow!("serialise generated webhook signing key: {e}"))?;
+    persist_new_key(path, &pem)?;
     Ok(key)
 }
 
-/// Write a freshly-generated key to `path`, created `0600` at open time so
+/// Write a freshly-generated PEM key to `path`, created `0600` at open time so
 /// the private key is never world-readable, even transiently. Creates the
 /// parent directory if needed. `create_new` (O_EXCL) is safe here: the
 /// caller only generates when the file is missing.
-fn persist_new_key(path: &Path, key: &EdSigningKey) -> anyhow::Result<()> {
+fn persist_new_key(path: &Path, pem: &str) -> anyhow::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -184,9 +278,6 @@ fn persist_new_key(path: &Path, key: &EdSigningKey) -> anyhow::Result<()> {
             anyhow::anyhow!("create parent dir {parent:?} for webhook signing key: {e}")
         })?;
     }
-    let pem = key
-        .to_pkcs8_pem(LineEnding::LF)
-        .map_err(|e| anyhow::anyhow!("serialise generated webhook signing key: {e}"))?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -292,7 +383,8 @@ mod tests {
         KEY.get_or_init(|| {
             let dir = tempdir_path();
             let path = dir.join("test-key.pem");
-            SigningKey::load_or_generate(&path).expect("generate test key")
+            SigningKey::load_or_generate(&path, WebhookSigningAlg::EdDsa)
+                .expect("generate test key")
         })
         .clone()
     }
@@ -389,8 +481,8 @@ mod tests {
         let dir = tempdir_path();
         let path = dir.join("kid-stability.pem");
         let _ = std::fs::remove_file(&path);
-        let a = SigningKey::load_or_generate(&path).expect("first load");
-        let b = SigningKey::load_or_generate(&path).expect("second load");
+        let a = SigningKey::load_or_generate(&path, WebhookSigningAlg::EdDsa).expect("first load");
+        let b = SigningKey::load_or_generate(&path, WebhookSigningAlg::EdDsa).expect("second load");
         assert_eq!(a.kid, b.kid);
         assert_eq!(a.kid.len(), 16);
         let _ = std::fs::remove_file(&path);
@@ -418,7 +510,7 @@ mod tests {
         let dir = tempdir_path();
         let path = dir.join("perms.pem");
         let _ = std::fs::remove_file(&path);
-        SigningKey::load_or_generate(&path).expect("generate");
+        SigningKey::load_or_generate(&path, WebhookSigningAlg::EdDsa).expect("generate");
         let mode = std::fs::metadata(&path)
             .expect("stat generated key")
             .permissions()
@@ -449,9 +541,11 @@ mod tests {
         let dir = tempdir_path();
         let path = dir.join("loose.pem");
         let _ = std::fs::remove_file(&path);
-        let generated = SigningKey::load_or_generate(&path).expect("generate");
+        let generated =
+            SigningKey::load_or_generate(&path, WebhookSigningAlg::EdDsa).expect("generate");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-        let loaded = SigningKey::load_or_generate(&path).expect("loose key loads");
+        let loaded =
+            SigningKey::load_or_generate(&path, WebhookSigningAlg::EdDsa).expect("loose key loads");
         assert_eq!(loaded.kid, generated.kid);
         let _ = std::fs::remove_file(&path);
     }
@@ -467,11 +561,19 @@ mod tests {
         let dir = tempdir_path();
         let path = dir.join("dalek2.pem");
         std::fs::write(&path, DALEK2_PEM).expect("write golden pem");
-        let loaded = SigningKey::load_or_generate(&path).expect("dalek 2 key loads");
+        let loaded = SigningKey::load_or_generate(&path, WebhookSigningAlg::EdDsa)
+            .expect("dalek 2 key loads");
         assert_eq!(loaded.kid, "Vkdap1RjR0wChd9d");
         assert_eq!(
-            loaded.jwk["x"],
-            "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+            loaded.jwk,
+            json!({
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "use": "sig",
+                "alg": "EdDSA",
+                "kid": "Vkdap1RjR0wChd9d",
+                "x": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+            })
         );
         let reencoded = EdSigningKey::from_pkcs8_pem(DALEK2_PEM)
             .expect("decode golden pem")
@@ -493,7 +595,108 @@ mod tests {
             "-----BEGIN PRIVATE KEY-----\nnot-actually-a-key\n-----END PRIVATE KEY-----\n",
         )
         .expect("seed invalid pem");
-        assert!(SigningKey::load_or_generate(&path).is_err());
+        assert!(SigningKey::load_or_generate(&path, WebhookSigningAlg::EdDsa).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn fresh_key(name: &str, alg: WebhookSigningAlg) -> (std::path::PathBuf, SigningKey) {
+        let path = tempdir_path().join(name);
+        let _ = std::fs::remove_file(&path);
+        let key = SigningKey::load_or_generate(&path, alg).expect("generate");
+        (path, key)
+    }
+
+    #[test]
+    fn es384_set_verifies_against_the_published_jwk() {
+        use jsonwebtoken::jwk::{Jwk, ThumbprintHash};
+        use std::os::unix::fs::PermissionsExt as _;
+        let (path, key) = fresh_key("es384.pem", WebhookSigningAlg::Es384);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let jws = sign_set(
+            &key,
+            ISSUERS,
+            Uuid::new_v4(),
+            "user-1",
+            "client-abc",
+            Utc::now(),
+        )
+        .expect("sign");
+        let header = jsonwebtoken::decode_header(&jws).unwrap();
+        assert_eq!(header.alg, Algorithm::ES384);
+        assert_eq!(header.typ.as_deref(), Some("secevent+jwt"));
+        assert_eq!(header.kid.as_deref(), Some(key.kid.as_str()));
+
+        let jwk: Jwk = serde_json::from_value(key.jwk.clone()).unwrap();
+        assert_eq!(jwk.thumbprint(ThumbprintHash::SHA256).unwrap(), key.kid);
+        let mut validation = jsonwebtoken::Validation::new(Algorithm::ES384);
+        validation.set_audience(&["client-abc"]);
+        validation.set_issuer(&[ISSUERS.set]);
+        validation.set_required_spec_claims(&["iss", "aud"]);
+        let decoding = jsonwebtoken::DecodingKey::from_jwk(&jwk).unwrap();
+        let data = jsonwebtoken::decode::<serde_json::Value>(&jws, &decoding, &validation)
+            .expect("verifies with the published JWK");
+        assert_eq!(
+            data.claims["events"][event_type::ACCOUNT_PURGED]["subject"]["sub"],
+            "user-1"
+        );
+
+        let reloaded = SigningKey::load_or_generate(&path, WebhookSigningAlg::Es384).unwrap();
+        assert_eq!(reloaded.kid, key.kid);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn es384_jwk_shape() {
+        let (path, key) = fresh_key("es384-shape.pem", WebhookSigningAlg::Es384);
+        let mut members: Vec<_> = key.jwk.as_object().unwrap().keys().cloned().collect();
+        members.sort();
+        assert_eq!(members, ["alg", "crv", "kid", "kty", "use", "x", "y"]);
+        assert_eq!(key.jwk["kty"], "EC");
+        assert_eq!(key.jwk["crv"], "P-384");
+        assert_eq!(key.jwk["alg"], "ES384");
+        assert_eq!(key.jwk["use"], "sig");
+        assert_eq!(key.jwk["kid"], key.kid);
+        for c in ["x", "y"] {
+            let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(key.jwk[c].as_str().unwrap())
+                .unwrap();
+            assert_eq!(raw.len(), 48, "{c}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn key_type_must_match_signing_alg() {
+        let (ed_path, _) = fresh_key("mismatch-ed.pem", WebhookSigningAlg::EdDsa);
+        let err = SigningKey::load_or_generate(&ed_path, WebhookSigningAlg::Es384)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(r#"holds an EdDSA key but [webhook].signing_alg is "ES384""#),
+            "{err}"
+        );
+        let (ec_path, _) = fresh_key("mismatch-ec.pem", WebhookSigningAlg::Es384);
+        let err = SigningKey::load_or_generate(&ec_path, WebhookSigningAlg::EdDsa)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(r#"holds an ES384 key but [webhook].signing_alg is "EdDSA""#),
+            "{err}"
+        );
+        let _ = std::fs::remove_file(&ed_path);
+        let _ = std::fs::remove_file(&ec_path);
+    }
+
+    #[test]
+    fn a_p256_key_is_not_an_es384_key() {
+        let path = tempdir_path().join("p256.pem");
+        std::fs::write(&path, crate::oidc_rp::id_token::tests::EC_PEM).unwrap();
+        let err = SigningKey::load_or_generate(&path, WebhookSigningAlg::Es384)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is not a valid ES384 PKCS#8 PEM"), "{err}");
         let _ = std::fs::remove_file(&path);
     }
 }

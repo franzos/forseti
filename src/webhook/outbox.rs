@@ -129,6 +129,34 @@ pub async fn enqueue_pending(
     Ok(row_ids)
 }
 
+/// Refuses when an undelivered row was signed under a `kid` that `key` does not publish: SETs are
+/// signed at enqueue and sent as stored, so a switched signing key must keep the old one published.
+pub async fn check_queued_kids(db: &DbPool, key: &SigningKey) -> anyhow::Result<()> {
+    let payloads: Vec<String> = db_interact!(db, |conn| {
+        webhook_outbox::table
+            .filter(webhook_outbox::state.eq_any([state::PENDING, state::CONFIRMED]))
+            .filter(webhook_outbox::delivered_at.is_null())
+            .select(webhook_outbox::payload)
+            .load::<String>(conn)
+    })?;
+    let published: std::collections::HashSet<&str> = key.published_kids().collect();
+    for payload in &payloads {
+        let kid = jsonwebtoken::decode_header(payload)
+            .ok()
+            .and_then(|h| h.kid)
+            .unwrap_or_default();
+        if !published.contains(kid.as_str()) {
+            anyhow::bail!(
+                "webhook_outbox holds undelivered SETs signed with kid {kid:?}, which \
+                 /.well-known/webhook-jwks.json would not publish; add that key's public JWK to \
+                 [webhook].verification_jwks_path, or go back to the previous signing key until \
+                 the outbox drains"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Flip every PENDING row for an event to CONFIRMED so the worker can
 /// pick them up. Called immediately after Kratos confirms the identity is
 /// gone.
@@ -308,4 +336,46 @@ pub async fn reconcile_pending(db: &DbPool, identity: &IdentityImpl) -> anyhow::
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::WebhookSigningAlg;
+
+    #[tokio::test]
+    async fn a_switched_key_must_keep_the_queued_kid_published() {
+        let db = crate::db::test_pool().await;
+        let old = SigningKey::ephemeral();
+        let issuers = SetIssuers {
+            set: "https://forseti.example.com",
+            subject: "https://forseti.example.com/hydra",
+        };
+        let target = WebhookTarget {
+            client_id: "rp".into(),
+            url: "https://rp.example.com/hook".into(),
+        };
+        enqueue_pending(
+            &db,
+            &old,
+            issuers,
+            Uuid::new_v4(),
+            "u-1",
+            Utc::now(),
+            &[target],
+        )
+        .await
+        .unwrap();
+        check_queued_kids(&db, &old).await.unwrap();
+
+        let path =
+            std::env::temp_dir().join(format!("forseti-outbox-switch-{}.pem", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut new = SigningKey::load_or_generate(&path, WebhookSigningAlg::Es384).unwrap();
+        let err = check_queued_kids(&db, &new).await.unwrap_err();
+        assert!(err.to_string().contains(&old.kid), "{err}");
+        new.verification_jwks = vec![old.jwk.clone()].into();
+        check_queued_kids(&db, &new).await.unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
 }

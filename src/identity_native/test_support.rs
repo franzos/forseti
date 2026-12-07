@@ -268,6 +268,7 @@ mod stubs {
             client_secret: Some(STUB_CLIENT_SECRET.into()),
             client_secret_env: None,
             scopes: None,
+            id_token_signed_response_alg: None,
         }
     }
 

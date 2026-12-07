@@ -27,6 +27,7 @@ use crate::backend::OAuthBackend;
 use crate::csrf::{CsrfForm, NoPayload};
 use crate::extractors::{Csrf, RequireAdminScoped};
 use crate::format::humanise_timestamp;
+use crate::oidc_rp::id_token;
 use crate::orgs::AdminScope;
 use crate::page_chrome::PageChrome;
 use crate::protected_resource;
@@ -532,6 +533,7 @@ struct SelfServiceFields {
     issuer: String,
     client_id: String,
     template: String,
+    id_token_alg: String,
 }
 
 impl SelfServiceFields {
@@ -541,6 +543,7 @@ impl SelfServiceFields {
             issuer: row.self_service_issuer.clone(),
             client_id: row.self_service_client_id.clone(),
             template: row.self_service_template.clone(),
+            id_token_alg: row.self_service_id_token_signed_response_alg.clone(),
         }
     }
 
@@ -550,12 +553,16 @@ impl SelfServiceFields {
             issuer: form.self_service_issuer.trim().to_string(),
             client_id: form.self_service_client_id.trim().to_string(),
             template: form.self_service_template.trim().to_string(),
+            id_token_alg: form
+                .self_service_id_token_signed_response_alg
+                .trim()
+                .to_string(),
         }
     }
 }
 
-/// All four fields empty turns self-service off; otherwise every field must
-/// be valid. The issuer is kept as entered: discovery compares it verbatim to
+/// All fields empty turns self-service off; otherwise every required field
+/// must be valid. The issuer is kept as entered: discovery compares it verbatim to
 /// the document's `issuer`.
 fn validate_self_service(
     claims: &[String],
@@ -567,8 +574,14 @@ fn validate_self_service(
         issuer,
         client_id,
         template,
+        id_token_alg,
     } = fields;
-    if claim.is_empty() && issuer.is_empty() && client_id.is_empty() && template.is_empty() {
+    if claim.is_empty()
+        && issuer.is_empty()
+        && client_id.is_empty()
+        && template.is_empty()
+        && id_token_alg.is_empty()
+    {
         return Ok(None);
     }
     if !claims.iter().any(|c| c == claim) {
@@ -592,11 +605,18 @@ fn validate_self_service(
         );
     }
     crate::claim_template::Template::parse(template).map_err(|e| format!("Value {e}."))?;
+    if !id_token_alg.is_empty() && id_token::parse_alg(id_token_alg).is_none() {
+        return Err(format!(
+            "ID token algorithm must be empty or one of {}.",
+            id_token::ACCEPTED_ALG_NAMES
+        ));
+    }
     Ok(Some(SelfService {
         claim: claim.clone(),
         issuer: issuer.clone(),
         client_id: client_id.clone(),
         template: template.clone(),
+        id_token_signed_response_alg: id_token_alg.clone(),
     }))
 }
 
@@ -671,6 +691,8 @@ pub struct ClaimsForm {
     self_service_client_id: String,
     #[serde(default)]
     self_service_template: String,
+    #[serde(default)]
+    self_service_id_token_signed_response_alg: String,
 }
 
 pub async fn claims_update(
@@ -730,10 +752,12 @@ pub async fn claims_update(
                 "previous_self_service_issuer" => row.self_service_issuer.as_str(),
                 "previous_self_service_client_id" => row.self_service_client_id.as_str(),
                 "previous_self_service_template" => row.self_service_template.as_str(),
+                "previous_self_service_alg" => row.self_service_id_token_signed_response_alg.as_str(),
                 "self_service_claim" => fields.claim,
                 "self_service_issuer" => fields.issuer,
                 "self_service_client_id" => fields.client_id,
                 "self_service_template" => fields.template,
+                "self_service_alg" => fields.id_token_alg,
             ))
             .critical(),
     )
@@ -895,6 +919,7 @@ mod tests {
             issuer: issuer.to_string(),
             client_id: client_id.to_string(),
             template: template.to_string(),
+            id_token_alg: String::new(),
         }
     }
 
@@ -918,10 +943,19 @@ mod tests {
                 issuer: "https://git.example.com/".to_string(),
                 client_id: "abc-123".to_string(),
                 template: "u:{sub}:{uuid}".to_string(),
+                id_token_signed_response_alg: String::new(),
             }))
         );
         let http = fields("forgejo_aud", "http://127.0.0.1:8092/default", "c", "{sub}");
         assert!(validate_self_service(&claims, &http, true).is_ok());
+        let pinned = SelfServiceFields {
+            id_token_alg: "ES384".to_string(),
+            ..ok
+        };
+        let ss = validate_self_service(&claims, &pinned, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ss.id_token_signed_response_alg, "ES384");
     }
 
     #[test]
@@ -971,6 +1005,20 @@ mod tests {
             (
                 fields("forgejo_aud", "https://git.example.com/", "c", "u|{sub}"),
                 "template literals",
+            ),
+            (
+                SelfServiceFields {
+                    id_token_alg: "HS256".to_string(),
+                    ..fields("forgejo_aud", "https://git.example.com/", "c", "{sub}")
+                },
+                "ID token algorithm must be empty or one of RS256,",
+            ),
+            (
+                SelfServiceFields {
+                    id_token_alg: "RS256".to_string(),
+                    ..SelfServiceFields::default()
+                },
+                "one of the access-token claims",
             ),
         ];
         for (input, want) in cases {

@@ -101,6 +101,8 @@ enum Source {
 
 struct OidcSource {
     issuer: String,
+    /// `id_token_signed_response_alg`; `None` accepts [`id_token::ACCEPTED_ALGS`].
+    id_token_alg: Option<jsonwebtoken::Algorithm>,
     cache: Mutex<Cache>,
 }
 
@@ -190,14 +192,29 @@ impl Upstream {
                     if !scopes.iter().any(|s| s == "openid") {
                         return Err(err("scopes must include openid."));
                     }
+                    let id_token_alg = match p.id_token_signed_response_alg.as_deref() {
+                        None => None,
+                        Some(name) => Some(id_token::parse_alg(name).ok_or_else(|| {
+                            err(&format!(
+                                "id_token_signed_response_alg {name:?} is not one of {}.",
+                                id_token::ACCEPTED_ALG_NAMES
+                            ))
+                        })?),
+                    };
                     Source::Oidc(OidcSource {
                         issuer: issuer.to_string(),
+                        id_token_alg,
                         cache: Mutex::default(),
                     })
                 }
                 OidcProviderKind::Github => {
                     if p.issuer.is_some() {
                         return Err(err("kind = \"github\" takes no issuer."));
+                    }
+                    if p.id_token_signed_response_alg.is_some() {
+                        return Err(err(
+                            "kind = \"github\" takes no id_token_signed_response_alg.",
+                        ));
                     }
                     Source::Github
                 }
@@ -347,7 +364,15 @@ impl Upstream {
         .await?;
         let now = chrono::Utc::now().timestamp();
         let verify = |jwks: &Jwks| {
-            id_token::verify_claims(&id_token, jwks, &provider.issuer, &p.client_id, nonce, now)
+            id_token::verify_claims(
+                &id_token,
+                jwks,
+                src.id_token_alg,
+                &provider.issuer,
+                &p.client_id,
+                nonce,
+                now,
+            )
         };
         let jwks = src.jwks(&provider, self.allow_private, false).await?;
         let claims = match verify(&jwks) {
@@ -668,6 +693,7 @@ mod tests {
             client_secret: Some("s3cret-value".into()),
             client_secret_env: None,
             scopes: None,
+            id_token_signed_response_alg: None,
         }
     }
 
@@ -812,6 +838,32 @@ mod tests {
                 }],
                 false,
                 Some("takes no issuer"),
+            ),
+            (
+                "pinned id token alg",
+                vec![with(&|c| {
+                    c.id_token_signed_response_alg = Some("PS256".into())
+                })],
+                false,
+                None,
+            ),
+            (
+                "unknown id token alg",
+                vec![with(&|c| {
+                    c.id_token_signed_response_alg = Some("HS256".into())
+                })],
+                false,
+                Some("id_token_signed_response_alg \"HS256\" is not one of RS256,"),
+            ),
+            (
+                "github with id token alg",
+                vec![{
+                    let mut c = github();
+                    c.id_token_signed_response_alg = Some("RS256".into());
+                    c
+                }],
+                false,
+                Some("takes no id_token_signed_response_alg"),
             ),
             (
                 "issuer not a URL",
@@ -1071,6 +1123,20 @@ mod tests {
             "stub-subject"
         );
         assert_eq!(stub.client_auth(), ["post"]);
+    }
+
+    #[tokio::test]
+    async fn pinned_id_token_alg_refuses_the_stub_signature() {
+        let stub = OidcStub::start().await;
+        let mut config = stub.provider_config("stub");
+        config.id_token_signed_response_alg = Some("PS256".into());
+        let u = upstream(&[config], None);
+        let url = u.authorize_url("stub", STATE, &KEY, false).await.unwrap();
+        let code = stub.issue(&url, json!({}));
+        assert_eq!(
+            u.exchange("stub", &code, STATE, &KEY).await.unwrap_err(),
+            "ID token algorithm not accepted"
+        );
     }
 
     #[tokio::test]

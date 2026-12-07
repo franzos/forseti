@@ -32,7 +32,7 @@ pub enum Cmd {
     PosixReconcile,
     /// Create the Hydra OAuth2 client the POSIX/PAM device flow logs in with
     PosixInitClient,
-    /// Retire the active OAuth signing key and generate a new one; retired keys stay published
+    /// Retire the active OAuth signing key and generate a new one; retired keys stay published for 30 days
     #[cfg(feature = "oauth-native")]
     RotateOauthKey,
     /// Stamp every Hydra client Forseti has no trust row for as operator-created.
