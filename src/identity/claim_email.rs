@@ -7,7 +7,7 @@
 //! 1. GET `/claim-email` renders a form asking for the email + the new
 //!    password they intend to use for the replacement account.
 //! 2. POST `/claim-email` looks up the conflicting identity via Kratos
-//!    admin, refuses if it's already verified, mints a 6-digit code into
+//!    admin, refuses if it's already verified, mints an 8-character code into
 //!    a `secret_reveals` row, and emails it via Kratos courier.
 //! 3. GET `/claim-email/confirm?token=<...>` renders a code-entry form.
 //! 4. POST `/claim-email/confirm` validates the code → deletes the old
@@ -21,7 +21,6 @@ use axum::Router;
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
-use rand::RngExt;
 use serde::Deserialize;
 
 use super::delete::{DeleteActor, DeleteReason, DeleteRequest, delete_identity_detached};
@@ -36,10 +35,11 @@ use crate::flash::{self, ClaimAttempt, SecretReveal};
 use crate::page_chrome::PageChrome;
 use crate::rate_limit;
 use crate::render::render;
+use crate::short_code;
 use crate::state::AppState;
 
 /// Code submissions counted per minted claim, correct or not; past it the user has to mint a
-/// fresh code. Bounded low because the codes are 6 digits (about 20 bits).
+/// fresh code.
 const MAX_CLAIM_CODE_ATTEMPTS: i32 = 5;
 
 /// Construct the claim-email sub-router with per-IP rate limits
@@ -143,7 +143,7 @@ async fn claim_post(
             decoy_token_with_write(&state).await
         }
         Some(target) if !state.cfg.admin.is_admin(&email) => {
-            let code = mint_six_digit_code();
+            let code = short_code::generate();
             let reveal = SecretReveal::ClaimEmailCode {
                 code: code.clone(),
                 identity_id: target.id.clone(),
@@ -209,7 +209,7 @@ fn decoy_token() -> String {
 /// unknown token and renders the same expired-claim UX — and is pruned by TTL.
 async fn decoy_token_with_write(state: &AppState) -> String {
     let reveal = SecretReveal::ClaimEmailCode {
-        code: mint_six_digit_code(),
+        code: short_code::generate(),
         identity_id: String::new(),
     };
     let _ = flash::store_secret_reveal(&state.db, state.cfg.flash.reveal_ttl_seconds, reveal).await;
@@ -317,16 +317,7 @@ async fn confirm_post(
             &crate::i18n::lookup(&locale, "claim-error-invalid-token"),
         );
     }
-    // Hash both sides before ct_eq, mirroring the webhook bearer path:
-    // subtle's slice impl short-circuits on unequal lengths, which would
-    // leak a length oracle. Fixed-length digests dodge that.
-    use sha2::Digest;
-    let presented_hash = sha2::Sha256::digest(form.code.trim().as_bytes());
-    let expected_hash = sha2::Sha256::digest(expected_code.as_bytes());
-    if !bool::from(subtle::ConstantTimeEq::ct_eq(
-        presented_hash.as_slice(),
-        expected_hash.as_slice(),
-    )) {
+    if !claim_code_matches(&form.code, &expected_code) {
         let msg = crate::i18n::lookup(&locale, "claim-error-code-mismatch");
         return render_claim_confirm_error(&state, &csrf.0, locale.clone(), &form.token, &msg);
     }
@@ -495,10 +486,17 @@ fn render_claim_confirm_error(
     })
 }
 
-fn mint_six_digit_code() -> String {
-    let mut rng = rand::rng();
-    let n: u32 = rng.random_range(0..1_000_000);
-    format!("{:06}", n)
+fn claim_code_matches(presented: &str, expected: &str) -> bool {
+    // Hash both sides before ct_eq, mirroring the webhook bearer path:
+    // subtle's slice impl short-circuits on unequal lengths, which would
+    // leak a length oracle. Fixed-length digests dodge that.
+    use sha2::Digest;
+    let presented_hash = sha2::Sha256::digest(short_code::normalise(presented).as_bytes());
+    let expected_hash = sha2::Sha256::digest(short_code::normalise(expected).as_bytes());
+    bool::from(subtle::ConstantTimeEq::ct_eq(
+        presented_hash.as_slice(),
+        expected_hash.as_slice(),
+    ))
 }
 
 /// Send the email-claim verification code via polymail. Mirrors the org
@@ -567,6 +565,15 @@ mod tests {
         let (a, b) = tokio::join!(take_claim(&db, 60, &token), take_claim(&db, 60, &token));
         assert!(a ^ b);
         assert!(!take_claim(&db, 60, &token).await);
+    }
+
+    #[test]
+    fn confirm_accepts_a_lowercase_hyphenated_code() {
+        assert!(claim_code_matches(" 7k3m-9qxa ", "7K3M9QXA"));
+        assert!(claim_code_matches("1oo1 abcd", "1001-ABCD"));
+        assert!(claim_code_matches("012345", "012345"));
+        assert!(!claim_code_matches("7K3M9QXB", "7K3M9QXA"));
+        assert!(!claim_code_matches("", "7K3M9QXA"));
     }
 
     #[test]

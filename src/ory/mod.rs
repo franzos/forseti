@@ -75,6 +75,9 @@ enum CallError {
     Transport(reqwest::Error),
     Decode(String),
     Status(StatusCode),
+    /// A 410 whose body names a `redirect_to`, Hydra's answer for an already handled challenge.
+    #[cfg(feature = "oauth-ory")]
+    Gone(String),
 }
 
 impl CallError {
@@ -89,16 +92,27 @@ impl std::fmt::Display for CallError {
             CallError::Transport(e) => write!(f, "error in reqwest: {e}"),
             CallError::Decode(e) => write!(f, "error in serde: {e}"),
             CallError::Status(s) => write!(f, "error in response: status code {s}"),
+            // `redirect_to` stays out: it carries the authorize request's one-time values.
+            #[cfg(feature = "oauth-ory")]
+            CallError::Gone(_) => write!(f, "error in response: status code {}", StatusCode::GONE),
         }
     }
 }
 
-/// Send `req`; anything but a 4xx/5xx counts as success.
+/// Send `req`; anything but a 4xx/5xx counts as success. A 410 with a `redirect_to` body is `Gone`.
 async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, CallError> {
     let resp = req.send().await.map_err(CallError::Transport)?;
     let status = resp.status();
     if status.is_client_error() || status.is_server_error() {
-        resp.text().await.map_err(CallError::Transport)?;
+        #[cfg_attr(not(feature = "oauth-ory"), allow(unused_variables))]
+        let body = resp.text().await.map_err(CallError::Transport)?;
+        #[cfg(feature = "oauth-ory")]
+        if status == StatusCode::GONE
+            && let Ok(r) = serde_json::from_str::<crate::backend::oauth::RedirectTo>(&body)
+            && !r.redirect_to.is_empty()
+        {
+            return Err(CallError::Gone(r.redirect_to));
+        }
         return Err(CallError::Status(status));
     }
     Ok(resp)

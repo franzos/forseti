@@ -148,8 +148,8 @@ pub async fn delete_identity_cli(
 
 /// Entry point for the `unverified-prune` subcommand. Mirrors `audit-prune`:
 /// reads `[identity].unverified_ttl_days`, deletes Kratos identities that
-/// have at least one unverified address AND were created more than N days
-/// ago. Returns the process exit code (0 on success, 1 on failure).
+/// have only unverified addresses, the newest older than N days. Returns
+/// the process exit code (0 on success, 1 on failure).
 pub async fn prune_unverified_cli(
     cfg: &AppConfig,
     db: &DbPool,
@@ -171,7 +171,7 @@ pub async fn prune_unverified_cli(
     match prune_unverified(&env, ttl_days, None).await {
         Ok(outcome) => {
             println!(
-                "unverified-prune: scanned {} identities, deleted {} older than {ttl_days} days with at least one unverified address, {} failed",
+                "unverified-prune: scanned {} identities, deleted {} with only unverified addresses older than {ttl_days} days, {} failed",
                 outcome.scanned, outcome.deleted, outcome.failed
             );
             for o in &outcome.orphans {
@@ -334,11 +334,14 @@ pub async fn prune_unverified(
     Ok(outcome)
 }
 
-/// True when this identity is older than `cutoff` AND has no verified
-/// verifiable address.
+/// True when this identity and its newest address are older than `cutoff`
+/// AND it has no verified verifiable address.
 ///
 /// Predicate semantics — prune iff:
-///  - `created_at` parses and is older than `cutoff`, AND
+///  - the identity's `created_at` parses, AND
+///  - the newer of it and each address's `created_at` is not after
+///    `cutoff` (an address timestamp that is missing or does not parse
+///    counts as the identity's), AND
 ///  - `verifiable_addresses` is present and non-empty, AND
 ///  - NONE of those addresses are verified.
 ///
@@ -356,16 +359,19 @@ fn should_prune(ident: &crate::backend::identity::Identity, cutoff: DateTime<Utc
     let Ok(created_at) = DateTime::parse_from_rfc3339(created_at_str) else {
         return false;
     };
-    if created_at.with_timezone(&Utc) > cutoff {
-        return false;
-    }
+    let created_at = created_at.with_timezone(&Utc);
     let Some(addrs) = ident.verifiable_addresses.as_ref() else {
         return false;
     };
     if addrs.is_empty() {
         return false;
     }
-    addrs.iter().all(|a| !a.verified)
+    let newest = addrs
+        .iter()
+        .filter_map(|a| DateTime::parse_from_rfc3339(a.created_at.as_deref()?).ok())
+        .map(|t| t.with_timezone(&Utc))
+        .fold(created_at, std::cmp::max);
+    newest <= cutoff && addrs.iter().all(|a| !a.verified)
 }
 
 #[cfg(test)]
@@ -448,6 +454,84 @@ mod tests {
             Some(vec![addr("a@example.com", false)]),
         );
         assert!(!should_prune(&id, cutoff()));
+    }
+
+    #[test]
+    fn prune_spares_an_old_identity_with_a_fresh_unverified_address() {
+        let fresh = VerifiableAddress {
+            created_at: Some("2027-01-01T00:00:00Z".to_string()),
+            ..addr("new@example.com", false)
+        };
+        let id = ident(Some("2025-01-01T00:00:00Z"), Some(vec![fresh]));
+        assert!(!should_prune(&id, cutoff()));
+    }
+
+    #[test]
+    fn prune_falls_back_to_the_identity_age_when_the_address_has_no_timestamp() {
+        let garbled = VerifiableAddress {
+            created_at: Some("not-a-timestamp".to_string()),
+            ..addr("b@example.com", false)
+        };
+        let id = ident(
+            Some("2025-01-01T00:00:00Z"),
+            Some(vec![addr("a@example.com", false), garbled]),
+        );
+        assert!(should_prune(&id, cutoff()));
+    }
+
+    #[cfg(all(feature = "identity-native", feature = "oauth-native"))]
+    #[tokio::test]
+    async fn prune_of_a_sole_owner_with_other_members_counts_as_failed() {
+        let db = crate::db::test_pool().await;
+        let backend = IdentityImpl::for_test(&db);
+        let oauth = crate::backend::build_oauth(&AppConfig::test_fixture(), &db, &[0x42; 32]);
+        let owner = plant_native(&db, 1, "2025-01-01T00:00:00Z", false)
+            .await
+            .unwrap()
+            .remove(0);
+        let member = plant_native(&db, 1, "2025-01-01T00:00:00Z", true)
+            .await
+            .unwrap()
+            .remove(0);
+        crate::orgs::db::create_org(&db, "o1", "acme", "Acme", None)
+            .await
+            .unwrap();
+        crate::orgs::db::add_member_race_safe(&db, &owner, "o1", crate::orgs::Role::Owner)
+            .await
+            .unwrap();
+        crate::orgs::db::add_member_race_safe(&db, &member, "o1", crate::orgs::Role::Member)
+            .await
+            .unwrap();
+        let key_path =
+            std::env::temp_dir().join(format!("forseti-prune-{}.pem", uuid::Uuid::new_v4()));
+        let signing_key =
+            crate::webhook::SigningKey::load_or_generate(&key_path).expect("signing key");
+        let env = DeleteEnv {
+            db: &db,
+            identity: &backend,
+            oauth: &oauth,
+            signing_key: &signing_key,
+            self_url: "http://localhost:3000",
+            issuer: "http://localhost:3000",
+        };
+
+        let outcome = prune_unverified(&env, 0, Some(&owner)).await;
+        let _ = std::fs::remove_file(&key_path);
+        assert_eq!(
+            outcome.expect("prune"),
+            PruneOutcome {
+                scanned: 1,
+                failed: 1,
+                ..PruneOutcome::default()
+            }
+        );
+        assert!(
+            backend
+                .admin_get_identity_optional(&owner)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// Writes `count` identities created at `created_at` straight to the native store; returns their ids.

@@ -9,6 +9,7 @@ auth-login-aal2-setup-link = 设置两步验证
 auth-login-forgot-password = 忘记密码？
 auth-login-no-account = 还没有账号？
 auth-login-create-account = 创建账号
+auth-login-verify-link = 验证邮箱地址
 
 # Shared divider (login + registration)
 auth-or-continue-with = 或使用以下方式继续

@@ -615,7 +615,7 @@ mod tests {
     use crate::flow_view::Flow;
     use crate::identity_native::test_support::{
         Browser, DEVICE, PASSWORD, audit_lines, identity_with_password, messages,
-        plant_lookup_codes, plant_totp, session_cookie, start, submit, totp_code,
+        plant_lookup_codes, plant_totp, session_cookie, start, submit, totp_code, wrong_code,
     };
     use crate::schema::{identity_codes, identity_sessions};
 
@@ -1459,11 +1459,6 @@ mod tests {
         (row.email, row.email_verified_at.is_some())
     }
 
-    fn wrong(code: &str) -> String {
-        let n: u32 = code.parse().unwrap();
-        format!("{:06}", (n + 1) % 1_000_000)
-    }
-
     #[tokio::test]
     async fn an_address_change_waits_for_the_code_from_a_signed_in_browser() {
         let (db, backend) = setup().await;
@@ -1703,7 +1698,7 @@ mod tests {
         let browser = signed_in(&backend, &identity).await;
         let (flow, code) = request_address(&backend, &browser, "target@x.test").await;
         for _ in 0..crate::identity_native::codes::CODE_ATTEMPTS {
-            enter_code(&backend, &browser, &flow, &wrong(&code)).await;
+            enter_code(&backend, &browser, &flow, &wrong_code(&code)).await;
         }
         enter_code(&backend, &browser, &flow, &code).await;
         assert_eq!(messages(&backend, &flow).await.0, [4_070_006]);

@@ -90,6 +90,10 @@ orgs-confirm-remove-member = ลบ { $email } ออกหรือไม่
 orgs-members-invites-heading = คำเชิญที่รอดำเนินการ
 orgs-members-invites-col-sent = ส่งเมื่อ
 orgs-members-invites-col-expires = หมดอายุ
+org-invite-send-failed = ไม่สามารถส่งอีเมลคำเชิญได้
+org-invite-revoke = เพิกถอน
+org-members-page-of = หน้า { $page } จาก { $pages }
+org-members-load-failed = ไม่สามารถโหลดรายชื่อสมาชิกได้ โปรดลองใหม่ภายหลัง
 
 # หน้าทีม (teams.html)
 orgs-teams-page-heading = ทีม
@@ -105,6 +109,8 @@ orgs-confirm-delete-team = ลบ { $name } หรือไม่ การด�
 orgs-teams-selected-heading = สมาชิกของ { $team }
 orgs-teams-add-member-label = เพิ่มสมาชิก
 orgs-teams-action-add = เพิ่ม
+org-teams-roster-truncated = แสดงเฉพาะสมาชิก { $count } คนแรกให้เลือกเพิ่ม
+org-team-in-use = ลบทีมนี้ไม่ได้ขณะที่มีโฮสต์จำกัดสิทธิ์ไว้ที่ทีมนี้: { $hosts } ผู้ดำเนินการต้องนำทีมนี้ออกจากโฮสต์เหล่านั้นก่อน
 
 # หน้าโดเมน (domains.html)
 orgs-domains-page-heading = โดเมนที่อนุญาต

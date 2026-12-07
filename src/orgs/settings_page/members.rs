@@ -1,7 +1,7 @@
 //! Members page — list + role + remove. Includes pending-invites.
 
 use askama::Template;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,8 @@ struct MemberView {
 
 #[derive(Serialize, Clone)]
 struct InviteView {
+    /// Stored token hash; the revoke form posts it back.
+    id: String,
     email: String,
     role: String,
     expires_at: String,
@@ -77,11 +79,28 @@ struct MembersTemplate {
     /// Gates whether the name links to `/users/{id}`; avatar always renders.
     profiles_enabled: bool,
     nav: orgs::nav::OrgNav,
+    flash: String,
+    /// 1-indexed page of the raw member rows, clamped to `1..=pages`.
+    page: i64,
+    pages: i64,
+    /// Every member of the org, before the visibility filter.
+    total: i64,
+    /// The member query failed; shown instead of an empty list.
+    load_error: bool,
+}
+
+const MEMBERS_PAGE_SIZE: i64 = 100;
+
+#[derive(Debug, Deserialize)]
+pub(super) struct PageQuery {
+    #[serde(default)]
+    page: Option<i64>,
 }
 
 pub(super) async fn members(
     State(state): State<AppState>,
     OrgSlug(slug): OrgSlug,
+    Query(query): Query<PageQuery>,
     headers: HeaderMap,
     sess: RequireSession,
     crate::page_chrome::ReqLocale(locale): crate::page_chrome::ReqLocale,
@@ -104,7 +123,8 @@ pub(super) async fn members(
     if role.is_none() && !admin_aal2 {
         return (StatusCode::NOT_FOUND, "unknown organization").into_response();
     }
-    render_members(
+    let (flash, clear_flash) = state.take_flash(&headers, &format!("{}/members", target.base_path));
+    let resp = render_members(
         &state,
         &headers,
         &ctx,
@@ -113,8 +133,11 @@ pub(super) async fn members(
         admin_aal2,
         &themed.memberships,
         themed.chrome,
+        flash,
+        query.page.unwrap_or(1),
     )
-    .await
+    .await;
+    crate::flash::attach_set_cookie(resp, clear_flash)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -127,6 +150,8 @@ async fn render_members(
     admin_aal2: bool,
     memberships: &[orgs::Membership],
     chrome: PageChrome,
+    flash: String,
+    requested_page: i64,
 ) -> Response {
     let org_id = &org.id;
     let is_owner = role == Some(Role::Owner);
@@ -141,9 +166,32 @@ async fn render_members(
         } else {
             std::collections::HashSet::new()
         };
-    let triples = orgs::list_member_profiles(&state.db, &state.identity, org_id)
-        .await
-        .unwrap_or_default();
+    // Pages over the raw rows; the visibility filter below can leave a
+    // non-owner with a short page.
+    let loaded = match orgs::count_members(&state.db, org_id).await {
+        Ok(total) => {
+            let pages = ((total + MEMBERS_PAGE_SIZE - 1) / MEMBERS_PAGE_SIZE).max(1);
+            let page = requested_page.clamp(1, pages);
+            let offset = (page - 1) * MEMBERS_PAGE_SIZE;
+            orgs::list_member_profiles(
+                &state.db,
+                &state.identity,
+                org_id,
+                MEMBERS_PAGE_SIZE,
+                offset,
+            )
+            .await
+            .map(|triples| (total, pages, page, triples))
+        }
+        Err(e) => Err(e),
+    };
+    let (total, pages, page, triples, load_error) = match loaded {
+        Ok((total, pages, page, triples)) => (total, pages, page, triples, false),
+        Err(e) => {
+            tracing::error!(error = ?e, org_id = %org_id, "members page: member query failed");
+            (0, 1, 1, Vec::new(), true)
+        }
+    };
     let profiles_enabled = state.cfg.profiles.enabled;
     // One query, skipped when profiles are off so OSS doesn't pay for it.
     let profiles_by_id = if profiles_enabled {
@@ -196,6 +244,7 @@ async fn render_members(
             .unwrap_or_default()
             .into_iter()
             .map(|i| InviteView {
+                id: i.token,
                 email: i.email,
                 role: i.role,
                 expires_at: crate::format::humanise_timestamp(&ctx.locale, &i.expires_at),
@@ -217,6 +266,11 @@ async fn render_members(
         visibility,
         profiles_enabled,
         nav,
+        flash,
+        page,
+        pages,
+        total,
+        load_error,
     });
     resp.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
@@ -503,6 +557,76 @@ pub(super) async fn members_remove(
         .await;
     }
     Redirect::to(&format!("{}/members", target.base_path)).into_response()
+}
+
+#[cfg(test)]
+mod members_page_tests {
+    use axum::http::StatusCode;
+
+    use crate::config::AppConfig;
+    use crate::orgs::test_harness::{Actor, OrgHarness, insert_bulk_members};
+    use crate::orgs::{self, Role};
+
+    #[tokio::test]
+    async fn members_page_two_lists_the_rest() {
+        let h = OrgHarness::new().await;
+        orgs::create_org(h.db(), "org-big", "big", "Big", None)
+            .await
+            .unwrap();
+        insert_bulk_members(h.db(), "org-big", 149).await;
+        let owner = Actor::new("ident-owner", "owner@big.test");
+        orgs::db::add_member_race_safe(h.db(), &owner.identity_id, "org-big", Role::Owner)
+            .await
+            .unwrap();
+        let uri = "/settings/organizations/big/members";
+
+        let first = h.get(uri, &owner).await;
+        assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+        assert!(first.body.contains("/members/bulk-0099/role"));
+        assert!(!first.body.contains("/members/bulk-0100/role"));
+        assert!(first.body.contains("Page 1 of 2"), "{}", first.body);
+        assert!(first.body.contains(&format!("{uri}?page=2\"")));
+
+        let second = h.get(&format!("{uri}?page=2"), &owner).await;
+        assert_eq!(second.status, StatusCode::OK, "{}", second.body);
+        assert!(!second.body.contains("/members/bulk-0099/role"));
+        assert!(second.body.contains("/members/bulk-0100/role"));
+        assert!(second.body.contains("/members/bulk-0148/role"));
+        assert!(second.body.contains("/members/ident-owner/hidden"));
+        assert!(second.body.contains("Page 2 of 2"));
+        assert!(second.body.contains(&format!("{uri}?page=1\"")));
+        assert!(!second.body.contains("?page=3"));
+
+        let clamped = h.get(&format!("{uri}?page=99"), &owner).await;
+        assert!(clamped.body.contains("Page 2 of 2"), "{}", clamped.body);
+        let low = h.get(&format!("{uri}?page=0"), &owner).await;
+        assert!(low.body.contains("Page 1 of 2"), "{}", low.body);
+    }
+
+    #[tokio::test]
+    async fn members_page_shows_an_error_when_the_query_fails() {
+        let mut cfg = AppConfig::test_fixture();
+        cfg.admin.allowed_emails = vec!["admin@forseti.test".into()];
+        let h = OrgHarness::with_config(cfg).await;
+        let mut admin = Actor::new("ident-admin", "admin@forseti.test");
+        admin.aal2 = true;
+        let dropped: anyhow::Result<usize> = async {
+            Ok(crate::db_interact!(h.db(), |conn| {
+                use diesel::RunQueryDsl;
+                diesel::sql_query("DROP TABLE organization_members").execute(conn)
+            })?)
+        }
+        .await;
+        dropped.unwrap();
+
+        let page = h.get("/settings/organization/members", &admin).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        assert!(
+            page.body.contains("Members could not be loaded"),
+            "{}",
+            page.body
+        );
+    }
 }
 
 #[cfg(test)]

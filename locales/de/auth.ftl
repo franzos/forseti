@@ -9,6 +9,7 @@ auth-login-aal2-setup-link = Zwei-Faktor-Authentifizierung einrichten
 auth-login-forgot-password = Passwort vergessen?
 auth-login-no-account = Noch kein Konto?
 auth-login-create-account = Konto erstellen
+auth-login-verify-link = E-Mail-Adresse bestätigen
 
 # Geteilter Trenner (Anmeldung + Registrierung)
 auth-or-continue-with = Oder weiter mit

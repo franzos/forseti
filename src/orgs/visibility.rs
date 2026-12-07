@@ -32,7 +32,7 @@ impl FromStr for MemberVisibility {
     }
 }
 
-/// Fail closed to the MOST RESTRICTIVE on an unknown DB string (mirrors `orgs::is_owner_role`).
+/// Fail closed to the MOST RESTRICTIVE on an unknown DB string.
 pub fn parse_visibility(s: &str) -> MemberVisibility {
     s.parse().unwrap_or_else(|()| {
         tracing::warn!(value = %s, "orgs: unknown member_visibility; failing closed to admins_only");

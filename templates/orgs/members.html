@@ -16,7 +16,7 @@
     <section class="flex-1 flex flex-col gap-stack-lg">
       <header class="mt-2 mb-stack-lg">
         <h1 class="font-headline-lg-mobile md:font-headline-lg text-headline-lg-mobile md:text-headline-lg text-on-surface">
-          {{ chrome.t("orgs-members-page-heading") }} &middot; <bdi>{{ org.name }}</bdi>
+          {{ chrome.t("orgs-members-page-heading") }}{% if !load_error %} ({{ total }}){% endif %} &middot; <bdi>{{ org.name }}</bdi>
         </h1>
         <p class="font-body-md text-body-md text-on-surface-variant mt-1">{{ chrome.t("orgs-members-subtitle") }}</p>
         {% if !is_owner %}
@@ -29,6 +29,12 @@
           {% endif %}
         {% endif %}
       </header>
+
+      {% if !flash.is_empty() %}
+        <div class="bg-error-container border border-error rounded-lg p-stack-md" role="alert">
+          <p class="font-body-sm text-body-sm text-on-error-container">{{ flash }}</p>
+        </div>
+      {% endif %}
 
       {% if is_owner %}
         <div class="bg-surface-container-lowest border border-outline-variant rounded-xl p-stack-lg">
@@ -183,6 +189,30 @@
         </table>
       </div>
 
+      {% if load_error %}
+        <div class="bg-error-container border border-error rounded-lg p-stack-md" role="alert">
+          <p class="font-body-sm text-body-sm text-on-error-container">{{ chrome.t("org-members-load-failed") }}</p>
+        </div>
+      {% endif %}
+
+      {% if pages > 1 %}
+        <nav class="flex justify-between items-center">
+          {% if page > 1 %}
+            <a href="{% if is_default %}/settings/organization/members{% else %}/settings/organizations/{{ org.slug }}/members{% endif %}?page={{ page - 1 }}"
+               class="font-label-md text-label-md text-on-surface-variant border border-outline-variant rounded-lg px-4 py-2 hover:bg-surface-container-high transition-colors">{{ chrome.t("admin-audit-prev") }}</a>
+          {% else %}
+            <span></span>
+          {% endif %}
+          <span class="font-body-sm text-body-sm text-on-surface-variant">{{ chrome.tv2("org-members-page-of", "page", &page.to_string(), "pages", &pages.to_string()) }}</span>
+          {% if page < pages %}
+            <a href="{% if is_default %}/settings/organization/members{% else %}/settings/organizations/{{ org.slug }}/members{% endif %}?page={{ page + 1 }}"
+               class="font-label-md text-label-md text-primary border border-outline-variant rounded-lg px-4 py-2 hover:bg-surface-container-high transition-colors">{{ chrome.t("admin-audit-next") }}</a>
+          {% else %}
+            <span></span>
+          {% endif %}
+        </nav>
+      {% endif %}
+
       {% if invites.len() > 0 %}
         <div class="bg-surface-container-lowest border border-outline-variant rounded-xl overflow-hidden">
           <h2 class="px-stack-md pt-stack-md font-headline-md text-headline-md text-on-surface">{{ chrome.t("orgs-members-invites-heading") }}</h2>
@@ -193,6 +223,7 @@
                 <th class="px-stack-md py-stack-sm font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("orgs-field-role") }}</th>
                 <th class="px-stack-md py-stack-sm font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("orgs-members-invites-col-sent") }}</th>
                 <th class="px-stack-md py-stack-sm font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("orgs-members-invites-col-expires") }}</th>
+                <th></th>
               </tr>
             </thead>
             <tbody>
@@ -202,6 +233,15 @@
                   <td class="px-stack-md py-stack-sm font-body-md">{{ inv.role }}</td>
                   <td class="px-stack-md py-stack-sm font-body-sm text-on-surface-variant">{{ inv.invited_at }}</td>
                   <td class="px-stack-md py-stack-sm font-body-sm text-on-surface-variant">{{ inv.expires_at }}</td>
+                  <td class="px-stack-md py-stack-sm text-end">
+                    <form method="POST"
+                          action="{% if is_default %}/settings/organization/members/invite/revoke{% else %}/settings/organizations/{{ org.slug }}/members/invite/revoke{% endif %}"
+                          class="inline">
+                      <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
+                      <input type="hidden" name="id" value="{{ inv.id }}">
+                      <button type="submit" class="text-error font-label-sm">{{ chrome.t("org-invite-revoke") }}</button>
+                    </form>
+                  </td>
                 </tr>
               {% endfor %}
             </tbody>

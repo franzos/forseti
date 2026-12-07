@@ -115,6 +115,8 @@ The recommended shape is **path-prefixed on a single host**: Forseti at the root
 
 Forseti loads configuration from `config.toml` (or the path in `$FORSETI_CONFIG_PATH`) and overlays environment variables prefixed with `FORSETI_`. Section separator is a double underscore: `FORSETI_KRATOS__PUBLIC_URL` sets `kratos.public_url`.
 
+An unknown key inside a section is a hard error: the server and every CLI verb exit non-zero, naming the key and its section. Keys that belong to the other backend (`[kratos]`, `[hydra]`, `[audit].webhook_token`, the native `[identity]` keys) are accepted on every build, so one file works across builds. An unknown top-level key in the file logs a warning and is ignored.
+
 The authoritative schema is `src/config.rs`. The example file is `config.example.toml`. Every key both builds read follows; `[kratos]` is in the [Kratos guide](./operator-guide-kratos.md#kratos), and the `[identity]` keys only the native build reads are in the [native guide](./operator-guide-native.md#identity-configuration).
 
 ### `[hydra]`
@@ -217,7 +219,7 @@ The `[posix]` table (uid/gid bases, default shell, home prefix, free-tier seat c
 
 ### `[email]`
 
-Forseti-owned outbound mail (org invites + claim-email). On the Ory build Kratos's courier handles its own self-service mail separately, and this section is optional: omit it (or set `enabled = false`) and the send sites log + skip so dev still works with the token / code accessible via the DB. On the native build it also carries the verification and recovery codes and is required: Forseti refuses to boot unless `enabled = true`. Backed by [polymail](https://github.com/franzos/polymail-rs): `provider` selects the transport and the remaining fields are that provider's credentials, flattened in directly under `[email]`.
+Forseti-owned outbound mail (org invites + claim-email). On the Ory build Kratos's courier handles its own self-service mail separately, and this section is optional: omit it (or set `enabled = false`) and org invites are refused with "Invite email could not be sent", while the claim-email send logs and skips. On the native build it also carries the verification and recovery codes and is required: Forseti refuses to boot unless `enabled = true`. Backed by [polymail](https://github.com/franzos/polymail-rs): `provider` selects the transport and the remaining fields are that provider's credentials, flattened in directly under `[email]`.
 
 Sender identity and switch:
 
@@ -246,6 +248,13 @@ Outbound webhook signing (today: account-deletion fan-out, signed as RFC 8417 Se
 | Key                | Type   | Default                          | Description                                                                                                                                                |
 |--------------------|--------|----------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `signing_key_path` | string | `"data/webhook-signing-key.pem"` | On-disk PEM (PKCS#8) Ed25519 key. When missing on boot, Forseti auto-generates a fresh Ed25519 key, writes it `0600`, and logs a warning — back it up. An existing key file with any group or other permission bit still loads, with a warning to `chmod 600` it. Forseti uses Ed25519 (RFC 8037) per NIST SP 800-131A Rev 3 §5.6.4; a file at this path that isn't a valid Ed25519 PKCS#8 PEM is a hard startup error — remove or replace it. |
+| `tick_seconds`        | u64 | `5`     | How often the delivery worker polls the outbox. 1 to 3600. |
+| `max_attempts`        | i32 | `12`    | Delivery attempts before a row is dead-lettered. 1 to 64. |
+| `max_age_hours`       | i64 | `72`    | A row older than this is dead-lettered regardless of attempts. At least 1. |
+| `backoff_cap_seconds` | i64 | `21600` | Ceiling on the exponential retry backoff. At least 60. |
+| `claim_lease_seconds` | i64 | `60`    | How long a worker's claim hides a row from other workers. 15 to 3600. |
+
+A value outside its range stops the server at boot.
 
 #### Rotating the webhook signing key
 
@@ -281,6 +290,15 @@ offline        = "Stay signed in by issuing refresh tokens"
 | Key                        | Type     | Default          | Description                                                                                                                                                |
 |----------------------------|----------|------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `allowed_resource_audiences` | string[] | `[]`           | **Deprecated.** The consent-time audience allow-list lives in the [resource registry](#the-resource-registry-adminresources) now, managed at `/admin/resources`. Entries still listed here are imported into the registry once at startup (idempotent, `created_by = 'config-import'`) and a deprecation warning is logged; the values are never read at consent time. Cutover: deploy, verify the rows appear at `/admin/resources`, then delete the key. |
+
+### `[oauth]` — built-in server rate limits
+
+Read only by the built-in OAuth server (`oauth-native`); the Hydra build ignores them. Each applies per client IP to the token, device authorization, revocation, introspection, userinfo and JWKS endpoints, one bucket per endpoint (see [Rate limits](./operator-guide-native-oauth.md#rate-limits)).
+
+| Key                     | Type | Default | Description                                                                 |
+|-------------------------|------|---------|-----------------------------------------------------------------------------|
+| `token_rate_per_minute` | u32  | `300`   | Max requests per minute. `0` disables this bucket.                          |
+| `token_rate_per_hour`   | u32  | `3000`  | Max requests per hour, in parallel with the per-minute bucket. `0` disables. |
 
 ### `[oauth.cimd]` — CIMD shim knobs
 
@@ -378,7 +396,7 @@ To stop the claim reaching any token at once, also drop it from the row's access
 
 Whether the per-IP limiter trusts forwarded-for headers is a single deployment-wide knob: `[proxy] trust_forwarded_for` plus `trusted_hops` (see below). The same settings drive the audit middleware (audited client IP) and every per-IP limiter — the underlying question ("is there a trusted reverse proxy, and how many?") doesn't change per-endpoint. Limiters without a global knob of their own (`/claim-email`, `/oauth/device`, `/handoff`) carry a derived global backstop of 20x their per-IP caps.
 
-Every rate-limit knob across `[oauth]`, `[claim_email]`, and `[handoff]` is clamped at config-load time to a sanity ceiling — `1_000` per minute, `10_000` per hour, `100_000` per day. A clamped value emits a `tracing::warn!` at boot so an operator typo (`per_minute = 1_000_000`) is loud rather than silent. `0` is preserved as the documented "disable this bucket" sentinel.
+Every rate-limit knob across `[oauth]`, `[claim_email]`, `[handoff]`, and `[posix].resolver_rate_per_minute` is clamped at config-load time to a sanity ceiling — `1_000` per minute, `10_000` per hour, `100_000` per day. A clamped value emits a `tracing::warn!` at boot so an operator typo (`per_minute = 1_000_000`) is loud rather than silent. `0` is preserved as the documented "disable this bucket" sentinel.
 
 ### `[auth]` configuration
 
@@ -418,6 +436,8 @@ FORSETI_KRATOS__ADMIN_URL=http://kratos.internal:4434
 FORSETI_AUDIT__WEBHOOK_TOKEN="$(openssl rand -hex 32)"
 FORSETI_BRAND__NAME="Example Accounts"
 ```
+
+A variable that maps to an unknown key inside a section (`FORSETI_PROXY__TRUST_FORWARDED`) fails boot like the same key in the file. Variables without a `__` separator land at the top level and are not checked.
 
 Recommended pattern: keep non-secret structural config in `config.toml`, load secrets from env (typically injected by your secrets manager or orchestrator).
 
@@ -707,7 +727,7 @@ Sample events:
 - `account.self_deleted` — actor + event_id + webhook_targets count
 - `oauth.consent.granted` / `oauth.consent.denied` — actor + client_id + scope
 - `auth.logout`, `session.revoked`, `sessions.bulk_revoked` — actor
-- `org.invite.created` / `org.invite.accepted` — actor + org_id + invitee email + role
+- `org.invite.created` / `org.invite.accepted` / `org.invite.revoked` — actor + org_id + invitee email + role
 - `org.member.added` / `org.member.removed` / `org.member.role_changed` — actor + identity_id + org_id (+ new role for role_changed)
 - `identity.created`, `auth.login`, `password.changed`, `password.recovered`, `verification.completed`, `mfa.*` — flow-driven, delivered via Kratos webhook
 
@@ -756,6 +776,7 @@ Account-materialisation knobs plus the interactive PAM device-auth settings. The
 | `group_gid_size`            | u32             | `1000000`            | Size of the team-gid band `[group_gid_base, group_gid_base + group_gid_size)`.                                      |
 | `default_shell`             | string          | `"/bin/sh"`          | Login shell written onto a new account unless overridden per account. OS-specific — `/bin/bash` on Debian, `/run/current-system/profile/bin/bash` on Guix System. `/bin/sh` is the safe default because Guix has no `/bin/bash`. |
 | `home_prefix`               | string          | `"/home"`            | Home dir is `{home_prefix}/{username}` unless overridden per account.                                               |
+| `resolver_rate_per_minute`  | u32             | `600`                | Max `/posix/v1/*` requests per minute per source IP. The limit runs before host auth, so hosts behind one NAT share a bucket. `0` disables it. |
 | `free_seats`                | u32             | `25`                 | Free-tier seat cap — how many *enabled* accounts you can provision without a commercial license. See [Seat cap](#seat-cap). |
 | `pam_client_id`             | string          | `"forseti-linux-pam"` | The confidential OAuth client id Forseti drives the device grant as for PAM login. Created (if absent) by `forseti posix-init-client`. |
 | `pam_client_secret`         | string          | *(unset)*            | `client_secret_basic` secret for `pam_client_id`. Leave unset to let `posix-init-client` mint one (revealed once). **Device-auth hard-fails while this is unset/empty** — see [Enabling PAM login](#enabling-pam-login-device-auth). |
@@ -774,6 +795,7 @@ group_gid_base = 3000000
 group_gid_size = 1000000
 default_shell = "/bin/sh"
 home_prefix = "/home"
+resolver_rate_per_minute = 600
 free_seats = 25
 
 # Device-auth (PAM login) — only needed once you enable interactive login.
@@ -829,9 +851,9 @@ Provisioning a *new* enabled account consumes a seat. The cap depends on your li
 - **Grace window:** a license that's expired but still in its 30-day grace period falls back to the **free** cap for new provisioning — provisioning a new account is a write, and grace is read-only for writes. Existing accounts keep working.
 - **Resolution is never gated.** A host can always resolve an already-provisioned account, regardless of license state. A lapsed or missing license can stop you *adding* accounts; it can never lock an existing user out of a machine they already log in to.
 
-Disabling an account frees its seat (see above); deleting one frees it too. The list page (`/admin/posix`) shows the current `enabled / cap` count so you can see how much headroom you have.
+Disabling an account frees its seat (see above); deleting one frees it too. The list page (`/admin/posix`) lists every account, disabled ones included, and shows the current `enabled / cap` count so you can see how much headroom you have.
 
-Each host belongs to one organisation (set at enrollment). You can scope a host to the whole org (it resolves all of that org's provisioned members) or to specific **teams** within the org (it resolves only those teams' members). Team membership is resolved live by the resolver at request time — there is no mirroring step, so changes take effect on the next lookup. Creating and managing teams requires the commercial **Organizations** feature; without it a host resolves its org as a whole. Provisioning a POSIX account always also creates that account's own primary group regardless of license.
+Each host belongs to one organisation (set at enrollment). You can scope a host to the whole org (it resolves all of that org's provisioned members) or to specific **teams** within the org (it resolves only those teams' members). Team membership is resolved live by the resolver at request time — there is no mirroring step, so changes take effect on the next lookup. A team shows up on hosts as a Unix group named after its slug; when the slug isn't a valid POSIX name or is a reserved system name (`wheel`, `sudo`, `admin`, `git`, `core`, `deploy`, ...), the group is named `team-<id>` instead, `<id>` being the team's uuid. The slug and the OIDC `groups` claim stay the same. Creating and managing teams requires the commercial **Organizations** feature; without it a host resolves its org as a whole. A team can't be deleted while a host is scoped to it; the org's Teams page names those hosts, and you remove the team from each host's scope under **Admin → Hosts → the host → Edit** first. Provisioning a POSIX account always also creates that account's own primary group regardless of license.
 
 ### Enabling PAM login (device-auth)
 
@@ -911,7 +933,7 @@ The credential from step 3 above (`host_id` + `host_secret`, the one-time reveal
 | `host_secret_file` | string | unset                         | Path to a file holding the host secret; trailing whitespace is stripped. The daemon refuses to start when the file is empty, has any group or other permission bit, or when `host_secret` is also set. On Guix System use `/var/lib/forseti/host-secret`; `/etc/forseti` is a link into the store. |
 | `socket_path`      | string | `/run/forseti/unixd.sock`     | Unix socket the NSS, PAM and `AuthorizedKeysCommand` clients connect to.                                      |
 | `cache_db`         | string | `/var/cache/forseti/unixd.db` | Lookup cache. Expired "not found" answers are pruned every 60 s and capped at 10,000 rows.                    |
-| `cache_ttl_secs`   | u64    | `3600`                        | How long a cached lookup is served. When the server call fails with a transport error or a `5xx`, a cached entry is served for up to `offline_max_lifetime_secs` instead; a `4xx` answer (rate limit, revoked host) serves nothing stale. This only covers a server that fails fast (connection refused, `5xx`): when the connection hangs, the NSS client's 2 s timeout expires before the daemon's `request_timeout_secs` (default 3) and the lookup comes back absent. |
+| `cache_ttl_secs`   | u64    | `3600`                        | How long a cached lookup is served. When the server call fails with a transport error or a `5xx`, a cached entry is served for up to `offline_max_lifetime_secs` instead, and so does a `429`; any other `4xx` answer (revoked host) serves nothing stale. This only covers a server that fails fast (connection refused, `5xx`): when the connection hangs, the NSS client's 2 s timeout expires before the daemon's `request_timeout_secs` (default 3) and the lookup comes back absent. |
 | `min_id`           | u32    | `1`                           | Lowest uid/gid accepted from the server; entries below it are dropped. The default only rejects uid/gid 0; setting it to the bottom of the deployment's id bands (`uid_base`, `gid_base`, `group_gid_base`) is recommended. |
 | `max_id`           | u32    | `0`                           | Highest uid/gid accepted from the server; `0` means no upper limit.                                           |
 
@@ -919,13 +941,15 @@ The credential from step 3 above (`host_id` + `host_secret`, the one-time reveal
 
 **A `forseti-unixd` outage denies Forseti users but never your local ones.** The service installs `pam_forseti.so` as the *sole arbiter* of the account stack for Forseti (NSS-only) accounts with an explicit control map. When the daemon is unreachable, a Forseti user's `account` check returns `PAM_AUTHINFO_UNAVAIL`, which the control map maps to `die` — they **cannot log in** (fail-closed). A genuine local, shadow-backed account (root and friends) is classified by a `/etc/shadow` lookup and returns `PAM_IGNORE`, so it falls through to `pam_unix` and **logs in normally** (fail-open). So an outage fails closed for Forseti users and fail-open for local ones — you don't get locked out of your own boxes, but a directory outage does stop directory-backed logins. The exact PAM control-map detail is in [`infra/guix/README-linux-auth.md`](../infra/guix/README-linux-auth.md).
 
-**A name in the host's `/etc/passwd` never gets central data.** For such a name `forseti-unixd` serves no passwd entry (by name or by uid), drops it from enumeration and from group member lists, has the `AuthorizedKeysCommand` helper print no keys, starts neither a device login nor an offline-passphrase login, and answers the PAM account check with "not a Forseti user". The comparison is by name, and there is no override. While the daemon can't read `/etc/passwd` it refuses keys and logins for every name; name lookups keep working. This needs a `forseti-unix` package whose daemon carries this check.
+**A name in the host's `/etc/passwd` never gets central data.** For such a name `forseti-unixd` serves no passwd entry (by name or by uid), drops it from enumeration and from group member lists, has the `AuthorizedKeysCommand` helper print no keys, starts neither a device login nor an offline-passphrase login, and answers the PAM account check with "not a Forseti user". The comparison is by name, and there is no override. While the daemon can't read `/etc/passwd` it refuses keys and logins for every name; name lookups keep working. Groups work the same way against `/etc/group`: a central group whose name or gid exists there is not served, by name, by gid or in enumeration, and neither is a passwd entry whose primary gid is a local gid. While the daemon can't read `/etc/group` it serves no central groups. This needs a `forseti-unix` package whose daemon carries this check.
+
+**Only root and the daemon's user get SSH keys.** The daemon reads the connecting uid from the socket and answers a key lookup only for uid 0 and its own uid (`forseti` under the Guix service); any other uid gets no keys. sshd runs the helper as `AuthorizedKeysCommandUser`, so that must be `root` or the daemon's user, otherwise every key login fails. Every other uid gets fixed limits, with no config key: at most 16 open connections per uid and 96 for all of them together, which leaves 32 of the 128 slots to root and the daemon's user (sshd's PAM stack, nscd, the key helper). A connection over the limit is closed unanswered and the lookup comes back absent. Those uids also get 120 lookups per minute each that miss the cache; past that the daemon answers from the cache (up to `offline_max_lifetime_secs` old) or absent, without asking the server. Both limits count the uid that connects to the socket: a lookup a root process makes on a user's behalf, such as nscd under the Guix service or a setuid-root `sudo` or `su` resolving a name, arrives as uid 0 and is exempt. A response the peer doesn't read within 10 s closes the connection.
 
 ### Offline authentication
 
 The [device-auth login](#enabling-pam-login-device-auth) above needs the network — it drives a browser device grant against Forseti. **Offline authentication** is an opt-in fallback for the case where a host's daemon is *up but cannot reach Forseti* (a laptop on a plane, a datacenter partition, Forseti maintenance): the host authenticates the user at the terminal against a **dedicated offline passphrase** they set earlier while online. Online device-auth is always preferred and always wins; offline is only offered when the server is genuinely unreachable.
 
-This is **not** the same as the daemon being down. A `forseti-unixd` outage stays fail-closed (above) — offline auth needs the daemon running to verify the passphrase. It only kicks in on *server-unreachable, daemon-up*: a transport error, a `5xx`, or another unexpected status from the server's `device/init`. A `404` (not a Forseti user on this host) and a `429` (rate limited, denied with `rate_limited`) are server answers and never offer the offline prompt.
+This is **not** the same as the daemon being down. A `forseti-unixd` outage stays fail-closed (above) — offline auth needs the daemon running to verify the passphrase. It only kicks in on *server-unreachable, daemon-up*: a transport error, a `5xx`, or another unexpected status from the server's `device/init`. A `404` (not a Forseti user on this host), a `429` (rate limited, denied with `rate_limited`) and a refusal are server answers and never offer the offline prompt. A refusal is a `401` or `403`: the server does not accept this host's credentials, for example after the host is revoked. On a refusal the host denies the login with `refused`, the account check answers "not a Forseti user" without consulting its cache, and the stored offline passphrases stay on the host, so a later real outage still allows offline login. Upgrade the server before the hosts: the server answers a database outage with `503`, while an older server answers it with `401`, which a newer `forseti-unixd` reads as a refusal.
 
 **How a user enables it.** While online, the user sets a passphrase at `/settings/offline-access` in their dashboard. It must be **at least 8 characters** and is **separate from their Forseti account password** — it's a dedicated offline credential, never the primary one. Forseti stores only an Argon2id verifier (m=64 MiB, t=3, p=1); enrolled hosts pull it on an interval and re-pepper it locally. Clearing the passphrase there withdraws it from every host on their next sync.
 
@@ -935,7 +959,7 @@ This is **not** the same as the daemon being down. A `forseti-unixd` outage stay
 
 **Reduced guarantee — state it plainly.** Offline auth is a weaker control than online device-auth, by construction. The host keeps its HMAC pepper in a `0600` file, so a **stolen host disk** *or* a **stolen server DB** permits an offline brute-force of the passphrase — bounded only by the Argon2id work factor times the passphrase's entropy. That's the whole reason for the 8-character floor. The per-user host lockout (`offline_lockout_max`) defends **live terminal guessing only**, not someone who walks off with the disk. TPM sealing (M3b) — which makes the verifier uncheckable off the host and is the planned hardening — is **not** in this release. Until then, treat a host that holds offline verifiers as carrying brute-forceable secrets at rest, and keep offline passphrases strong.
 
-**Revocation latency.** Each provisioned verifier carries a TTL (`offline_ttl_hours`, default 24). A disabled, de-scoped, deleted, or passphrase-cleared user drops off the host's next pull — but on a *fully partitioned* host that pull may not happen, so the worst-case window between disabling an account and its offline credential becoming unusable is **≈ `offline_ttl_hours`**. A second hard cap (`offline_max_lifetime_secs` on the host, default 168h) counts from the user's last successful device login on that host, not from the last sync: neither a successful sync nor a successful offline login extends it, and once it has passed the daemon doesn't offer the offline prompt. A user who only logs in with SSH keys needs a device login on the host within that window to keep the offline passphrase usable there. A credential the server withdraws and later ships again (for example after the passphrase is cleared and set again) starts a new lifetime from the sync that delivers it. This needs a `forseti-unix` package whose daemon counts the cap this way. Offline-auth attempts are queued on the host and flushed into the server audit log on reconnect — so the events aren't lost, just delayed until the partition heals.
+**Revocation latency.** Each provisioned verifier carries a TTL (`offline_ttl_hours`, default 24). A disabled, de-scoped, deleted, or passphrase-cleared user drops off the host's next pull — but on a *fully partitioned* host that pull may not happen, so the worst-case window between disabling an account and its offline credential becoming unusable is **≈ `offline_ttl_hours`**. A second hard cap (`offline_max_lifetime_secs` on the host, default 168h) counts from the user's last successful device login on that host, not from the last sync: neither a successful sync nor a successful offline login extends it, and once it has passed the daemon doesn't offer the offline prompt. A user who only logs in with SSH keys needs a device login on the host within that window to keep the offline passphrase usable there. A credential the server withdraws and later ships again (for example after the passphrase is cleared and set again) starts a new lifetime from the sync that delivers it. This needs a `forseti-unix` package whose daemon counts the cap this way. Offline-auth attempts are queued on the host and flushed into the server audit log on reconnect — so the events aren't lost, just delayed until the partition heals. The host queue keeps the newest 10,000 events; past that the daemon drops the oldest and logs a warning.
 
 The full mechanism (the server-unreachable trigger, the gate, the host keystore, the explicit non-goals) is in [`docs/dev/flows.md` → POSIX offline auth](./dev/flows.md#posix-offline-auth-passphrase-server-unreachable).
 
@@ -1326,7 +1350,7 @@ The native build has no courier: the Forseti mailer also sends its verification 
 
 ### Forseti mailer
 
-Lives Forseti-side. Without it, invite + claim-email mails are dropped (the underlying token / code stays valid in the DB so an operator can hand-deliver in dev, but end users won't see anything in their inbox). Pick a provider via `provider`; an SMTP relay (which can be the same one Kratos uses) looks like:
+Lives Forseti-side. Without it, org invites are refused before a row is written, and claim-email mails are dropped. An invite whose mail the provider rejects is deleted again and not audited as `org.invite.created`. Pick a provider via `provider`; an SMTP relay (which can be the same one Kratos uses) looks like:
 
 ```toml
 [email]
@@ -1352,7 +1376,7 @@ token        = ""                    # set via FORSETI_EMAIL__TOKEN
 
 (SendGrid is the same shape but uses `api_key` instead of `token`, injected via `FORSETI_EMAIL__API_KEY`.)
 
-Sanity-check: on the Kratos build, omitting the section (or `enabled = false`) leaves the mailer dormant — useful for OSS deployments that don't have a provider handy or for tests. Disabled-state callers `tracing::info!` the would-be recipient and continue without error, so the surrounding flow still completes. The native build refuses to start without `[email]`: it sends verification and recovery codes through it.
+Sanity-check: on the Kratos build, omitting the section (or `enabled = false`) leaves the mailer dormant — useful for OSS deployments that don't have a provider handy or for tests. The claim-email send then `tracing::info!`s the would-be recipient and continues without error; org invites are refused. The native build refuses to start without `[email]`: it sends verification and recovery codes through it.
 
 ## Member profiles
 
@@ -1664,7 +1688,7 @@ unverified_ttl_days = 7
 privileged_session_minutes = 15
 ```
 
-- `unverified_ttl_days` — TTL applied by the `unverified-prune` CLI. Identities with at least one unverified verifiable address AND `created_at < now - N days` are deleted. Default `7`. GitHub uses `30`; we run more aggressive because a stuck unverified squatter blocks the legitimate owner. Operators with a slower onboarding flow can dial up.
+- `unverified_ttl_days` — TTL applied by the `unverified-prune` CLI. Identities whose verifiable addresses are all unverified are deleted when both the identity and its newest address were created more than N days ago (an address without a timestamp counts as the identity's age). Default `7`. GitHub uses `30`; we run more aggressive because a stuck unverified squatter blocks the legitimate owner. Operators with a slower onboarding flow can dial up.
 - `privileged_session_minutes`: how long after sign-in a session may change settings without signing in again. Default `15`. Forseti uses it for the password-page deadline and for the settings pages it gates itself; on the Ory build Kratos enforces its own `selfservice.flows.settings.privileged_session_max_age`, so keep the two equal. On the native build it is the only setting for the window.
 
 The native build reads more keys here (session lifespan, password policy, sign-in throttles, upstream providers); see the native guide's [`[identity]` configuration](./operator-guide-native.md#identity-configuration). The Kratos build reads no other `[identity]` keys; its identity settings live in `kratos.yml` (see [Kratos configuration](./operator-guide-kratos.md#kratos-configuration)).
@@ -1717,7 +1741,7 @@ forseti delete-identity <id> --force    # delete a sole organization owner anywa
 
 The command reads the same `config.toml` as the server, runs migrations idempotently, and uses the webhook signing key at `[webhook].signing_key_path`; if the file is missing it generates one and says so, the same as the server does on boot.
 
-Deletion refuses an identity that is the only owner of an organization with other members, for the settings page, the admin page and this command alike. Transfer ownership first, or pass `--force`: the identity is deleted, the organization keeps no owner, and the command prints one `left without an owner: <name>` line per organization (also recorded in the audit row as `orgs_left_without_owner`).
+Deletion refuses an identity that is the only owner of an organization with other members, for the settings page, the admin page, this command and `unverified-prune` alike (a refused prune counts as failed). Transfer ownership first, or pass `--force`: the identity is deleted, the organization keeps no owner, and the command prints one `left without an owner: <name>` line per organization (also recorded in the audit row as `orgs_left_without_owner`).
 
 **What deletion removes and what it leaves.** Every entry point (the settings page, `/admin/identities/{id}/delete`, this command, the email-reclaim flow and `unverified-prune`) runs one deletion function, so the outcome is the same regardless of who triggered it:
 

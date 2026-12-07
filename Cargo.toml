@@ -59,6 +59,12 @@ serde = { version = "1", features = ["derive"] }
 # forseti-config, which needs it, is built in the same cargo invocation.
 serde_json = { version = "1", features = ["preserve_order"] }
 forseti-common = { path = "forseti-common" }
+# The Linux client's wire types: the offline-audit event is decoded with the
+# struct the daemon sends, and the POSIX device tests decode live responses
+# with what the daemon parses them with. `forseti-unix` is a separate
+# workspace; this is a path dep into it, not a member. Deliberately the thin
+# `proto` crate (serde only), not the daemon (tokio/rusqlite/reqwest).
+forseti-unix-proto = { path = "forseti-unix/proto" }
 # No `cookies` feature: every reqwest::Client in `src/` is a
 # server-to-server caller (Kratos, Hydra, webhook delivery) where a
 # persistent cookie jar would let upstream `Set-Cookie` responses leak
@@ -221,13 +227,6 @@ regex = "1"
 # `catch_unwind` around a future, so a license-gated test restores the
 # playground's license state even when an assertion fails.
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
-# The Linux client's own wire types, so the POSIX device tests decode live
-# responses with exactly what the daemon parses them with instead of a
-# hand-kept copy that can drift. `forseti-unix` is a separate workspace; this
-# is a path dep into it, not a member. Deliberately the thin `proto` crate
-# (serde only) and not the daemon, which would drag tokio/rusqlite/reqwest
-# into every test build.
-forseti-unix-proto = { path = "forseti-unix/proto" }
 # DCR integration tests reach into the Forseti-owned sqlite DB to mint IATs
 # and flip verification state without driving the admin UI. `bundled` mirrors
 # the main `libsqlite3-sys` choice so we don't need system sqlite headers.

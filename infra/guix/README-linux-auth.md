@@ -164,6 +164,8 @@ server with an enrolled host. This is the deferred Layer-5 test.
               (password-authentication? #f)
               (authorized-keys-command
                (file-append forseti-unix "/bin/forseti_ssh_authorizedkeys"))
+              ;; The daemon's own user (or root): forseti-unixd returns no
+              ;; keys to any other uid.
               (authorized-keys-command-user "forseti")))
 
     ;; (E2 point 1, TTL) Lower nscd passwd/group positive TTL to 60s so nscd

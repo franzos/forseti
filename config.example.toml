@@ -19,6 +19,10 @@
 # OAuth: the Ory build fronts Ory Hydra and reads `[hydra]`. The native build
 # is the OAuth2/OIDC server itself: it ignores `[hydra]`, uses `[self].url` as
 # the issuer and refuses to boot without `[security].cookie_secret`.
+#
+# An unknown key inside a section fails boot and every CLI verb, naming the
+# key. Keys for the other backend are accepted, so this file works on every
+# build. An unknown top-level key logs a warning.
 
 # Ory identity build only.
 [kratos]
@@ -138,6 +142,12 @@ support_email = "support@example.com"
 # defence-in-depth against grinding low-entropy user codes. Defaults are
 # 20/min and 120/hour. Set to 0 to disable that bucket.
 #
+# `token_rate_per_minute` / `token_rate_per_hour` cap requests from a single
+# IP to each of the built-in OAuth server's token, device authorization,
+# revocation, introspection, userinfo and JWKS endpoints. Read only with
+# `oauth-native`. Defaults are 300/min and 3000/hour. Set to 0 to disable
+# that bucket.
+#
 # Rate-limit values are clamped at config-load time to sanity ceilings
 # (per-minute: 1_000, per-hour: 10_000) so an operator typo can't
 # silently disable protection. A clamped value emits a `tracing::warn!`
@@ -152,6 +162,8 @@ support_email = "support@example.com"
 # [oauth]
 # device_verify_ip_rate_per_minute = 20
 # device_verify_ip_rate_per_hour   = 120
+# token_rate_per_minute            = 300
+# token_rate_per_hour              = 3000
 # allowed_resource_audiences = ["https://stackpit.gofranz.com/mcp"]
 
 # CIMD authorization shim (`GET /oauth2/authorize` with a URL-shaped
@@ -277,8 +289,9 @@ support_email = "support@example.com"
 # Pool connection create and recycle timeouts are fixed at 5 s.
 
 # Identity-management knobs. `unverified_ttl_days` is the window used by the
-# `forseti unverified-prune` CLI: an identity that still has an unverified
-# address and was created more than this many days ago is deleted. Default 7
+# `forseti unverified-prune` CLI: an identity with only unverified addresses is
+# deleted when it and its newest address are older than this many days, unless
+# it is the sole owner of an organization with other members. Default 7
 # keeps an unverified squatter from blocking the legitimate owner of an address;
 # dial up for slower onboarding flows. `privileged_session_minutes` (both
 # builds) is how long after sign-in settings changes go through without
@@ -366,8 +379,8 @@ support_email = "support@example.com"
 # Forseti-originated mail (invite + claim-email). On the Ory build Kratos's
 # courier handles its own self-service mail (verification, recovery, MFA) and
 # this transport is only for mails Forseti itself sends; omit the section (or
-# set `enabled = false`) to make callers log + skip, leaving the token/code in
-# the DB for hand-delivery. On the native build this transport also carries
+# set `enabled = false`) and org invites are refused, while the claim-email
+# send logs and skips. On the native build this transport also carries
 # the verification and recovery codes, so it must be configured with
 # `enabled = true`: Forseti refuses to boot otherwise.
 #
@@ -446,15 +459,15 @@ support_email = "support@example.com"
 # PKCS#8 PEM is a hard startup error: remove or replace it.
 # [webhook]
 # signing_key_path = "data/webhook-signing-key.pem"
-# tick_seconds = 5              # how often the worker polls the outbox
-# max_attempts = 12             # delivery attempts before dead-lettering
-# max_age_hours = 72            # hard age cap — older rows dead-letter
-# backoff_cap_seconds = 21600   # 6h — exponential-backoff ceiling
-# claim_lease_seconds = 60      # how long a claim hides a row from peers
+# tick_seconds = 5              # how often the worker polls the outbox (1 to 3600)
+# max_attempts = 12             # delivery attempts before dead-lettering (1 to 64)
+# max_age_hours = 72            # hard age cap — older rows dead-letter (at least 1)
+# backoff_cap_seconds = 21600   # 6h — exponential-backoff ceiling (at least 60)
+# claim_lease_seconds = 60      # how long a claim hides a row from peers (15 to 3600)
 
 # Per-IP rate limits on the Forseti-owned `/claim-email` flow. The
-# 6-digit OTP is ~20 bits of entropy; per-IP bucketing bounds
-# distributed grinding to "days, not hours". Defaults below match the
+# 8-character code is 40 bits of entropy; per-IP bucketing bounds
+# distributed grinding. Defaults below match the
 # code-side defaults — uncomment and dial up only if your deployment
 # has a legitimate-traffic source that trips them. Values are clamped
 # at load time to 1_000/min and 10_000/hour (sanity ceiling).
@@ -573,6 +586,7 @@ group_gid_size = 1000000
 default_shell = "/bin/sh"   # per-OS: /run/current-system/profile/bin/bash on Guix System, /bin/bash on Debian
 home_prefix = "/home"       # home dir is {home_prefix}/{username} unless overridden per account
 free_seats = 25             # free-tier seat cap when no commercial max_seats applies
+resolver_rate_per_minute = 600  # /posix/v1/* requests per source IP per minute, before host auth (0 disables)
 
 # Linux PAM device-auth (RFC 8628). The confidential OAuth client Forseti
 # drives the device grant as; create it with `forseti posix-init-client`.

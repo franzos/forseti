@@ -1,4 +1,4 @@
-//! Recovery flow — email → 6-digit code → post-recovery settings.
+//! Recovery flow — email → one-time code → post-recovery settings.
 
 use std::time::Duration;
 
@@ -56,7 +56,7 @@ async fn recovery_email_code_lands_on_settings_password() {
     let mail = wait_for_mailcrab(&user.email, "recover access", Duration::from_secs(15))
         .await
         .expect("recovery email arrived");
-    let code = extract_code_from_email(&mail.body).expect("6-digit code in body");
+    let code = extract_code_from_email(&mail.body).expect("recovery code in body");
 
     // 4. Submit code. The flow's `ui.action` is the same `/self-service/recovery?flow=...`
     //    we just used; refetch CSRF since Kratos may have rotated it.

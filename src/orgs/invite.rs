@@ -20,6 +20,7 @@ use crate::backend::identity::FlowInit;
 use crate::backend::identity::FlowKind;
 use crate::csrf::CsrfForm;
 use crate::extractors::{Csrf, OptionalSession};
+use crate::orgs::db::MembershipChange;
 use crate::orgs::{self, Role};
 use crate::page_chrome::{PageChrome, ReqLocale};
 use crate::render::render;
@@ -41,6 +42,14 @@ pub(crate) fn router() -> Router<AppState> {
             "/settings/organizations/{slug}/members/invite",
             post(post_invite_named),
         )
+        .route(
+            "/settings/organization/members/invite/revoke",
+            post(post_revoke_default),
+        )
+        .route(
+            "/settings/organizations/{slug}/members/invite/revoke",
+            post(post_revoke_named),
+        )
 }
 
 async fn post_invite_default(
@@ -48,9 +57,10 @@ async fn post_invite_default(
     sess: crate::extractors::RequireSession,
     csrf: Csrf,
     actx: AuditCtx,
+    locale: ReqLocale,
     form: CsrfForm<InviteForm>,
 ) -> Response {
-    post_invite(state, None, sess, csrf, actx, form).await
+    post_invite(state, None, sess, csrf, actx, locale, form).await
 }
 
 async fn post_invite_named(
@@ -59,9 +69,10 @@ async fn post_invite_named(
     sess: crate::extractors::RequireSession,
     csrf: Csrf,
     actx: AuditCtx,
+    locale: ReqLocale,
     form: CsrfForm<InviteForm>,
 ) -> Response {
-    post_invite(state, Some(slug), sess, csrf, actx, form).await
+    post_invite(state, Some(slug), sess, csrf, actx, locale, form).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,13 +87,14 @@ async fn post_invite(
     sess: crate::extractors::RequireSession,
     csrf: Csrf,
     actx: AuditCtx,
+    ReqLocale(locale): ReqLocale,
     CsrfForm(form): CsrfForm<InviteForm>,
 ) -> Response {
     let target = match orgs::settings_page::resolve_org_or_404(&state, slug.as_deref()).await {
         Ok(t) => t,
         Err(r) => return r,
     };
-    post_invite_for(state, csrf.0, sess, actx, target.org.id, form).await
+    post_invite_for(state, csrf.0, sess, actx, locale, target.org.id, form).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -91,6 +103,7 @@ async fn post_invite_for(
     csrf_token: String,
     sess: crate::extractors::RequireSession,
     actx: AuditCtx,
+    locale: crate::locale::LanguageIdentifier,
     org_id: String,
     form: InviteForm,
 ) -> Response {
@@ -109,14 +122,17 @@ async fn post_invite_for(
 
     let email = form.email.trim().to_lowercase();
     if !crate::mailer::is_valid_email(&email) {
-        return back_to_members(&state.db, &org_id, "Enter a valid email address")
-            .await
-            .into_response();
+        return back_to_members(&state, &org_id, "Enter a valid email address").await;
     }
     let role = match form.role.as_deref() {
         Some("owner") => Role::Owner,
         _ => Role::Member,
     };
+    let send_failed = crate::i18n::lookup(&locale, "org-invite-send-failed");
+    if !crate::mailer::is_enabled(state.cfg.email.as_ref()) {
+        tracing::warn!(org_id = %org_id, "invite refused: [email] is not enabled");
+        return back_to_members(&state, &org_id, &send_failed).await;
+    }
 
     // Throttle before the insert, on two keys. Per recipient, so one address
     // can't be buried under invite mail from a handful of orgs; per org, so a
@@ -126,21 +142,19 @@ async fn post_invite_for(
     // just bound the blast radius.
     if !invite_recipient_quota(&state).admit(&email) {
         return back_to_members(
-            &state.db,
+            &state,
             &org_id,
             "That address has been invited too many times recently. Try again later.",
         )
-        .await
-        .into_response();
+        .await;
     }
     if !invite_org_quota(&state).admit(&org_id) {
         return back_to_members(
-            &state.db,
+            &state,
             &org_id,
             "This organization has sent too many invites in the last hour. Try again later.",
         )
-        .await
-        .into_response();
+        .await;
     }
 
     let token = random_invite_token();
@@ -159,29 +173,12 @@ async fn post_invite_for(
         tracing::error!(error = ?e, "invite insert failed");
         return (StatusCode::INTERNAL_SERVER_ERROR, "invite insert failed").into_response();
     }
-    let role_str = match role {
-        Role::Owner => "owner",
-        Role::Member => "member",
-    };
-    let _ = audit::log(
-        &state.db,
-        AuditEvent::new(action::ORG_INVITE_CREATED)
-            .actor_user(&identity_id, &email_for_upsell)
-            .target(target_kind::ORG, org_id.clone())
-            .with_ctx(&actx)
-            .metadata(audit_metadata!(
-                "email" => &email,
-                "role" => role_str,
-            )),
-    )
-    .await;
-
+    let role_str = role.as_str();
     let accept_url = format!(
         "{}/invite/accept?token={}",
         state.cfg.self_.url.trim_end_matches('/'),
         token
     );
-    // Best-effort org-name/slug lookup; the invite token is valid regardless.
     let org = orgs::org_by_id(&state.db, &org_id).await.ok().flatten();
     let org_name = org
         .as_ref()
@@ -197,37 +194,125 @@ async fn post_invite_for(
     )
     .await
     {
-        tracing::warn!(error = ?e, email = %email, "invite courier dispatch failed; token still valid");
+        tracing::warn!(error = ?e, email = %email, "invite mail failed; invite deleted");
+        if let Err(e) = orgs::db::delete_invite(&state.db, &token).await {
+            tracing::error!(error = ?e, "deleting unsent invite failed");
+        }
+        return back_to_members(&state, &org_id, &send_failed).await;
     }
 
-    let target = if org_id == orgs::DEFAULT_ORG_ID {
-        "/settings/organization/members".to_string()
-    } else {
-        let slug = org.as_ref().map(|o| o.slug.as_str()).unwrap_or("default");
-        format!("/settings/organizations/{}/members", slug)
-    };
-    Redirect::to(&target).into_response()
+    let _ = audit::log(
+        &state.db,
+        AuditEvent::new(action::ORG_INVITE_CREATED)
+            .actor_user(&identity_id, &email_for_upsell)
+            .target(target_kind::ORG, org_id.clone())
+            .with_ctx(&actx)
+            .metadata(audit_metadata!(
+                "email" => &email,
+                "role" => role_str,
+            )),
+    )
+    .await;
+    Redirect::to(&members_path(&state.db, &org_id).await).into_response()
 }
 
-/// Bounce back to the org's members page, surfacing `msg` as an `?error=`
-/// query param the template can render.
-async fn back_to_members(db: &crate::db::DbPool, org_id: &str, msg: &str) -> Redirect {
-    let base = if org_id == orgs::DEFAULT_ORG_ID {
-        "/settings/organization/members".to_string()
-    } else {
-        let slug = orgs::org_by_id(db, org_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|o| o.slug)
-            .unwrap_or_else(|| "default".to_string());
-        format!("/settings/organizations/{}/members", slug)
-    };
-    if msg.is_empty() {
-        Redirect::to(&base)
-    } else {
-        Redirect::to(&format!("{base}?error={}", crate::web::urlencode(msg)))
+async fn members_path(db: &crate::db::DbPool, org_id: &str) -> String {
+    if org_id == orgs::DEFAULT_ORG_ID {
+        return "/settings/organization/members".to_string();
     }
+    let slug = orgs::org_by_id(db, org_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|o| o.slug)
+        .unwrap_or_else(|| "default".to_string());
+    format!("/settings/organizations/{slug}/members")
+}
+
+/// Redirect to the org's members page with `msg` as its one-shot flash.
+async fn back_to_members(state: &AppState, org_id: &str, msg: &str) -> Response {
+    state.flash_redirect(&members_path(&state.db, org_id).await, msg)
+}
+
+#[derive(Debug, Deserialize)]
+struct RevokeForm {
+    /// Stored token hash, as listed on the members page.
+    id: String,
+}
+
+async fn post_revoke_default(
+    state: State<AppState>,
+    sess: crate::extractors::RequireSession,
+    csrf: Csrf,
+    actx: AuditCtx,
+    form: CsrfForm<RevokeForm>,
+) -> Response {
+    post_revoke(state, None, sess, csrf, actx, form).await
+}
+
+async fn post_revoke_named(
+    state: State<AppState>,
+    Path(slug): Path<String>,
+    sess: crate::extractors::RequireSession,
+    csrf: Csrf,
+    actx: AuditCtx,
+    form: CsrfForm<RevokeForm>,
+) -> Response {
+    post_revoke(state, Some(slug), sess, csrf, actx, form).await
+}
+
+async fn post_revoke(
+    State(state): State<AppState>,
+    slug: Option<String>,
+    sess: crate::extractors::RequireSession,
+    csrf: Csrf,
+    actx: AuditCtx,
+    CsrfForm(form): CsrfForm<RevokeForm>,
+) -> Response {
+    let target = match orgs::settings_page::resolve_org_or_404(&state, slug.as_deref()).await {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let org_id = &target.org.id;
+    if let Err(r) = orgs::settings_page::require_org_owner_with_license(
+        &state,
+        &csrf.0,
+        &sess.identity_id,
+        &sess.email,
+        org_id,
+    )
+    .await
+    {
+        return r;
+    }
+    let back = Redirect::to(&format!("{}/members", target.base_path)).into_response();
+    let invite = orgs::list_org_invites(&state.db, org_id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .find(|i| i.token == form.id);
+    let Some(invite) = invite else {
+        return back;
+    };
+    match orgs::db::revoke_invite(&state.db, org_id, &invite.token).await {
+        Ok(true) => {
+            let _ = audit::log(
+                &state.db,
+                AuditEvent::new(action::ORG_INVITE_REVOKED)
+                    .actor_user(&sess.identity_id, &sess.email)
+                    .target(target_kind::ORG, org_id.clone())
+                    .with_ctx(&actx)
+                    .metadata(audit_metadata!(
+                        "email" => &invite.email,
+                        "role" => &invite.role,
+                    )),
+            )
+            .await;
+        }
+        Ok(false) => {}
+        Err(e) => tracing::error!(error = ?e, "revoke_invite failed"),
+    }
+    back
 }
 
 #[derive(Debug, Deserialize)]
@@ -556,11 +641,8 @@ async fn finalize_membership(
     )
     .await
     {
-        Ok(crate::orgs::db::InviteFinalizeOutcome::Accepted) => {
-            let role_str = match role {
-                Role::Owner => "owner",
-                Role::Member => "member",
-            };
+        Ok(crate::orgs::db::InviteFinalizeOutcome::Accepted(change)) => {
+            let role_str = role.as_str();
             let _ = audit::log(
                 &state.db,
                 AuditEvent::new(action::ORG_INVITE_ACCEPTED)
@@ -573,19 +655,33 @@ async fn finalize_membership(
                     )),
             )
             .await;
-            let _ = audit::log(
-                &state.db,
-                AuditEvent::new(action::ORG_MEMBER_ADDED)
-                    .actor_user(identity_id, session_email)
-                    .target(target_kind::IDENTITY, identity_id.to_string())
-                    .with_ctx(actx)
-                    .metadata(audit_metadata!(
+            let member_event = match change {
+                MembershipChange::Added => Some(
+                    AuditEvent::new(action::ORG_MEMBER_ADDED).metadata(audit_metadata!(
                         "org_id" => &invite.org_id,
                         "role" => role_str,
                         "via" => "invite",
                     )),
-            )
-            .await;
+                ),
+                MembershipChange::Upgraded => Some(
+                    AuditEvent::new(action::ORG_MEMBER_ROLE_CHANGED).metadata(audit_metadata!(
+                        "org_id" => &invite.org_id,
+                        "new_role" => Role::Owner.as_str(),
+                        "via" => "invite",
+                    )),
+                ),
+                MembershipChange::Unchanged => None,
+            };
+            if let Some(event) = member_event {
+                let _ = audit::log(
+                    &state.db,
+                    event
+                        .actor_user(identity_id, session_email)
+                        .target(target_kind::IDENTITY, identity_id.to_string())
+                        .with_ctx(actx),
+                )
+                .await;
+            }
             Redirect::to("/").into_response()
         }
         Ok(crate::orgs::db::InviteFinalizeOutcome::AlreadyAccepted) => {
@@ -794,5 +890,294 @@ mod invite_email_tests {
             body.contains("alice@acme.example Cc: y has invited you"),
             "inviter email must be on one line; got: {body:?}",
         );
+    }
+}
+
+#[cfg(test)]
+mod accept_tests {
+    use axum::http::StatusCode;
+
+    use crate::audit::action;
+    use crate::orgs::test_harness::{Actor, OrgHarness};
+    use crate::orgs::{self, Role};
+
+    async fn accept(h: &OrgHarness, actor: &Actor, token: &str) {
+        let page = h.get(&format!("/invite/accept?token={token}"), actor).await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(
+            page.body
+                .contains(&format!("name=\"token\" value=\"{token}\""))
+        );
+        let resp = h
+            .post_form("/invite/accept", actor, &[("token", token)])
+            .await;
+        assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+        assert_eq!(resp.location(), Some("/"));
+    }
+
+    #[tokio::test]
+    async fn accept_audits_added_upgraded_and_unchanged_members() {
+        let h = OrgHarness::new().await;
+        orgs::create_org(h.db(), "acme-id", "acme", "Acme", None)
+            .await
+            .unwrap();
+        let fresh = Actor::new("ident-new", "new@acme.test");
+        let member = Actor::new("ident-member", "member@acme.test");
+        let owner = Actor::new("ident-owner", "owner@acme.test");
+        orgs::db::add_member_race_safe(h.db(), &member.identity_id, "acme-id", Role::Member)
+            .await
+            .unwrap();
+        orgs::db::add_member_race_safe(h.db(), &owner.identity_id, "acme-id", Role::Owner)
+            .await
+            .unwrap();
+        for (token, actor, role) in [
+            ("tok-new", &fresh, Role::Member),
+            ("tok-member", &member, Role::Owner),
+            ("tok-owner", &owner, Role::Member),
+        ] {
+            orgs::insert_invite(h.db(), token, "acme-id", &actor.email, role, None, 7)
+                .await
+                .unwrap();
+            accept(&h, actor, token).await;
+        }
+
+        assert_eq!(h.audit(action::ORG_INVITE_ACCEPTED).await.len(), 3);
+        let added = h.audit(action::ORG_MEMBER_ADDED).await;
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].target_id.as_deref(), Some("ident-new"));
+        let changed = h.audit(action::ORG_MEMBER_ROLE_CHANGED).await;
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].target_id.as_deref(), Some("ident-member"));
+        let meta: serde_json::Value = serde_json::from_str(&changed[0].metadata).unwrap();
+        assert_eq!(meta["via"], "invite");
+        assert_eq!(meta["new_role"], "owner");
+        assert_eq!(meta["org_id"], "acme-id");
+        assert_eq!(
+            orgs::org_role(h.db(), "ident-owner", "acme-id").await,
+            Some(Role::Owner)
+        );
+    }
+}
+
+#[cfg(test)]
+mod invite_post_tests {
+    use axum::http::{StatusCode, header};
+
+    use super::{invite_org_quota, invite_recipient_quota};
+    use crate::audit::action;
+    use crate::config::AppConfig;
+    use crate::orgs::db::invite_token_hash;
+    use crate::orgs::test_harness::{Actor, OrgHarness};
+    use crate::orgs::{self, Role};
+
+    const SEND_FAILED: &str = "Invite email could not be sent";
+
+    /// Creates `org_id` (slug `slug`) with `ident-{slug}` as owner.
+    async fn owned_org(h: &OrgHarness, org_id: &str, slug: &str) -> Actor {
+        orgs::create_org(h.db(), org_id, slug, slug, None)
+            .await
+            .unwrap();
+        let owner = Actor::new(&format!("ident-{slug}"), &format!("owner@{slug}.test"));
+        orgs::db::add_member_race_safe(h.db(), &owner.identity_id, org_id, Role::Owner)
+            .await
+            .unwrap();
+        owner
+    }
+
+    #[tokio::test]
+    async fn invite_is_refused_when_mail_is_off() {
+        let h = OrgHarness::new().await;
+        assert!(!crate::mailer::is_enabled(h.state.cfg.email.as_ref()));
+        let owner = owned_org(&h, "org-mailoff", "mailoff").await;
+        let email = "refused@mailoff.test";
+        let resp = h
+            .post_form(
+                "/settings/organizations/mailoff/members/invite",
+                &owner,
+                &[("email", email), ("role", "member")],
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+        assert_eq!(
+            resp.location(),
+            Some("/settings/organizations/mailoff/members")
+        );
+        assert!(
+            orgs::list_org_invites(h.db(), "org-mailoff")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(h.audit(action::ORG_INVITE_CREATED).await.is_empty());
+        let page = h.follow(&resp, &owner).await;
+        assert!(page.body.contains(SEND_FAILED), "{}", page.body);
+
+        let orgs_cfg = &h.state.cfg.orgs;
+        for _ in 0..orgs_cfg.invites_per_recipient_per_hour {
+            assert!(invite_recipient_quota(&h.state).admit(email));
+        }
+        for _ in 0..orgs_cfg.invites_per_org_per_hour {
+            assert!(invite_org_quota(&h.state).admit("org-mailoff"));
+        }
+    }
+
+    #[tokio::test]
+    async fn invite_is_deleted_when_the_send_fails() {
+        let mut cfg = AppConfig::test_fixture();
+        cfg.email = Some(
+            serde_json::from_str(
+                r#"{"from_address":"noreply@forseti.test","provider":"smtp","host":"127.0.0.1","port":1,"tls":"none"}"#,
+            )
+            .unwrap(),
+        );
+        let h = OrgHarness::with_config(cfg).await;
+        let owner = owned_org(&h, "org-sendfail", "sendfail").await;
+        let resp = h
+            .post_form(
+                "/settings/organizations/sendfail/members/invite",
+                &owner,
+                &[("email", "lost@sendfail.test"), ("role", "owner")],
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+        assert!(
+            orgs::list_org_invites(h.db(), "org-sendfail")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(h.audit(action::ORG_INVITE_CREATED).await.is_empty());
+        let page = h.follow(&resp, &owner).await;
+        assert!(page.body.contains(SEND_FAILED), "{}", page.body);
+    }
+
+    #[tokio::test]
+    async fn revoke_removes_a_pending_invite_and_audits() {
+        let h = OrgHarness::new().await;
+        let owner = owned_org(&h, "org-rev", "rev").await;
+        orgs::create_org(h.db(), "org-other", "other", "other", None)
+            .await
+            .unwrap();
+        orgs::db::add_member_race_safe(h.db(), &owner.identity_id, "org-other", Role::Owner)
+            .await
+            .unwrap();
+        orgs::insert_invite(
+            h.db(),
+            "raw-rev",
+            "org-rev",
+            "demoted@rev.test",
+            Role::Owner,
+            None,
+            7,
+        )
+        .await
+        .unwrap();
+        orgs::insert_invite(
+            h.db(),
+            "raw-other",
+            "org-other",
+            "x@other.test",
+            Role::Member,
+            None,
+            7,
+        )
+        .await
+        .unwrap();
+        let hash = invite_token_hash("raw-rev");
+        let uri = "/settings/organizations/rev/members/invite/revoke";
+
+        let page = h.get("/settings/organizations/rev/members", &owner).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        assert!(page.body.contains("demoted@rev.test"));
+        assert!(page.body.contains(&format!("name=\"id\" value=\"{hash}\"")));
+        assert!(page.body.contains(uri));
+        assert!(!page.body.contains("raw-rev"));
+
+        // The listed id is the stored hash, which the accept path re-hashes.
+        let invitee = Actor::new("ident-demoted", "demoted@rev.test");
+        let accept = h
+            .get(&format!("/invite/accept?token={hash}"), &invitee)
+            .await;
+        assert!(accept.body.contains("Invite not found"), "{}", accept.body);
+
+        let member = Actor::new("ident-plain", "plain@rev.test");
+        orgs::db::add_member_race_safe(h.db(), &member.identity_id, "org-rev", Role::Member)
+            .await
+            .unwrap();
+        let forbidden = h.post_form(uri, &member, &[("id", &hash)]).await;
+        assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+
+        let other_hash = invite_token_hash("raw-other");
+        for id in ["raw-rev", other_hash.as_str()] {
+            let resp = h.post_form(uri, &owner, &[("id", id)]).await;
+            assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+        }
+        assert!(
+            orgs::fetch_invite(h.db(), "raw-rev")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            orgs::fetch_invite(h.db(), "raw-other")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(h.audit(action::ORG_INVITE_REVOKED).await.is_empty());
+
+        let resp = h.post_form(uri, &owner, &[("id", &hash)]).await;
+        assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+        assert_eq!(resp.location(), Some("/settings/organizations/rev/members"));
+        assert!(
+            orgs::fetch_invite(h.db(), "raw-rev")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let revoked = h.audit(action::ORG_INVITE_REVOKED).await;
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(revoked[0].target_id.as_deref(), Some("org-rev"));
+        let meta: serde_json::Value = serde_json::from_str(&revoked[0].metadata).unwrap();
+        assert_eq!(meta["email"], "demoted@rev.test");
+        assert_eq!(meta["role"], "owner");
+    }
+
+    #[tokio::test]
+    async fn members_page_renders_the_flash() {
+        let h = OrgHarness::new().await;
+        let owner = Actor::new("ident-default-owner", "owner@default.test");
+        orgs::db::add_member_race_safe(
+            h.db(),
+            &owner.identity_id,
+            orgs::DEFAULT_ORG_ID,
+            Role::Owner,
+        )
+        .await
+        .unwrap();
+        let resp = h
+            .post_form(
+                "/settings/organization/members/invite",
+                &owner,
+                &[("email", "not-an-address"), ("role", "member")],
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+        assert_eq!(resp.location(), Some("/settings/organization/members"));
+
+        let page = h.follow(&resp, &owner).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        assert!(
+            page.body.contains("Enter a valid email address"),
+            "{}",
+            page.body
+        );
+        let cleared = page
+            .headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.contains("Expires=Thu, 01 Jan 1970"));
+        assert!(cleared, "the flash is one-shot");
     }
 }

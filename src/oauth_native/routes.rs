@@ -33,8 +33,8 @@ use crate::state::AppState;
 /// Per-IP limits shared by the authorization and resume endpoints, and separately of logout.
 const AUTHORIZE_RATE_PER_MINUTE: u32 = 120;
 const AUTHORIZE_RATE_PER_HOUR: u32 = 1200;
-/// Per-IP limits of the token endpoint, and separately of device authorization, revocation,
-/// introspection, userinfo and the JWKS.
+/// Defaults of `[oauth].token_rate_per_*`: per-IP limits of the token endpoint, and separately
+/// of device authorization, revocation, introspection, userinfo and the JWKS.
 const TOKEN_RATE_PER_MINUTE: u32 = 300;
 const TOKEN_RATE_PER_HOUR: u32 = 3000;
 
@@ -116,12 +116,13 @@ pub(crate) fn router(cfg: &AppConfig) -> Router<AppState> {
         .route(USERINFO_PATH, get(userinfo::get).post(userinfo::post))
         .route_layer(no_store());
     let key_set = Router::new().route("/.well-known/jwks.json", get(jwks));
+    let (per_minute, per_hour) = token_limits(&cfg.oauth);
     let rate_limited = |r: Router<AppState>| {
         rate_limit::route_dual_window(
             r,
             &cfg.proxy,
-            TOKEN_RATE_PER_MINUTE,
-            TOKEN_RATE_PER_HOUR,
+            per_minute,
+            per_hour,
             token_endpoint::rate_limited,
         )
     };
@@ -163,12 +164,21 @@ pub(crate) fn internal_router(cfg: &AppConfig) -> Router<AppState> {
     let introspect = Router::new()
         .route(INTROSPECT_PATH, post(revocation::introspect))
         .route_layer(no_store());
+    let (per_minute, per_hour) = token_limits(&cfg.oauth);
     rate_limit::route_dual_window(
         introspect,
         &cfg.internal_proxy(),
-        TOKEN_RATE_PER_MINUTE,
-        TOKEN_RATE_PER_HOUR,
+        per_minute,
+        per_hour,
         token_endpoint::rate_limited,
+    )
+}
+
+/// `[oauth].token_rate_per_*` (per minute, per hour), or the defaults when unset.
+fn token_limits(cfg: &crate::config::OAuthConfig) -> (u32, u32) {
+    (
+        cfg.token_rate_per_minute.unwrap_or(TOKEN_RATE_PER_MINUTE),
+        cfg.token_rate_per_hour.unwrap_or(TOKEN_RATE_PER_HOUR),
     )
 }
 
@@ -454,6 +464,45 @@ mod tests {
             .merge(super::router(&state.cfg))
             .with_state(state.clone());
         (app, state)
+    }
+
+    #[test]
+    fn token_limits_use_config_or_default() {
+        let mut oauth = crate::config::OAuthConfig::default();
+        assert_eq!(
+            super::token_limits(&oauth),
+            (super::TOKEN_RATE_PER_MINUTE, super::TOKEN_RATE_PER_HOUR)
+        );
+        oauth.token_rate_per_minute = Some(7);
+        oauth.token_rate_per_hour = Some(0);
+        assert_eq!(super::token_limits(&oauth), (7, 0));
+    }
+
+    #[tokio::test]
+    async fn a_lower_token_rate_limits_the_jwks_route() {
+        const N: u32 = 3;
+        let (app, _) = app_with(|cfg| cfg.oauth.token_rate_per_minute = Some(N)).await;
+        // The bucket refills while the test runs, so a slow run gets a few more through.
+        let mut passed = 0;
+        let limited = loop {
+            let resp = app
+                .clone()
+                .oneshot(crate::oauth_native::test_support::with_peer(
+                    Request::get("/.well-known/jwks.json")
+                        .body(Body::empty())
+                        .unwrap(),
+                ))
+                .await
+                .unwrap();
+            if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                break resp;
+            }
+            assert_eq!(resp.status(), StatusCode::OK);
+            passed += 1;
+            assert!(passed < 10 * N, "never limited");
+        };
+        assert!(passed >= N, "limited after {passed}");
+        assert!(limited.headers().contains_key(header::RETRY_AFTER));
     }
 
     async fn get(app: &axum::Router, path: &str) -> (axum::http::HeaderMap, serde_json::Value) {

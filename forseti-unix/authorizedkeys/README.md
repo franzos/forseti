@@ -25,7 +25,8 @@ AuthorizedKeysCommandUser forseti
 - **Ownership/permissions:** sshd refuses to run the command unless the command
   itself *and every parent directory* are root-owned and not group/world-writable.
   A `/gnu/store/...` path satisfies this on Guix.
-- **`AuthorizedKeysCommandUser`** must name a real, low-privilege account.
+- **`AuthorizedKeysCommandUser`** must be the account `forseti-unixd` runs as
+  (`forseti` above) or `root`. The daemon returns no keys to any other uid.
 - **NSS resolution:** the user must already resolve via NSS (e.g. through the
   Forseti NSS module) for sshd to accept the keys returned here.
 

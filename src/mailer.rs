@@ -8,10 +8,13 @@ use polymail::{Address, Body, Email};
 
 use crate::config::{EmailConfig, SelfConfig};
 
-/// Send a plaintext mail. When `cfg` is `None` (no `[email]` section) or
-/// `cfg.enabled` is false, logs the recipient/subject and returns Ok; callers
-/// proceed and the underlying token/code remains accessible via the DB for dev
-/// hand-delivery.
+/// Whether an `[email]` section is present and enabled.
+pub fn is_enabled(cfg: Option<&EmailConfig>) -> bool {
+    cfg.is_some_and(|c| c.enabled)
+}
+
+/// Send a plaintext mail. When mail is off (see [`is_enabled`]), logs the
+/// recipient and subject and returns Ok without sending.
 pub async fn send_text(
     cfg: Option<&EmailConfig>,
     self_cfg: &SelfConfig,
@@ -19,11 +22,11 @@ pub async fn send_text(
     subject: &str,
     body: &str,
 ) -> Result<()> {
-    let Some(cfg) = cfg.filter(|c| c.enabled) else {
+    let Some(cfg) = cfg.filter(|c| is_enabled(Some(c))) else {
         tracing::info!(
             recipient = recipient,
             subject = subject,
-            "email disabled; would-be mail dropped (token/code still valid via DB)"
+            "email disabled; mail not sent"
         );
         return Ok(());
     };

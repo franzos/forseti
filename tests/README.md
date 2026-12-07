@@ -49,7 +49,7 @@ The seeded `admin@example.com` must be in Forseti's `[admin].allowed_emails`.
 | `integration/common.rs`               | Helpers: HTTP clients, identity factory, Mailcrab, Hydra admin |
 | `integration/login.rs`                | `/login` happy paths                                  |
 | `integration/registration.rs`         | Two-step registration → signed-in dashboard           |
-| `integration/recovery.rs`             | Email → 6-digit code → `/settings/password`           |
+| `integration/recovery.rs`             | Email → one-time code → `/settings/password`          |
 | `integration/verification.rs`         | Verification code flips `verified=true`               |
 | `integration/logout.rs`               | CSRF + session teardown                               |
 | `integration/settings.rs`             | Auth gating + rendering for each sub-page             |

@@ -12,7 +12,7 @@ claim-back-to-signup = Retour à l'inscription
 # Confirmer la revendication (claim_email_confirm.html)
 claim-confirm-page-title = Confirmer la revendication
 claim-confirm-card-title = Confirmez votre code
-claim-confirm-subtitle = Saisissez le code à 6 chiffres que nous venons d'envoyer. Les codes expirent après 15 minutes.
+claim-confirm-subtitle = Saisissez le code à 8 caractères que nous venons d'envoyer. Les codes expirent après 15 minutes.
 claim-confirm-code-label = Code
 claim-confirm-button = Confirmer
 claim-confirm-no-code = Vous n'avez pas reçu de code ?

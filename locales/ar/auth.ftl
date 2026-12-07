@@ -9,6 +9,7 @@ auth-login-aal2-setup-link = إعداد المصادقة الثنائية الع
 auth-login-forgot-password = هل نسيت كلمة المرور؟
 auth-login-no-account = ليس لديك حساب؟
 auth-login-create-account = إنشاء حساب
+auth-login-verify-link = تحقّق من عنوان بريدك الإلكتروني
 
 # فاصل مشترك (تسجيل الدخول + التسجيل)
 auth-or-continue-with = أو تابع باستخدام

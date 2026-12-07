@@ -39,7 +39,7 @@ pub enum SecretReveal {
     RecoveryCode { code: String, link: String },
     /// `/admin/hosts` enroll / rotate: `host_id` plus the raw host secret (shown once; only the hash is persisted).
     HostSecret { host_id: String, secret: String },
-    /// `/claim-email` mint: 6-digit code + the target identity id the confirm step deletes on match.
+    /// `/claim-email` mint: 8-character code + the target identity id the confirm step deletes on match.
     ClaimEmailCode { code: String, identity_id: String },
 }
 

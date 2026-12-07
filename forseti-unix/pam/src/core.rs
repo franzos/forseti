@@ -509,6 +509,26 @@ mod tests {
     }
 
     #[test]
+    fn denied_at_begin_maps_to_auth_err_without_offline() {
+        struct Recording(RefCell<Vec<PamRequest>>);
+        impl Daemon for Recording {
+            fn query(&self, req: &PamRequest) -> Option<PamResponse> {
+                self.0.borrow_mut().push(req.clone());
+                Some(PamResponse::Denied {
+                    reason: "refused".into(),
+                })
+            }
+        }
+        let conv = MockConv::never_cancels();
+        let daemon = Recording(RefCell::new(Vec::new()));
+        let code = run_device_auth(&conv, &daemon, "alice", Instant::now, |_| {});
+        assert_eq!(code, PamResultCode::PAM_AUTH_ERR);
+        let sent = daemon.0.borrow();
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(sent[0], PamRequest::AuthBegin { .. }));
+    }
+
+    #[test]
     fn cancel_on_prompt_aborts() {
         // First prompt (before the first poll) returns Err → cancel.
         let conv = MockConv::cancel_at(1);

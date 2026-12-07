@@ -66,6 +66,7 @@ mod schema;
 mod seal;
 mod session_view;
 mod settings;
+mod short_code;
 mod signed_cookie;
 mod state;
 mod static_assets;

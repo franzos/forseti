@@ -15,7 +15,7 @@ pub struct Cli {
 pub enum Cmd {
     /// Delete audit-log rows older than [audit].audit_retention_days
     AuditPrune,
-    /// Delete identities older than [identity].unverified_ttl_days that still have an unverified address
+    /// Delete identities whose addresses are all unverified and older than [identity].unverified_ttl_days
     UnverifiedPrune,
     /// Delete one identity: notify consented apps, remove its rows, clear references to it
     DeleteIdentity {

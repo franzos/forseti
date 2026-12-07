@@ -431,6 +431,7 @@ fn not_found() -> Reply {
 /// The public endpoint is mounted at `/pub`, the admin one at `/adm`.
 struct Stub {
     hydra: HydraBackend,
+    admin: String,
     seen: Arc<Mutex<Vec<Seen>>>,
 }
 
@@ -476,13 +477,12 @@ impl Stub {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let admin = format!("{base}/adm");
         Stub {
             hydra: HydraBackend {
-                clients: Arc::new(OryClients::new(
-                    &format!("{base}/pub"),
-                    &format!("{base}/adm"),
-                )),
+                clients: Arc::new(OryClients::new(&format!("{base}/pub"), &admin)),
             },
+            admin,
             seen,
         }
     }
@@ -964,6 +964,110 @@ async fn get_consent_request_sends_the_challenge_and_decodes() {
         "/adm/admin/oauth2/auth/requests/consent",
         Some("consent_challenge=ch2"),
     );
+}
+
+// --- handled challenges (410) -----------------------------------------
+
+const GONE_URL: &str = "http://hydra.test/oauth2/auth?client_id=c&state=s3cr3t";
+
+fn gone() -> Reply {
+    reply(410, &json!({ "redirect_to": GONE_URL }).to_string())
+}
+
+fn gone_without_body() -> Reply {
+    Reply {
+        status: 410,
+        content_type: None,
+        link: None,
+        body: String::new(),
+    }
+}
+
+fn assert_typed_gone(err: &anyhow::Error) {
+    let gone = err.downcast_ref::<ChallengeGone>().expect("typed 410");
+    assert_eq!(gone.redirect_to, GONE_URL);
+    assert!(!format!("{err:?}").contains("s3cr3t"), "{err:?}");
+}
+
+#[tokio::test]
+async fn get_login_request_410_with_redirect_to_is_a_typed_error() {
+    let stub = Stub::new(vec![gone()]).await;
+    assert_typed_gone(&stub.hydra.get_login_request("used").await.unwrap_err());
+}
+
+#[tokio::test]
+async fn a_410_without_a_body_stays_a_plain_error() {
+    let stub = Stub::new(vec![gone_without_body()]).await;
+    let err = stub.hydra.get_login_request("used").await.unwrap_err();
+    assert!(err.downcast_ref::<ChallengeGone>().is_none());
+    assert_eq!(
+        err.to_string(),
+        "hydra get_login_request failed: error in response: status code 410 Gone"
+    );
+}
+
+#[tokio::test]
+async fn get_consent_request_410_with_redirect_to_is_a_typed_error() {
+    let stub = Stub::new(vec![gone()]).await;
+    assert_typed_gone(&stub.hydra.get_consent_request("used").await.unwrap_err());
+}
+
+#[tokio::test]
+async fn a_consent_410_without_a_body_stays_a_plain_error() {
+    let stub = Stub::new(vec![gone_without_body()]).await;
+    let err = stub.hydra.get_consent_request("used").await.unwrap_err();
+    assert!(err.downcast_ref::<ChallengeGone>().is_none());
+    assert_eq!(
+        err.to_string(),
+        "hydra get_consent_request failed: error in response: status code 410 Gone"
+    );
+}
+
+/// Status and `Location` of a signed-out `GET uri` against the login and consent handlers.
+async fn handler_redirect(stub: &Stub, uri: &str) -> (u16, String) {
+    use tower::ServiceExt as _;
+
+    let mut cfg = crate::config::AppConfig::test_fixture();
+    cfg.hydra.admin_url.clone_from(&stub.admin);
+    let db = crate::db::test_pool().await;
+    let identity = crate::backend::build_identity(&cfg, &db, &[0x42; 32]);
+    let router = axum::Router::new()
+        .route(
+            "/oauth/login",
+            axum::routing::get(crate::oauth::login::oauth_login),
+        )
+        .route(
+            "/oauth/consent",
+            axum::routing::get(crate::oauth::consent::oauth_consent),
+        )
+        .with_state(crate::state::AppState::for_test(
+            cfg,
+            db,
+            identity,
+            &[0x42; 32],
+        ));
+    let req = axum::http::Request::get(uri).body(Body::empty()).unwrap();
+    let resp = router.oneshot(req).await.unwrap();
+    let location = resp
+        .headers()
+        .get(axum::http::header::LOCATION)
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_default();
+    (resp.status().as_u16(), location)
+}
+
+#[tokio::test]
+async fn a_reused_login_challenge_redirects_to_redirect_to() {
+    let stub = Stub::new(vec![gone()]).await;
+    let got = handler_redirect(&stub, "/oauth/login?login_challenge=used").await;
+    assert_eq!(got, (303, GONE_URL.to_string()));
+}
+
+#[tokio::test]
+async fn a_reused_consent_challenge_redirects_to_redirect_to() {
+    let stub = Stub::new(vec![gone()]).await;
+    let got = handler_redirect(&stub, "/oauth/consent?consent_challenge=used").await;
+    assert_eq!(got, (303, GONE_URL.to_string()));
 }
 
 #[tokio::test]

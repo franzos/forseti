@@ -90,6 +90,10 @@ orgs-confirm-remove-member = هل تريد إزالة { $email }؟
 orgs-members-invites-heading = الدعوات المعلّقة
 orgs-members-invites-col-sent = أُرسلت
 orgs-members-invites-col-expires = تنتهي
+org-invite-send-failed = تعذّر إرسال بريد الدعوة
+org-invite-revoke = إبطال
+org-members-page-of = الصفحة { $page } من { $pages }
+org-members-load-failed = تعذّر تحميل الأعضاء. حاول مرة أخرى لاحقًا.
 
 # صفحة الفِرَق (teams.html)
 orgs-teams-page-heading = الفِرَق
@@ -105,6 +109,8 @@ orgs-confirm-delete-team = هل تريد حذف { $name }؟ هذا يزيل ال
 orgs-teams-selected-heading = أعضاء { $team }
 orgs-teams-add-member-label = إضافة عضو
 orgs-teams-action-add = إضافة
+org-teams-roster-truncated = تُعرض أول { $count } عضو فقط للإضافة.
+org-team-in-use = لا يمكن حذف هذا الفريق ما دامت هناك مضيفات مقيّدة به: { $hosts }. يجب على المشغّل إزالته من هذه المضيفات أولاً.
 
 # صفحة النطاقات (domains.html)
 orgs-domains-page-heading = النطاقات المسموح بها

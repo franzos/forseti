@@ -18,7 +18,8 @@
 //! - sshd refuses to run the command unless it AND every parent directory is
 //!   root-owned and not group/world-writable. A `/gnu/store/...` path satisfies
 //!   this on Guix.
-//! - `AuthorizedKeysCommandUser` must be a real, low-privilege account.
+//! - `AuthorizedKeysCommandUser` must be the account `forseti-unixd` runs as, or
+//!   root. The daemon returns no keys to any other uid.
 //! - The user must already resolve via NSS for sshd to accept the keys.
 //!
 //! Fail-open means: Forseti keys are simply unavailable when the daemon is down;

@@ -692,10 +692,9 @@ pub async fn account_by_uid(db: &DbPool, uid: u32) -> anyhow::Result<Option<Posi
     Ok(row)
 }
 
-pub async fn list_enabled_accounts(db: &DbPool) -> anyhow::Result<Vec<PosixAccount>> {
+pub async fn list_accounts(db: &DbPool) -> anyhow::Result<Vec<PosixAccount>> {
     let rows: Vec<PosixAccount> = db_interact!(db, |conn| {
         posix_accounts::table
-            .filter(posix_accounts::enabled.eq(1))
             .order(posix_accounts::username.asc())
             .limit(MAX_ROWS_PER_LIST)
             .select(PosixAccount::as_select())

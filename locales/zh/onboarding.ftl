@@ -12,7 +12,7 @@ claim-back-to-signup = 返回注册
 # Confirm claim (claim_email_confirm.html)
 claim-confirm-page-title = 确认认领
 claim-confirm-card-title = 确认你的代码
-claim-confirm-subtitle = 输入我们刚发送的 6 位代码。代码 15 分钟后失效。
+claim-confirm-subtitle = 输入我们刚发送的 8 个字符的代码。代码 15 分钟后失效。
 claim-confirm-code-label = 代码
 claim-confirm-button = 确认
 claim-confirm-no-code = 没收到代码？

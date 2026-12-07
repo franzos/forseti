@@ -72,7 +72,13 @@ async fn check_code(
         }
         Err(e) => return Err(e),
     };
-    let event = recovered_event(&row, &flow.row.id, issued.as_ref(), reset);
+    let event = recovered_event(
+        action::PASSWORD_RECOVERED,
+        &row,
+        &flow.row.id,
+        issued.as_ref(),
+        reset,
+    );
     let Some(issued) = issued else {
         return Ok(Submitted {
             outcome: SubmitOutcome::Redirect {
@@ -117,8 +123,9 @@ async fn finish_and_issue(
     Ok(Some(issued))
 }
 
-/// The `password.recovered` row; a reset adds what it removed.
-fn recovered_event(
+/// The `action` row of a code that proved the mailbox; a reset adds what it removed.
+pub(super) fn recovered_event(
+    action: &'static str,
     row: &IdentityRow,
     flow_id: &str,
     issued: Option<&Issued>,
@@ -143,7 +150,7 @@ fn recovered_event(
             ),
         ]);
     }
-    AuditEvent::new(action::PASSWORD_RECOVERED)
+    AuditEvent::new(action)
         .actor_user(&row.id, &row.email)
         .target(target_kind::IDENTITY, &row.id)
         .metadata(crate::audit::SafeMetadata::from_pairs(&pairs))
@@ -153,7 +160,7 @@ fn recovered_event(
 /// and the reset done to it. A mailed code proved that mailbox, so the address is marked
 /// verified, as Kratos does for self-service recovery codes, and a never-verified identity loses
 /// whatever was set up on it before; an admin-minted code proved nothing and changes nothing.
-async fn recovered_identity(
+pub(super) async fn recovered_identity(
     backend: &NativeBackend,
     flow: &FlowRecord,
     used: &UsedCode,
@@ -254,7 +261,7 @@ mod tests {
     use crate::identity_native::session::StepUp;
     use crate::identity_native::test_support::{
         Browser, DEVICE, PASSWORD, audit_lines, identity_with_password, messages,
-        plant_lookup_codes, plant_totp, session_cookie, sql, start, submit,
+        plant_lookup_codes, plant_totp, session_cookie, sql, start, submit, wrong_code,
     };
     use crate::schema::{identity_codes, identity_mail_outbox};
 
@@ -309,11 +316,6 @@ mod tests {
             .submit_flow(kind, id, &form, &browser.cookie(), true, DEVICE)
             .await
             .unwrap()
-    }
-
-    fn other(code: &str) -> String {
-        let n: u32 = code.parse().unwrap();
-        format!("{:06}", (n + 1) % 1_000_000)
     }
 
     fn location(done: &Submitted) -> &str {
@@ -429,7 +431,7 @@ mod tests {
         assert_eq!(page.messages[0].id, 1_060_003);
         assert!(page.inputs("code").any(|i| i.name == "code"));
 
-        let done = enter(&backend, &browser, &id, &other(&code)).await;
+        let done = enter(&backend, &browser, &id, &wrong_code(&code)).await;
         assert_eq!(done.outcome, SubmitOutcome::Page);
         assert!(done.audit.is_empty());
         assert_eq!(messages(&backend, &id).await.0, [4_060_006]);
@@ -603,7 +605,7 @@ mod tests {
         ask(&backend, &browser, &id, "guess@x.test").await;
         let code = backend.mailed("guess@x.test").await[0].code.clone();
         for _ in 0..CODE_ATTEMPTS {
-            enter(&backend, &browser, &id, &other(&code)).await;
+            enter(&backend, &browser, &id, &wrong_code(&code)).await;
         }
         let done = enter(&backend, &browser, &id, &code).await;
         assert_eq!(done.outcome, SubmitOutcome::Page);
@@ -784,7 +786,7 @@ mod tests {
         let (db, backend) = setup().await;
         let identity = identity_with_password(&db, "help@x.test", false).await;
         let minted = backend.admin_create_recovery_code(&identity).await.unwrap();
-        assert_eq!(minted.recovery_code.len(), 6);
+        assert_eq!(minted.recovery_code.len(), 8);
         let id = minted
             .recovery_link
             .strip_prefix("http://localhost:3000/self-service/recovery?flow=")
@@ -813,7 +815,7 @@ mod tests {
             "reading binds nothing"
         );
 
-        let wrong = enter(&backend, &first, &id, &other(&minted.recovery_code)).await;
+        let wrong = enter(&backend, &first, &id, &wrong_code(&minted.recovery_code)).await;
         assert!(session_cookie(&wrong).is_none());
         assert_eq!(attempts(&db, &id).await, 1);
         assert_eq!(messages(&backend, &id).await.0, [4_060_006]);

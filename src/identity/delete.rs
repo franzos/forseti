@@ -90,12 +90,14 @@ impl DeleteReason {
         }
     }
 
-    /// Reclaim and prune delete identities that own nothing; the guard is
-    /// skipped there.
+    /// Reclaim hands the address to its proven owner, so it skips the guard.
     fn guards_sole_owner(self) -> bool {
         matches!(
             self,
-            DeleteReason::SelfService | DeleteReason::Admin | DeleteReason::Cli
+            DeleteReason::SelfService
+                | DeleteReason::Admin
+                | DeleteReason::Cli
+                | DeleteReason::Prune
         )
     }
 
@@ -672,8 +674,9 @@ mod tests {
             assert!(r.guards_sole_owner());
             assert!(r.removes_email_rows());
         }
+        assert!(!DeleteReason::Reclaim.guards_sole_owner());
+        assert!(DeleteReason::Prune.guards_sole_owner());
         for r in [DeleteReason::Reclaim, DeleteReason::Prune] {
-            assert!(!r.guards_sole_owner());
             assert!(!r.removes_email_rows());
         }
     }

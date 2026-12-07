@@ -90,6 +90,10 @@ orgs-confirm-remove-member = Удалить { $email }?
 orgs-members-invites-heading = Ожидающие приглашения
 orgs-members-invites-col-sent = Отправлено
 orgs-members-invites-col-expires = Истекает
+org-invite-send-failed = Не удалось отправить письмо с приглашением
+org-invite-revoke = Отозвать
+org-members-page-of = Страница { $page } из { $pages }
+org-members-load-failed = Не удалось загрузить участников. Пожалуйста, попробуйте позже.
 
 # Страница команд (teams.html)
 orgs-teams-page-heading = Команды
@@ -105,6 +109,8 @@ orgs-confirm-delete-team = Удалить { $name }? Это удалит ком�
 orgs-teams-selected-heading = Участники команды { $team }
 orgs-teams-add-member-label = Добавить участника
 orgs-teams-action-add = Добавить
+org-teams-roster-truncated = Для добавления показаны только первые { $count } участников.
+org-team-in-use = Эту команду нельзя удалить, пока к ней привязаны хосты: { $hosts }. Сначала оператор должен убрать её с этих хостов.
 
 # Страница доменов (domains.html)
 orgs-domains-page-heading = Разрешённые домены

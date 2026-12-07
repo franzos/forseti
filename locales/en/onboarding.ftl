@@ -12,7 +12,7 @@ claim-back-to-signup = Back to sign up
 # Confirm claim (claim_email_confirm.html)
 claim-confirm-page-title = Confirm claim
 claim-confirm-card-title = Confirm your code
-claim-confirm-subtitle = Enter the 6-digit code we just sent. Codes expire after 15 minutes.
+claim-confirm-subtitle = Enter the 8-character code we just sent. Codes expire after 15 minutes.
 claim-confirm-code-label = Code
 claim-confirm-button = Confirm
 claim-confirm-no-code = Didn't get a code?

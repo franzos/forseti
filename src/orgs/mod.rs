@@ -20,6 +20,8 @@ pub mod public_landing;
 pub(crate) mod reserved_names;
 pub mod settings_page;
 pub mod teams;
+#[cfg(test)]
+pub(crate) mod test_harness;
 pub mod visibility;
 
 use std::str::FromStr;
@@ -27,8 +29,8 @@ use std::str::FromStr;
 use axum::http::HeaderMap;
 
 pub use db::{
-    Membership, Org, OrgInvite, SlugTaken, count_orgs, create_org, delete_org, fetch_invite,
-    find_member, insert_invite, is_reserved_slug, list_member_profiles, list_members,
+    Membership, Org, OrgInvite, SlugTaken, count_members, count_orgs, create_org, delete_org,
+    fetch_invite, find_member, insert_invite, is_reserved_slug, list_member_profiles,
     list_memberships, list_memberships_limited, list_org_invites, list_owners, org_by_id,
     org_by_slug, remove_member, set_member_hidden, set_member_visibility, slugify, suggest_slug,
     update_branding, update_role,
@@ -155,18 +157,6 @@ pub fn parse_domain_join_policy(s: &str) -> DomainJoinPolicy {
     match s {
         "auto_join" => DomainJoinPolicy::AutoJoin,
         _ => DomainJoinPolicy::InviteOnly,
-    }
-}
-
-/// `true` iff the DB-row `role` parses as [`Role::Owner`]. Unknown strings
-/// (should be impossible given the `CHECK` constraint) fail closed and log.
-pub(crate) fn is_owner_role(s: &str) -> bool {
-    match parse_role(s) {
-        Some(r) => r == Role::Owner,
-        None => {
-            tracing::warn!(role = %s, "orgs: unknown role string in DB row");
-            false
-        }
     }
 }
 

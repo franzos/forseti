@@ -29,6 +29,8 @@ pub enum InitOutcome {
     Unknown,
     /// 429: the server was reached and refused the attempt.
     RateLimited,
+    /// 401/403: the server refuses this host.
+    Refused,
     /// Daemon→Forseti failure; PAM should fall through to the next module.
     Unavailable,
 }
@@ -80,6 +82,10 @@ impl DeviceClient {
             },
             Ok(r) if r.status() == StatusCode::NOT_FOUND => InitOutcome::Unknown,
             Ok(r) if r.status() == StatusCode::TOO_MANY_REQUESTS => InitOutcome::RateLimited,
+            Ok(r) if matches!(r.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+                tracing::warn!(status = %r.status(), "device/init refused");
+                InitOutcome::Refused
+            }
             Ok(r) => {
                 tracing::warn!(status = %r.status(), "device/init unexpected status");
                 InitOutcome::Unavailable

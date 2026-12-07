@@ -12,7 +12,7 @@ claim-back-to-signup = Volver al registro
 # Confirmar reclamación (claim_email_confirm.html)
 claim-confirm-page-title = Confirmar reclamación
 claim-confirm-card-title = Confirme su código
-claim-confirm-subtitle = Introduzca el código de 6 dígitos que acabamos de enviar. Los códigos caducan a los 15 minutos.
+claim-confirm-subtitle = Introduzca el código de 8 caracteres que acabamos de enviar. Los códigos caducan a los 15 minutos.
 claim-confirm-code-label = Código
 claim-confirm-button = Confirmar
 claim-confirm-no-code = ¿No recibió un código?

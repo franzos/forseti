@@ -32,6 +32,9 @@ pub const KNOWN_ALGO_VERSION: i32 = 1;
 const LOCKOUT_BASE_SECS: i64 = 1;
 const LOCKOUT_CAP_SECS: i64 = 3600;
 
+/// Rows the offline audit queue keeps while the server is unreachable; the oldest go first.
+const AUDIT_QUEUE_MAX: i64 = 10_000;
+
 /// One provisioned credential from the `/posix/v1/offline_verifiers` pull.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProvisionedCred {
@@ -589,6 +592,19 @@ impl Keystore {
 
     pub fn enqueue_audit(&self, event_json: &str, now: i64) -> Result<()> {
         let conn = self.lock()?;
+        let dropped = conn
+            .execute(
+                "DELETE FROM offline_audit_queue WHERE id IN
+                 (SELECT id FROM offline_audit_queue ORDER BY id DESC LIMIT -1 OFFSET ?1)",
+                rusqlite::params![AUDIT_QUEUE_MAX - 1],
+            )
+            .context("capping audit queue")?;
+        if dropped > 0 {
+            tracing::warn!(
+                dropped,
+                "offline audit queue full; dropped the oldest events"
+            );
+        }
         conn.execute(
             "INSERT INTO offline_audit_queue (event_json, created_at) VALUES (?1, ?2)",
             rusqlite::params![event_json, now],
@@ -1132,5 +1148,30 @@ mod tests {
         let ids: Vec<i64> = drained.iter().map(|(id, _)| *id).collect();
         ks.delete_audit(&ids).unwrap();
         assert!(ks.drain_audit(10).is_empty());
+    }
+
+    #[test]
+    fn audit_queue_drops_oldest_past_cap() {
+        let (_d, ks) = store();
+        {
+            let mut conn = ks.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            for i in 0..AUDIT_QUEUE_MAX {
+                tx.execute(
+                    "INSERT INTO offline_audit_queue (event_json, created_at) VALUES (?1, ?2)",
+                    rusqlite::params![format!("{{\"n\":{i}}}"), i],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        ks.enqueue_audit("{\"n\":\"newest\"}", 99_999).unwrap();
+        ks.enqueue_audit("{\"n\":\"latest\"}", 99_999).unwrap();
+
+        let all = ks.drain_audit(AUDIT_QUEUE_MAX + 10);
+        assert_eq!(all.len(), usize::try_from(AUDIT_QUEUE_MAX).unwrap());
+        assert_eq!(all[0].1, "{\"n\":2}");
+        assert_eq!(all[all.len() - 2].1, "{\"n\":\"newest\"}");
+        assert_eq!(all[all.len() - 1].1, "{\"n\":\"latest\"}");
     }
 }

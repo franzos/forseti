@@ -3,12 +3,14 @@
 use anyhow::{Result, anyhow};
 use serde_json::json;
 
+use super::recovery;
 use super::registration::ACCOUNT_EXISTS;
-use super::{FlowRecord, SAVE_ATTEMPTS, Saved, Submission, SubmitOutcome, Submitted};
+use super::{AfterEffect, FlowRecord, SAVE_ATTEMPTS, Saved, Submission, SubmitOutcome, Submitted};
 use crate::audit::{AuditEvent, action, target_kind};
 use crate::backend::identity::FlowKind;
 use crate::identity_native::NativeBackend;
 use crate::identity_native::codes::Purpose;
+use crate::identity_native::session::SessionRow;
 use crate::identity_native::store;
 use crate::identity_native::ui::Message;
 
@@ -32,7 +34,7 @@ pub(super) async fn submit(backend: &NativeBackend, mut s: Submission<'_>) -> Re
     }
     let email = s.form.get("email").map(str::trim).unwrap_or_default();
     if !code.is_empty() {
-        return check_code(backend, s.flow, code).await;
+        return check_code(backend, s.flow, code, s.session.as_ref()).await;
     }
     if let Some(problem) = address_problem(email) {
         s.flow.add_node_message("email", problem);
@@ -112,20 +114,34 @@ pub(super) async fn request_code(
     }
 }
 
+/// A code entered in a browser holding a live session of its identity only verifies the address.
+/// Anywhere else it proves the mailbox against whoever registered it: a never-verified identity
+/// is reset as a mailed recovery code resets it.
 async fn check_code(
     backend: &NativeBackend,
     mut flow: FlowRecord,
     code: &str,
+    session: Option<&SessionRow>,
 ) -> Result<Submitted> {
     let used = backend
         .use_code(&flow.row.id, Purpose::Verification, code)
         .await?;
     // A code without an identity belongs to a provider sign-up and verifies nothing here.
-    let verified = match used.and_then(|u| Some((u.identity_id?, u.address))) {
-        Some((identity_id, address)) => {
-            store::mark_verified(&backend.db, &identity_id, &address).await?
+    let Some((used, identity_id)) = used.and_then(|u| {
+        let id = u.identity_id.clone()?;
+        Some((u, id))
+    }) else {
+        flow.add_message(Message::error(INVALID_CODE.0, INVALID_CODE.1));
+        return page(backend, flow).await;
+    };
+    let verified = if session.is_some_and(|s| s.identity_id == identity_id) {
+        store::mark_verified(&backend.db, &identity_id, &used.address).await?
+    } else {
+        match recovery::recovered_identity(backend, &flow, &used).await? {
+            Some((row, Some(reset))) => return reset_to_recovery(backend, flow, &row, reset).await,
+            Some((row, None)) => Some(row),
+            None => None,
         }
-        None => None,
     };
     let Some(row) = verified else {
         flow.add_message(Message::error(INVALID_CODE.0, INVALID_CODE.1));
@@ -141,6 +157,45 @@ async fn check_code(
             "flow_id" => flow_id,
         ));
     Ok(Submitted::new(SubmitOutcome::Page, vec![event]))
+}
+
+/// Spend the flow of a code that reset `row` and send the browser to recovery, signed in to
+/// nothing: any browser may finish this flow, so a session here would sign whoever follows a
+/// mailed link in to the account of whoever mailed it. The owner sets a password through a
+/// recovery flow bound to their own browser.
+async fn reset_to_recovery(
+    backend: &NativeBackend,
+    mut flow: FlowRecord,
+    row: &store::IdentityRow,
+    reset: store::Reset,
+) -> Result<Submitted> {
+    // The reset is stored, so its audit row and OAuth after-effect go out whatever happens here.
+    match flow.finish_without_return_to(&backend.db).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(flow_id = %flow.row.id, "verification flow finished elsewhere after a reset");
+        }
+        Err(e) => {
+            tracing::error!(error = ?e, flow_id = %flow.row.id, "verification flow not spent after a reset");
+        }
+    }
+    let event = recovery::recovered_event(
+        action::VERIFICATION_COMPLETED,
+        row,
+        &flow.row.id,
+        None,
+        Some(reset),
+    );
+    Ok(Submitted {
+        outcome: SubmitOutcome::Redirect {
+            location: "/recovery".to_string(),
+            set_cookies: Vec::new(),
+        },
+        audit: vec![event],
+        after: Some(AfterEffect::AccountReset {
+            identity_id: row.id.clone(),
+        }),
+    })
 }
 
 /// A settings address change's flow, which the dispatcher only lets a live session of its
@@ -277,14 +332,16 @@ mod tests {
 
     use diesel::prelude::*;
 
-    use super::super::InitParams;
+    use super::super::{AfterEffect, InitParams};
     use super::*;
     use crate::backend::IdentityBackend;
-    use crate::backend::identity::FlowFetch;
+    use crate::backend::identity::{Aal, FlowFetch, WhoamiOutcome};
     use crate::db::DbPool;
     use crate::identity_native::codes::CODE_ATTEMPTS;
+    use crate::identity_native::session;
     use crate::identity_native::test_support::{
-        Browser, audit_lines, identity_with_password, messages, start, submit,
+        Browser, DEVICE, audit_lines, identity_with_password, messages, session_cookie, sql, start,
+        submit, wrong_code,
     };
     use crate::schema::{identities, identity_codes};
 
@@ -330,6 +387,425 @@ mod tests {
         backend.load_flow(id).await.unwrap().unwrap().row.state
     }
 
+    /// A browser holding a live session of `identity`, as the registering browser does.
+    async fn signed_in_as(backend: &NativeBackend, identity: &str) -> (Browser, String) {
+        let issued = backend
+            .issue_session(identity, "password", None, Aal::Aal1, DEVICE)
+            .await
+            .unwrap();
+        let browser = Browser {
+            session: Some(issued.token),
+            ..Browser::new()
+        };
+        (browser, issued.id)
+    }
+
+    fn redirect_to(done: &Submitted) -> &str {
+        match &done.outcome {
+            SubmitOutcome::Redirect { location, .. } => location,
+            SubmitOutcome::Page => panic!("expected a redirect"),
+        }
+    }
+
+    const SQUATTER_RETURN: &str = "/oauth/login?login_challenge=squatter";
+
+    /// A never-verified identity registered by someone signed in as it, with a verification flow
+    /// started in that browser carrying its `return_to`, and the code mailed for it.
+    async fn squatted(
+        backend: &NativeBackend,
+        email: &str,
+    ) -> (String, Browser, String, String, String) {
+        let identity = identity_with_password(&backend.db, email, false).await;
+        let (registrant, session_id) = signed_in_as(backend, &identity).await;
+        let params = InitParams {
+            return_to: Some(SQUATTER_RETURN),
+            ..InitParams::default()
+        };
+        let id = start(backend, &registrant, FlowKind::Verification, params).await;
+        ask(backend, &registrant, &id, email).await;
+        let code = backend.mailed(email).await.last().unwrap().code.clone();
+        (identity, registrant, session_id, id, code)
+    }
+
+    /// Live sessions of `identity`.
+    async fn live_sessions(db: &DbPool, identity: &str) -> i64 {
+        let identity = identity.to_string();
+        sql(db, move |c| {
+            crate::schema::identity_sessions::table
+                .filter(crate::schema::identity_sessions::identity_id.eq(&identity))
+                .filter(crate::schema::identity_sessions::revoked_at.is_null())
+                .count()
+                .get_result(c)
+        })
+        .await
+    }
+
+    /// The answer carries no cookie at all.
+    fn sets_no_cookie(done: &Submitted) -> bool {
+        match &done.outcome {
+            SubmitOutcome::Redirect { set_cookies, .. } => set_cookies.is_empty(),
+            SubmitOutcome::Page => true,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_code_from_a_browser_without_the_registrants_session_resets_and_sends_to_recovery() {
+        let (db, backend) = setup().await;
+        let (identity, registrant, registrant_session, id, code) =
+            squatted(&backend, "owner@x.test").await;
+        let done = enter(&backend, &Browser::new(), &id, &code).await;
+
+        assert_eq!(redirect_to(&done), "/recovery");
+        assert!(sets_no_cookie(&done) && session_cookie(&done).is_none());
+        assert_eq!(live_sessions(&db, &identity).await, 0, "no session at all");
+        assert_eq!(
+            done.after,
+            Some(AfterEffect::AccountReset {
+                identity_id: identity.clone()
+            })
+        );
+        assert!(
+            session::find_live(&db, &registrant_session)
+                .await
+                .unwrap()
+                .is_none(),
+            "the registrant's session ended"
+        );
+        assert!(matches!(
+            backend.whoami(Some(&registrant.cookie())).await.unwrap(),
+            WhoamiOutcome::None
+        ));
+        assert!(
+            store::credential(&db, &identity, "password")
+                .await
+                .unwrap()
+                .is_none(),
+            "the registrant's password is gone"
+        );
+        let row = store::row_by_id(&db, &identity).await.unwrap().unwrap();
+        assert!(row.email_verified_at.is_some() && row.first_verified_at.is_some());
+
+        let rec = backend.load_flow(&id).await.unwrap().unwrap();
+        assert_eq!(rec.row.state, "passed_challenge");
+        assert_eq!(
+            rec.row.return_to, None,
+            "the registrant's return_to is dropped"
+        );
+
+        let audit = audit_lines(&done);
+        assert_eq!(audit.len(), 1);
+        for part in [
+            "verification.completed",
+            "\"unverified_reset\": Bool(true)",
+            "\"sessions_revoked\": Number(1)",
+            "\"methods_removed\": Number(1)",
+            id.as_str(),
+        ] {
+            assert!(audit[0].contains(part), "{part}: {}", audit[0]);
+        }
+        assert!(!audit[0].contains("kratos_session_id"), "{}", audit[0]);
+        assert!(!audit[0].contains(&code));
+    }
+
+    #[tokio::test]
+    async fn the_registering_browser_keeps_its_session_and_password() {
+        let (db, backend) = setup().await;
+        let (identity, registrant, registrant_session, id, code) =
+            squatted(&backend, "mine@x.test").await;
+        let done = enter(&backend, &registrant, &id, &code).await;
+        assert_eq!(done.outcome, SubmitOutcome::Page);
+        assert_eq!(done.after, None);
+        assert_eq!(state(&backend, &id).await, "passed_challenge");
+        assert!(verified(&db, "mine@x.test").await);
+        assert!(
+            session::find_live(&db, &registrant_session)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store::credential(&db, &identity, "password")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let rec = backend.load_flow(&id).await.unwrap().unwrap();
+        assert_eq!(rec.row.return_to.as_deref(), Some(SQUATTER_RETURN));
+        let FlowFetch::Ok(page) = backend
+            .get_flow(FlowKind::Verification, &id, &registrant.cookie())
+            .await
+            .unwrap()
+        else {
+            panic!("readable");
+        };
+        assert!(
+            page.form_action.contains("login_challenge=squatter"),
+            "the registering browser continues to its return_to: {}",
+            page.form_action
+        );
+        let audit = audit_lines(&done);
+        assert_eq!(audit.len(), 1);
+        assert!(audit[0].contains("verification.completed"), "{}", audit[0]);
+        assert!(!audit[0].contains("unverified_reset"), "{}", audit[0]);
+    }
+
+    #[tokio::test]
+    async fn a_browser_signed_in_as_another_identity_is_not_the_owner() {
+        let (db, backend) = setup().await;
+        let (identity, _, registrant_session, id, code) = squatted(&backend, "two@x.test").await;
+        let other = identity_with_password(&db, "other@x.test", true).await;
+        let (browser, other_session) = signed_in_as(&backend, &other).await;
+        let done = enter(&backend, &browser, &id, &code).await;
+        assert_eq!(redirect_to(&done), "/recovery");
+        assert!(sets_no_cookie(&done));
+        assert_eq!(
+            done.after,
+            Some(AfterEffect::AccountReset {
+                identity_id: identity.clone()
+            })
+        );
+        assert!(
+            session::find_live(&db, &registrant_session)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(live_sessions(&db, &identity).await, 0);
+        assert!(
+            session::find_live(&db, &other_session)
+                .await
+                .unwrap()
+                .is_some(),
+            "the browser's own session is untouched"
+        );
+        let WhoamiOutcome::Ok(who) = backend.whoami(Some(&browser.cookie())).await.unwrap() else {
+            panic!("still signed in");
+        };
+        assert_eq!(
+            who.identity.unwrap().id,
+            other,
+            "not signed in as the reset identity"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_previously_verified_identity_gets_no_reset_and_no_session() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "back@x.test", true).await;
+        let (holder, holder_session) = signed_in_as(&backend, &identity).await;
+        {
+            let identity = identity.clone();
+            sql(&db, move |c| {
+                diesel::update(identities::table.find(&identity))
+                    .set(identities::email_verified_at.eq(None::<String>))
+                    .execute(c)
+            })
+            .await;
+        }
+        let id = flow(&backend, &holder).await;
+        ask(&backend, &holder, &id, "back@x.test").await;
+        let code = backend.mailed("back@x.test").await[0].code.clone();
+        let done = enter(&backend, &Browser::new(), &id, &code).await;
+        assert_eq!(done.outcome, SubmitOutcome::Page);
+        assert!(session_cookie(&done).is_none());
+        assert_eq!(done.after, None);
+        assert_eq!(state(&backend, &id).await, "passed_challenge");
+        assert!(verified(&db, "back@x.test").await);
+        assert!(
+            session::find_live(&db, &holder_session)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store::credential(&db, &identity, "password")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let audit = audit_lines(&done);
+        assert_eq!(audit.len(), 1);
+        assert!(audit[0].contains("verification.completed"), "{}", audit[0]);
+        assert!(!audit[0].contains("unverified_reset"), "{}", audit[0]);
+    }
+
+    #[tokio::test]
+    async fn a_spent_verification_flow_accepts_no_second_code() {
+        let (db, backend) = setup().await;
+        let (identity, _, _, id, code) = squatted(&backend, "once@x.test").await;
+        let owner = Browser::new();
+        let done = enter(&backend, &owner, &id, &code).await;
+        assert_eq!(redirect_to(&done), "/recovery");
+        let mails = backend.mailed("once@x.test").await.len();
+
+        for browser in [Browser::new(), owner.clone()] {
+            let again = enter(&backend, &browser, &id, &code).await;
+            assert_eq!(again.outcome, SubmitOutcome::Page);
+            assert!(again.audit.is_empty() && again.after.is_none());
+            let resend = ask(&backend, &browser, &id, "once@x.test").await;
+            assert_eq!(resend.outcome, SubmitOutcome::Page);
+            assert!(resend.audit.is_empty());
+        }
+        assert_eq!(
+            backend.mailed("once@x.test").await.len(),
+            mails,
+            "no resend"
+        );
+        let rec = backend.load_flow(&id).await.unwrap().unwrap();
+        assert_eq!(rec.row.state, "passed_challenge");
+        assert_eq!(
+            rec.row.return_to, None,
+            "the registrant's return_to is dropped"
+        );
+        assert!(
+            store::credential(&db, &identity, "password")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(live_sessions(&db, &identity).await, 0);
+
+        let linked = Browser::new();
+        backend
+            .prefill_verification_code(&id, &code, &linked.csrf)
+            .await
+            .unwrap();
+        for reader in [Browser::new(), linked] {
+            let FlowFetch::Ok(page) = backend
+                .get_flow(FlowKind::Verification, &id, &reader.cookie())
+                .await
+                .unwrap()
+            else {
+                panic!("readable");
+            };
+            assert_eq!(page.state, "passed_challenge");
+            assert!(
+                !page.inputs("code").any(|i| i.name == "email"),
+                "no address form"
+            );
+            assert!(!page.inputs("code").any(|i| i.name == "code"));
+            assert_eq!(page.return_to, None);
+            assert!(
+                page.has_node("code", "continue"),
+                "continues to the default target"
+            );
+            assert!(
+                !page.form_action.contains("login_challenge"),
+                "{}",
+                page.form_action
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wrong_guess_before_the_reset_leaves_no_error_on_the_spent_flow() {
+        let (_, backend) = setup().await;
+        let (_, _, _, id, code) = squatted(&backend, "typo@x.test").await;
+        let owner = Browser::new();
+        enter(&backend, &owner, &id, &wrong_code(&code)).await;
+        assert_eq!(messages(&backend, &id).await.0, [4_070_006]);
+        let done = enter(&backend, &owner, &id, &code).await;
+        assert_eq!(redirect_to(&done), "/recovery");
+        assert_eq!(messages(&backend, &id).await, (vec![], vec![]));
+        let FlowFetch::Ok(page) = backend
+            .get_flow(FlowKind::Verification, &id, &owner.cookie())
+            .await
+            .unwrap()
+        else {
+            panic!("readable");
+        };
+        assert_eq!(
+            page.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [1_080_002]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sessionless_code_for_an_address_since_changed_resets_nothing() {
+        let (db, backend) = setup().await;
+        let (identity, _, registrant_session, id, code) = squatted(&backend, "first@x.test").await;
+        readdress(&db, &identity, "second@x.test").await;
+        let done = enter(&backend, &Browser::new(), &id, &code).await;
+        assert_eq!(done.outcome, SubmitOutcome::Page);
+        assert!(session_cookie(&done).is_none() && done.after.is_none());
+        assert!(done.audit.is_empty());
+        assert_eq!(messages(&backend, &id).await.0, [4_070_006]);
+        assert!(
+            session::find_live(&db, &registrant_session)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store::credential(&db, &identity, "password")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let row = store::row_by_id(&db, &identity).await.unwrap().unwrap();
+        assert!(row.email_verified_at.is_none() && row.first_verified_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_sessionless_code_for_a_disabled_identity_resets_nothing() {
+        let (db, backend) = setup().await;
+        let (identity, _, _, id, code) = squatted(&backend, "off@x.test").await;
+        store::set_state(
+            &db,
+            &identity,
+            crate::backend::identity::IdentityState::Inactive,
+        )
+        .await
+        .unwrap();
+        let done = enter(&backend, &Browser::new(), &id, &code).await;
+        assert_eq!(done.outcome, SubmitOutcome::Page);
+        assert!(session_cookie(&done).is_none() && done.after.is_none());
+        assert!(done.audit.is_empty());
+        assert_eq!(messages(&backend, &id).await.0, [4_070_006]);
+        assert!(
+            store::credential(&db, &identity, "password")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let row = store::row_by_id(&db, &identity).await.unwrap().unwrap();
+        assert!(row.email_verified_at.is_none() && row.first_verified_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_code_from_a_browser_without_a_session_never_signs_it_in() {
+        let (db, backend) = setup().await;
+        let (squatted_identity, _, _, reset_flow, reset_code) =
+            squatted(&backend, "csrf-reset@x.test").await;
+        let before = identity_with_password(&db, "csrf-known@x.test", true).await;
+        {
+            let before = before.clone();
+            sql(&db, move |c| {
+                diesel::update(identities::table.find(&before))
+                    .set(identities::email_verified_at.eq(None::<String>))
+                    .execute(c)
+            })
+            .await;
+        }
+        let starter = Browser::new();
+        let known_flow = flow(&backend, &starter).await;
+        ask(&backend, &starter, &known_flow, "csrf-known@x.test").await;
+        let known_code = backend.mailed("csrf-known@x.test").await[0].code.clone();
+        let (_, _, _, wrong_flow, wrong) = squatted(&backend, "csrf-wrong@x.test").await;
+
+        for (id, code, outcome) in [
+            (reset_flow, reset_code, "reset"),
+            (known_flow, known_code, "verified before"),
+            (wrong_flow, wrong_code(&wrong), "invalid"),
+        ] {
+            let done = enter(&backend, &Browser::new(), &id, &code).await;
+            assert!(sets_no_cookie(&done), "{outcome}: {:?}", done.outcome);
+            assert!(session_cookie(&done).is_none(), "{outcome}");
+        }
+        assert_eq!(live_sessions(&db, &squatted_identity).await, 0);
+        assert_eq!(live_sessions(&db, &before).await, 0);
+    }
+
     async fn verified(db: &DbPool, email: &str) -> bool {
         store::row_by_email(db, email)
             .await
@@ -352,16 +828,11 @@ mod tests {
         run.await.unwrap()
     }
 
-    fn other(code: &str) -> String {
-        let n: u32 = code.parse().unwrap();
-        format!("{:06}", (n + 1) % 1_000_000)
-    }
-
     #[tokio::test]
     async fn a_mailed_code_verifies_the_address_and_a_wrong_one_counts_an_attempt() {
         let (db, backend) = setup().await;
-        identity_with_password(&db, "Ver@X.test", false).await;
-        let browser = Browser::new();
+        let identity = identity_with_password(&db, "Ver@X.test", false).await;
+        let (browser, _) = signed_in_as(&backend, &identity).await;
         let id = flow(&backend, &browser).await;
         let done = ask(&backend, &browser, &id, " ver@x.TEST ").await;
         assert_eq!(done.outcome, SubmitOutcome::Page);
@@ -369,7 +840,7 @@ mod tests {
         let mail = backend.mailed("Ver@X.test").await;
         assert_eq!(mail.len(), 1, "sent to the stored address");
         let code = mail[0].code.clone();
-        assert_eq!(code.len(), 6);
+        assert_eq!(code.len(), 8);
         assert_eq!(
             mail[0].subject,
             format!("Use code {code} to verify your account")
@@ -380,7 +851,7 @@ mod tests {
                 .contains(&format!("verification?flow={id}&code={code}"))
         );
 
-        let done = enter(&backend, &browser, &id, &other(&code)).await;
+        let done = enter(&backend, &browser, &id, &wrong_code(&code)).await;
         assert_eq!(done.outcome, SubmitOutcome::Page);
         assert!(done.audit.is_empty());
         assert_eq!(messages(&backend, &id).await.0, [4_070_006]);
@@ -455,13 +926,13 @@ mod tests {
     #[tokio::test]
     async fn after_five_guesses_even_the_right_code_fails() {
         let (db, backend) = setup().await;
-        identity_with_password(&db, "guess@x.test", false).await;
-        let browser = Browser::new();
+        let identity = identity_with_password(&db, "guess@x.test", false).await;
+        let (browser, _) = signed_in_as(&backend, &identity).await;
         let id = flow(&backend, &browser).await;
         ask(&backend, &browser, &id, "guess@x.test").await;
         let code = backend.mailed("guess@x.test").await[0].code.clone();
         for _ in 0..CODE_ATTEMPTS {
-            enter(&backend, &browser, &id, &other(&code)).await;
+            enter(&backend, &browser, &id, &wrong_code(&code)).await;
         }
         assert_eq!(attempts(&db, &id).await, CODE_ATTEMPTS);
         enter(&backend, &browser, &id, &code).await;
@@ -495,8 +966,8 @@ mod tests {
     #[tokio::test]
     async fn a_resend_retires_the_earlier_code() {
         let (db, backend) = setup().await;
-        identity_with_password(&db, "again@x.test", false).await;
-        let browser = Browser::new();
+        let identity = identity_with_password(&db, "again@x.test", false).await;
+        let (browser, _) = signed_in_as(&backend, &identity).await;
         let id = flow(&backend, &browser).await;
         ask(&backend, &browser, &id, "again@x.test").await;
         // The resend button posts the address it carries next to the hidden method.
@@ -576,7 +1047,7 @@ mod tests {
     async fn a_code_for_an_address_since_changed_verifies_nothing() {
         let (db, backend) = setup().await;
         let attacker = identity_with_password(&db, "mine@x.test", false).await;
-        let browser = Browser::new();
+        let (browser, _) = signed_in_as(&backend, &attacker).await;
         let id = flow(&backend, &browser).await;
         ask(&backend, &browser, &id, "mine@x.test").await;
         let code = backend.mailed("mine@x.test").await[0].code.clone();
@@ -598,7 +1069,7 @@ mod tests {
     async fn an_address_request_that_mails_nothing_retires_the_flows_code() {
         let (db, backend) = setup().await;
         let attacker = identity_with_password(&db, "mine@x.test", false).await;
-        let browser = Browser::new();
+        let (browser, _) = signed_in_as(&backend, &attacker).await;
         let id = flow(&backend, &browser).await;
         ask(&backend, &browser, &id, "mine@x.test").await;
         let code = backend.mailed("mine@x.test").await[0].code.clone();

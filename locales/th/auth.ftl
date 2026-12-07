@@ -9,6 +9,7 @@ auth-login-aal2-setup-link = ตั้งค่าการยืนยันต
 auth-login-forgot-password = ลืมรหัสผ่านใช่หรือไม่
 auth-login-no-account = ยังไม่มีบัญชีใช่หรือไม่
 auth-login-create-account = สร้างบัญชี
+auth-login-verify-link = ยืนยันที่อยู่อีเมลของคุณ
 
 # เส้นแบ่งที่ใช้ร่วมกัน (เข้าสู่ระบบ + ลงทะเบียน)
 auth-or-continue-with = หรือดำเนินการต่อด้วย

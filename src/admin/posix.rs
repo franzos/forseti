@@ -141,8 +141,12 @@ struct PosixAccountTemplate {
 pub async fn list(State(state): State<AppState>, admin: RequireAdmin, csrf: Csrf) -> Response {
     let ctx = admin.ctx;
 
-    let accounts = match posix_db::list_enabled_accounts(&state.db).await {
-        Ok(rows) => rows,
+    let listed = async {
+        let rows = posix_db::list_accounts(&state.db).await?;
+        anyhow::Ok((rows, posix_db::count_accounts(&state.db).await?))
+    };
+    let (accounts, current) = match listed.await {
+        Ok(v) => v,
         Err(e) => {
             tracing::error!(error = ?e, "admin: list posix accounts failed");
             return render_admin_error(
@@ -156,7 +160,6 @@ pub async fn list(State(state): State<AppState>, admin: RequireAdmin, csrf: Csrf
     let linux_auth = state.license.feature(Feature::LinuxAuth);
     let max_seats = state.license.status().license().and_then(|l| l.max_seats);
     let cap = effective_cap(&linux_auth, max_seats, state.cfg.posix.free_seats);
-    let current = accounts.iter().filter(|a| a.enabled != 0).count() as u32;
 
     let rows = accounts
         .into_iter()
@@ -766,5 +769,98 @@ mod tests {
         assert_eq!(suggest_username("Alice.B@x.com"), "aliceb");
         assert_eq!(suggest_username("1bob@x"), "bob");
         assert_eq!(suggest_username("@x"), "");
+    }
+
+    /// GET `uri` through the real admin router as a signed-in AAL2 allowlisted admin.
+    async fn admin_get(state: &AppState, uri: &str) -> (axum::http::StatusCode, String) {
+        use crate::backend::identity::{Aal, Identity, Session, VerifiableAddress, WhoamiOutcome};
+        use tower::ServiceExt as _;
+        const EMAIL: &str = "admin@example.test";
+        let session = Session {
+            id: "sess-admin".into(),
+            active: Some(true),
+            authenticator_assurance_level: Some(Aal::Aal2),
+            identity: Some(Box::new(Identity {
+                id: "admin-id".into(),
+                traits: Some(serde_json::json!({ "email": EMAIL })),
+                verifiable_addresses: Some(vec![VerifiableAddress {
+                    value: EMAIL.into(),
+                    via: "email".into(),
+                    status: "completed".into(),
+                    verified: true,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let router = crate::admin::router()
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::csrf::middleware,
+            ))
+            .with_state(state.clone());
+        let mut req = axum::http::Request::get(uri)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(crate::orgs::middleware::CachedWhoami(WhoamiOutcome::Ok(
+                Box::new(session),
+            )));
+        let resp = router.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn admin_list_shows_disabled_accounts_and_seats_count_enabled_only() {
+        use crate::commercial::license::{License, LicenseStatus};
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.admin.allowed_emails = vec!["admin@example.test".into()];
+        let db = crate::db::test_pool().await;
+        let secret = [0x42; 32];
+        let identity = crate::backend::build_identity(&cfg, &db, &secret);
+        let mut state = AppState::for_test(cfg, db, identity, &secret);
+        state.license = crate::commercial::LicenseHandle::new(
+            LicenseStatus::Active(License {
+                license_id: "test".into(),
+                customer: "Test Co".into(),
+                email: "t@example.com".into(),
+                issued_at: chrono::Utc::now(),
+                expires_at: None,
+                features: vec![Feature::LinuxAuth],
+                max_orgs: None,
+                max_seats: Some(10),
+            }),
+            crate::commercial::GRACE_DAYS,
+        );
+        for (id, name) in [("id-alice", "alice"), ("id-bob", "bob")] {
+            posix_db::provision_account(
+                &state.db,
+                id,
+                name,
+                2_000_000,
+                2_000_000,
+                "/bin/sh",
+                &format!("/home/{name}"),
+            )
+            .await
+            .unwrap();
+        }
+        posix_db::set_account_enabled(&state.db, "id-bob", false)
+            .await
+            .unwrap();
+
+        let (status, body) = admin_get(&state, "/admin/posix").await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert!(body.contains("alice"));
+        assert!(
+            body.contains("bob"),
+            "disabled account missing from the list"
+        );
+        assert!(body.contains(">1 / 10<"), "seat counter");
     }
 }

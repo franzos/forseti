@@ -51,10 +51,12 @@ Only where membership is **derived from the email itself**. Domain auto-join tru
 Owners add people to a named org by inviting them:
 
 1. The owner opens the org's members page and invites an email address, choosing the role (owner or member) the invite grants.
-2. Forseti emails the invitee a link. Invites expire after a configurable window (7 days by default).
-3. The invitee opens the link. If they're not signed in, they're walked through registration first; if they're signed in with the wrong email, they're told to sign out and retry. Otherwise they confirm and join.
+2. Forseti emails the invitee a link. Invites expire after a configurable window (7 days by default). Invites need outbound mail configured: when the email can't be sent, no invite is created and the owner sees "Invite email could not be sent".
+3. The invitee opens the link. If they're not signed in, they're walked through registration first; if they're signed in with the wrong email, they're told to sign out and retry. Otherwise they confirm and join. If they're already a member, an owner invite makes them an owner; a member invite never demotes an existing owner.
 
 Only **verified** email addresses can accept an invite — the invitee must have confirmed their email with Forseti before they can join. A leaked or forwarded invite link can't be replayed once it's expired or already been accepted.
+
+Owners see pending invites, with the role each grants, on the members page and can revoke any of them before it's accepted.
 
 ## Teams
 
@@ -67,7 +69,7 @@ Teams do two things:
 - **Member visibility.** With the `same_group` member-visibility policy, members can see each other in the directory only when they share at least one team. Teams are how you carve up who sees whom.
 - **Host scoping.** When you enroll a Linux host, you pick which org it belongs to and then scope it either to the whole org (any member may log in) or to one or more of that org's teams (only members of those teams may log in, and they're grouped together on the host). A host belongs to exactly one org, fixed at enrollment: you can change its team scope later, but not its org.
 
-Deleting a team removes it from any host that was scoped to it; the host falls back to whatever scope remains (whole-org if it had no other teams).
+A team can't be deleted while a host is scoped to it; the Teams page names those hosts. The operator removes the team from each host's scope first.
 
 A member's public profile page surfaces the teams they belong to, so people can see how they're organized. Owners viewing another member's profile see only the teams that sit in orgs they own. For Linux hosts, a member can see which hosts their own account can reach, and a Forseti operator can see the same for any account from the admin surface; org owners deliberately can't enumerate another org's reachable hosts.
 

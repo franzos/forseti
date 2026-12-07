@@ -198,6 +198,7 @@ pub mod action {
     // orgs
     pub const ORG_INVITE_CREATED: &str = "org.invite.created";
     pub const ORG_INVITE_ACCEPTED: &str = "org.invite.accepted";
+    pub const ORG_INVITE_REVOKED: &str = "org.invite.revoked";
     pub const ORG_MEMBER_ADDED: &str = "org.member.added";
     pub const ORG_MEMBER_REMOVED: &str = "org.member.removed";
     pub const ORG_MEMBER_ROLE_CHANGED: &str = "org.member.role_changed";

@@ -71,9 +71,9 @@ export async function waitForMail(
   );
 }
 
-/** Extract the first 6-digit code from an email body. */
-export function extractSixDigitCode(body: string): string {
-  const m = body.match(/\b(\d{6})\b/);
-  if (!m) throw new Error(`no 6-digit code in body: ${body.slice(0, 200)}`);
+/** Extract the first one-time code from an email body: six digits (Kratos) or 8 Crockford base32 characters. */
+export function extractCode(body: string): string {
+  const m = body.match(/\b(\d{6}|[0-9A-HJKMNP-TV-Z]{8})\b/);
+  if (!m) throw new Error(`no code in body: ${body.slice(0, 200)}`);
   return m[1];
 }

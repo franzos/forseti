@@ -451,7 +451,7 @@ All admin pages require AAL2 + Forseti-admin allowlist or org ownership.
 - [ ] Register `user@example.com`, leave unverified
 - [ ] Try to register `user@example.com` again → fails (Kratos rejects)
 - [ ] `/claim-email` → submit email + new password → generic "if exists..." response (no info leak)
-- [ ] Mailcrab shows a 6-digit code
+- [ ] Mailcrab shows an 8-character code
 - [ ] `/claim-email/confirm?token=...` → submit code → old unverified identity deleted → redirected to registration with email pre-filled
 - [ ] Expired / wrong code → friendly error
 - [ ] Claiming an already-verified email → refused (no delete)

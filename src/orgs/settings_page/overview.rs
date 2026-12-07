@@ -30,7 +30,7 @@ struct OverviewTemplate {
     is_owner: bool,
     is_default: bool,
     is_external: bool,
-    member_count: usize,
+    member_count: i64,
     /// Read-only SSO status (operator-managed at `/admin/saml`). `None` when
     /// `[saml]` is unconfigured or the org has no connection.
     sso: Option<SsoStatus>,
@@ -145,15 +145,19 @@ async fn render_overview_info(
     memberships: &[orgs::Membership],
     chrome: PageChrome,
 ) -> Response {
-    let members = orgs::list_members(&state.db, &org.id)
-        .await
-        .unwrap_or_default();
+    let counted = match orgs::count_members(&state.db, &org.id).await {
+        Ok(n) => orgs::list_owners(&state.db, &org.id).await.map(|o| (n, o)),
+        Err(e) => Err(e),
+    };
+    let (member_count, owners) = match counted {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(error = ?e, org_id = %org.id, "org info: member lookup failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "member lookup failed").into_response();
+        }
+    };
     // One round-trip for all owner identities (avoids an N+1 per owner).
-    let owner_ids: Vec<String> = members
-        .iter()
-        .filter(|m| crate::orgs::is_owner_role(&m.role))
-        .map(|m| m.identity_id.clone())
-        .collect();
+    let owner_ids: Vec<String> = owners.into_iter().map(|m| m.identity_id).collect();
     let mut owner_emails: Vec<String> = if owner_ids.is_empty() {
         Vec::new()
     } else {
@@ -178,7 +182,7 @@ async fn render_overview_info(
         is_default: org.id == orgs::DEFAULT_ORG_ID,
         is_external,
         org,
-        member_count: members.len(),
+        member_count,
         owner_emails,
         sso,
         nav,
@@ -192,7 +196,7 @@ struct OverviewInfoTemplate {
     org: Org,
     is_default: bool,
     is_external: bool,
-    member_count: usize,
+    member_count: i64,
     /// Sorted, unique. Lets members know who to contact without exposing the
     /// full roster.
     owner_emails: Vec<String>,
@@ -211,9 +215,13 @@ async fn render_overview(
     flash: String,
 ) -> Response {
     let is_owner = orgs::org_role(&state.db, &ctx.identity_id, &org.id).await == Some(Role::Owner);
-    let members = orgs::list_members(&state.db, &org.id)
-        .await
-        .unwrap_or_default();
+    let member_count = match orgs::count_members(&state.db, &org.id).await {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::error!(error = ?e, org_id = %org.id, "org overview: member count failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "member count failed").into_response();
+        }
+    };
     let sso = sso_status(state, org).await;
     let is_external = orgs::parse_access_mode(&org.access_mode).is_external();
     let nav = build_nav(state, headers, &ctx.identity_id, Some(memberships)).await;
@@ -223,7 +231,7 @@ async fn render_overview(
         is_external,
         org: org.clone(),
         is_owner,
-        member_count: members.len(),
+        member_count,
         sso,
         nav,
         flash,
@@ -404,6 +412,60 @@ mod tests {
             super::access_mode_change_action(AccessMode::Internal, AccessMode::External),
             Some(crate::audit::action::ORG_ACCESS_MODE_CHANGED)
         );
+    }
+
+    /// Kratos admin stub answering `GET /admin/identities?ids=..` with
+    /// `{id}@stub.test` for every requested id.
+    #[cfg(feature = "identity-ory")]
+    async fn kratos_identity_echo() -> String {
+        let app = axum::Router::new().route(
+            "/admin/identities",
+            axum::routing::get(
+                |axum::extract::RawQuery(q): axum::extract::RawQuery| async move {
+                    let found: Vec<serde_json::Value> =
+                        url::form_urlencoded::parse(q.unwrap_or_default().as_bytes())
+                            .filter(|(k, _)| k == "ids")
+                            .map(|(_, id)| {
+                                serde_json::json!({
+                                    "id": id,
+                                    "schema_id": "default",
+                                    "schema_url": "",
+                                    "traits": { "email": format!("{id}@stub.test") },
+                                })
+                            })
+                            .collect();
+                    axum::Json(found)
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    #[cfg(feature = "identity-ory")]
+    #[tokio::test]
+    async fn owner_emails_come_from_list_owners_in_a_large_org() {
+        use crate::orgs::Role;
+        use crate::orgs::test_harness::{Actor, OrgHarness, insert_bulk_members};
+
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.kratos.admin_url = kratos_identity_echo().await;
+        let h = OrgHarness::with_config(cfg).await;
+        orgs::create_org(h.db(), "org-big", "big", "Big", None)
+            .await
+            .unwrap();
+        insert_bulk_members(h.db(), "org-big", 600).await;
+        orgs::db::add_member_race_safe(h.db(), "ident-owner", "org-big", Role::Owner)
+            .await
+            .unwrap();
+        let member = Actor::new("bulk-0000", "bulk-0000@stub.test");
+
+        let page = h.get("/settings/organizations/big/info", &member).await;
+        assert_eq!(page.status, axum::http::StatusCode::OK, "{}", page.body);
+        assert!(page.body.contains("ident-owner@stub.test"), "{}", page.body);
+        assert!(page.body.contains("(601)"), "{}", page.body);
     }
 
     #[test]

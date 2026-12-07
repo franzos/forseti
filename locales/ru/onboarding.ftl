@@ -12,7 +12,7 @@ claim-back-to-signup = Назад к регистрации
 # Подтверждение права (claim_email_confirm.html)
 claim-confirm-page-title = Подтверждение права
 claim-confirm-card-title = Подтвердите ваш код
-claim-confirm-subtitle = Введите 6-значный код, который мы только что отправили. Коды истекают через 15 минут.
+claim-confirm-subtitle = Введите 8-символьный код, который мы только что отправили. Коды истекают через 15 минут.
 claim-confirm-code-label = Код
 claim-confirm-button = Подтвердить
 claim-confirm-no-code = Не получили код?

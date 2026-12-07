@@ -82,7 +82,8 @@ pub(crate) fn router(cfg: &AppConfig) -> Router<AppState> {
                 .route("/self-service/login/browser", get(init))
                 .route("/self-service/recovery/browser", get(init))
                 .route("/self-service/verification/browser", get(init))
-                .route("/self-service/settings/browser", get(init)),
+                .route("/self-service/settings/browser", get(init))
+                .route("/self-service/verification", get(link)),
             INIT_IP_RATE_PER_MINUTE,
             INIT_IP_RATE_PER_HOUR,
             "flow init",
@@ -114,7 +115,6 @@ pub(crate) fn router(cfg: &AppConfig) -> Router<AppState> {
             CODE_IP_RATE_PER_HOUR,
             "verification and recovery",
         ))
-        .route("/self-service/verification", get(link))
         .route("/self-service/recovery", get(link))
 }
 
@@ -1950,6 +1950,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verification_link_is_rate_limited_per_ip() {
+        let app = app().await;
+        let (id, _, _) = app.start("verification", "").await;
+        let link = format!("/self-service/verification?flow={id}&code=123456");
+        // The bucket refills one request a second, so a slow run gets a few more through.
+        let mut passed = 1;
+        let limited = loop {
+            let resp = app.get(&link, "").await;
+            if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                break resp;
+            }
+            passed += 1;
+            assert!(passed < 2 * INIT_IP_RATE_PER_MINUTE, "never limited");
+        };
+        assert!(passed >= INIT_IP_RATE_PER_MINUTE, "limited after {passed}");
+        assert!(limited.headers().contains_key("retry-after"));
+        let recovery = app
+            .get(&format!("/self-service/recovery?flow={id}&code=123456"), "")
+            .await;
+        assert_ne!(recovery.status(), StatusCode::TOO_MANY_REQUESTS);
+        let elsewhere = app.get_from("198.51.100.4", &link, "").await;
+        assert_ne!(elsewhere.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
     async fn init_drops_an_oversized_return_to() {
         let app = app().await;
         let path = format!("/settings/{}", "a".repeat(RETURN_TO_MAX_BYTES));
@@ -2261,6 +2286,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_unverified_sign_in_link_resets_and_lands_on_recovery_without_a_session() {
+        use crate::identity_native::test_support::{PASSWORD, identity_with_password};
+        let app = app().await;
+        identity_with_password(&app.db, "late@x.test", false).await;
+        let (login, cookie, token) = app.start("login", "?return_to=%2Fapps").await;
+        let resp = app
+            .post(
+                &format!("/self-service/login?flow={login}"),
+                &cookie,
+                &password_body(&token, "late@x.test", PASSWORD),
+            )
+            .await;
+        assert_eq!(location(&resp), format!("/login?flow={login}"));
+        assert_eq!(flow_messages(&app, &login).await, [4_000_010]);
+        let page = body(app.get(&format!("/login?flow={login}"), &cookie).await).await;
+        let link = "/verification?return_to=%2Fapps";
+        assert!(page.contains(&format!("href=\"{link}\"")), "{page}");
+
+        let resp = app.get(link, &cookie).await;
+        let resp = app.get(&location(&resp), &cookie).await;
+        let verification = location(&resp)
+            .strip_prefix("/verification?flow=")
+            .expect("a verification flow")
+            .to_string();
+        assert_eq!(
+            app.row(&verification).await.return_to.as_deref(),
+            Some("/apps")
+        );
+        let uri = format!("/self-service/verification?flow={verification}");
+        app.post(
+            &uri,
+            &cookie,
+            &format!("csrf_token={token}&method=code&email=late%40x.test"),
+        )
+        .await;
+        let code = app.backend.mailed("late@x.test").await[0].code.clone();
+        let resp = app
+            .post(
+                &uri,
+                &cookie,
+                &format!("csrf_token={token}&method=code&code={code}"),
+            )
+            .await;
+        assert_eq!(location(&resp), "/recovery");
+        assert!(
+            set_cookies(&resp)
+                .iter()
+                .all(|c| !c.starts_with("forseti_session="))
+        );
+        assert_eq!(session_cookie(&resp), None);
+        assert_eq!(app.row(&verification).await.return_to, None);
+        let WhoamiOutcome::None = app.backend.whoami(Some(&cookie)).await.unwrap() else {
+            panic!("the browser is not signed in");
+        };
+
+        let resp = app.get("/recovery", &cookie).await;
+        let resp = app.get(&location(&resp), &cookie).await;
+        let recovery = location(&resp)
+            .strip_prefix("/recovery?flow=")
+            .expect("a recovery flow")
+            .to_string();
+        assert_eq!(app.row(&recovery).await.return_to, None);
+
+        let rows = audit_rows(&app.db).await.unwrap();
+        let verified = rows
+            .iter()
+            .find(|r| r.action == "verification.completed")
+            .expect("a verification.completed row");
+        let meta: serde_json::Value = serde_json::from_str(&verified.metadata).unwrap();
+        assert_eq!(meta["unverified_reset"], true);
+    }
+
+    #[cfg(feature = "oauth-ory")]
+    #[tokio::test]
+    async fn a_verification_reset_over_http_ends_every_op_session_and_grant() {
+        use crate::identity_native::test_support::identity_with_password;
+        use crate::oauth::op_sessions;
+        let (hydra, seen) = fake_hydra_admin().await;
+        let mut cfg = AppConfig::test_fixture();
+        cfg.hydra.admin_url = hydra;
+        let app = app_with(cfg).await;
+        let identity = identity_with_password(&app.db, "squat-v@x.test", false).await;
+        let (squatter, _, _) = app.signed_in(&identity).await;
+        op_sessions::record(&app.db, "sid-squatter", &identity, &squatter, 86400)
+            .await
+            .unwrap();
+        let (id, cookie, token) = app.start("verification", "").await;
+        let uri = format!("/self-service/verification?flow={id}");
+        let body = format!("csrf_token={token}&method=code&email=squat-v%40x.test");
+        app.post(&uri, &cookie, &body).await;
+        let code = app.backend.mailed("squat-v@x.test").await[0].code.clone();
+        let body = format!("csrf_token={token}&method=code&code={code}");
+        let resp = app.post(&uri, &cookie, &body).await;
+        assert_eq!(location(&resp), "/recovery");
+        assert_eq!(session_cookie(&resp), None);
+        let rows = audit_rows(&app.db).await.unwrap();
+        assert_eq!(rows[0].action, "verification.completed");
+
+        let left = op_sessions::rows_for_subject(&app.db, &identity)
+            .await
+            .unwrap()
+            .login_sessions;
+        assert!(left.is_empty(), "{left:?}");
+        let seen = seen.lock().unwrap().clone();
+        let revokes: Vec<&String> = seen.iter().filter(|r| r.starts_with("DELETE")).collect();
+        assert!(
+            revokes.iter().any(|r| r.contains("sid=sid-squatter")),
+            "{seen:?}"
+        );
+        for kind in ["login", "consent"] {
+            assert!(
+                revokes
+                    .iter()
+                    .any(|r| r.contains(kind) && r.contains(&format!("subject={identity}"))),
+                "{kind}: {seen:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn the_admin_recovery_link_survives_a_link_preview_and_binds_on_the_first_submit() {
         use crate::identity_native::test_support::identity_with_password;
         let app = app().await;
@@ -2325,10 +2470,7 @@ mod tests {
         assert_eq!(location(&forged), "/error?id=security_csrf_violation");
         assert_eq!(app.row(&id).await.binding, None);
 
-        let wrong = format!(
-            "{:06}",
-            (minted.recovery_code.parse::<u32>().unwrap() + 1) % 1_000_000
-        );
+        let wrong = crate::identity_native::test_support::wrong_code(&minted.recovery_code);
         let resp = app
             .post(
                 &page,
@@ -3690,7 +3832,7 @@ mod tests {
                 .await,
             FlowFetch::Gone
         ));
-        let wrong = format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000);
+        let wrong = crate::identity_native::test_support::wrong_code(&code);
         let resp = enter_code(&app, &hop.cookie, hop.csrf(), &verification, &wrong).await;
         assert!(session_cookie(&resp).is_none());
         assert_eq!(flow_messages(&app, &verification).await, [4_070_006]);
@@ -3859,7 +4001,7 @@ mod tests {
             .unwrap()
             .code
             .clone();
-        let wrong = format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000);
+        let wrong = crate::identity_native::test_support::wrong_code(&code);
         for _ in 0..CODE_ATTEMPTS {
             enter_code(&app, &hop.cookie, hop.csrf(), &verification, &wrong).await;
         }

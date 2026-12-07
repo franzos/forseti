@@ -9,6 +9,7 @@ auth-login-aal2-setup-link = Set up two-factor authentication
 auth-login-forgot-password = Forgot password?
 auth-login-no-account = Don't have an account?
 auth-login-create-account = Create account
+auth-login-verify-link = Verify your email address
 
 # Shared divider (login + registration)
 auth-or-continue-with = Or continue with

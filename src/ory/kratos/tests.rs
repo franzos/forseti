@@ -1147,6 +1147,9 @@ fn unverified_page(first: usize, count: usize) -> String {
             let mut ident = template.clone();
             ident["id"] = json!(format!("00000000-0000-0000-0000-{n:012}"));
             ident["created_at"] = json!("2025-01-01T00:00:00Z");
+            for addr in ident["verifiable_addresses"].as_array_mut().unwrap() {
+                addr["created_at"] = json!("2025-01-01T00:00:00Z");
+            }
             ident
         })
         .collect();

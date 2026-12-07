@@ -102,7 +102,7 @@ Rotation is not revocation. Retired keys stay published in the JWKS and keep ver
 
 Running instances pick up a rotation without a restart. Each reloads the keys from the database hourly, on a JWKS request whose stored key list differs from the loaded one, and on a token whose `kid` it doesn't know, at most once per 2 seconds. Until an instance reloads, it signs with the retired key, for up to an hour. An instance that reloaded less than 2 seconds before the rotation refuses tokens signed with the new key for about those 2 seconds, and its JWKS lacks the new key for as long.
 
-The JWKS answers `no-store` and sits behind a per-IP limit (300 per minute, 3000 per hour), so relying parties should cache it and refetch on an unknown `kid`.
+The JWKS answers `no-store` and sits behind a per-IP limit (`[oauth].token_rate_per_*`, default 300 per minute, 3000 per hour), so relying parties should cache it and refetch on an unknown `kid`.
 
 ## Clients
 
@@ -200,14 +200,14 @@ Per client IP, resolved through `[proxy]`; past a bucket the answer is a `429` w
 | `/oauth2/authorize`, `/oauth2/auth`, `/oauth2/auth/resume/*`, together | 120 per minute, 1200 per hour |
 | Authorization requests naming a CIMD client, within the above | `[oauth.cimd].ip_rate_per_*`, default 10 per minute, 100 per hour |
 | `/oauth2/sessions/logout` | 120 per minute, 1200 per hour |
-| `/oauth2/token` | 300 per minute, 3000 per hour |
-| `/oauth2/device/auth` | 300 per minute, 3000 per hour |
-| `/oauth2/revoke` | 300 per minute, 3000 per hour |
-| `/oauth2/introspect` (internal listener, client IP through `[internal]`) | 300 per minute, 3000 per hour |
-| `/userinfo` | 300 per minute, 3000 per hour |
-| `/.well-known/jwks.json` | 300 per minute, 3000 per hour |
+| `/oauth2/token` | `[oauth].token_rate_per_*`, default 300 per minute, 3000 per hour |
+| `/oauth2/device/auth` | `[oauth].token_rate_per_*`, default 300 per minute, 3000 per hour |
+| `/oauth2/revoke` | `[oauth].token_rate_per_*`, default 300 per minute, 3000 per hour |
+| `/oauth2/introspect` (internal listener, client IP through `[internal]`) | `[oauth].token_rate_per_*`, default 300 per minute, 3000 per hour |
+| `/userinfo` | `[oauth].token_rate_per_*`, default 300 per minute, 3000 per hour |
+| `/.well-known/jwks.json` | `[oauth].token_rate_per_*`, default 300 per minute, 3000 per hour |
 
-Each row is a bucket of its own. Client secret checks at the token, device authorization, revocation and introspection endpoints share one limit of one Argon2 run per CPU at a time; a request that waits longer than 3 seconds for a slot gets `503 temporarily_unavailable` with `Retry-After: 3`.
+Each row is a bucket of its own. `[oauth].token_rate_per_minute` and `token_rate_per_hour` set the window sizes of the last six rows; `0` turns that window off, and values above 1000 and 10000 are clamped. Client secret checks at the token, device authorization, revocation and introspection endpoints share one limit of one Argon2 run per CPU at a time; a request that waits longer than 3 seconds for a slot gets `503 temporarily_unavailable` with `Retry-After: 3`.
 
 ## Maintenance
 

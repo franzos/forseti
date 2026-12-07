@@ -83,6 +83,23 @@ pub(super) fn totp_code(secret: &[u8], unix: u64) -> String {
     totp_lite::totp_custom::<totp_lite::Sha1>(totp::STEP_SECS, 6, secret, unix)
 }
 
+/// A code of the same shape as `code` that differs from it in the last character.
+pub(super) fn wrong_code(code: &str) -> String {
+    let alphabet: &[u8] = if code.bytes().all(|b| b.is_ascii_digit()) {
+        b"0123456789"
+    } else {
+        crate::short_code::ALPHABET
+    };
+    let mut bytes = code.as_bytes().to_vec();
+    let last = bytes.last_mut().expect("a non-empty code");
+    let at = alphabet
+        .iter()
+        .position(|b| b == last)
+        .expect("a character of the code alphabet");
+    *last = alphabet[(at + 1) % alphabet.len()];
+    String::from_utf8(bytes).expect("ASCII")
+}
+
 pub(super) const DEVICE: Device<'static> = Device {
     ip: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 9))),
     user_agent: Some("Mozilla/5.0 test"),

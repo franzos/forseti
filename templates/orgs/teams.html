@@ -21,6 +21,12 @@
         <p class="font-body-md text-body-md text-on-surface-variant mt-1">{{ chrome.t("orgs-teams-subtitle") }}</p>
       </header>
 
+      {% if !flash.is_empty() %}
+        <div class="bg-error-container border border-error rounded-lg p-stack-md" role="alert">
+          <p class="font-body-sm text-body-sm text-on-error-container">{{ flash }}</p>
+        </div>
+      {% endif %}
+
       <div class="bg-surface-container-lowest border border-outline-variant rounded-xl p-stack-lg">
         <h2 class="font-headline-md text-headline-md text-on-surface mb-stack-md">{{ chrome.t("orgs-teams-create-heading") }}</h2>
         <form method="POST"
@@ -114,6 +120,9 @@
                     class="bg-primary text-on-primary rounded-lg px-4 py-2 font-label-md text-label-md"
                     {% if addable.is_empty() %}disabled{% endif %}>{{ chrome.t("orgs-teams-action-add") }}</button>
           </form>
+          {% if let Some(cap) = roster_truncated_at %}
+            <p class="font-body-sm text-on-surface-variant">{{ chrome.tv_count("org-teams-roster-truncated", cap) }}</p>
+          {% endif %}
 
           <div class="border border-outline-variant rounded-xl overflow-hidden">
             <table class="w-full">

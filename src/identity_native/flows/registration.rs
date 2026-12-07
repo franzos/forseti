@@ -441,16 +441,20 @@ mod tests {
 
         let mail = backend.mailed("New@X.test").await;
         assert_eq!(mail.len(), 1);
+        let registrant = Browser {
+            session: Some(token.clone()),
+            ..browser.clone()
+        };
         submit(
             &backend,
-            &browser,
+            &registrant,
             FlowKind::Verification,
             &verification,
             &[("method", "code"), ("code", &mail[0].code)],
         )
         .await;
         let FlowFetch::Ok(page) = backend
-            .get_flow(FlowKind::Verification, &verification, &browser.cookie())
+            .get_flow(FlowKind::Verification, &verification, &registrant.cookie())
             .await
             .unwrap()
         else {

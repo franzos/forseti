@@ -10,6 +10,7 @@ use figment::{
     providers::{Env, Format, Toml},
 };
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 
 /// Top-level application configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -46,7 +47,7 @@ pub struct AppConfig {
     #[serde(default)]
     pub identity: IdentityConfig,
     /// Provider config for Forseti-originated mail (invite + claim-email); Kratos's courier handles its own self-service mail.
-    /// `None` (no `[email]` section) or `enabled = false` makes the send sites log + skip, leaving the token/code in the DB for hand-delivery in dev.
+    /// `None` (no `[email]` section) or `enabled = false` refuses org invites; the other send sites log + skip.
     #[serde(default)]
     pub email: Option<EmailConfig>,
     /// Forseti-owned member profiles. Off by default; leave off where org-mates shouldn't see each other's data.
@@ -100,6 +101,7 @@ pub struct AppConfig {
 /// hard-fails rather than silently falling through to the defaults.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
+#[serde(deny_unknown_fields)]
 pub struct LegalConfig {
     pub dir: Option<String>,
 }
@@ -123,6 +125,7 @@ impl LegalConfig {
 /// `frame_ancestors` and `x_frame_options` drive the browser-facing security headers (`src/app.rs`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
+#[serde(deny_unknown_fields)]
 pub struct SecurityConfig {
     pub cookie_secret: Option<Redacted>,
     /// CSP `frame-ancestors` value. `'self'` blocks third-party framing while
@@ -166,6 +169,7 @@ fn default_true() -> bool {
 /// to `X-Forwarded-For`. See `docs/operator-guide-proxy.md`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
+#[serde(deny_unknown_fields)]
 pub struct ProxyConfig {
     pub trust_forwarded_for: bool,
     /// Number of proxies between the client and Forseti, each appending one
@@ -188,6 +192,7 @@ impl Default for ProxyConfig {
 /// the default shell/home shape when Forseti backs a Linux host's auth.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
+#[serde(deny_unknown_fields)]
 pub struct PosixConfig {
     /// First uid handed out; accounts allocate monotonically from here.
     pub uid_base: u32,
@@ -242,10 +247,18 @@ pub struct PosixConfig {
     /// Small on purpose: each one reserves 64 MiB. Saturation returns 503.
     #[serde(default = "default_offline_hash_concurrency")]
     pub offline_hash_concurrency: usize,
+    /// Per-source-IP cap on `/posix/v1/*` requests per minute. It runs before
+    /// host auth, so hosts behind one NAT share a bucket. `0` disables the limiter.
+    #[serde(default = "default_resolver_rate_per_minute")]
+    pub resolver_rate_per_minute: u32,
 }
 
 fn default_offline_saves_per_hour() -> u32 {
     10
+}
+
+fn default_resolver_rate_per_minute() -> u32 {
+    600
 }
 
 fn default_offline_hash_concurrency() -> usize {
@@ -276,6 +289,7 @@ impl Default for PosixConfig {
             offline_min_len: 8,
             offline_saves_per_hour: default_offline_saves_per_hour(),
             offline_hash_concurrency: default_offline_hash_concurrency(),
+            resolver_rate_per_minute: default_resolver_rate_per_minute(),
         }
     }
 }
@@ -345,6 +359,7 @@ impl PosixConfig {
 
 #[cfg(feature = "identity-ory")]
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KratosConfig {
     /// Browser-facing public API, e.g. `http://127.0.0.1:4433`.
     pub public_url: String,
@@ -354,6 +369,7 @@ pub struct KratosConfig {
 
 #[cfg(feature = "oauth-ory")]
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HydraConfig {
     pub public_url: String,
     pub admin_url: String,
@@ -387,6 +403,7 @@ impl HydraConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SelfConfig {
     /// Forseti's own externally reachable URL (used for `return_to` round-trips).
     pub url: String,
@@ -410,6 +427,7 @@ impl SelfConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BrandConfig {
     #[serde(default = "default_brand_name")]
     pub name: String,
@@ -461,6 +479,7 @@ fn default_brand_name() -> String {
 
 /// One card on the dashboard "Your apps" section. Configured per deployment.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppEntry {
     pub name: String,
     #[serde(default)]
@@ -470,6 +489,7 @@ pub struct AppEntry {
 
 /// OAuth2 bridge settings (consent UI copy in particular).
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OAuthConfig {
     /// Map of scope name → human-readable description for the consent screen.
     /// Unknown scopes fall back to the raw scope name.
@@ -494,6 +514,18 @@ pub struct OAuthConfig {
     /// disable the per-hour bucket.
     #[serde(default)]
     pub device_verify_ip_rate_per_hour: Option<u32>,
+    /// Per-IP rate limit on each of the built-in OAuth server's token, device
+    /// authorization, revocation, introspection, userinfo and JWKS endpoints,
+    /// max requests per minute. `None` falls back to the code-side default
+    /// (300). Set to `0` to disable the per-minute bucket. Read only with
+    /// `oauth-native`.
+    #[serde(default)]
+    pub token_rate_per_minute: Option<u32>,
+    /// Per-IP rate limit on the same endpoints, max requests per hour, in
+    /// parallel with the per-minute bucket. `None` falls back to 3000. Set to
+    /// `0` to disable the per-hour bucket. Read only with `oauth-native`.
+    #[serde(default)]
+    pub token_rate_per_hour: Option<u32>,
     /// How long Hydra remembers the login SSO session, in seconds. Mainly
     /// governs `prompt=none` silent renewals, since Forseti re-validates the
     /// live Kratos session on every login regardless; it should track the
@@ -510,6 +542,7 @@ pub struct OAuthConfig {
 
 /// `[oauth.cimd]` — settings for the CIMD authorization shim.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CimdConfig {
     /// Let the CIMD document fetcher hit `http://` and loopback/private-IP
     /// targets. Test/dev escape hatch for loopback fixture servers — it stands
@@ -587,6 +620,7 @@ impl CimdConfig {
 /// AAL2 is enforced separately at the route guard. A config allowlist (not a Kratos role) keeps admin membership
 /// in version-controllable declarative config; adding an admin needs a config reload, not a DB write.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminConfig {
     /// Matched ASCII-case-insensitively against the session's `traits.email`.
     /// Empty list = nobody is an admin.
@@ -626,6 +660,7 @@ impl AdminConfig {
 /// Forseti-owned database, separate from the Kratos/Hydra Postgres. The URL scheme picks the backend
 /// (`sqlite://...` or `postgres://...`); default sqlite at `./forseti.db` for self-hoster ergonomics.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DatabaseConfig {
     /// `sqlite://path/to/file.db` or `postgres://user:pass@host/db`.
     #[serde(default = "default_database_url")]
@@ -792,10 +827,16 @@ impl Default for WebhookTokens {
 /// operator cookie secret via `audit::ip_salt()` when unset). `audit_retention_days` is the
 /// `audit-prune` default.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditConfig {
     #[cfg(feature = "identity-ory")]
     #[serde(default)]
     pub webhook_token: WebhookTokens,
+    /// Accepted and ignored so one config file serves every build.
+    #[cfg(not(feature = "identity-ory"))]
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub webhook_token: IgnoredAny,
     #[serde(default)]
     pub ip_salt: Option<String>,
     #[serde(default = "default_audit_retention_days")]
@@ -807,6 +848,8 @@ impl Default for AuditConfig {
         Self {
             #[cfg(feature = "identity-ory")]
             webhook_token: WebhookTokens::default(),
+            #[cfg(not(feature = "identity-ory"))]
+            webhook_token: IgnoredAny,
             ip_salt: None,
             audit_retention_days: default_audit_retention_days(),
         }
@@ -816,6 +859,7 @@ impl Default for AuditConfig {
 /// Internal listener (today: the audit webhook receiver). Default `127.0.0.1:8081` keeps it host-local;
 /// containerised deployments override `bind` so Kratos in another container can reach it.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InternalConfig {
     #[serde(default = "default_internal_bind")]
     pub bind: String,
@@ -848,9 +892,9 @@ fn default_internal_bind() -> String {
 /// the token/pass verbatim, so the manual impl below masks the provider block.
 #[derive(Clone, Deserialize)]
 pub struct EmailConfig {
-    /// When false, the send sites log the would-be recipient/subject and
-    /// return without contacting the provider. Defaults true when the section
-    /// is present; the whole section being absent has the same log+skip effect.
+    /// When false, org invites are refused and the other send sites log the
+    /// would-be recipient/subject without contacting the provider. Defaults
+    /// true when the section is present; an absent section has the same effect.
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// From address. Falls back to `noreply@<self.url host>` when unset.
@@ -917,6 +961,7 @@ impl From<&str> for Redacted {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ProfilesConfig {
     /// Gates the extended-profile form, the public `/users/{id}` view, the roster link, and the `extended_profile` scope.
     #[serde(default)]
@@ -930,6 +975,7 @@ fn default_audit_retention_days() -> i64 {
 /// Commercial-tier configuration. The grace window is fixed ([`crate::commercial::GRACE_DAYS`]); the
 /// signed license blob lives in the `forseti_license` table and activates at `/admin/license`, not here.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LicenseConfig {
     /// "Upgrade" CTA URL on the upsell page and lock badges; empty falls back to a `brand.support_email` mailto.
     #[serde(default)]
@@ -940,6 +986,7 @@ pub struct LicenseConfig {
 /// `observability` feature AND this bearer token; `None` disables the endpoint (404).
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
+#[serde(deny_unknown_fields)]
 pub struct MetricsConfig {
     /// Bearer token a Prometheus scraper must present. When unset, /metrics is disabled (404).
     pub scrape_token: Option<Redacted>,
@@ -948,6 +995,7 @@ pub struct MetricsConfig {
 /// SAML SSO bridge (commercial, opt-in). Absent = `/sso/*` unmounted, zero SAML footprint. The bridge
 /// (Jackson / Ory Polis) is operator-deployed; Forseti only orchestrates against it. See `docs/commercial/saml.md`.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SamlConfig {
     /// Browser-facing base URL of the Jackson instance, e.g.
     /// `https://sso.example.com` or `http://127.0.0.1:5225` in dev.
@@ -993,8 +1041,9 @@ fn default_saml_schema_id() -> String {
 
 /// Identity-management knobs, defaulted so OSS ships sane values without `[identity]`.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IdentityConfig {
-    /// `unverified-prune` window: identities with an unverified address and `created_at` older than this many days are deleted.
+    /// `unverified-prune` window: identities whose addresses are all unverified and older than this many days are deleted.
     /// Default 7 keeps an unverified squatter from blocking the legitimate owner; dial up for slower onboarding.
     #[serde(default = "default_unverified_ttl_days")]
     pub unverified_ttl_days: i64,
@@ -1031,6 +1080,35 @@ pub struct IdentityConfig {
     #[cfg(feature = "identity-native")]
     #[serde(default)]
     pub oidc_providers: Vec<OidcProviderConfig>,
+    /// Native-build keys, accepted and ignored so one config file serves every build.
+    #[cfg(not(feature = "identity-native"))]
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub session_lifespan_hours: IgnoredAny,
+    #[cfg(not(feature = "identity-native"))]
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub password_min_length: IgnoredAny,
+    #[cfg(not(feature = "identity-native"))]
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub password_breach_check: IgnoredAny,
+    #[cfg(not(feature = "identity-native"))]
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub login_ip_rate_per_minute: IgnoredAny,
+    #[cfg(not(feature = "identity-native"))]
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub login_ip_rate_per_hour: IgnoredAny,
+    #[cfg(not(feature = "identity-native"))]
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub login_identifier_rate_per_15m: IgnoredAny,
+    #[cfg(not(feature = "identity-native"))]
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub oidc_providers: IgnoredAny,
 }
 
 /// Protocol of an upstream sign-in provider.
@@ -1048,6 +1126,7 @@ pub enum OidcProviderKind {
 /// `identity_native::upstream::Upstream::from_config`.
 #[cfg(feature = "identity-native")]
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OidcProviderConfig {
     /// Stable id: in the callback path, on provider links and in `idp_hint`.
     pub id: String,
@@ -1085,6 +1164,20 @@ impl Default for IdentityConfig {
             login_identifier_rate_per_15m: default_login_identifier_rate_per_15m(),
             #[cfg(feature = "identity-native")]
             oidc_providers: Vec::new(),
+            #[cfg(not(feature = "identity-native"))]
+            session_lifespan_hours: IgnoredAny,
+            #[cfg(not(feature = "identity-native"))]
+            password_min_length: IgnoredAny,
+            #[cfg(not(feature = "identity-native"))]
+            password_breach_check: IgnoredAny,
+            #[cfg(not(feature = "identity-native"))]
+            login_ip_rate_per_minute: IgnoredAny,
+            #[cfg(not(feature = "identity-native"))]
+            login_ip_rate_per_hour: IgnoredAny,
+            #[cfg(not(feature = "identity-native"))]
+            login_identifier_rate_per_15m: IgnoredAny,
+            #[cfg(not(feature = "identity-native"))]
+            oidc_providers: IgnoredAny,
         }
     }
 }
@@ -1131,6 +1224,7 @@ fn default_login_identifier_rate_per_15m() -> u32 {
 /// Outbound-webhook signing. One Ed25519 key signs every account-lifecycle SET (`src/webhook.rs`);
 /// receivers verify via `/.well-known/webhook-jwks.json`. A missing `signing_key_path` is auto-generated `0600` on boot.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WebhookConfig {
     #[serde(default = "default_webhook_signing_key_path")]
     pub signing_key_path: String,
@@ -1164,6 +1258,42 @@ impl Default for WebhookConfig {
     }
 }
 
+impl WebhookConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=3600).contains(&self.tick_seconds) {
+            return Err(format!(
+                "[webhook].tick_seconds must be between 1 and 3600, got {}",
+                self.tick_seconds
+            ));
+        }
+        if !(1..=64).contains(&self.max_attempts) {
+            return Err(format!(
+                "[webhook].max_attempts must be between 1 and 64, got {}",
+                self.max_attempts
+            ));
+        }
+        if self.max_age_hours < 1 {
+            return Err(format!(
+                "[webhook].max_age_hours must be at least 1, got {}",
+                self.max_age_hours
+            ));
+        }
+        if self.backoff_cap_seconds < 60 {
+            return Err(format!(
+                "[webhook].backoff_cap_seconds must be at least 60, got {}",
+                self.backoff_cap_seconds
+            ));
+        }
+        if !(15..=3600).contains(&self.claim_lease_seconds) {
+            return Err(format!(
+                "[webhook].claim_lease_seconds must be between 15 and 3600, got {}",
+                self.claim_lease_seconds
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn default_webhook_signing_key_path() -> String {
     "data/webhook-signing-key.pem".to_string()
 }
@@ -1189,9 +1319,10 @@ fn default_webhook_claim_lease_seconds() -> i64 {
 }
 
 /// Per-IP rate limits for the `/claim-email` flow. The per-mint attempt cap bounds one mint; this caps
-/// repeated minting so the ~20-bit confirm code can't be ground in parallel. Dial up in dev so integration
+/// repeated minting so the 40-bit confirm code can't be ground in parallel. Dial up in dev so integration
 /// tests sharing the loopback bucket don't 429.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClaimEmailConfig {
     #[serde(default = "default_claim_email_per_minute")]
     pub rate_limit_per_minute: u32,
@@ -1228,6 +1359,7 @@ fn default_claim_email_per_hour() -> u32 {
 /// Per-IP rate limits for `/handoff*`. The handler hits Hydra's admin API on every entry; this caps
 /// probing of which `client_id`s exist. Defaults stay well above any legitimate once-per-session pattern.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HandoffConfig {
     #[serde(default = "default_handoff_per_minute")]
     pub rate_limit_per_minute: u32,
@@ -1262,6 +1394,7 @@ fn default_handoff_referrer_ttl_seconds() -> u64 {
 
 /// Flash cookie + secret-reveal TTLs. Both default to 60s: enough to follow a redirect, short enough that a navigated-away admin loses the reveal.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FlashConfig {
     #[serde(default = "default_flash_cookie_ttl_seconds")]
     pub cookie_ttl_seconds: u64,
@@ -1289,6 +1422,7 @@ fn default_flash_reveal_ttl_seconds() -> u64 {
 /// Accounts subsystem TTLs: `known_accounts_cookie_ttl_seconds` is the validity
 /// of the signed `forseti_known_accounts` device chooser cookie.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AccountsConfig {
     #[serde(default = "default_known_accounts_cookie_ttl_seconds")]
     pub known_accounts_cookie_ttl_seconds: u64,
@@ -1312,6 +1446,7 @@ fn default_known_accounts_cookie_ttl_seconds() -> u64 {
 /// Kratos-flow registration, not just external-org self-serve joins — `/registration` has
 /// no per-org dimension in the URL, so a per-org bucket isn't cheaply buildable here.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     /// Per-IP rate limit on `GET /registration`, max requests per minute. `None`
     /// falls back to 30. Set to `0` to disable the bucket.
@@ -1336,6 +1471,7 @@ pub struct AuthConfig {
 /// Organizations subsystem TTLs: `active_org_cookie_ttl_seconds` (signed `forseti_active_org` cookie validity)
 /// and `invite_ttl_days` (how long a minted invitation stays claimable).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OrgsConfig {
     #[serde(default = "default_active_org_cookie_ttl_seconds")]
     pub active_org_cookie_ttl_seconds: u64,
@@ -1459,6 +1595,50 @@ fn clamp_rate(field: &str, value: u32, ceiling: u32) -> u32 {
     }
 }
 
+/// Every `AppConfig` field name across all feature builds.
+const TOP_LEVEL_KEYS: &[&str] = &[
+    "kratos",
+    "hydra",
+    "self",
+    "brand",
+    "apps",
+    "oauth",
+    "admin",
+    "database",
+    "audit",
+    "internal",
+    "license",
+    "identity",
+    "email",
+    "profiles",
+    "webhook",
+    "claim_email",
+    "handoff",
+    "flash",
+    "orgs",
+    "accounts",
+    "saml",
+    "proxy",
+    "security",
+    "posix",
+    "metrics",
+    "auth",
+    "legal",
+];
+
+/// Top-level keys of `toml` that no build reads. `AppConfig` can't deny
+/// them itself: the `FORSETI_` env provider lands unrelated variables there.
+fn unknown_top_level_keys(toml: impl figment::Provider) -> Vec<String> {
+    Figment::from(toml)
+        .extract::<std::collections::BTreeMap<String, IgnoredAny>>()
+        .map(|keys| {
+            keys.into_keys()
+                .filter(|k| !TOP_LEVEL_KEYS.contains(&k.as_str()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 impl AppConfig {
     /// Proxy trust as the internal listener applies it.
     pub fn internal_proxy(&self) -> ProxyConfig {
@@ -1485,6 +1665,14 @@ impl AppConfig {
             .merge(Env::prefixed("FORSETI_").split("__"))
             .extract()
             .with_context(|| format!("loading config from {path}"))?;
+        let unknown = unknown_top_level_keys(Toml::file(&path));
+        if !unknown.is_empty() {
+            tracing::warn!(
+                path = %path,
+                keys = ?unknown,
+                "config file has unknown top-level keys; they are ignored"
+            );
+        }
         cfg.clamp_rate_limits();
         cfg.brand.validate_logo_url()?;
         cfg.validate_email()?;
@@ -1532,7 +1720,7 @@ impl AppConfig {
     /// Clamp every rate-limit-bearing knob to its sanity ceiling.
     /// `0` is preserved (it's the documented "disable bucket" sentinel).
     fn clamp_rate_limits(&mut self) {
-        let required: [(&str, &mut u32, u32); 4] = [
+        let required: [(&str, &mut u32, u32); 5] = [
             (
                 "claim_email.rate_limit_per_minute",
                 &mut self.claim_email.rate_limit_per_minute,
@@ -1552,6 +1740,11 @@ impl AppConfig {
                 "handoff.rate_limit_per_hour",
                 &mut self.handoff.rate_limit_per_hour,
                 RATE_LIMIT_PER_HOUR_CEILING,
+            ),
+            (
+                "posix.resolver_rate_per_minute",
+                &mut self.posix.resolver_rate_per_minute,
+                RATE_LIMIT_PER_MINUTE_CEILING,
             ),
         ];
         for (field, value, ceiling) in required {
@@ -1578,7 +1771,7 @@ impl AppConfig {
             *value = clamp_rate(field, *value, ceiling);
         }
 
-        let optional: [(&str, &mut Option<u32>, u32); 16] = [
+        let optional: [(&str, &mut Option<u32>, u32); 18] = [
             (
                 "oauth.cimd.ip_rate_per_minute",
                 &mut self.oauth.cimd.ip_rate_per_minute,
@@ -1607,6 +1800,16 @@ impl AppConfig {
             (
                 "oauth.device_verify_ip_rate_per_hour",
                 &mut self.oauth.device_verify_ip_rate_per_hour,
+                RATE_LIMIT_PER_HOUR_CEILING,
+            ),
+            (
+                "oauth.token_rate_per_minute",
+                &mut self.oauth.token_rate_per_minute,
+                RATE_LIMIT_PER_MINUTE_CEILING,
+            ),
+            (
+                "oauth.token_rate_per_hour",
+                &mut self.oauth.token_rate_per_hour,
                 RATE_LIMIT_PER_HOUR_CEILING,
             ),
             (
@@ -2068,6 +2271,38 @@ mod tests {
         assert_eq!(clamp_rate("x", u32::MAX, 10_000), 10_000);
     }
 
+    #[test]
+    fn rate_knobs_are_clamped() {
+        let mut cfg = AppConfig::test_fixture();
+        cfg.oauth.token_rate_per_minute = Some(1_000_000);
+        cfg.oauth.token_rate_per_hour = Some(u32::MAX);
+        cfg.posix.resolver_rate_per_minute = 5_000;
+        cfg.clamp_rate_limits();
+        assert_eq!(cfg.oauth.token_rate_per_minute, Some(1_000));
+        assert_eq!(cfg.oauth.token_rate_per_hour, Some(10_000));
+        assert_eq!(cfg.posix.resolver_rate_per_minute, 1_000);
+
+        let mut off = AppConfig::test_fixture();
+        off.oauth.token_rate_per_minute = Some(0);
+        off.posix.resolver_rate_per_minute = 0;
+        off.clamp_rate_limits();
+        assert_eq!(off.oauth.token_rate_per_minute, Some(0));
+        assert_eq!(off.oauth.token_rate_per_hour, None);
+        assert_eq!(off.posix.resolver_rate_per_minute, 0);
+    }
+
+    #[test]
+    fn rate_knobs_parse_and_default() {
+        let posix: PosixConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(posix.resolver_rate_per_minute, 600);
+        let posix: PosixConfig = serde_json::from_str(r#"{"resolver_rate_per_minute":0}"#).unwrap();
+        assert_eq!(posix.resolver_rate_per_minute, 0);
+        let oauth: OAuthConfig =
+            serde_json::from_str(r#"{"token_rate_per_minute":5,"token_rate_per_hour":0}"#).unwrap();
+        assert_eq!(oauth.token_rate_per_minute, Some(5));
+        assert_eq!(oauth.token_rate_per_hour, Some(0));
+    }
+
     // --- EmailConfig / validate_email --------------------------------------
 
     fn email_cfg(json: &str) -> EmailConfig {
@@ -2326,5 +2561,252 @@ mod tests {
         let c = CimdConfig::default();
         assert!(c.validate(DEV_URL).is_ok());
         assert!(c.validate(PROD_URL).is_ok());
+    }
+
+    // --- Unknown keys ------------------------------------------------------
+
+    /// Valid on every feature set: `[kratos]` and `[hydra]` are required on the
+    /// Ory builds and accepted as unread tables on the native ones.
+    const BASE_TOML: &str = r#"
+        [kratos]
+        public_url = "http://kratos:4433"
+        admin_url = "http://kratos:4434"
+
+        [hydra]
+        public_url = "http://hydra:4444"
+        admin_url = "http://hydra:4445"
+
+        [self]
+        url = "http://localhost:3000"
+
+        [brand]
+        name = "Test"
+    "#;
+
+    fn parse_with(extra: &str) -> Result<AppConfig, figment::Error> {
+        Figment::new()
+            .merge(Toml::string(BASE_TOML))
+            .merge(Toml::string(extra))
+            .extract()
+    }
+
+    #[test]
+    fn unknown_key_in_a_section_names_the_key() {
+        parse_with("").expect("base config parses");
+        let err = parse_with("[proxy]\ntrust_forwarded = true")
+            .expect_err("unknown [proxy] key")
+            .to_string();
+        assert!(err.contains("trust_forwarded"), "{err}");
+        assert!(err.contains("proxy"), "{err}");
+
+        let mut sections = vec![
+            "[legal]",
+            "[security]",
+            "[proxy]",
+            "[posix]",
+            "[self]",
+            "[brand]",
+            "[[apps]]\nname = \"a\"\nurl = \"https://a.example\"",
+            "[oauth]",
+            "[oauth.cimd]",
+            "[admin]",
+            "[database]",
+            "[audit]",
+            "[internal]",
+            "[profiles]",
+            "[license]",
+            "[metrics]",
+            "[saml]\njackson_url = \"http://j\"\njackson_api_key = \"k\"\nclient_secret_verifier = \"v\"",
+            "[identity]",
+            "[webhook]",
+            "[claim_email]",
+            "[handoff]",
+            "[flash]",
+            "[accounts]",
+            "[auth]",
+            "[orgs]",
+        ];
+        #[cfg(feature = "identity-ory")]
+        sections.push("[kratos]");
+        #[cfg(feature = "oauth-ory")]
+        sections.push("[hydra]");
+        #[cfg(feature = "identity-native")]
+        sections
+            .push("[[identity.oidc_providers]]\nid = \"g\"\nkind = \"oidc\"\nclient_id = \"c\"");
+        for section in sections {
+            let err = parse_with(&format!("{section}\nbogus_knob = 1"))
+                .err()
+                .unwrap_or_else(|| panic!("{section} accepted an unknown key"))
+                .to_string();
+            assert!(err.contains("bogus_knob"), "{section}: {err}");
+        }
+    }
+
+    #[cfg(feature = "identity-ory")]
+    #[test]
+    fn other_backend_keys_are_accepted() {
+        let cfg = parse_with(
+            r#"
+            [identity]
+            privileged_session_minutes = 20
+            session_lifespan_hours = 24
+            password_min_length = 12
+            password_breach_check = true
+            login_ip_rate_per_minute = 20
+            login_ip_rate_per_hour = 200
+            login_identifier_rate_per_15m = 10
+
+            [[identity.oidc_providers]]
+            id = "google"
+            kind = "oidc"
+            issuer = "https://accounts.google.com"
+            client_id = "c"
+            client_secret_env = "GOOGLE_SECRET"
+            "#,
+        )
+        .expect("native identity keys are accepted on the Ory identity build");
+        assert_eq!(cfg.identity.privileged_session_minutes, 20);
+    }
+
+    #[cfg(feature = "identity-native")]
+    #[test]
+    fn other_backend_keys_are_accepted() {
+        for token in [r#""dev-token""#, r#"["a", "b"]"#] {
+            let cfg = parse_with(&format!(
+                "[audit]\nwebhook_token = {token}\naudit_retention_days = 30"
+            ))
+            .expect("[audit].webhook_token is accepted on the native identity build");
+            assert_eq!(cfg.audit.audit_retention_days, 30);
+        }
+    }
+
+    /// Captures the field list serde derives for a struct.
+    struct FieldProbe<'a>(&'a mut &'static [&'static str]);
+
+    impl<'de> serde::Deserializer<'de> for FieldProbe<'_> {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("probe"))
+        }
+
+        fn deserialize_struct<V: serde::de::Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            *self.0 = fields;
+            Err(serde::de::Error::custom("probe"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    #[test]
+    fn unknown_top_level_keys_are_listed() {
+        let mut fields: &'static [&'static str] = &[];
+        let _ = AppConfig::deserialize(FieldProbe(&mut fields));
+        assert!(fields.contains(&"self"), "{fields:?}");
+        for field in fields {
+            assert!(TOP_LEVEL_KEYS.contains(field), "{field} missing");
+        }
+        for backend in ["kratos", "hydra"] {
+            assert!(TOP_LEVEL_KEYS.contains(&backend), "{backend} missing");
+        }
+
+        assert!(unknown_top_level_keys(Toml::string(BASE_TOML)).is_empty());
+        let unknown = unknown_top_level_keys(Toml::string(&format!(
+            "{BASE_TOML}\n[smtp]\nhost = \"x\"\n[proxy]\ntrust_forwarded_for = true\n[telemetry]\non = true"
+        )));
+        assert_eq!(unknown, ["smtp", "telemetry"]);
+    }
+
+    fn assert_parses_cleanly(file: &str) {
+        let path = format!("{}/{file}", env!("CARGO_MANIFEST_DIR"));
+        Figment::new()
+            .merge(Toml::file(&path))
+            .extract::<AppConfig>()
+            .unwrap_or_else(|e| panic!("{file}: {e}"));
+        let unknown = unknown_top_level_keys(Toml::file(&path));
+        assert!(
+            unknown.is_empty(),
+            "{file}: unknown top-level keys {unknown:?}"
+        );
+    }
+
+    #[test]
+    fn shipped_configs_parse_without_warnings() {
+        assert_parses_cleanly("config.example.toml");
+        assert_parses_cleanly("config.ci.toml");
+        #[cfg(all(feature = "identity-native", feature = "oauth-ory"))]
+        assert_parses_cleanly("config.ci.native.toml");
+        #[cfg(all(feature = "identity-native", feature = "oauth-native"))]
+        assert_parses_cleanly("config.ci.native-oauth.toml");
+    }
+
+    #[test]
+    fn webhook_ranges_reject_zero_tick_and_a_short_lease() {
+        assert!(WebhookConfig::default().validate().is_ok());
+
+        let zero_tick = WebhookConfig {
+            tick_seconds: 0,
+            ..WebhookConfig::default()
+        };
+        let err = zero_tick.validate().expect_err("zero tick");
+        assert!(err.contains("[webhook].tick_seconds"), "{err}");
+
+        let short_lease = WebhookConfig {
+            claim_lease_seconds: 14,
+            ..WebhookConfig::default()
+        };
+        let err = short_lease.validate().expect_err("short lease");
+        assert!(err.contains("[webhook].claim_lease_seconds"), "{err}");
+
+        for bad in [
+            WebhookConfig {
+                tick_seconds: 3601,
+                ..WebhookConfig::default()
+            },
+            WebhookConfig {
+                max_attempts: 0,
+                ..WebhookConfig::default()
+            },
+            WebhookConfig {
+                max_attempts: 65,
+                ..WebhookConfig::default()
+            },
+            WebhookConfig {
+                max_age_hours: 0,
+                ..WebhookConfig::default()
+            },
+            WebhookConfig {
+                backoff_cap_seconds: 59,
+                ..WebhookConfig::default()
+            },
+            WebhookConfig {
+                claim_lease_seconds: 3601,
+                ..WebhookConfig::default()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+
+        let edges = WebhookConfig {
+            tick_seconds: 3600,
+            max_attempts: 64,
+            max_age_hours: 1,
+            backoff_cap_seconds: 60,
+            claim_lease_seconds: 15,
+            ..WebhookConfig::default()
+        };
+        assert!(edges.validate().is_ok());
     }
 }

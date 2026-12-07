@@ -40,7 +40,7 @@ const SEAL_UPSTREAM: &str = "flow-upstream";
 /// Load-change-save rounds before a write that must land on a contended flow gives up.
 pub(super) const SAVE_ATTEMPTS: usize = 3;
 
-/// State of a completed flow; a login, registration or recovery flow in it is spent.
+/// State of a completed flow; a spent flow is in it.
 const FINISHED: &str = "passed_challenge";
 
 /// Login and registration flows live 10 minutes, the others 15.
@@ -232,24 +232,54 @@ impl FlowRecord {
         self.write(db, false).await
     }
 
-    /// Mark a login, registration or recovery flow used, so it cannot be submitted again. `false`
+    /// Mark the flow used, so it cannot be submitted again. `false`
     /// when another request finished it first.
     pub(super) async fn finish(&mut self, db: &DbPool) -> Result<bool> {
+        self.claim(db, false).await
+    }
+
+    /// [`finish`](Self::finish) that in the same write drops the flow's `return_to` and the
+    /// messages of earlier submits, so its page shows neither.
+    pub(super) async fn finish_without_return_to(&mut self, db: &DbPool) -> Result<bool> {
+        self.claim(db, true).await
+    }
+
+    async fn claim(&mut self, db: &DbPool, drop_return_to: bool) -> Result<bool> {
         let id = self.row.id.clone();
+        let context = drop_return_to.then(|| {
+            let mut ctx = self.ctx.clone();
+            ctx.messages.clear();
+            ctx.node_messages.clear();
+            serde_json::to_string(&ctx).expect("flow context serialises")
+        });
+        let written = context.clone();
         let claimed = db_interact!(db, |c| {
-            diesel::update(
-                identity_flows::table
-                    .find(&id)
-                    .filter(identity_flows::state.ne(FINISHED)),
-            )
-            .set((
+            let target = identity_flows::table
+                .find(&id)
+                .filter(identity_flows::state.ne(FINISHED));
+            let finished = (
                 identity_flows::state.eq(FINISHED),
                 identity_flows::version.eq(identity_flows::version + 1),
-            ))
-            .execute(c)
+            );
+            if let Some(context) = &written {
+                diesel::update(target)
+                    .set((
+                        finished,
+                        identity_flows::return_to.eq(None::<String>),
+                        identity_flows::context.eq(context),
+                    ))
+                    .execute(c)
+            } else {
+                diesel::update(target).set(finished).execute(c)
+            }
         })?;
         if claimed > 0 {
             self.row.state = FINISHED.to_string();
+            if let Some(context) = context {
+                self.clear_messages();
+                self.row.return_to = None;
+                self.row.context = context;
+            }
         }
         Ok(claimed > 0)
     }
@@ -313,8 +343,9 @@ impl Form {
 pub(super) struct Submission<'a> {
     pub(super) flow: FlowRecord,
     pub(super) form: &'a Form,
-    /// The browser's live session; present for settings flows and for login flows started by a
-    /// session (refresh and second factor), where it is that session.
+    /// The browser's live session; present for settings and address-change flows, for login flows
+    /// started by a session (refresh and second factor), where it is that session, and for a plain
+    /// verification flow when the browser holds one.
     pub(super) session: Option<SessionRow>,
     pub(super) device: Device<'a>,
 }
@@ -365,7 +396,7 @@ pub(super) enum AfterEffect {
         identity_id: String,
         session_id: String,
     },
-    /// Recovery reset a never-verified identity: end its OP sessions and grants in every browser.
+    /// A mailed code reset a never-verified identity: end its OP sessions and grants everywhere.
     AccountReset { identity_id: String },
 }
 
@@ -429,7 +460,7 @@ pub(super) enum InitOutcome {
 
 /// How a browser's request relates to a stored flow.
 enum Checked {
-    /// The flow, and the browser's session for settings flows.
+    /// The flow, and the browser's session where [`Submission::session`] carries one.
     Ok(Box<(FlowRecord, Option<SessionRow>)>),
     Missing,
     Expired,
@@ -955,8 +986,12 @@ impl NativeBackend {
                     Ok(Checked::Foreign)
                 }
             }
-            // The code is the proof and no session is issued, so any browser may finish it.
-            FlowKind::Verification => Ok(Checked::Ok(Box::new((rec, None)))),
+            // The code is the proof, so any browser may finish it; the browser's session decides
+            // whether a never-verified identity is reset.
+            FlowKind::Verification => {
+                let session = self.browser_session(cookie).await?.map(|(s, _)| s);
+                Ok(Checked::Ok(Box::new((rec, session))))
+            }
             FlowKind::Login | FlowKind::Registration | FlowKind::Recovery => {
                 if rec.row.state == FINISHED {
                     return Ok(Checked::Expired);
@@ -1403,7 +1438,13 @@ impl NativeBackend {
         code: &str,
         csrf_token: &str,
     ) -> Result<()> {
-        if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) || csrf_token.is_empty() {
+        let code = crate::short_code::normalise(code);
+        let short = code.len() == 8
+            && code
+                .bytes()
+                .all(|b| crate::short_code::ALPHABET.contains(&b));
+        let legacy = code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit());
+        if !(short || legacy) || csrf_token.is_empty() {
             return Ok(());
         }
         for _ in 0..SAVE_ATTEMPTS {
@@ -1595,7 +1636,7 @@ mod tests {
         );
 
         backend
-            .prefill_verification_code(&id, "123456", "link-browser")
+            .prefill_verification_code(&id, "7k3m-9qxa", "link-browser")
             .await
             .unwrap();
         let stored = backend.load_flow(&id).await.unwrap().unwrap();
@@ -1608,6 +1649,22 @@ mod tests {
             stored.ctx.prefill_binding.as_deref(),
             Some(binding_of("link-browser").as_str())
         );
+        let prefilled = |rec: &FlowRecord| {
+            rec.ctx
+                .prefill_code
+                .as_deref()
+                .and_then(|s| backend.open_for_flow(SEAL_PREFILL_CODE, &id, s))
+        };
+        assert_eq!(prefilled(&stored).as_deref(), Some(b"7K3M9QXA".as_slice()));
+        for refused in ["7K3M9QXU", "7K3M9QX", "1234567", "7K3M9QXAB"] {
+            backend
+                .prefill_verification_code(&id, refused, "link-browser")
+                .await
+                .unwrap();
+        }
+        let stored = backend.load_flow(&id).await.unwrap().unwrap();
+        assert_eq!(stored.row.version, 3, "a malformed code writes nothing");
+        assert_eq!(prefilled(&stored).as_deref(), Some(b"7K3M9QXA".as_slice()));
         assert_eq!(first.save(&db).await.unwrap(), Saved::Changed);
     }
 }

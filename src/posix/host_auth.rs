@@ -64,9 +64,10 @@ where
             Ok(Some(row)) => row,
             // Unknown host and bad secret both 401: never leak which.
             Ok(None) => return Err(unauthorized()),
+            // 503, not 401: the daemon reads 401/403 as a refusal and drops its offline path.
             Err(e) => {
                 tracing::error!(error = ?e, host_id, "posix host auth: db lookup failed");
-                return Err(unauthorized());
+                return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
             }
         };
 
@@ -120,5 +121,28 @@ mod tests {
             parse_basic("Basic aG9zdC0xOmE6Yg=="),
             Some(("host-1".to_string(), "a:b".to_string()))
         );
+    }
+
+    #[tokio::test]
+    async fn a_db_error_in_host_auth_is_503_not_401() {
+        let h = crate::posix::test_harness::ResolverHarness::new().await;
+        let dropped: anyhow::Result<usize> = async {
+            Ok(crate::db_interact!(h.db(), |conn| {
+                use diesel::RunQueryDsl;
+                diesel::sql_query("DROP TABLE host_enrollments").execute(conn)
+            })?)
+        }
+        .await;
+        dropped.unwrap();
+
+        let resp = h.get("/posix/v1/passwd").await;
+        assert_eq!(
+            resp.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            resp.body
+        );
+        assert!(resp.body.is_empty(), "{}", resp.body);
+        assert!(!resp.headers.contains_key(header::WWW_AUTHENTICATE));
     }
 }

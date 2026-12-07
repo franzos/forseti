@@ -90,6 +90,10 @@ orgs-confirm-remove-member = { $email } entfernen?
 orgs-members-invites-heading = Ausstehende Einladungen
 orgs-members-invites-col-sent = Gesendet
 orgs-members-invites-col-expires = Läuft ab
+org-invite-send-failed = Die Einladungs-E-Mail konnte nicht gesendet werden
+org-invite-revoke = Widerrufen
+org-members-page-of = Seite { $page } von { $pages }
+org-members-load-failed = Mitglieder konnten nicht geladen werden. Bitte versuchen Sie es später erneut.
 
 # Teamseite (teams.html)
 orgs-teams-page-heading = Teams
@@ -105,6 +109,8 @@ orgs-confirm-delete-team = { $name } löschen? Das Team und alle seine Mitglieds
 orgs-teams-selected-heading = Mitglieder von { $team }
 orgs-teams-add-member-label = Mitglied hinzufügen
 orgs-teams-action-add = Hinzufügen
+org-teams-roster-truncated = Zum Hinzufügen werden nur die ersten { $count } Mitglieder aufgeführt.
+org-team-in-use = Dieses Team kann nicht gelöscht werden, solange Hosts darauf beschränkt sind: { $hosts }. Der Betreiber muss es zuerst von diesen Hosts entfernen.
 
 # Domains-Seite (domains.html)
 orgs-domains-page-heading = Zulässige Domains

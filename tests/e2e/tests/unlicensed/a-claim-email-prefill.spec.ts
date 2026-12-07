@@ -7,7 +7,7 @@
 // post-redirect /registration page must carry the freed email.
 import { test, expect } from '@playwright/test';
 import { registerUser, logout, uniqueEmail } from '../../helpers/register';
-import { waitForMail, extractSixDigitCode } from '../../helpers/mailcrab';
+import { waitForMail, extractCode } from '../../helpers/mailcrab';
 
 test('claim-email confirm pre-fills the registration form', async ({ page, request }) => {
   // 1. Register an unverified user, then log them out so the claim-email
@@ -24,11 +24,11 @@ test('claim-email confirm pre-fills the registration form', async ({ page, reque
     page.locator('form[action="/claim-email"] button[type="submit"]').click(),
   ]);
 
-  // 3. Pull the 6-digit code from Mailcrab. The portal-owned mail
+  // 3. Pull the 8-character code from Mailcrab. The portal-owned mail
   //    template's subject is "Confirm your email for …" — match a stable
   //    prefix.
   const mail = await waitForMail(request, email, 'Confirm your email', 15_000);
-  const code = extractSixDigitCode(mail.body);
+  const code = extractCode(mail.body);
 
   // 4. Submit the code. Expect a 303 to /registration with the email
   //    prefilled — Playwright auto-follows the redirect and lands us on

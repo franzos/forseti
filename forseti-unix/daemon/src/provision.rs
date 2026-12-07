@@ -10,6 +10,7 @@
 use crate::offline::{Keystore, ProvisionedCred};
 use anyhow::{Context, Result};
 use base64::Engine;
+use forseti_unix_proto::offline_audit::OfflineAuditEvent;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -99,7 +100,7 @@ impl VerifierFetcher for HttpFetcher {
     async fn post_audit(&self, events: &[String]) -> Result<()> {
         let url = format!("{}/posix/v1/offline_audit", self.server_url);
         // Each queued event is a JSON object string; assemble the batch.
-        let parsed: Vec<serde_json::Value> = events
+        let parsed: Vec<OfflineAuditEvent> = events
             .iter()
             .filter_map(|e| serde_json::from_str(e).ok())
             .collect();
@@ -312,6 +313,35 @@ mod tests {
         assert!(poller.flush_audit().await.is_err());
         // Rows survive a failed flush → retried next tick.
         assert_eq!(ks.drain_audit(10).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn post_audit_sends_a_legacy_row() {
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/posix/v1/offline_audit"))
+            .and(body_json(serde_json::json!({ "events": [{
+                "username": "alice",
+                "result": "success",
+                "reason": "ok",
+                "occurred_at": 1_767_225_600,
+            }] })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "accepted": 1 })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let fetcher = HttpFetcher::new(&server.uri(), "host-1", "secret", 5).unwrap();
+        fetcher
+            .post_audit(&[
+                r#"{"occurred_at":1767225600,"reason":"ok","result":"ok","username":"alice"}"#
+                    .to_string(),
+            ])
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

@@ -160,25 +160,44 @@ pub async fn rename_team(
     Ok(renamed)
 }
 
-/// Delete a team + its members + any host scopes referencing it (by uuid, so
-/// no gid-reuse hazard), in one transaction.
-pub async fn delete_team(db: &DbPool, org_id: &str, team_id: &str) -> anyhow::Result<bool> {
-    use crate::schema::host_allowed_groups;
+#[derive(Debug, PartialEq, Eq)]
+pub enum DeleteTeam {
+    NotFound,
+    Deleted,
+    /// Hostnames of the hosts scoped to the team, sorted.
+    InUse(Vec<String>),
+}
+
+/// Delete a team and its members in one transaction. Refuses with `InUse`
+/// while any host scope references the team, since dropping a host's last
+/// scoped team would widen it to the whole org.
+pub async fn delete_team(db: &DbPool, org_id: &str, team_id: &str) -> anyhow::Result<DeleteTeam> {
+    use crate::schema::{host_allowed_groups, host_enrollments};
     let (org, id) = (org_id.to_string(), team_id.to_string());
-    let deleted = db_interact!(db, |conn| {
-        conn.transaction::<bool, diesel::result::Error, _>(|c| {
+    let outcome = db_interact!(db, |conn| {
+        conn.transaction::<DeleteTeam, diesel::result::Error, _>(|c| {
             if !team_in_org!(c, &id, org.as_str()) {
-                return Ok(false);
+                return Ok(DeleteTeam::NotFound);
             }
-            diesel::delete(host_allowed_groups::table.filter(host_allowed_groups::team_id.eq(&id)))
-                .execute(c)?;
+            let host_ids: Vec<String> = host_allowed_groups::table
+                .filter(host_allowed_groups::team_id.eq(&id))
+                .select(host_allowed_groups::host_id)
+                .load(c)?;
+            let hosts: Vec<String> = host_enrollments::table
+                .filter(host_enrollments::id.eq_any(&host_ids))
+                .order(host_enrollments::hostname.asc())
+                .select(host_enrollments::hostname)
+                .load(c)?;
+            if !hosts.is_empty() {
+                return Ok(DeleteTeam::InUse(hosts));
+            }
             diesel::delete(org_team_members::table.filter(org_team_members::team_id.eq(&id)))
                 .execute(c)?;
             diesel::delete(org_teams::table.filter(org_teams::id.eq(&id))).execute(c)?;
-            Ok(true)
+            Ok(DeleteTeam::Deleted)
         })
     })?;
-    Ok(deleted)
+    Ok(outcome)
 }
 
 pub async fn list_teams(db: &DbPool, org_id: &str) -> anyhow::Result<Vec<Team>> {
@@ -513,7 +532,10 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert!(!delete_team(&db, "org1", &theirs.id).await.unwrap());
+        assert_eq!(
+            delete_team(&db, "org1", &theirs.id).await.unwrap(),
+            DeleteTeam::NotFound
+        );
 
         let still = list_teams(&db, "org2").await.unwrap();
         assert_eq!(still.len(), 1);
@@ -577,5 +599,51 @@ mod tests {
 
         let none = group_slugs_for_identity(&db, "org1", "bob").await.unwrap();
         assert!(none.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_delete_leaves_the_host_scoped() {
+        use crate::orgs::{Role, db::add_member_race_safe};
+        use crate::posix::{db as posix_db, host_auth::RequirePosixHost, scope};
+
+        let db = temp_pool().await;
+        for ident in ["alice", "bob"] {
+            posix_db::provision_account(&db, ident, ident, 10_000, 20_000, "/bin/bash", "/home")
+                .await
+                .unwrap();
+            add_member_race_safe(&db, ident, "org1", Role::Member)
+                .await
+                .unwrap();
+        }
+        let t = create_team(&db, "org1", "Ops", None).await.unwrap();
+        add_member(&db, "org1", &t.id, "alice").await.unwrap();
+        posix_db::insert_host(&db, "h-1", "ops.example", "x", "org1", false, None)
+            .await
+            .unwrap();
+        posix_db::set_host_allowed_team_ids(&db, "h-1", std::slice::from_ref(&t.id))
+            .await
+            .unwrap();
+        let host = RequirePosixHost {
+            host_id: "h-1".into(),
+            org_id: "org1".into(),
+            force_mfa: false,
+        };
+        let visible = async |ident: &str| {
+            let account = posix_db::account_by_identity(&db, ident)
+                .await
+                .unwrap()
+                .unwrap();
+            scope::account_visible_on_host(&db, &host, &account)
+                .await
+                .unwrap()
+        };
+
+        assert_eq!(
+            delete_team(&db, "org1", &t.id).await.unwrap(),
+            DeleteTeam::InUse(vec!["ops.example".into()])
+        );
+
+        assert!(visible("alice").await);
+        assert!(!visible("bob").await, "bob is not in the host's team");
     }
 }

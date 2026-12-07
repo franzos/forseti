@@ -457,6 +457,7 @@ fn verification_nodes(
                 input("code", "code", "text")
                     .value(code)
                     .required()
+                    .attr("maxlength", 12)
                     .label(label(1_070_011, "Verification code")),
             );
             nodes.push(method("code", 1_070_009, "Continue"));
@@ -510,8 +511,7 @@ fn recovery_code_form(email: &str, code: &str, nodes: &mut Vec<Node>) {
         input("code", "code", "text")
             .value(code)
             .required()
-            .attr("pattern", "[0-9]+")
-            .attr("maxlength", 6)
+            .attr("maxlength", 12)
             .label(label(1_070_010, "Recovery code")),
     );
     nodes.push(input("code", "method", "hidden").value("code"));

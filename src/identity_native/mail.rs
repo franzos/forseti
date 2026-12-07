@@ -513,10 +513,13 @@ mod tests {
         crate::db::rfc3339(Utc::now() - chrono::Duration::minutes(minutes))
     }
 
-    /// The first standalone run of six digits, as the test suites read a code from a mail body.
-    fn first_six_digits(body: &str) -> Option<&str> {
-        body.split(|c: char| !c.is_ascii_alphanumeric())
-            .find(|w| w.len() == 6 && w.bytes().all(|b| b.is_ascii_digit()))
+    /// The first standalone six digits or 8 Crockford characters, as the test suites read a code
+    /// from a mail body.
+    fn first_code(body: &str) -> Option<&str> {
+        body.split(|c: char| !c.is_ascii_alphanumeric()).find(|w| {
+            (w.len() == 6 && w.bytes().all(|b| b.is_ascii_digit()))
+                || (w.len() == 8 && w.bytes().all(|b| crate::short_code::ALPHABET.contains(&b)))
+        })
     }
 
     #[tokio::test]
@@ -527,36 +530,40 @@ mod tests {
             Some("i-1"),
             "a@x.test",
             "flow 1",
-            "012345",
+            "7K3M9QXA",
         );
-        assert!(!row.payload.contains("012345"), "the payload is sealed");
+        assert!(!row.payload.contains("7K3M9QXA"), "the payload is sealed");
         assert_eq!((row.state.as_str(), row.attempts), ("queued", 0));
         let payload = backend.open_payload(&row).unwrap();
         assert_eq!(
             subject(Purpose::Verification, &payload.code),
-            "Use code 012345 to verify your account"
+            "Use code 7K3M9QXA to verify your account"
         );
         let text = body(&payload);
         assert_eq!(
             text,
-            "012345\n\nhttp://localhost:3000/self-service/verification?flow=flow+1&code=012345\n"
+            "7K3M9QXA\n\nhttp://localhost:3000/self-service/verification?flow=flow+1&code=7K3M9QXA\n"
         );
-        assert_eq!(text.lines().next(), Some("012345"));
-        assert_eq!(first_six_digits(&text), Some("012345"));
+        assert_eq!(text.lines().next(), Some("7K3M9QXA"));
+        assert_eq!(first_code(&text), Some("7K3M9QXA"));
 
         let row = backend.outbox_row(
             Purpose::Recovery,
             Some("i-1"),
             "a@x.test",
             "flow-2",
-            "987654",
+            "R4ND0MZ9",
         );
         let payload = backend.open_payload(&row).unwrap();
         assert_eq!(
             subject(Purpose::Recovery, &payload.code),
-            "Use code 987654 to recover access to your account"
+            "Use code R4ND0MZ9 to recover access to your account"
         );
-        assert_eq!(body(&payload), "987654\n", "recovery mail carries no link");
+        assert_eq!(
+            body(&payload),
+            "R4ND0MZ9\n",
+            "recovery mail carries no link"
+        );
 
         let mut moved = row.clone();
         moved.id = "another-row".into();
@@ -707,12 +714,12 @@ mod tests {
         let err = Smtp::new(&cfg)
             .send(
                 "a@x.test",
-                "Use code 123456 to verify your account",
-                "123456\n",
+                "Use code H8CV2PW5 to verify your account",
+                "H8CV2PW5\n",
             )
             .await
             .unwrap_err();
-        assert!(!format!("{err:#}").contains("123456"));
+        assert!(!format!("{err:#}").contains("H8CV2PW5"));
         cfg.email = Some(
             serde_json::from_str(r#"{"enabled":false,"provider":"sendgrid","api_key":""}"#)
                 .unwrap(),

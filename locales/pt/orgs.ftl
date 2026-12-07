@@ -90,6 +90,10 @@ orgs-confirm-remove-member = Remover { $email }?
 orgs-members-invites-heading = Convites pendentes
 orgs-members-invites-col-sent = Enviado
 orgs-members-invites-col-expires = Expira
+org-invite-send-failed = Não foi possível enviar o e-mail de convite
+org-invite-revoke = Revogar
+org-members-page-of = Página { $page } de { $pages }
+org-members-load-failed = Não foi possível carregar os membros. Tente novamente mais tarde.
 
 # Página de equipas (teams.html)
 orgs-teams-page-heading = Equipas
@@ -105,6 +109,8 @@ orgs-confirm-delete-team = Eliminar { $name }? Isto remove a equipa e os seus me
 orgs-teams-selected-heading = Membros de { $team }
 orgs-teams-add-member-label = Adicionar membro
 orgs-teams-action-add = Adicionar
+org-teams-roster-truncated = Apenas os primeiros { $count } membros são listados para adicionar.
+org-team-in-use = Esta equipa não pode ser eliminada enquanto houver hosts restritos a ela: { $hosts }. O operador tem de a remover primeiro desses hosts.
 
 # Página de domínios (domains.html)
 orgs-domains-page-heading = Domínios permitidos

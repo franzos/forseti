@@ -342,4 +342,38 @@ mod tests {
         let themed = theme_chrome_for_org_id(&db, &brand(), chrome(), Some("o1")).await;
         assert!(themed.theme_css_root.contains("#123456"));
     }
+
+    fn render_with_message(id: u64) -> String {
+        use crate::flow_view::{FlowFormView, GroupedNodes, MessageView};
+        use askama::Template;
+        super::LoginTemplate {
+            chrome: chrome(),
+            form: FlowFormView {
+                form_action: "/self-service/login?flow=f".into(),
+                form_method: "POST".into(),
+                flow_messages: vec![MessageView {
+                    text: "message".into(),
+                    severity: "error",
+                    id,
+                    context: serde_json::Value::Null,
+                }],
+                groups: GroupedNodes::default(),
+                has_visible_default: false,
+                return_to_qs: "?return_to=%2Fapps".into(),
+            },
+            webauthn_scripts: Vec::new(),
+            aal2_unavailable: false,
+            continue_to_app: None,
+            reauth: false,
+        }
+        .render()
+        .expect("login template renders")
+    }
+
+    #[test]
+    fn the_verify_link_appears_only_for_an_unverified_address() {
+        let link = r#"href="/verification?return_to=%2Fapps""#;
+        assert!(render_with_message(4_000_010).contains(link));
+        assert!(!render_with_message(4_000_006).contains(link));
+    }
 }

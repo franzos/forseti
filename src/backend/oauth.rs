@@ -119,6 +119,23 @@ pub struct RedirectTo {
     pub redirect_to: String,
 }
 
+/// Hydra's 410 for a login or consent challenge that was already handled: the browser goes to `redirect_to`.
+#[cfg(feature = "oauth-ory")]
+#[derive(Debug)]
+pub(crate) struct ChallengeGone {
+    pub redirect_to: String,
+}
+
+#[cfg(feature = "oauth-ory")]
+impl std::fmt::Display for ChallengeGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("oauth challenge already handled (410 Gone)")
+    }
+}
+
+#[cfg(feature = "oauth-ory")]
+impl std::error::Error for ChallengeGone {}
+
 /// Projected device-authz response (RFC 8628 §3.2). All fields are
 /// required on a real Hydra response; we surface concrete types so the
 /// device endpoints don't carry `Option`s the protocol guarantees.

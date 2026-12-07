@@ -62,7 +62,7 @@ The issuer is the operator's Forseti URL, without a path or trailing slash. The 
 
 Point your library at the discovery URL and pin `iss` to the `issuer` it returns. Introspection exists only on the operator's internal listener and isn't in discovery (see [Logout, revocation, introspection, device grant, CIMD](#logout-revocation-introspection-device-grant-cimd)).
 
-The JWKS answers `Cache-Control: no-store` and is rate limited per IP (300 per minute, 3000 per hour). Cache it and refetch when a token names a `kid` you don't have; fetching it on every validation, or from many processes behind one address, gets `429`. Retired keys stay in it after a rotation.
+The JWKS answers `Cache-Control: no-store` and is rate limited per IP (by default 300 per minute and 3000 per hour; the operator can change both). Cache it and refetch when a token names a `kid` you don't have; fetching it on every validation, or from many processes behind one address, gets `429`. Retired keys stay in it after a rotation.
 
 ### Client registration
 

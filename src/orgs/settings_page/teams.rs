@@ -4,12 +4,14 @@
 //! handler gates on `Feature::Orgs` explicitly: `require_org_owner_with_license`
 //! skips the gate for the Default org.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use askama::Template;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
+use fluent_templates::fluent_bundle::FluentValue;
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{self, AuditCtx, AuditEvent, action, target_kind};
@@ -57,6 +59,9 @@ struct TeamsTemplate {
     members: Vec<RosterView>,
     /// Org members not yet in the selected team (joinable).
     addable: Vec<RosterView>,
+    /// The roster row cap, set when the org has more members than it.
+    roster_truncated_at: Option<i64>,
+    flash: String,
 }
 
 /// Owner + `Feature::Orgs` gate (explicit so the Default org isn't skipped).
@@ -106,7 +111,8 @@ pub(super) async fn teams(
     {
         return r;
     }
-    render_teams(
+    let (flash, clear_flash) = state.take_flash(&headers, &format!("{}/teams", target.base_path));
+    let resp = render_teams(
         &state,
         &headers,
         &ctx,
@@ -114,8 +120,10 @@ pub(super) async fn teams(
         sel.team,
         &themed.memberships,
         themed.chrome,
+        flash,
     )
-    .await
+    .await;
+    crate::flash::attach_set_cookie(resp, clear_flash)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -127,6 +135,7 @@ async fn render_teams(
     selected: Option<String>,
     memberships: &[orgs::Membership],
     chrome: PageChrome,
+    flash: String,
 ) -> Response {
     let org_id = &org.id;
     let counts = teams::list_teams_with_counts(&state.db, org_id)
@@ -144,12 +153,25 @@ async fn render_teams(
     let mut selected_team = None;
     let mut members = Vec::new();
     let mut addable = Vec::new();
+    let mut roster_truncated_at = None;
     if let Some(sel) = selected
         && let Some((team, n)) = counts.iter().find(|(t, _)| t.id == sel)
     {
-        let roster = orgs::list_member_profiles(&state.db, &state.identity, org_id)
+        let roster = orgs::list_member_profiles(
+            &state.db,
+            &state.identity,
+            org_id,
+            orgs::db::MAX_ROWS_PER_LIST,
+            0,
+        )
+        .await
+        .unwrap_or_default();
+        if orgs::count_members(&state.db, org_id)
             .await
-            .unwrap_or_default();
+            .is_ok_and(|n| n > orgs::db::MAX_ROWS_PER_LIST)
+        {
+            roster_truncated_at = Some(orgs::db::MAX_ROWS_PER_LIST);
+        }
         let member_ids: HashSet<String> = teams::team_member_ids(&state.db, &team.id)
             .await
             .unwrap_or_default()
@@ -184,6 +206,8 @@ async fn render_teams(
         selected_team,
         members,
         addable,
+        roster_truncated_at,
+        flash,
     });
     resp.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
@@ -317,6 +341,7 @@ pub(super) async fn teams_delete(
     sess: RequireSession,
     csrf: Csrf,
     actx: AuditCtx,
+    crate::page_chrome::ReqLocale(locale): crate::page_chrome::ReqLocale,
     _: CsrfForm<crate::csrf::NoPayload>,
 ) -> Response {
     let target = match resolve_org_or_404(&state, slug.as_deref()).await {
@@ -330,8 +355,14 @@ pub(super) async fn teams_delete(
         return r;
     }
     match teams::delete_team(&state.db, org_id, &team_id).await {
-        Ok(true) => {}
-        Ok(false) => return team_not_found(),
+        Ok(teams::DeleteTeam::Deleted) => {}
+        Ok(teams::DeleteTeam::NotFound) => return team_not_found(),
+        Ok(teams::DeleteTeam::InUse(hosts)) => {
+            let mut args: HashMap<Cow<'static, str>, FluentValue<'_>> = HashMap::new();
+            args.insert(Cow::Borrowed("hosts"), FluentValue::from(hosts.join(", ")));
+            let msg = crate::i18n::lookup_args(&locale, "org-team-in-use", &args);
+            return state.flash_redirect(&format!("{}/teams", target.base_path), &msg);
+        }
         Err(e) => {
             tracing::error!(error = ?e, "teams_delete: delete_team failed");
             return (StatusCode::INTERNAL_SERVER_ERROR, "delete failed").into_response();
@@ -448,4 +479,134 @@ pub(super) async fn teams_member_remove(
     )
     .await;
     Redirect::to(&format!("{}/teams?team={}", target.base_path, team_id)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+
+    use crate::audit::action;
+    use crate::orgs::test_harness::{Actor, OrgHarness, insert_bulk_members};
+    use crate::orgs::{self, Role, teams};
+    use crate::posix::db as posix_db;
+
+    const TRUNCATED: &str = "Only the first 500 members are listed for adding.";
+
+    async fn org_with_team(h: &OrgHarness, bulk: usize) -> (Actor, String) {
+        orgs::create_org(h.db(), "org-big", "big", "Big", None)
+            .await
+            .unwrap();
+        insert_bulk_members(h.db(), "org-big", bulk).await;
+        let owner = Actor::new("ident-owner", "owner@big.test");
+        orgs::db::add_member_race_safe(h.db(), &owner.identity_id, "org-big", Role::Owner)
+            .await
+            .unwrap();
+        let team = teams::create_team(h.db(), "org-big", "Ops", None)
+            .await
+            .unwrap();
+        (owner, team.id)
+    }
+
+    #[tokio::test]
+    async fn team_roster_notice_past_500() {
+        let h = OrgHarness::new().await;
+        let (owner, team) = org_with_team(&h, 500).await;
+        let page = h
+            .get(
+                &format!("/settings/organizations/big/teams?team={team}"),
+                &owner,
+            )
+            .await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        assert!(page.body.contains(TRUNCATED), "{}", page.body);
+        assert!(page.body.contains("value=\"bulk-0499\""));
+        assert!(!page.body.contains("value=\"ident-owner\""));
+    }
+
+    #[tokio::test]
+    async fn team_roster_has_no_notice_at_500() {
+        let h = OrgHarness::new().await;
+        let (owner, team) = org_with_team(&h, 499).await;
+        let page = h
+            .get(
+                &format!("/settings/organizations/big/teams?team={team}"),
+                &owner,
+            )
+            .await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        assert!(!page.body.contains(TRUNCATED));
+        assert!(page.body.contains("value=\"ident-owner\""));
+    }
+
+    #[tokio::test]
+    async fn delete_team_refuses_while_a_host_scope_references_it() {
+        let h = OrgHarness::new().await;
+        let (owner, team) = org_with_team(&h, 1).await;
+        teams::add_member(h.db(), "org-big", &team, "ident-owner")
+            .await
+            .unwrap();
+        for (id, name) in [("h-1", "db<1>.example"), ("h-2", "web.example")] {
+            posix_db::insert_host(h.db(), id, name, "x", "org-big", false, None)
+                .await
+                .unwrap();
+            posix_db::set_host_allowed_team_ids(h.db(), id, std::slice::from_ref(&team))
+                .await
+                .unwrap();
+        }
+
+        let resp = h
+            .post_form(
+                &format!("/settings/organizations/big/teams/{team}/delete"),
+                &owner,
+                &[],
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+        assert_eq!(resp.location(), Some("/settings/organizations/big/teams"));
+        let page = h.follow(&resp, &owner).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        assert!(page.body.contains("db&#60;1&#62;.example"), "{}", page.body);
+        assert!(!page.body.contains("db<1>"));
+        assert!(page.body.contains("web.example"), "{}", page.body);
+
+        assert!(h.audit(action::ORG_TEAM_DELETED).await.is_empty());
+        let left = teams::list_teams(h.db(), "org-big").await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            teams::team_member_ids(h.db(), &team).await.unwrap(),
+            vec!["ident-owner".to_string()]
+        );
+        for id in ["h-1", "h-2"] {
+            assert_eq!(
+                posix_db::host_allowed_team_ids(h.db(), id).await.unwrap(),
+                vec![team.clone()]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_team_without_scopes_still_deletes() {
+        let h = OrgHarness::new().await;
+        let (owner, team) = org_with_team(&h, 1).await;
+        posix_db::insert_host(h.db(), "h-1", "whole.example", "x", "org-big", false, None)
+            .await
+            .unwrap();
+
+        let resp = h
+            .post_form(
+                &format!("/settings/organizations/big/teams/{team}/delete"),
+                &owner,
+                &[],
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+        assert_eq!(resp.location(), Some("/settings/organizations/big/teams"));
+        assert!(
+            teams::list_teams(h.db(), "org-big")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(h.audit(action::ORG_TEAM_DELETED).await.len(), 1);
+    }
 }

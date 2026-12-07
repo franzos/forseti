@@ -163,7 +163,7 @@ impl Upstream {
                 Ok(ClientResponse::SshKeys(keys))
             }
             StatusCode::NOT_FOUND => Ok(ClientResponse::SshKeys(Vec::new())),
-            other => anyhow::bail!("authorized_keys upstream status {other}"),
+            other => Err(UpstreamStatus(other).into()),
         }
     }
 }

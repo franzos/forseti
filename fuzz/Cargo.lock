@@ -1292,6 +1292,7 @@ dependencies = [
  "figment",
  "fluent-templates",
  "forseti-common",
+ "forseti-unix-proto",
  "futures-util",
  "hex",
  "hickory-resolver",
@@ -1363,6 +1364,14 @@ dependencies = [
  "forseti-config",
  "libfuzzer-sys",
  "url",
+]
+
+[[package]]
+name = "forseti-unix-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

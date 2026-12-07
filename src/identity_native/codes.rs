@@ -9,8 +9,8 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
 use super::{NativeBackend, random_bytes};
-use crate::db_interact;
 use crate::schema::{identity_codes, identity_mail_outbox};
+use crate::{db_interact, short_code};
 
 /// Guesses one code allows; the submit after the last one fails even with the right code.
 pub(super) const CODE_ATTEMPTS: i32 = 5;
@@ -140,7 +140,7 @@ impl NativeBackend {
         identity_id: Option<&str>,
         recipient: &str,
     ) -> (String, CodeRow) {
-        let code = new_numeric_code();
+        let code = short_code::generate();
         let now = chrono::Utc::now();
         let row = CodeRow {
             id: uuid::Uuid::new_v4().to_string(),
@@ -356,21 +356,9 @@ impl MacKey {
     }
 }
 
-/// Six decimal digits, uniform over `000000..=999999`.
-pub(super) fn new_numeric_code() -> String {
-    // Largest multiple of 10^6 that fits in u32; draws at or above it are rejected to avoid modulo bias.
-    const LIMIT: u32 = u32::MAX - u32::MAX % 1_000_000;
-    loop {
-        let n = u32::from_be_bytes(random_bytes());
-        if n < LIMIT {
-            return format!("{:06}", n % 1_000_000);
-        }
-    }
-}
-
 /// Stored MAC of a verification or recovery code, bound to its flow and purpose.
 pub(super) fn code_mac(key: &MacKey, flow_id: &str, purpose: &str, code: &str) -> String {
-    key.hex(&[flow_id, purpose, code.trim()])
+    key.hex(&[flow_id, purpose, &short_code::normalise(code)])
 }
 
 pub(super) fn code_matches(
@@ -380,7 +368,7 @@ pub(super) fn code_matches(
     code: &str,
     stored: &str,
 ) -> bool {
-    key.matches_hex(&[flow_id, purpose, code.trim()], stored)
+    key.matches_hex(&[flow_id, purpose, &short_code::normalise(code)], stored)
 }
 
 /// A fresh session token: 32 random bytes, URL-safe base64 for the cookie.
@@ -399,15 +387,6 @@ mod tests {
 
     fn key() -> MacKey {
         MacKey::new([7; 32])
-    }
-
-    #[test]
-    fn numeric_code_is_six_digits() {
-        for _ in 0..200 {
-            let code = new_numeric_code();
-            assert_eq!(code.len(), 6);
-            assert!(code.bytes().all(|b| b.is_ascii_digit()), "{code}");
-        }
     }
 
     #[test]
@@ -460,6 +439,72 @@ mod tests {
     }
 
     #[test]
+    fn code_mac_ignores_case_and_hyphens() {
+        let k = key();
+        let stored = code_mac(&k, "flow-1", "verification", "7K3M9QXA");
+        for typed in ["7k3m9qxa", "7K3M-9QXA", " 7k3m-9qxa ", "7k3m 9qxa"] {
+            assert!(
+                code_matches(&k, "flow-1", "verification", typed, &stored),
+                "{typed}"
+            );
+        }
+        assert_eq!(code_mac(&k, "flow-1", "verification", "7k3m-9qxa"), stored);
+        let stored = code_mac(&k, "flow-1", "verification", "1001ABCD");
+        assert!(code_matches(
+            &k,
+            "flow-1",
+            "verification",
+            "lOoi-abcd",
+            &stored
+        ));
+        assert!(!code_matches(
+            &k,
+            "flow-1",
+            "verification",
+            "7K3M9QXB",
+            &code_mac(&k, "flow-1", "verification", "7K3M9QXA")
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_six_digit_code_still_verifies() {
+        use crate::backend::identity::FlowKind;
+        use crate::identity_native::flows::InitParams;
+        use crate::identity_native::test_support::{Browser, start};
+
+        let db = crate::db::test_pool().await;
+        let backend = NativeBackend::for_test(&db);
+        let flow = start(
+            &backend,
+            &Browser::new(),
+            FlowKind::Verification,
+            InitParams::default(),
+        )
+        .await;
+        let purpose = Purpose::Verification;
+        backend
+            .store_code(&flow, purpose, None, "dee@x.test", false)
+            .await
+            .unwrap();
+        let stored = code_mac(&backend.keys.code_mac, &flow, purpose.as_str(), "012345");
+        let id = flow.clone();
+        crate::identity_native::test_support::sql(&db, move |c| {
+            diesel::update(identity_codes::table.filter(identity_codes::flow_id.eq(&id)))
+                .set(identity_codes::code_mac.eq(&stored))
+                .execute(c)
+        })
+        .await;
+
+        assert_eq!(
+            backend.use_code(&flow, purpose, " 012345 ").await.unwrap(),
+            Some(UsedCode {
+                identity_id: None,
+                address: "dee@x.test".into(),
+            })
+        );
+    }
+
+    #[test]
     fn mac_matches_hmac_sha256_reference() {
         // RFC 4231 test case 2: key "Jefe", data "what do ya want for nothing?".
         let mut key = [0u8; 32];
@@ -493,7 +538,7 @@ mod tests {
     async fn resends_do_not_reset_the_address_guess_budget() {
         use crate::backend::identity::FlowKind;
         use crate::identity_native::flows::InitParams;
-        use crate::identity_native::test_support::{Browser, sql, start};
+        use crate::identity_native::test_support::{Browser, sql, start, wrong_code};
 
         let db = crate::db::test_pool().await;
         let backend = NativeBackend::for_test(&db);
@@ -505,7 +550,6 @@ mod tests {
         )
         .await;
         let purpose = Purpose::Verification;
-        let wrong = |code: &str| format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000);
 
         for _ in 0..3 {
             let code = backend
@@ -513,7 +557,7 @@ mod tests {
                 .await
                 .unwrap();
             for _ in 0..CODE_ATTEMPTS {
-                let guess = wrong(&code);
+                let guess = wrong_code(&code);
                 assert_eq!(
                     backend.use_code(&flow, purpose, &guess).await.unwrap(),
                     None
@@ -560,7 +604,7 @@ mod tests {
     async fn guesses_on_a_dead_code_spend_no_address_budget() {
         use crate::backend::identity::FlowKind;
         use crate::identity_native::flows::InitParams;
-        use crate::identity_native::test_support::{Browser, start};
+        use crate::identity_native::test_support::{Browser, start, wrong_code};
 
         let db = crate::db::test_pool().await;
         let backend = NativeBackend::for_test(&db);
@@ -577,7 +621,7 @@ mod tests {
             .store_code(&flow, purpose, None, "cy@x.test", false)
             .await
             .unwrap();
-        let wrong = format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000);
+        let wrong = wrong_code(&code);
         for _ in 0..CODE_ATTEMPTS + 20 {
             assert_eq!(
                 backend.use_code(&flow, purpose, &wrong).await.unwrap(),

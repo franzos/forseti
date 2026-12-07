@@ -90,6 +90,10 @@ orgs-confirm-remove-member = Remove { $email }?
 orgs-members-invites-heading = Pending invites
 orgs-members-invites-col-sent = Sent
 orgs-members-invites-col-expires = Expires
+org-invite-send-failed = Invite email could not be sent
+org-invite-revoke = Revoke
+org-members-page-of = Page { $page } of { $pages }
+org-members-load-failed = Members could not be loaded. Try again later.
 
 # Teams page (teams.html)
 orgs-teams-page-heading = Teams
@@ -105,6 +109,8 @@ orgs-confirm-delete-team = Delete { $name }? This removes the team and its membe
 orgs-teams-selected-heading = Members of { $team }
 orgs-teams-add-member-label = Add member
 orgs-teams-action-add = Add
+org-teams-roster-truncated = Only the first { $count } members are listed for adding.
+org-team-in-use = This team can't be deleted while hosts are scoped to it: { $hosts }. The operator has to remove it from those hosts first.
 
 # Domains page (domains.html)
 orgs-domains-page-heading = Allowed domains

@@ -12,7 +12,7 @@ claim-back-to-signup = العودة إلى التسجيل
 # تأكيد المطالبة (claim_email_confirm.html)
 claim-confirm-page-title = تأكيد المطالبة
 claim-confirm-card-title = أكّد رمزك
-claim-confirm-subtitle = أدخل الرمز المكوّن من 6 أرقام الذي أرسلناه للتو. تنتهي صلاحية الرموز بعد 15 دقيقة.
+claim-confirm-subtitle = أدخل الرمز المكوّن من 8 أحرف الذي أرسلناه للتو. تنتهي صلاحية الرموز بعد 15 دقيقة.
 claim-confirm-code-label = الرمز
 claim-confirm-button = تأكيد
 claim-confirm-no-code = لم تصلك رمز؟

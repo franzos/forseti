@@ -25,7 +25,7 @@ Shared machinery, used by every flow below:
 - **Submit** (`submit_flow`, `src/identity_native/flows.rs:1171`): `check` (`src/identity_native/flows.rs:868`) loads the flow and compares kind, expiry and binding; the form's `csrf_token` is checked with `csrf::verify_csrf`; then `dispatch` (`src/identity_native/flows.rs:519`) hands a provider submit on a login, registration or settings flow to `flows/upstream.rs` and everything else to the per-kind module. The engine returns a `SubmitOutcome` (show the flow again, or redirect with cookies), the audit rows, and an optional after-effect; the route writes the audit rows with the request's `AuditCtx` and runs the after-effect. A missing or expired flow goes to `/error?id=self_service_flow_expired`, a foreign one to `/error?id=security_csrf_violation` (`src/identity_native/errors.rs`).
 - **Sessions** (`src/identity_native/session.rs`): `create` (`:176`) issues the `forseti_session` cookie (`__Host-` prefixed on https), `step_up` (`:308`) raises the AAL and rotates the token, `refresh` (`:331`) advances `authenticated_at`. Each stored method carries an optional provider id (set for `oidc`). `whoami` (`:421`) answers `InsufficientAal` for an AAL1 session of an identity with TOTP, which drives the existing step-up.
 - **Mail**: codes and their outbox rows are written in one transaction (`send_code`, `src/identity_native/codes.rs:81`); `spawn_worker` (`src/identity_native/mail.rs:185`) sends them through `mailer::send_text`. A provider sign-up mails a code before any identity exists (`send_signup_code`, `src/identity_native/codes.rs:96`), so code and outbox rows may carry no identity.
-- **Never verified**: `identities.first_verified_at` is set the first time the address is proven (a mailed code, or a verified creation) and never cleared. It gates TOTP enrolment, backup codes and provider links, and decides whether a recovery resets the account (Recovery, native build, below).
+- **Never verified**: `identities.first_verified_at` is set the first time the address is proven (a mailed code, or a verified creation) and never cleared. It gates TOTP enrolment, backup codes and provider links, and decides whether a recovery, or a verification code entered without the identity's session, resets the account (Recovery and Verification, native build, below).
 
 ### Registration
 
@@ -98,7 +98,7 @@ Edge cases:
 
 #### Native build
 
-`GET /self-service/registration/browser` and `POST /self-service/registration` sit behind the `[auth].registration_*` limiters. `submit` (`src/identity_native/flows/registration.rs:30`) has two steps, as Kratos's progressive registration: step 1 (`profile`, `:81`) validates and stores the traits on the flow; step 2 (`credential`, `:96`) checks the password policy (length, similarity to the address, optional breach check), hashes it with Argon2id and inserts the identity and its password credential in one transaction (`store::create_with_first_credential`, `src/identity_native/store.rs:475`). A taken address gives message 4000007 and returns to step 1. Step 2 also takes a passkey instead of a password: a non-empty `passkey_register` goes to `passkey_signup` (`:120`), which applies the same step and traits guard, takes the flow's passkey ceremony, verifies the registration and creates the identity with the uuid sealed in the ceremony as its id (it is the passkey's user handle) together with its key row. A failed ceremony or an already registered credential id gives 4040002 and creates nothing. Both paths end in `create_account` (`:192`) with their method (`password` or `passkey`) on the session and in `identity.created`. `finish` (`:174`) then issues an AAL1 session, creates a verification flow in `sent_email` with the same `return_to` and queues the code mail. The route sets the session cookie, writes `identity.created` and 303s to `/verification?flow=<id>`. Both steps carry the configured providers' `provider` submits (message 1040002); a sign-up through one of them is described under [Upstream sign-in (native build)](#upstream-sign-in-native-build).
+`GET /self-service/registration/browser` and `POST /self-service/registration` sit behind the `[auth].registration_*` limiters. `submit` (`src/identity_native/flows/registration.rs:30`) has two steps, as Kratos's progressive registration: step 1 (`profile`, `:81`) validates and stores the traits on the flow; step 2 (`credential`, `:96`) checks the password policy (length, similarity to the address, optional breach check), hashes it with Argon2id and inserts the identity and its password credential in one transaction (`store::create_with_first_credential`, `src/identity_native/store.rs:475`). A taken address gives message 4000007 and returns to step 1. Step 2 also takes a passkey instead of a password: a non-empty `passkey_register` goes to `passkey_signup` (`:120`), which applies the same step and traits guard, takes the flow's passkey ceremony, verifies the registration and creates the identity with the uuid sealed in the ceremony as its id (it is the passkey's user handle) together with its key row. A failed ceremony or an already registered credential id gives 4040002 and creates nothing. Both paths end in `create_account` (`:192`) with their method (`password` or `passkey`) on the session and in `identity.created`. `finish` (`:174`) then issues an AAL1 session, creates a verification flow in `sent_email` with the same `return_to` and queues the code mail. The registering browser holds the new session, so its code only verifies; the same code entered in another browser resets the identity, drops the `return_to` and sends that browser to recovery without a session (Verification, native build, below), so an OAuth authorization started in the registering browser is not completed and the client asks again. The route sets the session cookie, writes `identity.created` and 303s to `/verification?flow=<id>`. Both steps carry the configured providers' `provider` submits (message 1040002); a sign-up through one of them is described under [Upstream sign-in (native build)](#upstream-sign-in-native-build).
 
 ```mermaid
 sequenceDiagram
@@ -208,7 +208,7 @@ Edge cases:
 
 `POST /self-service/login` is limited per client IP (`[identity].login_ip_rate_per_minute` / `_per_hour`). `init_flow` (`src/identity_native/flows.rs:768`) creates one of three flows, and `submit` (`src/identity_native/flows/login.rs:42`) picks the matching path:
 
-- **Password** (no session): `password_login` (`:162`). The per-address attempt counter is checked before the lookup; unknown address and wrong password both run one Argon2 verify and answer 4000006; an unverified address answers 4000010, only after the password verified. Success marks the flow spent, issues an AAL1 session (`[{password, aal1, now}]`) and audits `auth.login`.
+- **Password** (no session): `password_login` (`:162`). The per-address attempt counter is checked before the lookup; unknown address and wrong password both run one Argon2 verify and answer 4000006; an unverified address answers 4000010, only after the password verified. On 4000010 `templates/login.html` links to `/verification` with the flow's `return_to`; that browser holds no session for the account, so entering the mailed code there verifies the address and resets the account, the `return_to` is dropped, and the password is then set through recovery. Success marks the flow spent, issues an AAL1 session (`[{password, aal1, now}]`) and audits `auth.login`.
 - **Second factor** (`aal=aal2` on an AAL1 session): `second_factor` (`:431`) takes `totp_code`, `lookup_secret` or a security-key assertion in `webauthn_login`, counted per identity. A TOTP step at or below the last accepted one is refused (`consume_totp`, `:334`); a backup code is marked used with a compare-and-swap (`consume_lookup`, `:360`). Success calls `session::step_up`, which raises the session to AAL2 and moves it to a new token; no `auth.login` row, as on the Ory build. For an identity with neither TOTP nor a security key the flow carries only message 1010004.
 - **Refresh** (`refresh=true` on a session): `refresh` (`:330`) takes the password of the session's identity, or `refresh_passkey` (`:374`) one of its passkeys, and advances `authenticated_at` on the same session, keeping its token and AAL, then audits `auth.login`. The refresh screen also offers the configured `oidc` providers linked to the identity (see [Upstream sign-in (native build)](#upstream-sign-in-native-build)).
 
@@ -446,12 +446,12 @@ Edge cases:
 
 `POST /self-service/recovery` shares a per-IP limit with verification submits. `submit` (`src/identity_native/flows/recovery.rs:23`) has two inputs:
 
-- **Email**: `request_code` (`src/identity_native/flows/verification.rs:87`) moves the flow to `sent_email` for every address. A code (6 digits, 15 minutes, 5 guesses, at most 15 guesses per address per hour across codes) and its mail are queued only for an active identity with that address and while the address is under its hourly mail quota; otherwise the flow's earlier code is dropped. The mail carries the code only, no link.
-- **Code**: `check_code` (`:40`) spends one guess. A match goes through `recovered_identity` (`:147`), which marks the address verified (a mailed code proved the mailbox) and resets a never-verified identity (below); then the flow is marked spent, an AAL1 session with method `code_recovery` is issued, and `handoff` (`:168`) creates a settings flow with `recovery_handoff` set and a `request_url` containing `/self-service/recovery`, so `settings_section_from_flow` routes it to the password page and the handoff template shows as on the Ory build. The route writes `password.recovered` and 303s to `/settings?flow=<id>`.
+- **Email**: `request_code` (`src/identity_native/flows/verification.rs:89`) moves the flow to `sent_email` for every address. A code (8 Crockford base32 characters, 15 minutes, 5 guesses, at most 15 guesses per address per hour across codes) and its mail are queued only for an active identity with that address and while the address is under its hourly mail quota; otherwise the flow's earlier code is dropped. The mail carries the code only, no link.
+- **Code**: `check_code` (`:40`) spends one guess. A match goes through `recovered_identity` (`:163`), which marks the address verified (a mailed code proved the mailbox) and resets a never-verified identity (below); then the flow is marked spent, an AAL1 session with method `code_recovery` is issued, and `handoff` (`:184`) creates a settings flow with `recovery_handoff` set and a `request_url` containing `/self-service/recovery`, so `settings_section_from_flow` routes it to the password page and the handoff template shows as on the Ory build. The route writes `password.recovered` and 303s to `/settings?flow=<id>`.
 
 An identity with TOTP still needs AAL2 for settings, so the recovery session steps up first, exactly as above.
 
-**Never-verified reset.** For a mailed code, `store::verify_recovered` (`src/identity_native/store.rs:1367`) takes the identity row lock and reads `first_verified_at`. When it is null, the same transaction revokes the identity's live sessions, deletes every credential (password, TOTP, backup codes), every provider link and its `oidc_links` first-seen rows, the offline passphrase, the identity's codes and its pending address-change flows, then sets `email_verified_at` and `first_verified_at`. `check_code` returns `AfterEffect::AccountReset`, and the route (`submit`, `src/identity_native/routes.rs:345`) calls `end_op_sessions_for_subject` with no kept session and `GrantRevocation::Revoke`, logging at `error` when Hydra does not confirm all of it. Only then does the recovering browser get its session; the handoff asks for a new password. `password.recovered` carries `unverified_reset`, `sessions_revoked`, `methods_removed`, `links_removed` and `offline_access_removed`. If the flow cannot be finished after a reset, the audit row and the after-effect still go out and the browser gets the expired-flow error. A verified identity's recovery resets nothing, and an admin code (below) neither verifies nor resets.
+**Never-verified reset.** For a mailed code, `store::verify_recovered` (`src/identity_native/store.rs:1367`) takes the identity row lock and reads `first_verified_at`. When it is null, the same transaction revokes the identity's live sessions, deletes every credential (password, TOTP, backup codes, passkeys and security keys), every provider link and its `oidc_links` first-seen rows, the offline passphrase, the identity's codes and its pending address-change flows, then sets `email_verified_at` and `first_verified_at`. `check_code` returns `AfterEffect::AccountReset`, and the route (`submit`, `src/identity_native/routes.rs:345`) calls `end_op_sessions_for_subject` with no kept session and `GrantRevocation::Revoke`, logging at `error` when Hydra does not confirm all of it. Only then does the recovering browser get its session; the handoff asks for a new password. `password.recovered` carries `unverified_reset`, `sessions_revoked`, `methods_removed`, `links_removed` and `offline_access_removed`. If the flow cannot be finished after a reset, the audit row and the after-effect still go out and the browser gets the expired-flow error. A verified identity's recovery resets nothing, and an admin code (below) neither verifies nor resets.
 
 ```mermaid
 sequenceDiagram
@@ -547,13 +547,13 @@ Edge cases:
 
 #### Native build
 
-`submit` (`src/identity_native/flows/verification.rs:21`) takes an email or a code. A flow carrying a sealed provider account goes to `upstream::signup_code_submit` (see [Upstream sign-in (native build)](#upstream-sign-in-native-build)), an address-change flow to `address_change_submit` (below). Otherwise an email goes through `request_code` (`:87`), as recovery does, but mails only an address that is not verified yet. A code goes to `check_code` (`:115`): a match sets `email_verified_at` (and `first_verified_at`, if unset) for the identity and address the code was mailed to (and only that one), moves the flow to `passed_challenge` (`passed`, `:224`, which retries the save until it lands) and audits `verification.completed`. A code without identity belongs to a provider sign-up and verifies nothing here. No session is issued, so the flow is not bound to a browser on submit; the code is the proof.
+`submit` (`src/identity_native/flows/verification.rs:23`) takes an email or a code. A flow carrying a sealed provider account goes to `upstream::signup_code_submit` (see [Upstream sign-in (native build)](#upstream-sign-in-native-build)), an address-change flow to `address_change_submit` (below). Otherwise an email goes through `request_code` (`:89`), as recovery does, but mails only an address that is not verified yet. A code goes to `check_code` (`:120`), with the browser's live session that `check` resolved, if any. In a browser holding a session of the code's identity, a match sets `email_verified_at` (and `first_verified_at`, if unset) for the identity and address the code was mailed to (and only that one), moves the flow to `passed_challenge` (`passed`, `:289`, which retries the save until it lands) and audits `verification.completed`; no session is issued. In any other browser (signed out, or signed in as another identity) the match goes through `recovery::recovered_identity`, as a mailed recovery code does, and a never-verified identity is reset (Recovery, native build, above). `reset_to_recovery` (`:166`) then marks the flow spent with `finish_without_return_to` (`src/identity_native/flows.rs:243`), which in the same write drops the flow's `return_to` (it may carry the registrant's OAuth request) and the messages of earlier submits, so the flow's page continues to `<self>/`. It audits `verification.completed` with the reset counts, returns `AfterEffect::AccountReset` and 303s to `/recovery` with no session and no cookie: any browser may finish a plain verification flow, so a session here would be a login CSRF, signing whoever follows a mailed link in to the account of whoever mailed it. The owner sets a password through a recovery flow bound to their own browser. The recovery page carries no note about the reset. An identity verified before is only marked verified, with no session; a code whose identity is inactive or holds another address now answers 4070006 and changes nothing. A code without identity belongs to a provider sign-up and verifies nothing here. The flow is not bound to a browser on submit; the code is the proof. A second submit on a flow in `passed_challenge` shows the flow again and changes nothing.
 
-- **Logged-in short-circuit**: `verify_known_email` (`src/identity_native/backend.rs:104`) calls `request_for_known` (`src/identity_native/flows/verification.rs:241`), which does the email step in-process for the session's address.
-- **Mail link**: the mail carries `<self>/self-service/verification?flow=<id>&code=<code>`. `GET` on it (`link`, `src/identity_native/routes.rs:201`) neither verifies nor spends a guess: `prefill_verification_code` (`src/identity_native/flows.rs:1219`) seals the code into the flow for the browser that followed the link, and the page shows it filled in for the user to submit. For an address-change flow, `address_change_detour` (`src/identity_native/flows.rs:704`) first sends a browser without a session to sign in, and an AAL1 session of an identity with TOTP to the step-up, both returning to the flow.
+- **Logged-in short-circuit**: `verify_known_email` (`src/identity_native/backend.rs:104`) calls `request_for_known` (`src/identity_native/flows/verification.rs:306`), which does the email step in-process for the session's address.
+- **Mail link**: the mail carries `<self>/self-service/verification?flow=<id>&code=<code>`. `GET` on it (`link`, `src/identity_native/routes.rs:201`) shares the per-IP flow-start bucket (60 per minute, 600 per hour) and neither verifies nor spends a guess: `prefill_verification_code` (`src/identity_native/flows.rs:1219`) seals the code into the flow for the browser that followed the link, and the page shows it filled in for the user to submit. For an address-change flow, `address_change_detour` (`src/identity_native/flows.rs:704`) first sends a browser without a session to sign in, and an AAL1 session of an identity with TOTP to the step-up, both returning to the flow.
 - **Registration** creates the flow already in `sent_email` with the code queued, and sends the browser straight to `/verification?flow=<id>`.
 
-**Address change.** A settings email change (Settings, native build, below) creates a verification flow with `ctx.address_change`, the identity id and the new address, and mails the code to the new address; the identity keeps its current address until then. `check` (`src/identity_native/flows.rs:895`) accepts a submit on that flow only from a live session of that identity (no session: sign in first; AAL1 with TOTP: step up first; another identity: foreign). `address_change_submit` (`src/identity_native/flows/verification.rs:149`) mails a fresh code to the pending address on an empty code; a code whose row names the same identity and address runs `store::apply_address_change` (`src/identity_native/store.rs:822`) under `admit`: the new address, `email_verified_at` now, `first_verified_at` if unset, and every code of the identity retired, in one transaction. A taken address answers 4000007, a gone or inactive identity 4070006, a session that ended in between the sign-in redirect. Audits `verification.completed` with `address_change: applied`.
+**Address change.** A settings email change (Settings, native build, below) creates a verification flow with `ctx.address_change`, the identity id and the new address, and mails the code to the new address; the identity keeps its current address until then. `check` (`src/identity_native/flows.rs:895`) accepts a submit on that flow only from a live session of that identity (no session: sign in first; AAL1 with TOTP: step up first; another identity: foreign). `address_change_submit` (`src/identity_native/flows/verification.rs:204`) mails a fresh code to the pending address on an empty code; a code whose row names the same identity and address runs `store::apply_address_change` (`src/identity_native/store.rs:822`) under `admit`: the new address, `email_verified_at` now, `first_verified_at` if unset, and every code of the identity retired, in one transaction. A taken address answers 4000007, a gone or inactive identity 4070006, a session that ended in between the sign-in redirect. Audits `verification.completed` with `address_change: applied`.
 
 ```mermaid
 sequenceDiagram
@@ -564,9 +564,9 @@ sequenceDiagram
     B->>P: POST /self-service/settings?flow=abc (traits.email=new)
     P->>DB: names; drop older pending changes; change flow def, code, outbox row (one transaction)
     P-->>B: 303 return_to (address unchanged)
-    B->>P: GET /self-service/verification?flow=def&code=123456 (mail link)
+    B->>P: GET /self-service/verification?flow=def&code=7K3M9QXA (mail link)
     P->>P: address_change_detour: session of this identity at the needed AAL
-    P-->>B: 303 /verification?flow=def&code=123456
+    P-->>B: 303 /verification?flow=def&code=7K3M9QXA
     B->>P: POST /self-service/verification?flow=def (code)
     P->>DB: apply_address_change (admit, row lock)
     P-->>B: 303 /verification?flow=def (passed_challenge)
@@ -578,9 +578,9 @@ sequenceDiagram
     participant P as Forseti
     participant DB as Forseti DB
 
-    B->>P: GET /self-service/verification?flow=abc&code=123456 (mail link)
+    B->>P: GET /self-service/verification?flow=abc&code=7K3M9QXA (mail link)
     P->>DB: seal code into flow (prefill)
-    P-->>B: 303 /verification?flow=abc&code=123456
+    P-->>B: 303 /verification?flow=abc&code=7K3M9QXA
     B->>P: POST /self-service/verification?flow=abc (code)
     P->>DB: use code, set email_verified_at
     P-->>B: 303 /verification?flow=abc (passed_challenge)
@@ -1379,7 +1379,9 @@ Behaviour:
 Failures while the challenge is valid (Hydra accept errors, a session
 without an identity) reject it back to the RP with `server_error` or
 `temporarily_unavailable` (`login::reject`); only a challenge Hydra can't
-resolve lands on `/error`.
+resolve lands on `/error`. A challenge Hydra already handled (410 with a
+`redirect_to`, surfaced as `ChallengeGone`) gets a 303 to that `redirect_to`,
+the original authorize URL.
 
 `GET /oauth/register?login_challenge=...` — `oauth_register`
 (`src/oauth/login.rs`), Hydra's `urls.registration`. The authorize shim
@@ -1645,7 +1647,9 @@ Edge cases:
 
 - Hydra `get_login_request` / `get_consent_request` failure on the first
   GET, or `get_consent_request` failure on the POST → 302 to `/error`
-  (nothing is rejected). Later failures while the challenge is valid
+  (nothing is rejected). On the first GET, a challenge Hydra already
+  handled (410 with a `redirect_to`, `ChallengeGone`) → 303 to that
+  `redirect_to`, the original authorize URL. Later failures while the challenge is valid
   reject it back to the RP (`consent::reject_to_client`) with
   `server_error` or `temporarily_unavailable`.
 - CSRF failure on POST → 403 plain text.
@@ -2427,6 +2431,9 @@ below; this is the operator-facing provisioning surface only.
 | `/admin/posix/{id}/enable` | POST | `enable` | `src/admin/posix.rs` |
 | `/admin/posix/{id}/delete` | POST | `delete` | `src/admin/posix.rs` |
 
+`list` shows every account, disabled ones included (`list_accounts`); its seat
+counter is `count_accounts`, which counts enabled accounts only.
+
 Route mount: `src/admin/mod.rs:138-149`.
 
 #### Two-step provisioning (`/admin/posix/new`)
@@ -2723,17 +2730,18 @@ sequenceDiagram
     participant DB
     Browser->>Forseti: GET /settings/organization/members
     Forseti->>Kratos: whoami (cookie)
-    Forseti->>DB: SELECT * FROM organization_members WHERE org_id='default'
-    loop per member
-        Forseti->>Kratos: admin_get_identity(member.identity_id)
-    end
+    Forseti->>DB: SELECT COUNT(*) FROM organization_members WHERE org_id='default'
+    Forseti->>DB: SELECT one page (100 rows, ORDER BY added_at, identity_id)
+    Forseti->>Kratos: admin_list_identities_by_ids(page ids)
     Forseti->>DB: SELECT pending invites
     Forseti-->>Browser: 200 members.html
 ```
 
+`?page=<n>` selects the page, clamped to the existing pages; the prev/next links carry only `page`. A failed count or page query renders an error banner instead of an empty list.
+
 Owners can update roles (`POST .../members/{id}/role`) and remove members (`POST .../members/{id}/remove`). The remove handler refuses when the target is the last owner — the org would become ungovernable.
 
-The listing is **visibility-filtered**: a signed-in non-member (and non-admin) gets a `404`, and each row is passed through the `visible(...)` predicate so a non-owner only sees the members the org's `member_visibility` policy permits (the Default org is `admins_only`, so a non-owner sees only themselves). Owners additionally set the policy (`POST .../members/visibility`) and members toggle their own directory opt-out (`POST .../members/{id}/hidden`). The same predicate also gates the public profile view `GET /users/{id}`. Full model in [organizations-internals.md § Member visibility](organizations-internals.md#member-visibility).
+The listing is **visibility-filtered**: a signed-in non-member (and non-admin) gets a `404`, and each row of the loaded page is passed through the `visible(...)` predicate so a non-owner only sees the members the org's `member_visibility` policy permits (a filtered page can hold fewer than 100 rows) (the Default org is `admins_only`, so a non-owner sees only themselves). Owners additionally set the policy (`POST .../members/visibility`) and members toggle their own directory opt-out (`POST .../members/{id}/hidden`). The same predicate also gates the public profile view `GET /users/{id}`. Full model in [organizations-internals.md § Member visibility](organizations-internals.md#member-visibility).
 
 #### Profile teams and reachable hosts
 
@@ -2748,30 +2756,43 @@ The AAL2 admin POSIX detail page (`/admin/posix/{id}`, `src/admin/posix.rs`) mir
 
 `POST /settings/organization/members/invite` (singular) or `POST /settings/organizations/{slug}/members/invite` (plural) — handler in `src/orgs/invite.rs::post_invite_for`.
 
-Token shape: a 24-byte hex random, stored in `organization_invites` with `{ org_id, email, role, expires_at, accepted_at }`. Default TTL 7 days.
+Token shape: a 24-byte hex random, mailed raw and stored as its SHA-256 in `organization_invites` with `{ org_id, email, role, expires_at, accepted_at }`. Default TTL 7 days.
+
+Order in `post_invite_for`: owner and license gates, email validation, refusal when `[email]` is off (`mailer::is_enabled`), the per-recipient and per-org quotas, the insert, the send. A send error deletes the row (`orgs::db::delete_invite`). `org.invite.created` is audited only after the send succeeds. Every refusal is a flash on the members page (`state.flash_redirect`), shown once.
+
+`POST .../members/invite/revoke` (both route families) takes the stored hash the members page lists as `id`, deletes the pending row matching that hash and the org (`orgs::db::revoke_invite`), and audits `org.invite.revoked`. Owner and license gates match the invite POST. The hash is not an accept credential: `/invite/accept` hashes the token it is given.
 
 ```mermaid
 sequenceDiagram
     participant Owner
     participant Forseti
     participant DB
+    participant Mail as Mail provider
     participant Kratos
     participant Recipient
     Owner->>Forseti: POST /settings/organization/members/invite (email + role)
+    alt [email] off
+        Forseti-->>Owner: 303 members page, flash "Invite email could not be sent"
+    end
     Forseti->>DB: INSERT organization_invites
-    Forseti->>Kratos: POST /admin/courier/messages (email body with /invite/accept?token=...)
-    Kratos->>Recipient: email
+    Forseti->>Mail: invite mail with /invite/accept?token=...
+    alt send fails
+        Forseti->>DB: DELETE organization_invites
+        Forseti-->>Owner: 303 members page, flash "Invite email could not be sent"
+    end
+    Mail->>Recipient: email
     Recipient->>Forseti: GET /invite/accept?token=...
     alt no Kratos session
         Forseti-->>Recipient: redirect to Kratos registration?return_to=/invite/finalize?token=...
         Recipient->>Kratos: complete registration
         Kratos-->>Recipient: 303 /invite/finalize?token=...
         Recipient->>Forseti: GET /invite/finalize?token=...
-        Forseti->>DB: INSERT organization_members
-        Forseti->>DB: UPDATE organization_invites SET accepted_at=...
+        Forseti-->>Recipient: redirect to GET /invite/accept?token=...
     else session matches invite email, verified
-        Forseti->>DB: INSERT organization_members
-        Forseti->>DB: UPDATE organization_invites SET accepted_at=...
+        Forseti-->>Recipient: 200 accept.html with the confirm form
+        Recipient->>Forseti: POST /invite/accept (token)
+        Forseti->>DB: UPDATE organization_invites SET accepted_at=... WHERE accepted_at IS NULL
+        Forseti->>DB: INSERT organization_members, or raise an existing member to owner on an owner invite
     else session doesn't match
         Forseti-->>Recipient: 200 accept.html with "Sign out as X and sign in as Y" CTA
     else session unverified
@@ -2798,7 +2819,7 @@ sequenceDiagram
     alt no unverified identity
         Forseti-->>User: claim_email.html (error: "No unverified account...")
     else
-        Forseti->>Forseti: mint 6-digit code, INSERT secret_reveals
+        Forseti->>Forseti: mint 8-character code, INSERT secret_reveals
         Forseti->>Kratos: POST /admin/courier/messages (code email)
         Forseti-->>User: 303 /claim-email/confirm?token=...
         User->>Forseti: GET /claim-email/confirm?token=...
@@ -2928,6 +2949,12 @@ GET /posix/v1/group/gid/{gid}        one team by gid (or a user-private group)
 GET /posix/v1/authorized_keys/{name} text/plain, one key per line
 ```
 
+A team's group name is its slug, or `team-<id>` when the slug is not a valid
+POSIX name or is reserved (`allocate::posix_group_name`, the
+`is_reserved_username` list). `group/name` resolves through the same function
+(`team_by_posix_name_in_org`), so a team with the slug `wheel` is served as
+`team-<id>` and `group/name/wheel` does not resolve to it.
+
 A host belongs to exactly one org (`host_enrollments.org_id`); its scope is the
 set of that org's team uuids in `host_allowed_groups` (any-of-N). Membership is
 resolved at request time by joining `posix_accounts(enabled = 1)` — there is no
@@ -2957,10 +2984,15 @@ expiry), and returns `text/plain` with one key per line. An empty body + 200
 is the "no keys" answer sshd expects; passwd/group misses return 404 (the
 daemon maps that to NSS `NOTFOUND`).
 
-Rate limit: a single coarse per-IP bucket (`SmartIpKeyExtractor`, 600/min)
-via `rate_limit::apply`, with a tiny empty-429 error handler. Coarse because
+Rate limit: a single coarse per-IP bucket (`ClientIpKeyExtractor` over
+`[internal]`, `[posix].resolver_rate_per_minute`, default 600/min, `0` mounts
+none) via `rate_limit::single_window`, with a tiny empty-429 error handler.
+It runs before host auth. Coarse because
 hosts behind one NAT share the bucket — a host-keyed extractor is future
-hardening (`rate_limit.rs` has no host-id extractor).
+hardening (`rate_limit.rs` has no host-id extractor). On the host,
+`forseti-unixd` limits cache misses per local peer uid before they reach this
+bucket, and answers a `429` from the cache (see
+[Host-side PAM module](#host-side-pam-module)).
 
 ## POSIX device-auth login (RFC 8628)
 
@@ -3133,7 +3165,7 @@ admins. See `infra/guix/README-linux-auth.md` for the PAM control-map.
 
 The daemon serves no central data for a name present in the host's
 `/etc/passwd` (`LocalAccounts`, `forseti-unix/daemon/src/local_accounts.rs`;
-`refuse_name` and `strip_local`, `server.rs:120` and `server.rs:96`): passwd
+`refuse_name` and `strip_local`, `server.rs:262` and `server.rs:218`): passwd
 lookups by name or uid come back empty, enumeration and group member lists
 drop the name, `SshKeys` returns no keys, `AuthBegin` and `AccountAllowed`
 answer `Unknown`, `AuthPoll` answers `Denied`, and `OfflineAuthStep` answers
@@ -3142,6 +3174,30 @@ never reach the server. The comparison is by name. The file is read directly,
 never through NSS, and re-parsed when its inode, size or mtime changes. While
 it can't be read or holds no entries, keys and logins are refused for every
 name and NSS answers go out unfiltered.
+
+`/etc/group` is read the same way (`LocalGroups`, `strip_local_groups` in
+`server.rs`). After `lookup`, so fresh, cached and stale rows alike, the daemon
+drops a group whose name or gid is local, from single lookups and from
+enumeration, and drops a passwd entry whose primary gid is local. While the
+file can't be read or holds no entries, no central group is served.
+
+The daemon keys its socket limits on the peer uid from `SO_PEERCRED`
+(`accept_loop`, `Limits`, `MissLimiter`, `dispatch_from` in `server.rs`).
+Uid 0 and the daemon's own uid are privileged; every other uid, and a peer
+whose credentials can't be read, is not. `PamRequest`s are answered for uid 0
+only, `SshKeys` for both privileged uids (anyone else gets an empty list, so
+`AuthorizedKeysCommandUser` must be root or the daemon's user). Connections
+are accepted first and then admitted: 128 in total, 16 per unprivileged uid,
+96 for unprivileged uids together; a refused connection is closed at once.
+Each frame read and each response write times out after 10 s. NSS lookups
+from an unprivileged uid that miss the cache count against 120 per uid per
+fixed 60 s window; past it the daemon serves the entry if it is younger than
+`offline_max_lifetime_secs`, else the empty answer, with no upstream call and
+no negative-cache write. The same stale entry answers an upstream `429`;
+`401`/`403`/`404` serve nothing stale. Both limits apply to the uid that
+connects to the socket: lookups a root process makes on a user's behalf
+(nscd on the shipped Guix service, setuid-root `sudo` or `su` resolving a
+name) arrive as uid 0 and are exempt.
 
 ### Audit
 
@@ -3179,11 +3235,19 @@ host-side lockout below defends **live terminal guessing only**, not disk theft.
   AAL2-downgrade where going offline would skip the second factor.
 - **Server-reached-denied never falls back.** The daemon distinguishes
   `Unavailable` (transport error, undecodable `200`, or any `device/init`
-  status other than `200`/`404`/`429`) from `Unknown` (`404`) and
-  `RateLimited` (`429`), which are real server answers; only `Unavailable`
-  offers offline. A `429` answers `Denied{reason: "rate_limited"}`, so the
-  offline prompt can't bypass the server's rate limit. A reached-but-denied
-  login stays denied.
+  status other than `200`/`401`/`403`/`404`/`429`) from `Unknown` (`404`),
+  `Refused` (`401`/`403`) and `RateLimited` (`429`), which are real server
+  answers; only `Unavailable` offers offline. A `429` answers
+  `Denied{reason: "rate_limited"}`, so the offline prompt can't bypass the
+  server's rate limit. A refusal (`401`/`403`: the server does not accept this
+  host's credentials, for example a revoked host) answers
+  `Denied{reason: "refused"}`, and `AccountAllowed` answers `Unknown` without
+  reading the cache. The keystore is not cleared on a refusal, so a later real
+  outage still offers offline. A reached-but-denied login stays denied.
+- **The server is upgraded before the hosts.** Host auth answers a database
+  error with `503` (`RequirePosixHost`, `src/posix/host_auth.rs`), so a
+  database outage stays an outage; an older server answers it with `401`, which
+  a daemon of this version reads as a refusal.
 
 ```mermaid
 sequenceDiagram
@@ -3216,7 +3280,7 @@ sequenceDiagram
     Daemon->>Daemon: evaluate_offline_gate (TTL / max-life / rollback / lockout / algo)
     Daemon->>Daemon: verify_offline = ct_eq(verify_tag, HMAC(pepper, Argon2id(secret)))
     Daemon-->>PAM: OfflineSuccess / OfflineDenied{reason}
-    PAM-->>PAM: account phase answered from M1 cache last-known state
+    PAM-->>PAM: account phase answered from M1 cache last-known state<br/>(429: only within offline_max_lifetime_secs; 401/403: no cache)
     Daemon->>Daemon: enqueue audit event (flushed on reconnect)
 ```
 
@@ -3265,15 +3329,21 @@ stored; only `verify_tag = HMAC(pepper, Argon2id_raw(verifier))`. A new row's
 device login on this host); a refresh keeps the existing value, so only a
 withdrawn-then-reshipped cred starts over. The poller
 also drains the local audit queue to `POST /posix/v1/offline_audit`
-(`resolver.rs:490`).
+(`resolver.rs:479`), up to 256 events per tick, and deletes the sent rows on
+any `2xx`. Each event is `forseti_unix_proto::offline_audit::OfflineAuditEvent`
+(`username`, `result` = `success` | `denied`, `reason`, `occurred_at` in Unix
+seconds); both sides use that struct. The queue keeps at most 10,000 rows
+(`AUDIT_QUEUE_MAX`); an enqueue past that deletes the oldest under the same
+lock and logs one warning.
 
 ### Offline login (host, server-unreachable)
 
 `auth_begin` (`forseti-unix/daemon/src/server.rs:260`): on
 `InitOutcome::Unavailable`, if a cred exists within both its TTL and the
 max-lifetime cap (`has_usable_cred`, `offline.rs:455`) it returns
-`OfflineAvailable`; otherwise it stays `PAM_AUTHINFO_UNAVAIL`. `Unknown` (`404`)
-and `RateLimited` (`429`, answered as `Denied{reason: "rate_limited"}`) are real
+`OfflineAvailable`; otherwise it stays `PAM_AUTHINFO_UNAVAIL`. `Unknown` (`404`),
+`Refused` (`401`/`403`, answered as `Denied{reason: "refused"}`) and
+`RateLimited` (`429`, answered as `Denied{reason: "rate_limited"}`) are real
 server answers and never offer offline.
 
 `pam_forseti.so` (`forseti-unix/pam/src/core.rs:236`, `run_offline_auth`): after
@@ -3320,8 +3390,14 @@ bounds a forward jump.
 `posix.offline.secret_set` / `secret_cleared` at the dashboard
 (`offline_access.rs`); `posix.offline.auth_succeeded` / `auth_failed` ingested
 from the host's queued events via `/posix/v1/offline_audit` and written with
-only `host_id` + `username` + a coarse `reason`. The `SafeMetadata` deny-list
-blocks `passphrase`, `verifier`, `pepper`, and `verify_tag` regardless.
+only `host_id` + `username` + a coarse `reason` + `occurred_at` (RFC 3339
+via `db::rfc3339`, empty when the event has none). The `SafeMetadata`
+deny-list blocks `passphrase`, `verifier`, `pepper`, and `verify_tag` regardless.
+A batch over 256 events is a `413`. Each event is decoded on its own: the
+`ok`/`deny` results and numeric `occurred_at` that older daemons queued are
+accepted, a text `occurred_at` is stored empty, and a malformed event is
+skipped (one warning per batch with the count) without failing the batch.
+`accepted` counts the rows written.
 
 ## Identity deletion
 
@@ -3333,7 +3409,7 @@ One function, `identity::delete::delete_identity` (`src/identity/delete.rs`), de
 | `POST /admin/identities/{id}/delete` | `Admin` | `Admin` | yes | removed |
 | `forseti delete-identity <id>` | `Cli` | `System { source: "delete-identity" }` | yes, `--force` bypasses | removed |
 | `POST /claim-email/confirm` | `Reclaim` | `User` (the deleted identity, with the claimed email) | no | kept |
-| `forseti unverified-prune` | `Prune` | `System { source: "unverified-prune" }` | no | kept |
+| `forseti unverified-prune` | `Prune` | `System { source: "unverified-prune" }` | yes, a refusal counts as failed | kept |
 
 Order: the sole-owner guard (`orgs::db::orgs_where_sole_owner_with_other_members`); the reads (consented clients with an `account_deletion_url`, the identity's verified addresses); the outbox rows as PENDING; end the subject's OP sessions; `admin_delete_identity` (the point of no return; the outbox is confirmed, or aborted on failure); then best-effort removal of the rows the Kratos cascade never reaches (`orgs::db::remove_member_everywhere`, `posix::db::delete_account_rows`, `profiles::delete_for_identity`, `settings::oidc_links_db::delete_for_identity`, `oauth::op_sessions::forget_subject`, `orgs::db::delete_invites_for_emails`) and `identity::pseudonymise::null_references`, which sets `created_by`/`added_by`/`invited_by`/`accepted_by`/`verified_by` columns pointing at the identity (by id, and by verified email where the column holds an email) to NULL; one audit row at critical severity. A step failing after the Kratos delete is reported in `DeletionReport.orphans` and the audit metadata, not returned as an error. Errors before the Kratos delete (`DeleteError::SoleOwner`, `Guard`, `Collect`, `Outbox`, `Kratos`) leave the identity intact.
 
@@ -3341,7 +3417,7 @@ Order: the sole-owner guard (`orgs::db::orgs_where_sole_owner_with_other_members
 
 ## Unverified-account reaper
 
-`forseti unverified-prune` (`src/identity/mod.rs::prune_unverified_cli`) walks Kratos's identity list and deletes anyone with at least one unverified verifiable address AND `created_at < now - identity.unverified_ttl_days` (default 7). Each hit goes through `delete_identity` with `DeleteReason::Prune` (see [Identity deletion](#identity-deletion)); the run reports the identities whose best-effort steps left rows behind.
+`forseti unverified-prune` (`src/identity/mod.rs::prune_unverified_cli`) walks Kratos's identity list and deletes anyone whose verifiable addresses are non-empty and all unverified, when the newer of the identity's and each address's `created_at` is before `now - identity.unverified_ttl_days` (default 7; an address with a missing or unparseable `created_at` counts as the identity's; `should_prune`). Each hit goes through `delete_identity` with `DeleteReason::Prune` (see [Identity deletion](#identity-deletion)); the run reports the identities whose best-effort steps left rows behind.
 
 CLI dispatch lives in `src/lib.rs::run_cli` next to `audit-prune`:
 

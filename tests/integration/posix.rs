@@ -2303,6 +2303,57 @@ async fn offline_audit_ingest_writes_rows_and_caps_batch() {
     delete_host_enrollment(&host_id);
 }
 
+/// What `forseti-unixd` posts: the proto event, a row a host queued before it
+/// (`ok` and numeric seconds), and a malformed row, which costs only itself.
+#[tokio::test]
+async fn offline_audit_ingest_takes_a_daemon_shaped_batch() {
+    use forseti_unix_proto::offline_audit::{OfflineAuditEvent, OfflineAuditResult};
+    if !portal_reachable().await {
+        eprintln!("portal not reachable; skipping");
+        return;
+    }
+
+    let seed = chrono::Utc::now().timestamp_millis() % 50_000;
+    let org_id = format!("offl-daemon-org-{seed}");
+    let host_id = format!("offl-daemon-host-{seed}");
+    let secret = "s3cret-offl-daemon";
+    seed_host_enrollment(&host_id, "offldaemon.example", secret, &org_id);
+    let username = format!("offldaemon{seed}");
+
+    let denied = OfflineAuditEvent {
+        username: username.clone(),
+        result: OfflineAuditResult::Denied,
+        reason: "no_cred".into(),
+        occurred_at: 1_767_225_600,
+    };
+    let res = reqwest::Client::new()
+        .post(format!("{INTERNAL}/posix/v1/offline_audit"))
+        .basic_auth(&host_id, Some(secret))
+        .json(&serde_json::json!({
+            "events": [
+                denied,
+                { "username": username, "result": "ok", "reason": "ok", "occurred_at": 1_767_225_601 },
+                { "username": 7, "result": "ok" }
+            ]
+        }))
+        .send()
+        .await
+        .expect("POST offline_audit");
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value = res.json().await.expect("JSON body");
+    assert_eq!(body["accepted"], 2);
+    assert_eq!(
+        count_audit_events_for_host("posix.offline.auth_succeeded", &host_id),
+        1
+    );
+    assert_eq!(
+        count_audit_events_for_host("posix.offline.auth_failed", &host_id),
+        1
+    );
+
+    delete_host_enrollment(&host_id);
+}
+
 // --- Task 11b: cross-org tenant isolation --------------------------------
 //
 // Every host below lives in a NON-default org and every account's org/team

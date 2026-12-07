@@ -12,7 +12,7 @@ claim-back-to-signup = กลับไปยังหน้าลงทะเบ
 # ยืนยันการขอสิทธิ์ครอบครอง (claim_email_confirm.html)
 claim-confirm-page-title = ยืนยันการขอสิทธิ์ครอบครอง
 claim-confirm-card-title = ยืนยันรหัสของคุณ
-claim-confirm-subtitle = กรอกรหัส 6 หลักที่เราเพิ่งส่งให้ รหัสจะหมดอายุหลังจาก 15 นาที
+claim-confirm-subtitle = กรอกรหัส 8 ตัวอักษรที่เราเพิ่งส่งให้ รหัสจะหมดอายุหลังจาก 15 นาที
 claim-confirm-code-label = รหัส
 claim-confirm-button = ยืนยัน
 claim-confirm-no-code = ไม่ได้รับรหัสใช่หรือไม่

@@ -4,9 +4,9 @@
 
 use crate::orgs::teams::Team;
 
-/// NSS-safe group name for a team: its slug if POSIX-valid, else `team-<id>`.
+/// NSS-safe group name for a team: its slug if POSIX-valid and not reserved, else `team-<id>`.
 pub fn posix_group_name(t: &Team) -> String {
-    if is_valid_username(&t.slug) {
+    if is_valid_username(&t.slug) && !is_reserved_username(&t.slug) {
         t.slug.clone()
     } else {
         format!("team-{}", t.id)
@@ -134,6 +134,28 @@ mod tests {
         }
         assert!(!is_reserved_username("alice"));
         assert!(!is_reserved_username("rooter"));
+    }
+
+    fn team(id: &str, slug: &str) -> Team {
+        Team {
+            id: id.into(),
+            org_id: "org".into(),
+            name: slug.into(),
+            slug: slug.into(),
+            gid: Some(3_000_000),
+            parent_id: None,
+            created_at: String::new(),
+            created_by: None,
+        }
+    }
+
+    #[test]
+    fn reserved_slug_falls_back_to_team_id() {
+        for slug in ["wheel", "sudo", "admin", "adm", "git", "systemd-journal"] {
+            assert_eq!(posix_group_name(&team("t1", slug)), "team-t1", "{slug}");
+        }
+        assert_eq!(posix_group_name(&team("t1", "platform")), "platform");
+        assert_eq!(posix_group_name(&team("t1", "9lives")), "team-t1");
     }
 
     #[test]

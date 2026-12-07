@@ -83,7 +83,7 @@ The invariant is maintained by every join and leave path, not just the middlewar
 
 Both live in `src/orgs/settings_page/members.rs`, owner-gated and license-gated. There's a **last-owner guard**: the app refuses to demote or remove the sole owner of any org. Note this guard is application-layer, not a DB constraint — nothing stops a direct `DELETE` of the final owner row.
 
-Identity deletion (`identity::delete::delete_identity`, `src/identity/delete.rs`) applies the same guard up front through `orgs_where_sole_owner_with_other_members()` (`src/orgs/db.rs`): the settings page, the admin page and `forseti delete-identity` refuse to delete the sole owner of an org that still has other members, naming the orgs. `forseti delete-identity --force` proceeds anyway; the org is left with no owner and the names land in the output and in the audit row's `orgs_left_without_owner`. Email reclaim and `unverified-prune` skip the guard (an unverified identity owns nothing). After the Kratos delete, `remove_member_everywhere()` strips all of the identity's memberships and team memberships, and `identity::pseudonymise::null_references()` sets `organizations.created_by`, `org_teams.created_by`, `organization_members.added_by`, `org_allowed_domains.added_by` and the invite `invited_by`/`accepted_by` columns pointing at it to NULL; the orgs, teams, domains and other members' invites themselves stay.
+Identity deletion (`identity::delete::delete_identity`, `src/identity/delete.rs`) applies the same guard up front through `orgs_where_sole_owner_with_other_members()` (`src/orgs/db.rs`): the settings page, the admin page, `forseti delete-identity` and `forseti unverified-prune` refuse to delete the sole owner of an org that still has other members, naming the orgs. `forseti delete-identity --force` proceeds anyway; the org is left with no owner and the names land in the output and in the audit row's `orgs_left_without_owner`. A refused prune counts as failed in the run's summary. Email reclaim skips the guard. After the Kratos delete, `remove_member_everywhere()` strips all of the identity's memberships and team memberships, and `identity::pseudonymise::null_references()` sets `organizations.created_by`, `org_teams.created_by`, `organization_members.added_by`, `org_allowed_domains.added_by` and the invite `invited_by`/`accepted_by` columns pointing at it to NULL; the orgs, teams, domains and other members' invites themselves stay.
 
 ## Active org
 
@@ -132,7 +132,7 @@ Full flow in `src/orgs/invite.rs`. Owner-only, and (for named orgs) license-gate
    - anonymous → bounce through Kratos registration with `return_to=/invite/finalize`,
    - signed in with the matching email → render a CSRF-protected accept form,
    - signed in with the *wrong* email → show a "sign out and retry" CTA.
-3. **Finalize** — `POST /invite/accept` runs `finalize_invite_txn()`: insert the membership (idempotent on duplicate), then `UPDATE … WHERE accepted_at IS NULL`. Zero rows affected → the token was already redeemed (`AlreadyAccepted`). `GET /invite/finalize` has no side effects — it just bounces back to the accept GET.
+3. **Finalize** — `POST /invite/accept` runs `finalize_invite_txn()`: first `UPDATE … WHERE accepted_at IS NULL`; zero rows affected → the token was already redeemed (`AlreadyAccepted`) and nothing else is written. Then it inserts the membership (idempotent on duplicate). On an existing row, an owner invite raises a member to owner; a member invite never downgrades an owner. The result is `Accepted(Added | Upgraded | Unchanged)`. Every accept logs `org.invite.accepted`; `Added` also logs `org.member.added`, `Upgraded` logs `org.member.role_changed` with `via=invite`, `new_role=owner`. `GET /invite/finalize` has no side effects — it just bounces back to the accept GET.
 
 Only **verified** emails can accept — the finalize path checks the identity's Kratos `verifiable_addresses`. Invite TTL defaults to 7 days (`[orgs].invite_ttl_days`); the bound `{ org_id, email, role, expires_at }` lives on the row, so a leaked URL can't be replayed after the row expires.
 
@@ -208,7 +208,7 @@ Two tables, mirrored across `migrations/sqlite/` and `migrations/postgres/`, die
 |---|---|
 | `id` | TEXT PK. UUIDv4. Teams are referenced everywhere by this uuid, never by gid or name (no gid-reuse hazard on rename/delete). |
 | `org_id` | TEXT. Owning org. `(org_id, slug)` is unique, so a name collides only within one org. |
-| `name`, `slug` | human label + `slugify()`'d identifier. |
+| `name`, `slug` | human label + `slugify()`'d identifier. The POSIX group name is the slug, or `team-<id>` when the slug is not a valid POSIX name or is reserved (`posix::allocate::posix_group_name`). |
 | `gid` | NULLABLE Integer. Allocated lazily the first time the team is attached to a host scope (`find_or_create_team_gid`, `src/posix/db.rs:182`); NULL until then. |
 | `parent_id` | NULLABLE self-reference. Reserved for nested teams; unused this phase. |
 | `created_at`, `created_by` | provenance. |
@@ -221,7 +221,7 @@ Two tables, mirrored across `migrations/sqlite/` and `migrations/postgres/`, die
 | `source` | TEXT. `"manual"` today; reserved for rule-derived membership later. |
 | `added_at` | provenance. |
 
-Cascades: `delete_team` removes the team, its members, and any `host_allowed_groups` rows referencing it in one transaction (`src/orgs/teams.rs:115`). Member-removal and identity-delete purge team rows via `remove_identity_from_org_teams` / `remove_identity_from_all_teams` (`src/orgs/teams.rs:227,250`).
+Cascades: `delete_team` returns `DeleteTeam::InUse` with the hostnames, and deletes nothing, while any host has a `host_allowed_groups` row for the team, so a host never loses its last team and widens to whole-org; otherwise it removes the team and its members in one transaction (`src/orgs/teams.rs:174`). Member-removal and identity-delete purge team rows via `remove_identity_from_org_teams` / `remove_identity_from_all_teams` (`src/orgs/teams.rs:227,250`).
 
 ### Hosts and scope
 
@@ -257,11 +257,11 @@ Routes (all CSRF-protected Forseti-owned POSTs; each re-checks `require_team_adm
 | `GET …/teams[?team=<id>]` | `teams` → `render_teams` | — |
 | `POST …/teams` | `teams_create` | `org.team.created` |
 | `POST …/teams/{team_id}/rename` | `teams_rename` | `org.team.renamed` |
-| `POST …/teams/{team_id}/delete` | `teams_delete` | `org.team.deleted` |
+| `POST …/teams/{team_id}/delete` | `teams_delete` (`InUse` redirects to the teams page with the `org-team-in-use` flash) | `org.team.deleted` (none when refused) |
 | `POST …/teams/{team_id}/members` | `teams_member_add` | `org.team.member_added` |
 | `POST …/teams/{team_id}/members/{identity_id}/remove` | `teams_member_remove` | `org.team.member_removed` |
 
-`GET …/teams?team=<id>` selects a team and drives the membership panel: `render_teams` lists all teams via `list_teams_with_counts` and, when a team is selected, splits the org roster into current members vs. addable members using `team_member_ids` (`src/orgs/teams.rs:145,162`). Adds are restricted to existing org members — `teams_member_add` rejects an `identity_id` with no `org_role` in the org (`400`). The audit actions are the `ORG_TEAM_*` constants (`src/audit/mod.rs:175-179`) targeting `target_kind::TEAM` (create/rename/delete) or `target_kind::IDENTITY` (member add/remove). The rendered page is `Cache-Control: private, no-store`.
+`GET …/teams?team=<id>` selects a team and drives the membership panel: `render_teams` lists all teams via `list_teams_with_counts` and, when a team is selected, splits the org roster into current members vs. addable members using `team_member_ids` (`src/orgs/teams.rs:145,162`). The roster is the first `MAX_ROWS_PER_LIST` (500) members; past that the page shows `org-teams-roster-truncated` and later members are not offered. Adds are restricted to existing org members — `teams_member_add` rejects an `identity_id` with no `org_role` in the org (`400`). The audit actions are the `ORG_TEAM_*` constants (`src/audit/mod.rs:175-179`) targeting `target_kind::TEAM` (create/rename/delete) or `target_kind::IDENTITY` (member add/remove). The rendered page is `Cache-Control: private, no-store`.
 
 Team **gids are not allocated at create time** — `create_team` leaves `gid` NULL. A gid is drawn lazily the first time the team is attached to a host scope (`find_or_create_team_gid`), so a team that's only ever used for `same_group` web visibility never consumes a gid band slot. See [gid allocation](#gid-allocation) above.
 
@@ -342,7 +342,8 @@ The member directory is gated per-org, so a tenant can decide how much its membe
 `render_members` (`src/orgs/settings_page/members.rs`) is a **membership gate + server-side filter**:
 
 - **Membership gate** — a signed-in user who is neither a member of the org nor a Forseti admin-at-AAL2 gets a `404` (not 403 — an outsider can't even confirm the org exists). For NON-default orgs the `require_org_license` upsell gate fires *before* this check.
-- **Filter** — every candidate row runs through `visible(...)`; non-visible members are dropped before render. For `same_group` the co-team set is fetched once (`teams::co_team_member_ids`) and probed per row. Non-owners see a one-line policy statement matching the active policy; owners see every row plus a hidden-badge and the visibility `<select>`.
+- **Paging** — `?page=<n>` (clamped to `1..=pages`) selects 100 raw rows via `count_members` and `list_member_profiles(limit, offset)`, ordered by `added_at, identity_id`. A failed query renders `org-members-load-failed` instead of an empty list.
+- **Filter** — every candidate row of the page runs through `visible(...)`; non-visible members are dropped before render, so a non-owner can see a short page. For `same_group` the co-team set is fetched once (`teams::co_team_member_ids`) and probed per row. Non-owners see a one-line policy statement matching the active policy; owners see every row plus a hidden-badge and the visibility `<select>`.
 
 ### Surface 2 — `/users/{id}`
 

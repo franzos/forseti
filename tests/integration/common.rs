@@ -962,10 +962,10 @@ pub async fn wait_for_mailcrab(
     }
 }
 
-/// Extract a 6-digit Kratos code from an email body. Kratos always emits the
-/// code as a standalone line of six digits.
+/// Extract the first one-time code from an email body: six digits (Kratos) or
+/// 8 Crockford base32 characters (native backend, claim-email).
 pub fn extract_code_from_email(body: &str) -> Option<String> {
-    let re = regex::Regex::new(r"\b(\d{6})\b").ok()?;
+    let re = regex::Regex::new(r"\b(\d{6}|[0-9A-HJKMNP-TV-Z]{8})\b").ok()?;
     re.captures(body)?.get(1).map(|m| m.as_str().to_string())
 }
 
@@ -1728,7 +1728,7 @@ pub fn delete_team_by_slug(org_id: &str, slug: &str) {
 }
 
 /// Delete a team plus its members and any host scopes referencing it (test
-/// cleanup). Mirrors `teams::delete_team`.
+/// cleanup).
 pub fn delete_team(team_id: &str) {
     let conn = forseti_db_conn();
     conn.execute(

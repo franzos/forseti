@@ -3,31 +3,42 @@ use crate::config::Config;
 use crate::device::{
     DeviceClient, DeviceFlowState, InitOutcome, SessionLookup, SessionStore, capped_expiry,
 };
-use crate::local_accounts::{DEFAULT_PASSWD_PATH, LocalAccounts};
+use crate::local_accounts::{
+    DEFAULT_GROUP_PATH, DEFAULT_PASSWD_PATH, GroupSet, LocalAccounts, LocalGroups,
+};
 use crate::upstream::{Upstream, UpstreamStatus, is_valid_posix_name};
 use anyhow::{Context, Result};
+use forseti_unix_proto::offline_audit::{OfflineAuditEvent, OfflineAuditResult};
 use forseti_unix_proto::{
-    ClientRequest, ClientResponse, MAX_REQUEST_FRAME, PamRequest, PamResponse,
+    ClientRequest, ClientResponse, GroupEntry, MAX_REQUEST_FRAME, PamRequest, PamResponse,
 };
-use std::collections::HashSet;
+use reqwest::StatusCode;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Semaphore;
 
 /// Per-frame idle bound. A legitimate NSS/PAM caller writes its request frame
 /// immediately; a peer that opens the (0666) socket and stalls a half-written
 /// frame is a slowloris, so drop it well before it pins a task indefinitely.
 const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Ceiling on concurrent in-flight connections. The socket is world-connectable,
-/// so this bounds task/buffer growth. Generous enough to never starve real NSS
-/// lookups; acquisition awaits a permit rather than dropping, so a momentary
-/// burst queues instead of failing a lookup.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 const MAX_CONNECTIONS: usize = 128;
+/// Slots only uid 0 and the daemon's own uid can take.
+const ROOT_RESERVED: usize = 32;
+const MAX_CONNECTIONS_PER_UID: usize = 16;
+
+const MISS_WINDOW: Duration = Duration::from_secs(60);
+const MISS_LIMIT_PER_MIN: u32 = 120;
+const MISS_LIMITER_PRUNE_AT: usize = 1024;
+
+/// Key for a peer whose credentials could not be read; always unprivileged.
+const UNKNOWN_PEER: u32 = u32::MAX;
 
 const CACHE_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -41,6 +52,117 @@ struct Handler {
     session_cap_secs: u64,
     keystore: crate::offline::Keystore,
     local: LocalAccounts,
+    local_groups: LocalGroups,
+    own_uid: u32,
+    misses: MissLimiter,
+    frame_read_timeout: Duration,
+}
+
+/// sshd's PAM stack, nscd and the key helper run as one of these two.
+fn is_privileged(peer_uid: Option<u32>, own_uid: u32) -> bool {
+    peer_uid == Some(0) || peer_uid == Some(own_uid)
+}
+
+/// Fixed-window count of upstream-bound lookups per unprivileged peer uid.
+#[derive(Default)]
+struct MissLimiter {
+    windows: Mutex<HashMap<u32, (Instant, u32)>>,
+}
+
+impl MissLimiter {
+    fn admit(&self, uid: u32) -> bool {
+        self.admit_at(uid, Instant::now())
+    }
+
+    fn admit_at(&self, uid: u32, now: Instant) -> bool {
+        let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        if windows.len() >= MISS_LIMITER_PRUNE_AT && !windows.contains_key(&uid) {
+            windows.retain(|_, (start, _)| now.saturating_duration_since(*start) < MISS_WINDOW);
+        }
+        let (start, count) = windows.entry(uid).or_insert((now, 0));
+        if now.saturating_duration_since(*start) >= MISS_WINDOW {
+            *start = now;
+            *count = 0;
+        }
+        if *count >= MISS_LIMIT_PER_MIN {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+}
+
+#[derive(Default)]
+struct ConnCounts {
+    total: usize,
+    unprivileged: usize,
+    per_uid: HashMap<u32, usize>,
+}
+
+/// Connection slots by peer uid. Refused connections are dropped, not queued.
+struct Limits {
+    own_uid: u32,
+    counts: Mutex<ConnCounts>,
+}
+
+/// Holds one slot; releases it on drop.
+struct ConnGuard {
+    limits: Arc<Limits>,
+    unprivileged_key: Option<u32>,
+}
+
+impl Limits {
+    fn new(own_uid: u32) -> Self {
+        Self {
+            own_uid,
+            counts: Mutex::new(ConnCounts::default()),
+        }
+    }
+
+    fn counts(&self) -> MutexGuard<'_, ConnCounts> {
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn try_admit(self: &Arc<Self>, peer_uid: Option<u32>) -> Option<ConnGuard> {
+        let unprivileged_key =
+            (!is_privileged(peer_uid, self.own_uid)).then(|| peer_uid.unwrap_or(UNKNOWN_PEER));
+        let mut counts = self.counts();
+        if counts.total >= MAX_CONNECTIONS {
+            return None;
+        }
+        if let Some(key) = unprivileged_key {
+            let held = counts.per_uid.get(&key).copied().unwrap_or(0);
+            if held >= MAX_CONNECTIONS_PER_UID
+                || counts.unprivileged >= MAX_CONNECTIONS - ROOT_RESERVED
+            {
+                return None;
+            }
+            counts.per_uid.insert(key, held + 1);
+            counts.unprivileged += 1;
+        }
+        counts.total += 1;
+        drop(counts);
+        Some(ConnGuard {
+            limits: Arc::clone(self),
+            unprivileged_key,
+        })
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        let mut counts = self.limits.counts();
+        counts.total = counts.total.saturating_sub(1);
+        if let Some(key) = self.unprivileged_key {
+            counts.unprivileged = counts.unprivileged.saturating_sub(1);
+            if let Some(held) = counts.per_uid.get_mut(&key) {
+                *held = held.saturating_sub(1);
+                if *held == 0 {
+                    counts.per_uid.remove(&key);
+                }
+            }
+        }
+    }
 }
 
 /// A frame is unambiguously one protocol or the other — `ClientRequest` (NSS,
@@ -56,7 +178,8 @@ enum Frame {
 /// Only root (sshd/login pre-auth context) may drive device-auth: `device/init`
 /// is a confused-deputy lever (it mints a phishable `user_code`). kanidm does
 /// not gate its password challenge; we must, because ours is phishable. NSS
-/// opcodes stay world-callable. Returns true iff the peer may issue PamRequests.
+/// opcodes other than `SshKeys` stay world-callable. Returns true iff the peer
+/// may issue PamRequests.
 fn pam_peer_allowed(peer_uid: Option<u32>) -> bool {
     // None == peer_cred() errored → fail closed.
     peer_uid == Some(0)
@@ -113,6 +236,27 @@ fn strip_local(resp: ClientResponse, local: &HashSet<String>) -> ClientResponse 
     }
 }
 
+/// A central group under a local name or gid would hand its members that local group's rights.
+fn strip_local_groups(resp: ClientResponse, local: Option<&GroupSet>) -> ClientResponse {
+    let collides =
+        |g: &GroupEntry| local.is_none_or(|l| l.names.contains(&g.name) || l.gids.contains(&g.gid));
+    match resp {
+        ClientResponse::Group(Some(g)) if collides(&g) => ClientResponse::Group(None),
+        ClientResponse::GroupList(mut v) => {
+            v.retain(|g| !collides(g));
+            ClientResponse::GroupList(v)
+        }
+        ClientResponse::Passwd(Some(e)) if local.is_some_and(|l| l.gids.contains(&e.gid)) => {
+            ClientResponse::Passwd(None)
+        }
+        ClientResponse::PasswdList(mut v) => {
+            v.retain(|e| local.is_none_or(|l| !l.gids.contains(&e.gid)));
+            ClientResponse::PasswdList(v)
+        }
+        other => other,
+    }
+}
+
 impl Handler {
     /// Fails closed for every name while the passwd file is unusable.
     fn refuse_name(&self, name: &str) -> bool {
@@ -131,7 +275,15 @@ impl Handler {
         }
     }
 
+    #[cfg(test)]
     async fn dispatch(&self, req: ClientRequest) -> ClientResponse {
+        self.dispatch_from(req, Some(0)).await
+    }
+
+    async fn dispatch_from(&self, req: ClientRequest, peer_uid: Option<u32>) -> ClientResponse {
+        if matches!(req, ClientRequest::SshKeys(_)) && !is_privileged(peer_uid, self.own_uid) {
+            return empty_response(&req);
+        }
         if let ClientRequest::PasswdByName(n)
         | ClientRequest::GroupByName(n)
         | ClientRequest::SshKeys(n) = &req
@@ -150,22 +302,30 @@ impl Handler {
             return empty_response(&req);
         }
 
-        let resp = self.lookup(&req).await;
-        match local {
+        let resp = self.lookup(&req, peer_uid).await;
+        let resp = match local {
             Some(l) => strip_local(resp, &l),
             // Unfiltered so name resolution keeps working; keys and login refuse every name.
             None => resp,
-        }
+        };
+        strip_local_groups(resp, self.local_groups.get().as_deref())
     }
 
-    /// Cache, then upstream, then the stale-cache fallback.
-    async fn lookup(&self, req: &ClientRequest) -> ClientResponse {
+    /// Cache, then the miss limiter, then upstream, then the stale-cache fallback.
+    async fn lookup(&self, req: &ClientRequest, peer_uid: Option<u32>) -> ClientResponse {
         let key = cache_key(req);
 
         if let Some(k) = &key
             && let Some(hit) = self.cache.get(k, self.ttl_secs)
         {
             return hit;
+        }
+
+        if !is_privileged(peer_uid, self.own_uid)
+            && !self.misses.admit(peer_uid.unwrap_or(UNKNOWN_PEER))
+        {
+            tracing::debug!(?peer_uid, "miss limit reached; answering from cache");
+            return self.stale_or_empty(req, key.as_deref());
         }
 
         match self.fetch_upstream(req).await {
@@ -179,19 +339,21 @@ impl Handler {
             }
             Err(e) => {
                 tracing::warn!(error = %e, "upstream request failed");
-                // A 4xx is the server answering (rate limit, revoked host), so stale rows must not outlive their TTL.
+                // A 4xx other than 429 is the server refusing this host, so stale rows must not outlive their TTL.
                 let server_refused = e
                     .downcast_ref::<UpstreamStatus>()
-                    .is_some_and(|s| s.0.is_client_error());
-                if !server_refused
-                    && let Some(k) = &key
-                    && let Some(hit) = self.cache.get(k, self.offline_max_lifetime_secs)
-                {
-                    return hit;
+                    .is_some_and(|s| s.0.is_client_error() && s.0 != StatusCode::TOO_MANY_REQUESTS);
+                if server_refused {
+                    return empty_response(req);
                 }
-                empty_response(req)
+                self.stale_or_empty(req, key.as_deref())
             }
         }
+    }
+
+    fn stale_or_empty(&self, req: &ClientRequest, key: Option<&str>) -> ClientResponse {
+        key.and_then(|k| self.cache.get(k, self.offline_max_lifetime_secs))
+            .unwrap_or_else(|| empty_response(req))
     }
 
     /// Dispatch a root-gated PAM device-auth request. The caller has already
@@ -226,30 +388,36 @@ impl Handler {
                 ))
         };
         let (resp, result, reason) = match outcome {
-            OfflineVerifyOutcome::Ok => (PamResponse::OfflineSuccess, "ok", "ok".to_string()),
+            OfflineVerifyOutcome::Ok => (
+                PamResponse::OfflineSuccess,
+                OfflineAuditResult::Success,
+                "ok".to_string(),
+            ),
             OfflineVerifyOutcome::NoCred => (
                 PamResponse::OfflineDenied {
                     reason: "no_cred".into(),
                 },
-                "deny",
+                OfflineAuditResult::Denied,
                 "no_cred".to_string(),
             ),
             OfflineVerifyOutcome::Denied(r) => (
                 PamResponse::OfflineDenied {
                     reason: r.as_str().into(),
                 },
-                "deny",
+                OfflineAuditResult::Denied,
                 r.as_str().to_string(),
             ),
         };
-        let event = serde_json::json!({
-            "username": username,
-            "result": result,
-            "reason": reason,
-            "occurred_at": now,
-        })
-        .to_string();
-        if let Err(e) = self.keystore.enqueue_audit(&event, now) {
+        let event = OfflineAuditEvent {
+            username: username.to_string(),
+            result,
+            reason,
+            occurred_at: now,
+        };
+        let queued = serde_json::to_string(&event)
+            .map_err(anyhow::Error::from)
+            .and_then(|json| self.keystore.enqueue_audit(&json, now));
+        if let Err(e) = queued {
             tracing::error!(error = %e, "failed to enqueue offline audit event");
         }
         resp
@@ -266,6 +434,10 @@ impl Handler {
             // Server reached and refused; offline fallback would bypass the limit.
             InitOutcome::RateLimited => PamResponse::Denied {
                 reason: "rate_limited".into(),
+            },
+            // The server refuses this host: an offline login would outlive a revocation.
+            InitOutcome::Refused => PamResponse::Denied {
+                reason: "refused".into(),
             },
             // Transport/server failure (server UNREACHABLE) is the only branch
             // eligible for offline auth: if a usable, non-expired cred exists,
@@ -378,7 +550,9 @@ impl Handler {
     /// was last-seen visible+enabled (the resolver only caches visible accounts),
     /// so the account phase clears for an offline-authed user. Absent from the
     /// cache → Unknown (fail-safe: a Forseti-only user is still denied downstream
-    /// by pam_unix). A passwd lookup is cheap enough to run on the NSS upstream.
+    /// by pam_unix). A 429 reads the cache only up to `offline_max_lifetime_secs`;
+    /// a 401/403 refusal never reads it. A passwd lookup is cheap enough to run on
+    /// the NSS upstream.
     async fn account_allowed(&self, username: &str) -> PamResponse {
         if self.refuse_name(username) {
             return PamResponse::Unknown;
@@ -392,9 +566,17 @@ impl Handler {
                 PamResponse::Unknown
             }
             Err(e) => {
-                // Server unreachable: answer from the last-known cache entry.
-                tracing::warn!(error = %e, "account_allowed lookup failed; consulting cache");
-                match self.cache.get_any(&format!("passwd_name:{username}")) {
+                tracing::warn!(error = %e, "account_allowed lookup failed");
+                let key = format!("passwd_name:{username}");
+                let cached = match e.downcast_ref::<UpstreamStatus>().map(|s| s.0) {
+                    Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => None,
+                    Some(StatusCode::TOO_MANY_REQUESTS) => {
+                        self.cache.get(&key, self.offline_max_lifetime_secs)
+                    }
+                    // Server unreachable: answer from the last-known cache entry.
+                    _ => self.cache.get_any(&key),
+                };
+                match cached {
                     Some(ClientResponse::Passwd(Some(_))) => PamResponse::Success,
                     _ => PamResponse::Unknown,
                 }
@@ -430,11 +612,24 @@ async fn read_frame(stream: &mut UnixStream) -> Result<Option<Frame>> {
 }
 
 async fn write_response<T: serde::Serialize>(stream: &mut UnixStream, resp: &T) -> Result<()> {
+    write_response_within(stream, resp, WRITE_TIMEOUT).await
+}
+
+/// On error the caller must close the stream: a partial frame may be on the wire.
+async fn write_response_within<T: serde::Serialize>(
+    stream: &mut UnixStream,
+    resp: &T,
+    timeout: Duration,
+) -> Result<()> {
     let body = serde_json::to_vec(resp).context("encoding response")?;
     let len = u32::try_from(body.len()).context("response too large")?;
-    stream.write_all(&len.to_be_bytes()).await?;
-    stream.write_all(&body).await?;
-    stream.flush().await?;
+    tokio::time::timeout(timeout, async {
+        stream.write_all(&len.to_be_bytes()).await?;
+        stream.write_all(&body).await?;
+        stream.flush().await
+    })
+    .await
+    .context("response write timed out")??;
     Ok(())
 }
 
@@ -459,22 +654,20 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-async fn handle_conn(handler: Arc<Handler>, mut stream: UnixStream) {
-    // Captured by the kernel at connect → TOCTOU-free. NSS opcodes stay
-    // ungated; only PamRequest opcodes consult this.
-    let peer_uid = stream.peer_cred().ok().map(|c| c.uid());
-
+/// `peer_uid` is `None` when `peer_cred()` failed; every gate treats that as unprivileged.
+async fn handle_conn(handler: Arc<Handler>, mut stream: UnixStream, peer_uid: Option<u32>) {
     loop {
-        let framed = match tokio::time::timeout(FRAME_READ_TIMEOUT, read_frame(&mut stream)).await {
-            Ok(r) => r,
-            Err(_) => {
-                tracing::debug!("frame read timed out; closing conn");
-                return;
-            }
-        };
+        let framed =
+            match tokio::time::timeout(handler.frame_read_timeout, read_frame(&mut stream)).await {
+                Ok(r) => r,
+                Err(_) => {
+                    tracing::debug!("frame read timed out; closing conn");
+                    return;
+                }
+            };
         match framed {
             Ok(Some(Frame::Nss(req))) => {
-                let resp = handler.dispatch(req).await;
+                let resp = handler.dispatch_from(req, peer_uid).await;
                 if let Err(e) = write_response(&mut stream, &resp).await {
                     tracing::debug!(error = %e, "write response failed; closing conn");
                     return;
@@ -498,6 +691,40 @@ async fn handle_conn(handler: Arc<Handler>, mut stream: UnixStream) {
                 return;
             }
         }
+    }
+}
+
+/// Accepts until `stop` resolves. A refused connection costs one accept, one
+/// `SO_PEERCRED` read and one map lookup.
+async fn accept_loop(
+    listener: &UnixListener,
+    handler: Arc<Handler>,
+    limits: Arc<Limits>,
+    stop: impl Future<Output = ()>,
+) {
+    let mut stop = std::pin::pin!(stop);
+    loop {
+        let stream = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _addr)) => stream,
+                Err(e) => {
+                    tracing::warn!(error = %e, "accept failed");
+                    continue;
+                }
+            },
+            () = &mut stop => return,
+        };
+        // Captured by the kernel at connect, so TOCTOU-free.
+        let peer_uid = stream.peer_cred().ok().map(|c| c.uid());
+        let Some(guard) = limits.try_admit(peer_uid) else {
+            tracing::debug!(?peer_uid, "connection limit reached; dropping conn");
+            continue;
+        };
+        let h = Arc::clone(&handler);
+        tokio::spawn(async move {
+            let _guard = guard;
+            handle_conn(h, stream, peer_uid).await;
+        });
     }
 }
 
@@ -551,8 +778,10 @@ pub async fn run(config: Config) -> Result<()> {
     // SAFETY: umask(2) only swaps the process file-mode mask and cannot fail.
     unsafe { libc::umask(0o077) };
 
+    // SAFETY: geteuid(2) has no preconditions and cannot fail.
+    let own_uid = unsafe { libc::geteuid() };
     // The network-facing, secret-holding process must never be root.
-    if unsafe { libc::geteuid() } == 0 {
+    if own_uid == 0 {
         anyhow::bail!("forseti-unixd refuses to run as root");
     }
 
@@ -621,6 +850,10 @@ pub async fn run(config: Config) -> Result<()> {
         session_cap_secs: config.device_session_cap_secs,
         keystore: keystore.clone(),
         local: LocalAccounts::new(DEFAULT_PASSWD_PATH),
+        local_groups: LocalGroups::new(DEFAULT_GROUP_PATH),
+        own_uid,
+        misses: MissLimiter::default(),
+        frame_read_timeout: FRAME_READ_TIMEOUT,
     });
 
     // Remove a stale socket from a previous run before binding.
@@ -639,49 +872,13 @@ pub async fn run(config: Config) -> Result<()> {
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("installing SIGTERM handler")?;
 
-    let conn_limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-
-    loop {
-        // Acquire a permit before accepting so backlog stays in the kernel, not in userspace fds.
-        let permit = tokio::select! {
-            p = conn_limit.clone().acquire_owned() => match p {
-                Ok(p) => p,
-                Err(_) => break, // semaphore is never closed; treat as shutdown
-            },
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("SIGINT received; shutting down");
-                break;
-            }
-            _ = sigterm.recv() => {
-                tracing::info!("SIGTERM received; shutting down");
-                break;
-            }
-        };
-
+    let stop = async move {
         tokio::select! {
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((stream, _addr)) => {
-                        let h = handler.clone();
-                        // Permit held for the connection lifetime, released when handle_conn returns.
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            handle_conn(h, stream).await;
-                        });
-                    }
-                    Err(e) => tracing::warn!(error = %e, "accept failed"),
-                }
-            }
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("SIGINT received; shutting down");
-                break;
-            }
-            _ = sigterm.recv() => {
-                tracing::info!("SIGTERM received; shutting down");
-                break;
-            }
+            _ = tokio::signal::ctrl_c() => tracing::info!("SIGINT received; shutting down"),
+            _ = sigterm.recv() => tracing::info!("SIGTERM received; shutting down"),
         }
-    }
+    };
+    accept_loop(&listener, handler, Arc::new(Limits::new(own_uid)), stop).await;
 
     drop(listener);
     let _ = std::fs::remove_file(&socket_path);
@@ -814,6 +1011,9 @@ mod tests {
     const LOCAL_PASSWD: &str =
         "root:x:0:0:root:/root:/bin/sh\ncarol:x:1000:1000::/home/carol:/bin/sh\n";
 
+    // wheel and sudo exist locally; staff is central only.
+    const LOCAL_GROUP: &str = "root:x:0:\nwheel:x:10:root\nsudo:x:27:\ncarol:x:1000:\n";
+
     fn handler_for(url: &str) -> Handler {
         let dir = tempfile::tempdir().unwrap();
         let passwd = dir.path().join("passwd");
@@ -833,6 +1033,10 @@ mod tests {
         let keystore =
             crate::offline::Keystore::open(&ks_dir.path().join("creds.db"), 5, 604_800).unwrap();
         std::mem::forget(ks_dir);
+        let group_dir = tempfile::tempdir().unwrap();
+        let group = group_dir.path().join("group");
+        std::fs::write(&group, LOCAL_GROUP).unwrap();
+        std::mem::forget(group_dir);
         Handler {
             upstream: Upstream::new(url, "host", "secret", 3, 1, 0).unwrap(),
             cache,
@@ -843,6 +1047,10 @@ mod tests {
             session_cap_secs: 90,
             keystore,
             local: LocalAccounts::new(passwd),
+            local_groups: LocalGroups::new(group),
+            own_uid: u32::MAX,
+            misses: MissLimiter::default(),
+            frame_read_timeout: FRAME_READ_TIMEOUT,
         }
     }
 
@@ -1137,11 +1345,134 @@ mod tests {
         );
     }
 
+    fn refused() -> PamResponse {
+        PamResponse::Denied {
+            reason: "refused".into(),
+        }
+    }
+
     #[tokio::test]
-    async fn auth_begin_401_keeps_offline_path() {
+    async fn auth_begin_401_is_denied_without_offline_fallback() {
+        assert_eq!(auth_begin_with_cred(401).await, refused());
+    }
+
+    #[tokio::test]
+    async fn auth_begin_403_is_denied_without_offline_fallback() {
+        assert_eq!(auth_begin_with_cred(403).await, refused());
+    }
+
+    #[tokio::test]
+    async fn account_allowed_401_403_ignore_the_cache() {
+        for status in [401, 403] {
+            let server = failing_upstream(status).await;
+            let h = handler_for(&server.uri());
+            h.cache
+                .put("passwd_name:alice", &cached_passwd("alice"))
+                .unwrap();
+            assert_eq!(
+                h.account_allowed("alice").await,
+                PamResponse::Unknown,
+                "status {status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn account_allowed_429_uses_the_bounded_cache() {
+        let server = failing_upstream(429).await;
+        let h = handler_for(&server.uri());
+        let stale = i64::try_from(h.ttl_secs).unwrap() + 60;
+        let expired = i64::try_from(h.offline_max_lifetime_secs).unwrap() + 60;
+        h.cache
+            .put_aged("passwd_name:alice", &cached_passwd("alice"), stale)
+            .unwrap();
+        h.cache
+            .put_aged("passwd_name:bob", &cached_passwd("bob"), expired)
+            .unwrap();
+        assert_eq!(h.account_allowed("alice").await, PamResponse::Success);
+        assert_eq!(h.account_allowed("bob").await, PamResponse::Unknown);
+    }
+
+    #[tokio::test]
+    async fn account_allowed_outage_answers_from_an_entry_past_the_offline_lifetime() {
+        let server = failing_upstream(503).await;
+        let h = handler_for(&server.uri());
+        let expired = i64::try_from(h.offline_max_lifetime_secs).unwrap() + 60;
+        h.cache
+            .put_aged("passwd_name:alice", &cached_passwd("alice"), expired)
+            .unwrap();
+        assert_eq!(h.account_allowed("alice").await, PamResponse::Success);
+        drop(server);
+        assert_eq!(h.account_allowed("alice").await, PamResponse::Success);
+    }
+
+    #[tokio::test]
+    async fn auth_begin_other_4xx_keeps_offline_path() {
         assert_eq!(
-            auth_begin_with_cred(401).await,
+            auth_begin_with_cred(409).await,
             PamResponse::OfflineAvailable
+        );
+    }
+
+    #[tokio::test]
+    async fn account_allowed_other_4xx_answers_from_the_unbounded_cache() {
+        let server = failing_upstream(409).await;
+        let h = handler_for(&server.uri());
+        let expired = i64::try_from(h.offline_max_lifetime_secs).unwrap() + 60;
+        h.cache
+            .put_aged("passwd_name:alice", &cached_passwd("alice"), expired)
+            .unwrap();
+        assert_eq!(h.account_allowed("alice").await, PamResponse::Success);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_leaves_the_keystore_intact() {
+        let server = MockServer::start().await;
+        let h = handler_for(&server.uri());
+        h.keystore
+            .upsert_cred(
+                "alice",
+                &mint_phc("correct horse battery"),
+                100_000,
+                now_secs(),
+                1,
+                now_secs(),
+            )
+            .unwrap();
+        let pepper = h.keystore.get_or_create_pepper().unwrap();
+
+        for status in [401, 403] {
+            server.reset().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            assert_eq!(h.auth_begin("alice").await, refused(), "status {status}");
+            assert_eq!(
+                h.account_allowed("alice").await,
+                PamResponse::Unknown,
+                "status {status}"
+            );
+            assert!(h.keystore.has_usable_cred("alice", now_secs()));
+        }
+        assert_eq!(h.keystore.get_or_create_pepper().unwrap(), pepper);
+
+        server.reset().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        assert_eq!(h.auth_begin("alice").await, PamResponse::OfflineAvailable);
+
+        drop(server);
+        assert_eq!(h.auth_begin("alice").await, PamResponse::OfflineAvailable);
+        assert_eq!(
+            h.offline_auth_step("alice", "correct horse battery").await,
+            PamResponse::OfflineSuccess
         );
     }
 
@@ -1185,21 +1516,323 @@ mod tests {
         assert_eq!(h.dispatch(ClientRequest::PasswdAll).await, list);
     }
 
-    #[tokio::test]
-    async fn upstream_429_skips_stale_entry() {
-        let server = failing_upstream(429).await;
-        let h = handler_for(&server.uri());
-        let age = i64::try_from(h.ttl_secs).unwrap() + 60;
-        let staff = ClientResponse::Group(Some(forseti_unix_proto::GroupEntry {
+    fn staff_group() -> ClientResponse {
+        ClientResponse::Group(Some(forseti_unix_proto::GroupEntry {
             name: "staff".into(),
             gid: 2_000_000,
             members: vec!["alice".into()],
-        }));
-        h.cache.put_aged("group_name:staff", &staff, age).unwrap();
+        }))
+    }
+
+    #[tokio::test]
+    async fn upstream_429_serves_stale_within_the_offline_lifetime_and_not_past_it() {
+        let server = failing_upstream(429).await;
+        let h = handler_for(&server.uri());
+        let stale = i64::try_from(h.ttl_secs).unwrap() + 60;
+        let expired = i64::try_from(h.offline_max_lifetime_secs).unwrap() + 60;
+        h.cache
+            .put_aged("group_name:staff", &staff_group(), stale)
+            .unwrap();
+        h.cache
+            .put_aged("passwd_name:alice", &cached_passwd("alice"), expired)
+            .unwrap();
         assert_eq!(
             h.dispatch(ClientRequest::GroupByName("staff".into())).await,
-            ClientResponse::Group(None)
+            staff_group()
         );
+        assert_eq!(
+            h.dispatch(ClientRequest::PasswdByName("alice".into()))
+                .await,
+            ClientResponse::Passwd(None)
+        );
+        assert_eq!(
+            h.dispatch(ClientRequest::PasswdByName("ghost".into()))
+                .await,
+            ClientResponse::Passwd(None)
+        );
+        assert_eq!(h.cache.get_any("passwd_name:ghost"), None);
+    }
+
+    #[tokio::test]
+    async fn upstream_401_403_skip_stale() {
+        for status in [401, 403] {
+            let server = failing_upstream(status).await;
+            let h = handler_for(&server.uri());
+            let age = i64::try_from(h.ttl_secs).unwrap() + 60;
+            h.cache
+                .put_aged("group_name:staff", &staff_group(), age)
+                .unwrap();
+            assert_eq!(
+                h.dispatch(ClientRequest::GroupByName("staff".into())).await,
+                ClientResponse::Group(None),
+                "status {status}"
+            );
+        }
+    }
+
+    // --- peer-uid limits ---
+
+    #[tokio::test]
+    async fn ssh_keys_are_refused_for_an_unprivileged_peer() {
+        let server = central_directory().await;
+        let h = handler_for(&server.uri());
+        for peer in [Some(1000), Some(1), None] {
+            assert_eq!(
+                h.dispatch_from(ClientRequest::SshKeys("alice".into()), peer)
+                    .await,
+                ClientResponse::SshKeys(Vec::new()),
+                "peer {peer:?}"
+            );
+        }
+        assert!(no_requests(&server).await);
+    }
+
+    #[tokio::test]
+    async fn ssh_keys_are_served_for_root_and_the_daemons_own_uid() {
+        let server = central_directory().await;
+        let mut h = handler_for(&server.uri());
+        h.own_uid = 4242;
+        let keys = ClientResponse::SshKeys(vec!["ssh-ed25519 AAAA key".into()]);
+        for peer in [Some(0), Some(4242)] {
+            assert_eq!(
+                h.dispatch_from(ClientRequest::SshKeys("alice".into()), peer)
+                    .await,
+                keys,
+                "peer {peer:?}"
+            );
+        }
+        assert_eq!(
+            h.dispatch_from(ClientRequest::SshKeys("alice".into()), Some(4243))
+                .await,
+            ClientResponse::SshKeys(Vec::new())
+        );
+    }
+
+    #[test]
+    fn miss_limiter_blocks_the_121st_miss_per_uid_and_not_another_uid() {
+        let limiter = MissLimiter::default();
+        let t0 = Instant::now();
+        for _ in 0..MISS_LIMIT_PER_MIN {
+            assert!(limiter.admit_at(1000, t0));
+        }
+        assert!(!limiter.admit_at(1000, t0 + Duration::from_secs(59)));
+        assert!(limiter.admit_at(1001, t0));
+        assert!(limiter.admit_at(1000, t0 + MISS_WINDOW));
+    }
+
+    #[tokio::test]
+    async fn a_limited_lookup_serves_stale_or_empty_without_calling_upstream() {
+        let server = central_directory().await;
+        let h = handler_for(&server.uri());
+        let now = Instant::now();
+        for uid in [0, 1000, UNKNOWN_PEER] {
+            for _ in 0..MISS_LIMIT_PER_MIN {
+                h.misses.admit_at(uid, now);
+            }
+        }
+        let stale = i64::try_from(h.ttl_secs).unwrap() + 60;
+        let stale_alice = ClientResponse::Passwd(Some(entry("alice", 2_000_002)));
+        h.cache
+            .put_aged("passwd_name:alice", &stale_alice, stale)
+            .unwrap();
+        let rows = h.cache.row_count();
+        for peer in [Some(1000), None] {
+            assert_eq!(
+                h.dispatch_from(ClientRequest::PasswdByName("alice".into()), peer)
+                    .await,
+                stale_alice
+            );
+            assert_eq!(
+                h.dispatch_from(ClientRequest::GroupByGid(3_000_000), peer)
+                    .await,
+                ClientResponse::Group(None)
+            );
+        }
+        assert!(no_requests(&server).await);
+        assert_eq!(h.cache.row_count(), rows);
+
+        assert_eq!(
+            h.dispatch_from(ClientRequest::GroupByGid(3_000_000), Some(1001))
+                .await,
+            ClientResponse::Group(Some(staff(&["alice"])))
+        );
+        assert!(requested(&server, "/posix/v1/group/gid/3000000").await);
+        assert_eq!(
+            h.dispatch_from(ClientRequest::PasswdByUid(2_000_000), Some(0))
+                .await,
+            ClientResponse::Passwd(Some(entry("alice", 2_000_000)))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_daemons_own_uid_is_not_miss_limited() {
+        let server = central_directory().await;
+        let mut h = handler_for(&server.uri());
+        h.own_uid = 4242;
+        let now = Instant::now();
+        for uid in [4242, 1000] {
+            for _ in 0..MISS_LIMIT_PER_MIN {
+                h.misses.admit_at(uid, now);
+            }
+        }
+        assert_eq!(
+            h.dispatch_from(ClientRequest::PasswdByUid(2_000_000), Some(1000))
+                .await,
+            ClientResponse::Passwd(None)
+        );
+        assert!(no_requests(&server).await);
+        assert_eq!(
+            h.dispatch_from(ClientRequest::PasswdByUid(2_000_000), Some(4242))
+                .await,
+            ClientResponse::Passwd(Some(entry("alice", 2_000_000)))
+        );
+        assert!(requested(&server, "/posix/v1/passwd/uid/2000000").await);
+    }
+
+    #[test]
+    fn limits_cap_an_unprivileged_uid_at_16_and_all_of_them_at_96() {
+        let limits = Arc::new(Limits::new(u32::MAX));
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONNECTIONS_PER_UID {
+            held.push(limits.try_admit(Some(1000)).unwrap());
+        }
+        assert!(limits.try_admit(Some(1000)).is_none());
+        // An unknown peer is unprivileged even when it collides with own_uid.
+        for _ in 0..MAX_CONNECTIONS_PER_UID {
+            held.push(limits.try_admit(None).unwrap());
+        }
+        assert!(limits.try_admit(None).is_none());
+        for uid in 1001..1005 {
+            for _ in 0..MAX_CONNECTIONS_PER_UID {
+                held.push(limits.try_admit(Some(uid)).unwrap());
+            }
+        }
+        assert_eq!(held.len(), MAX_CONNECTIONS - ROOT_RESERVED);
+        assert!(limits.try_admit(Some(1005)).is_none());
+
+        held.swap_remove(0);
+        assert!(limits.try_admit(Some(1005)).is_some());
+        held.clear();
+        let counts = limits.counts();
+        assert_eq!(counts.total, 0);
+        assert_eq!(counts.unprivileged, 0);
+        assert!(counts.per_uid.is_empty());
+    }
+
+    #[test]
+    fn root_and_the_daemon_uid_get_a_17th_connection_and_the_reserve() {
+        let limits = Arc::new(Limits::new(4242));
+        let mut held = Vec::new();
+        for uid in 1000..1006 {
+            for _ in 0..MAX_CONNECTIONS_PER_UID {
+                held.push(limits.try_admit(Some(uid)).unwrap());
+            }
+        }
+        assert!(limits.try_admit(Some(1006)).is_none());
+        for _ in 0..=MAX_CONNECTIONS_PER_UID {
+            held.push(limits.try_admit(Some(0)).unwrap());
+        }
+        while held.len() < MAX_CONNECTIONS {
+            held.push(limits.try_admit(Some(4242)).unwrap());
+        }
+        assert!(limits.try_admit(Some(0)).is_none());
+        assert!(limits.try_admit(Some(4242)).is_none());
+
+        held.clear();
+        for _ in 0..MAX_CONNECTIONS {
+            held.push(limits.try_admit(Some(0)).unwrap());
+        }
+        assert!(limits.try_admit(Some(1000)).is_none());
+    }
+
+    async fn roundtrip(stream: &mut UnixStream) -> Option<ClientResponse> {
+        let body = serde_json::to_vec(&ClientRequest::PasswdByName("Bad".into())).unwrap();
+        let len = u32::try_from(body.len()).unwrap().to_be_bytes();
+        let io = async {
+            stream.write_all(&len).await?;
+            stream.write_all(&body).await?;
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).await?;
+            let mut resp = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+            stream.read_exact(&mut resp).await?;
+            std::io::Result::Ok(resp)
+        };
+        let resp = tokio::time::timeout(Duration::from_secs(30), io)
+            .await
+            .expect("daemon neither answered nor closed");
+        resp.ok().map(|r| serde_json::from_slice(&r).unwrap())
+    }
+
+    #[tokio::test]
+    async fn accept_loop_rejects_the_17th_connection_of_one_uid() {
+        // SAFETY: geteuid(2) has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root is exempt from the per-uid cap");
+            return;
+        }
+        // SAFETY: as above.
+        let uid = unsafe { libc::geteuid() };
+        let server = MockServer::start().await;
+        let mut handler = handler_for(&server.uri());
+        // Idle held connections must keep their slots however slow the machine is.
+        handler.frame_read_timeout = Duration::from_secs(3600);
+        let handler = Arc::new(handler);
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("unixd.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let limits = Arc::new(Limits::new(handler.own_uid));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn({
+            let limits = Arc::clone(&limits);
+            async move {
+                accept_loop(&listener, handler, limits, async {
+                    let _ = stop_rx.await;
+                })
+                .await;
+            }
+        });
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONNECTIONS_PER_UID {
+            let mut s = UnixStream::connect(&sock).await.unwrap();
+            assert_eq!(roundtrip(&mut s).await, Some(ClientResponse::Passwd(None)));
+            held.push(s);
+        }
+        let held_by = |limits: &Limits| limits.counts().per_uid.get(&uid).copied();
+        assert_eq!(held_by(&limits), Some(MAX_CONNECTIONS_PER_UID));
+        let mut refused = UnixStream::connect(&sock).await.unwrap();
+        assert_eq!(roundtrip(&mut refused).await, None);
+        assert_eq!(held_by(&limits), Some(MAX_CONNECTIONS_PER_UID));
+
+        drop(held.pop());
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while held_by(&limits) != Some(MAX_CONNECTIONS_PER_UID - 1) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("closing a connection never released its slot");
+        let mut reused = UnixStream::connect(&sock).await.unwrap();
+        assert_eq!(
+            roundtrip(&mut reused).await,
+            Some(ClientResponse::Passwd(None))
+        );
+
+        stop_tx.send(()).unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_response_times_out_on_a_stalled_peer() {
+        let (mut daemon, _stalled) = UnixStream::pair().unwrap();
+        let big = ClientResponse::SshKeys(vec!["k".repeat(8 << 20)]);
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            write_response_within(&mut daemon, &big, Duration::from_millis(50)),
+        )
+        .await
+        .expect("write to a stalled peer never gave up");
+        assert!(res.is_err());
     }
 
     #[tokio::test]
@@ -1449,6 +2082,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn offline_audit_event_is_what_the_server_parses() {
+        let server = MockServer::start().await;
+        let h = handler_for(&server.uri());
+        h.keystore
+            .upsert_cred(
+                "alice",
+                &mint_phc("correct horse battery"),
+                100_000,
+                now_secs(),
+                1,
+                now_secs(),
+            )
+            .unwrap();
+        h.offline_auth_step("alice", "correct horse battery").await;
+        h.offline_auth_step("bob", "anything").await;
+
+        let queued = h.keystore.drain_audit(10);
+        assert_eq!(queued.len(), 2);
+        let mut seen = Vec::new();
+        for (_, row) in &queued {
+            let ev: OfflineAuditEvent = serde_json::from_str(row).unwrap();
+            // The stored row is the canonical encoding, not a legacy alias.
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(row).unwrap(),
+                serde_json::to_value(&ev).unwrap()
+            );
+            assert!(ev.occurred_at > 0);
+            seen.push((ev.username, ev.result, ev.reason));
+        }
+        assert_eq!(
+            seen,
+            [
+                ("alice".into(), OfflineAuditResult::Success, "ok".into()),
+                ("bob".into(), OfflineAuditResult::Denied, "no_cred".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn cached_and_stale_rows_for_local_name_are_not_served() {
         let server = failing_upstream(500).await;
         let h = handler_for(&server.uri());
@@ -1553,6 +2225,123 @@ mod tests {
         assert_eq!(
             h.dispatch(ClientRequest::SshKeys("carol".into())).await,
             ClientResponse::SshKeys(Vec::new())
+        );
+    }
+
+    fn group(name: &str, gid: u32) -> GroupEntry {
+        GroupEntry {
+            name: name.into(),
+            gid,
+            members: vec!["alice".into()],
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_group_name_or_gid_is_dropped_also_from_cache() {
+        let server = MockServer::start().await;
+        let fresh_wheel = serde_json::to_value(group("wheel", 3_000_001)).unwrap();
+        Mock::given(method("GET"))
+            .and(path("/posix/v1/group/name/wheel"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(fresh_wheel))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let h = handler_for(&server.uri());
+        let stale = i64::try_from(h.ttl_secs).unwrap() + 60;
+        h.cache
+            .put(
+                "group_gid:27",
+                &ClientResponse::Group(Some(group("ops", 27))),
+            )
+            .unwrap();
+        h.cache
+            .put_aged(
+                "group_name:sudo",
+                &ClientResponse::Group(Some(group("sudo", 3_000_002))),
+                stale,
+            )
+            .unwrap();
+        h.cache
+            .put_aged(
+                "group_all",
+                &ClientResponse::GroupList(vec![
+                    group("wheel", 3_000_001),
+                    group("ops", 27),
+                    staff(&["alice"]),
+                ]),
+                stale,
+            )
+            .unwrap();
+
+        for req in [
+            ClientRequest::GroupByName("wheel".into()),
+            ClientRequest::GroupByGid(27),
+            ClientRequest::GroupByName("sudo".into()),
+        ] {
+            assert_eq!(
+                h.dispatch(req.clone()).await,
+                ClientResponse::Group(None),
+                "{req:?}"
+            );
+        }
+        assert_eq!(
+            h.dispatch(ClientRequest::GroupAll).await,
+            ClientResponse::GroupList(vec![staff(&["alice"])])
+        );
+        assert!(requested(&server, "/posix/v1/group/name/wheel").await);
+    }
+
+    #[tokio::test]
+    async fn a_passwd_entry_with_a_local_primary_gid_is_dropped() {
+        let server = failing_upstream(500).await;
+        let h = handler_for(&server.uri());
+        let mut alice = entry("alice", 2_000_000);
+        alice.gid = 27;
+        let bob = entry("bob", 2_000_003);
+        h.cache
+            .put(
+                "passwd_name:alice",
+                &ClientResponse::Passwd(Some(alice.clone())),
+            )
+            .unwrap();
+        h.cache
+            .put(
+                "passwd_all",
+                &ClientResponse::PasswdList(vec![alice, bob.clone()]),
+            )
+            .unwrap();
+        assert_eq!(
+            h.dispatch(ClientRequest::PasswdByName("alice".into()))
+                .await,
+            ClientResponse::Passwd(None)
+        );
+        assert_eq!(
+            h.dispatch(ClientRequest::PasswdAll).await,
+            ClientResponse::PasswdList(vec![bob])
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_group_file_serves_no_groups() {
+        let server = central_directory().await;
+        let mut h = handler_for(&server.uri());
+        let dir = tempfile::tempdir().unwrap();
+        h.local_groups = LocalGroups::new(dir.path().join("missing"));
+        assert_eq!(
+            h.dispatch(ClientRequest::GroupByGid(3_000_000)).await,
+            ClientResponse::Group(None)
+        );
+        assert_eq!(
+            h.dispatch(ClientRequest::GroupAll).await,
+            ClientResponse::GroupList(Vec::new())
+        );
+        assert_eq!(
+            h.dispatch(ClientRequest::PasswdByName("alice".into()))
+                .await,
+            ClientResponse::Passwd(Some(entry("alice", 2_000_000)))
         );
     }
 }

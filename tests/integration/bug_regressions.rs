@@ -300,14 +300,14 @@ async fn claim_email_confirm_redirects_to_registration_with_prefill() {
         "claim should land on confirm page with a token; got {loc}"
     );
 
-    // 3. Pull the 6-digit code from mailcrab (subject "Confirm your email
+    // 3. Pull the 8-character code from mailcrab (subject "Confirm your email
     //    for Forseti" per the playground brand config). The playground
     //    runs mailcrab at :4436 — not the older mailslurper at :4437 —
     //    so we use the mailcrab-shaped helper.
     let mail = wait_for_mailcrab(&target_email, "Confirm your email", Duration::from_secs(15))
         .await
         .expect("claim-email code email arrived");
-    let code = extract_code_from_email(&mail.body).expect("six-digit code in body");
+    let code = extract_code_from_email(&mail.body).expect("claim code in body");
 
     // 4. Fetch the confirm page (CSRF token + carry the secret_reveal
     //    cookie from the jar) and submit the code. CSRF cookie should

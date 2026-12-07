@@ -116,6 +116,10 @@ pub(crate) async fn run() -> anyhow::Result<()> {
         );
         std::process::exit(1);
     }
+    if let Err(msg) = cfg.webhook.validate() {
+        eprintln!("config error: {msg}");
+        std::process::exit(1);
+    }
     #[cfg(feature = "identity-native")]
     if let Err(msg) = check_native_identity(&cfg) {
         eprintln!("config error: {msg}");

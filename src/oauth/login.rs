@@ -42,6 +42,10 @@ pub(crate) async fn oauth_login(
     let req = match state.oauth.get_login_request(&challenge).await {
         Ok(r) => r,
         Err(e) => {
+            #[cfg(feature = "oauth-ory")]
+            if let Some(gone) = e.downcast_ref::<crate::backend::oauth::ChallengeGone>() {
+                return Redirect::to(&gone.redirect_to).into_response();
+            }
             tracing::error!(error = ?e, "hydra get_login_request failed");
             return Redirect::to("/error").into_response();
         }

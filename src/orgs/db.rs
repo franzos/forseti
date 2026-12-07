@@ -252,14 +252,20 @@ pub async fn find_member(
     Ok(row)
 }
 
-pub async fn list_members(db: &DbPool, org_id: &str) -> anyhow::Result<Vec<OrgMember>> {
-    list_members_paged(db, org_id, MAX_ROWS_PER_LIST, 0).await
+pub async fn count_members(db: &DbPool, org_id: &str) -> anyhow::Result<i64> {
+    let o = org_id.to_string();
+    let n: i64 = db_interact!(db, |conn| {
+        organization_members::table
+            .filter(organization_members::org_id.eq(&o))
+            .count()
+            .get_result(conn)
+    })?;
+    Ok(n)
 }
 
-/// The org's owners, whatever the member count. Counted in SQL rather than
-/// filtered out of [`list_members`], which stops at `MAX_ROWS_PER_LIST` — past
-/// that the owners can sit outside the page entirely, and a caller counting
-/// them there reads zero owners in a perfectly healthy org.
+/// The org's owners, whatever the member count. Filtered in SQL rather than
+/// out of a [`list_members_paged`] page, where the owners can sit outside the
+/// page and a caller counting them there reads zero owners in a healthy org.
 pub async fn list_owners(db: &DbPool, org_id: &str) -> anyhow::Result<Vec<OrgMember>> {
     let o = org_id.to_string();
     let rows: Vec<OrgMember> = db_interact!(db, |conn| {
@@ -272,8 +278,8 @@ pub async fn list_owners(db: &DbPool, org_id: &str) -> anyhow::Result<Vec<OrgMem
     Ok(rows)
 }
 
-/// Paginated `list_members`. Orders by `added_at` then `identity_id` so the
-/// page boundary is stable when `added_at` ties.
+/// One page of the org's members. Orders by `added_at` then `identity_id` so
+/// the page boundary is stable when `added_at` ties.
 pub async fn list_members_paged(
     db: &DbPool,
     org_id: &str,
@@ -296,14 +302,16 @@ pub async fn list_members_paged(
     Ok(rows)
 }
 
-/// Pairs each member with their Kratos email trait via one bulk `ids` call,
-/// then an in-memory join.
+/// One [`list_members_paged`] page, each member paired with their Kratos email
+/// trait via one bulk `ids` call, then an in-memory join.
 pub async fn list_member_profiles(
     db: &DbPool,
     identity: &IdentityImpl,
     org_id: &str,
+    limit: i64,
+    offset: i64,
 ) -> anyhow::Result<Vec<(OrgMember, String, String)>> {
-    let members = list_members(db, org_id).await?;
+    let members = list_members_paged(db, org_id, limit, offset).await?;
     if members.is_empty() {
         return Ok(Vec::new());
     }
@@ -1055,6 +1063,34 @@ pub async fn list_org_invites(db: &DbPool, org_id: &str) -> anyhow::Result<Vec<O
     Ok(rows)
 }
 
+/// Delete the invite minted with `raw_token`.
+pub async fn delete_invite(db: &DbPool, raw_token: &str) -> anyhow::Result<()> {
+    let t = invite_token_hash(raw_token);
+    db_interact!(db, |conn| {
+        diesel::delete(organization_invites::table.filter(organization_invites::token.eq(&t)))
+            .execute(conn)
+            .map(|_| ())
+    })?;
+    Ok(())
+}
+
+/// Delete `org_id`'s pending invite whose stored token is `stored_hash`.
+/// Returns whether a row was removed.
+pub async fn revoke_invite(db: &DbPool, org_id: &str, stored_hash: &str) -> anyhow::Result<bool> {
+    let o = org_id.to_string();
+    let t = stored_hash.to_string();
+    let n: usize = db_interact!(db, |conn| {
+        diesel::delete(
+            organization_invites::table
+                .filter(organization_invites::org_id.eq(&o))
+                .filter(organization_invites::token.eq(&t))
+                .filter(organization_invites::accepted_at.is_null()),
+        )
+        .execute(conn)
+    })?;
+    Ok(n > 0)
+}
+
 /// An invite addressed to an email, without the token column.
 #[derive(Queryable, Selectable, Debug, Clone, Serialize)]
 #[diesel(table_name = organization_invites)]
@@ -1102,19 +1138,31 @@ pub async fn delete_invites_for_emails(db: &DbPool, emails: &[String]) -> anyhow
 /// Outcome of [`finalize_invite_txn`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InviteFinalizeOutcome {
-    /// Membership row written and invite stamped accepted.
-    Accepted,
+    /// Invite stamped accepted; carries what happened to the membership row.
+    Accepted(MembershipChange),
     /// Invite already accepted before this txn ran; no write happened.
     AlreadyAccepted,
 }
 
-/// Atomically write the membership row (if missing) and stamp the invite
-/// accepted. Returns [`InviteFinalizeOutcome::AlreadyAccepted`] (no state
-/// change) when the invite was already used.
+/// Membership effect of an accepted invite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MembershipChange {
+    /// No row existed; one was inserted with the invited role.
+    Added,
+    /// An existing member was raised to owner by an owner invite.
+    Upgraded,
+    /// An existing row already held the invited role or higher.
+    Unchanged,
+}
+
+/// Atomically stamp the invite accepted and write the membership row.
+/// Returns [`InviteFinalizeOutcome::AlreadyAccepted`] (no state change) when
+/// the invite was already used.
 ///
-/// The `UPDATE ... WHERE accepted_at IS NULL` pattern is the concurrency
-/// guard: zero rows affected means a concurrent caller already accepted. The
-/// membership insert's unique `(org_id, identity_id)` swallows the duplicate.
+/// The `UPDATE ... WHERE accepted_at IS NULL` runs first and is the
+/// concurrency guard: zero rows affected means a concurrent caller already
+/// accepted, and nothing else is written. An existing membership is never
+/// downgraded; an owner invite raises an existing member to owner.
 ///
 /// `stored_token` is the value already in the row (a hash, see
 /// [`invite_token_hash`]), not the raw token from the accept link - callers
@@ -1134,34 +1182,6 @@ pub async fn finalize_invite_txn(
     let now = crate::db::now_rfc3339();
     let outcome = db_interact!(db, |conn| {
         conn.transaction::<InviteFinalizeOutcome, diesel::result::Error, _>(|c| {
-            diesel::insert_into(organization_members::table)
-                .values(NewMember {
-                    org_id: &org,
-                    identity_id: &ident,
-                    role: role_s,
-                    added_at: now.clone(),
-                    added_by: None,
-                })
-                .on_conflict((
-                    organization_members::org_id,
-                    organization_members::identity_id,
-                ))
-                .do_nothing()
-                .execute(c)?;
-
-            // Maintain the Default floor: a non-allowlisted invitee joining a
-            // tenant org drops Default in the same txn (insert-then-delete).
-            if drop_default && org != super::DEFAULT_ORG_ID {
-                diesel::delete(
-                    organization_members::table
-                        .filter(organization_members::identity_id.eq(&ident))
-                        .filter(organization_members::org_id.eq(super::DEFAULT_ORG_ID)),
-                )
-                .execute(c)?;
-            }
-
-            // Only the writer observing `accepted_at IS NULL` updates a row;
-            // zero rows means a concurrent (or prior) caller already accepted.
             let affected = diesel::update(
                 organization_invites::table
                     .filter(organization_invites::token.eq(&token))
@@ -1175,7 +1195,51 @@ pub async fn finalize_invite_txn(
             if affected == 0 {
                 return Ok(InviteFinalizeOutcome::AlreadyAccepted);
             }
-            Ok(InviteFinalizeOutcome::Accepted)
+
+            let inserted = diesel::insert_into(organization_members::table)
+                .values(NewMember {
+                    org_id: &org,
+                    identity_id: &ident,
+                    role: role_s,
+                    added_at: now.clone(),
+                    added_by: None,
+                })
+                .on_conflict((
+                    organization_members::org_id,
+                    organization_members::identity_id,
+                ))
+                .do_nothing()
+                .execute(c)?;
+            let mut change = if inserted > 0 {
+                MembershipChange::Added
+            } else {
+                MembershipChange::Unchanged
+            };
+            if change == MembershipChange::Unchanged && role == super::Role::Owner {
+                let upgraded = diesel::update(
+                    organization_members::table
+                        .filter(organization_members::org_id.eq(&org))
+                        .filter(organization_members::identity_id.eq(&ident))
+                        .filter(organization_members::role.ne(role_s)),
+                )
+                .set(organization_members::role.eq(role_s))
+                .execute(c)?;
+                if upgraded > 0 {
+                    change = MembershipChange::Upgraded;
+                }
+            }
+
+            // Maintain the Default floor: a non-allowlisted invitee joining a
+            // tenant org drops Default in the same txn (insert-then-delete).
+            if drop_default && org != super::DEFAULT_ORG_ID {
+                diesel::delete(
+                    organization_members::table
+                        .filter(organization_members::identity_id.eq(&ident))
+                        .filter(organization_members::org_id.eq(super::DEFAULT_ORG_ID)),
+                )
+                .execute(c)?;
+            }
+            Ok(InviteFinalizeOutcome::Accepted(change))
         })
     })?;
     Ok(outcome)
@@ -1643,7 +1707,9 @@ mod tests {
         let db = test_pool().await;
         add_default_floor_member_txn(&db, "ident-1").await.unwrap();
         add_default_floor_member_txn(&db, "ident-1").await.unwrap();
-        let rows = list_members(&db, DEFAULT_ORG_ID).await.unwrap();
+        let rows = list_members_paged(&db, DEFAULT_ORG_ID, MAX_ROWS_PER_LIST, 0)
+            .await
+            .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].role, Role::Member.as_str());
     }
@@ -1660,14 +1726,41 @@ mod tests {
         join_org_race_safe(&db, "ident-1", "acme-id", Role::Member, true)
             .await
             .unwrap();
-        let rows = list_members(&db, "acme-id").await.unwrap();
+        let rows = list_members_paged(&db, "acme-id", MAX_ROWS_PER_LIST, 0)
+            .await
+            .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].role, Role::Owner.as_str());
         assert!(!in_default(&db, "ident-1").await);
     }
 
     #[tokio::test]
-    async fn finalize_invite_txn_existing_member_accepts_without_role_change() {
+    async fn count_members_matches_rows_past_500() {
+        let db = test_pool().await;
+        create_org(&db, "acme-id", "acme", "Acme", None)
+            .await
+            .unwrap();
+        crate::orgs::test_harness::insert_bulk_members(&db, "acme-id", 650).await;
+        add_member_race_safe(&db, "ident-owner", "acme-id", Role::Owner)
+            .await
+            .unwrap();
+        assert_eq!(count_members(&db, "acme-id").await.unwrap(), 651);
+        assert_eq!(count_members(&db, "missing").await.unwrap(), 0);
+
+        let first = list_members_paged(&db, "acme-id", MAX_ROWS_PER_LIST, 0)
+            .await
+            .unwrap();
+        let rest = list_members_paged(&db, "acme-id", MAX_ROWS_PER_LIST, MAX_ROWS_PER_LIST)
+            .await
+            .unwrap();
+        assert_eq!(first.len() + rest.len(), 651);
+        assert_eq!(first.last().unwrap().identity_id, "bulk-0499");
+        assert_eq!(rest[0].identity_id, "bulk-0500");
+        assert_eq!(rest.last().unwrap().identity_id, "ident-owner");
+    }
+
+    #[tokio::test]
+    async fn member_invite_never_downgrades_an_owner() {
         let db = test_pool().await;
         create_org(&db, "acme-id", "acme", "Acme", None)
             .await
@@ -1682,7 +1775,10 @@ mod tests {
         let outcome = finalize_invite_txn(&db, &stored, "acme-id", "ident-1", Role::Member, true)
             .await
             .unwrap();
-        assert_eq!(outcome, InviteFinalizeOutcome::Accepted);
+        assert_eq!(
+            outcome,
+            InviteFinalizeOutcome::Accepted(MembershipChange::Unchanged)
+        );
         assert_eq!(
             crate::orgs::org_role(&db, "ident-1", "acme-id").await,
             Some(Role::Owner)
@@ -1690,6 +1786,91 @@ mod tests {
         let invite = fetch_invite(&db, "tok").await.unwrap().unwrap();
         assert!(invite.is_accepted());
         assert_eq!(invite.accepted_by.as_deref(), Some("ident-1"));
+    }
+
+    #[tokio::test]
+    async fn owner_invite_upgrades_an_existing_member() {
+        let db = test_pool().await;
+        create_org(&db, "acme-id", "acme", "Acme", None)
+            .await
+            .unwrap();
+        add_member_race_safe(&db, "ident-1", "acme-id", Role::Member)
+            .await
+            .unwrap();
+        insert_invite(&db, "tok", "acme-id", "u@acme.com", Role::Owner, None, 7)
+            .await
+            .unwrap();
+        let stored = invite_token_hash("tok");
+        let outcome = finalize_invite_txn(&db, &stored, "acme-id", "ident-1", Role::Owner, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            InviteFinalizeOutcome::Accepted(MembershipChange::Upgraded)
+        );
+        assert_eq!(
+            crate::orgs::org_role(&db, "ident-1", "acme-id").await,
+            Some(Role::Owner)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replayed_invite_changes_nothing() {
+        let db = test_pool().await;
+        create_org(&db, "acme-id", "acme", "Acme", None)
+            .await
+            .unwrap();
+        insert_invite(&db, "tok", "acme-id", "u@acme.com", Role::Owner, None, 7)
+            .await
+            .unwrap();
+        let stored = invite_token_hash("tok");
+        finalize_invite_txn(&db, &stored, "acme-id", "ident-1", Role::Owner, true)
+            .await
+            .unwrap();
+        update_role(&db, "acme-id", "ident-1", Role::Member)
+            .await
+            .unwrap();
+        add_member_race_safe(&db, "ident-2", "acme-id", Role::Member)
+            .await
+            .unwrap();
+        remove_member(&db, "acme-id", "ident-2").await.unwrap();
+
+        let demoted = finalize_invite_txn(&db, &stored, "acme-id", "ident-1", Role::Owner, true)
+            .await
+            .unwrap();
+        let removed = finalize_invite_txn(&db, &stored, "acme-id", "ident-2", Role::Owner, true)
+            .await
+            .unwrap();
+        assert_eq!(demoted, InviteFinalizeOutcome::AlreadyAccepted);
+        assert_eq!(removed, InviteFinalizeOutcome::AlreadyAccepted);
+        assert_eq!(
+            crate::orgs::org_role(&db, "ident-1", "acme-id").await,
+            Some(Role::Member)
+        );
+        assert_eq!(crate::orgs::org_role(&db, "ident-2", "acme-id").await, None);
+    }
+
+    #[tokio::test]
+    async fn finalize_adds_a_missing_member() {
+        let db = test_pool().await;
+        create_org(&db, "acme-id", "acme", "Acme", None)
+            .await
+            .unwrap();
+        insert_invite(&db, "tok", "acme-id", "u@acme.com", Role::Member, None, 7)
+            .await
+            .unwrap();
+        let stored = invite_token_hash("tok");
+        let outcome = finalize_invite_txn(&db, &stored, "acme-id", "ident-1", Role::Member, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            InviteFinalizeOutcome::Accepted(MembershipChange::Added)
+        );
+        assert_eq!(
+            crate::orgs::org_role(&db, "ident-1", "acme-id").await,
+            Some(Role::Member)
+        );
     }
 
     #[tokio::test]
@@ -1712,7 +1893,10 @@ mod tests {
         let role = crate::orgs::org_role(&db, &ident, &org).await;
         delete_org(&db, &org).await.unwrap();
         rejoin.unwrap();
-        assert_eq!(accept.unwrap(), InviteFinalizeOutcome::Accepted);
+        assert_eq!(
+            accept.unwrap(),
+            InviteFinalizeOutcome::Accepted(MembershipChange::Unchanged)
+        );
         assert_eq!(role, Some(Role::Owner));
     }
 
@@ -1903,7 +2087,10 @@ mod tests {
         let outcome = finalize_invite_txn(&db, &stored, "acme-id", "ident-1", Role::Member, true)
             .await
             .unwrap();
-        assert_eq!(outcome, InviteFinalizeOutcome::Accepted);
+        assert_eq!(
+            outcome,
+            InviteFinalizeOutcome::Accepted(MembershipChange::Added)
+        );
         assert!(!in_default(&db, "ident-1").await);
         assert_eq!(
             crate::orgs::org_role(&db, "ident-1", "acme-id").await,
@@ -1988,5 +2175,42 @@ mod tests {
         assert!(invites_for_emails(&db, &emails).await.unwrap().is_empty());
         assert_eq!(list_org_invites(&db, "org-i").await.unwrap().len(), 1);
         assert_eq!(delete_invites_for_emails(&db, &emails).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn delete_invite_removes_by_raw_token() {
+        let db = test_pool().await;
+        create_org(&db, "org-d", "orgd", "D", None).await.unwrap();
+        for t in ["raw-1", "raw-2"] {
+            insert_invite(&db, t, "org-d", "u@d.test", Role::Member, None, 7)
+                .await
+                .unwrap();
+        }
+        delete_invite(&db, &invite_token_hash("raw-1"))
+            .await
+            .unwrap();
+        assert!(fetch_invite(&db, "raw-1").await.unwrap().is_some());
+        delete_invite(&db, "raw-1").await.unwrap();
+        assert!(fetch_invite(&db, "raw-1").await.unwrap().is_none());
+        assert!(fetch_invite(&db, "raw-2").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn revoke_invite_is_scoped_to_the_org() {
+        let db = test_pool().await;
+        create_org(&db, "org-a", "orga", "A", None).await.unwrap();
+        create_org(&db, "org-b", "orgb", "B", None).await.unwrap();
+        insert_invite(&db, "raw-a", "org-a", "u@a.test", Role::Owner, None, 7)
+            .await
+            .unwrap();
+        let hash = invite_token_hash("raw-a");
+
+        assert!(!revoke_invite(&db, "org-b", &hash).await.unwrap());
+        assert!(!revoke_invite(&db, "org-a", "raw-a").await.unwrap());
+        assert!(fetch_invite(&db, "raw-a").await.unwrap().is_some());
+
+        assert!(revoke_invite(&db, "org-a", &hash).await.unwrap());
+        assert!(fetch_invite(&db, "raw-a").await.unwrap().is_none());
+        assert!(!revoke_invite(&db, "org-a", &hash).await.unwrap());
     }
 }

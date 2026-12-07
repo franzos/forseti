@@ -90,6 +90,10 @@ orgs-confirm-remove-member = 移除 { $email }？
 orgs-members-invites-heading = 待处理邀请
 orgs-members-invites-col-sent = 发送时间
 orgs-members-invites-col-expires = 过期时间
+org-invite-send-failed = 无法发送邀请邮件
+org-invite-revoke = 撤销
+org-members-page-of = 第 { $page } 页，共 { $pages } 页
+org-members-load-failed = 无法加载成员。请稍后重试。
 
 # Teams page (teams.html)
 orgs-teams-page-heading = 团队
@@ -105,6 +109,8 @@ orgs-confirm-delete-team = 删除 { $name }？这将移除该团队及其成员�
 orgs-teams-selected-heading = { $team } 的成员
 orgs-teams-add-member-label = 添加成员
 orgs-teams-action-add = 添加
+org-teams-roster-truncated = 仅列出前 { $count } 名成员供添加。
+org-team-in-use = 仍有主机限定到此团队，无法删除：{ $hosts }。运维人员需先将其从这些主机中移除。
 
 # Domains page (domains.html)
 orgs-domains-page-heading = 允许的域名

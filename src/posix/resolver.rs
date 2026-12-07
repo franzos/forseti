@@ -19,6 +19,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use forseti_unix_proto::offline_audit::{OfflineAuditEvent, OfflineAuditResult};
+use serde::Deserialize as _;
 
 use crate::audit::{self, AuditEvent, SafeMetadata, action, target_kind};
 use crate::posix::db;
@@ -58,9 +60,6 @@ impl From<db::PosixAccount> for PasswdEntry {
     }
 }
 
-/// Coarse per-source-IP resolver rate limit; hosts behind one NAT share a bucket.
-const RESOLVER_RATE_PER_MINUTE: u32 = 600;
-
 fn rate_limit_error(_err: tower_governor::GovernorError) -> Response {
     StatusCode::TOO_MANY_REQUESTS.into_response()
 }
@@ -89,7 +88,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         r,
         &state.cfg.internal_proxy(),
         60_000,
-        RESOLVER_RATE_PER_MINUTE,
+        state.cfg.posix.resolver_rate_per_minute,
         rate_limit_error,
     )
 }
@@ -468,25 +467,15 @@ fn clip(s: &str, max: usize) -> String {
 
 #[derive(serde::Deserialize)]
 struct OfflineAuditBatch {
-    events: Vec<OfflineAuditEvent>,
-}
-
-#[derive(serde::Deserialize)]
-struct OfflineAuditEvent {
-    username: String,
-    /// `"success"` → succeeded action; anything else → failed.
-    result: String,
-    #[serde(default)]
-    reason: String,
-    #[serde(default)]
-    occurred_at: String,
+    /// Decoded one by one, so a bad event costs only itself.
+    events: Vec<serde_json::Value>,
 }
 
 /// Ingest a host's queued offline-auth events into the server audit log as
 /// `posix.offline.auth_{succeeded,failed}` rows (host_id + username + coarse
 /// reason; SafeMetadata blocks the passphrase/verifier regardless). Malformed
 /// entries are skipped; an oversized batch is rejected. `accepted` counts only
-/// rows that actually persisted, so the host retries anything that didn't.
+/// rows that actually persisted; the daemon drops its batch on any 2xx.
 async fn offline_audit(
     State(state): State<AppState>,
     host: RequirePosixHost,
@@ -497,12 +486,17 @@ async fn offline_audit(
     }
 
     let mut events = Vec::new();
-    for ev in batch.events {
+    let mut malformed = 0usize;
+    for raw in &batch.events {
+        let Ok(ev) = OfflineAuditEvent::deserialize(raw) else {
+            malformed += 1;
+            continue;
+        };
         // No username means nothing auditable.
         if ev.username.trim().is_empty() {
             continue;
         }
-        let success = ev.result == "success";
+        let success = ev.result == OfflineAuditResult::Success;
         let action = if success {
             action::POSIX_OFFLINE_AUTH_SUCCEEDED
         } else {
@@ -511,7 +505,12 @@ async fn offline_audit(
         // Clip so a hostile host can't bloat the row.
         let username = clip(&ev.username, OFFLINE_AUDIT_USERNAME_MAX);
         let reason = clip(&ev.reason, 128);
-        let occurred = clip(&ev.occurred_at, 64);
+        let occurred = match ev.occurred_at {
+            0 => String::new(),
+            secs => chrono::DateTime::from_timestamp(secs, 0)
+                .map(crate::db::rfc3339)
+                .unwrap_or_default(),
+        };
         let meta = SafeMetadata::from_pairs(&[
             ("host_id", serde_json::Value::String(host.host_id.clone())),
             ("username", serde_json::Value::String(username)),
@@ -525,6 +524,9 @@ async fn offline_audit(
             event = event.failed("offline auth failed");
         }
         events.push(event);
+    }
+    if malformed > 0 {
+        tracing::warn!(host_id = %host.host_id, malformed, "offline_audit: skipped malformed events");
     }
 
     // One insert; on failure zero rows landed and the host keeps its queue.
@@ -650,5 +652,195 @@ mod tests {
             clip(&long, OFFLINE_AUDIT_USERNAME_MAX).chars().count(),
             OFFLINE_AUDIT_USERNAME_MAX
         );
+    }
+
+    #[tokio::test]
+    async fn resolver_rate_limit_follows_config() {
+        use crate::config::AppConfig;
+        use crate::posix::test_harness::ResolverHarness;
+        const N: u32 = 3;
+        let mut cfg = AppConfig::test_fixture();
+        cfg.posix.resolver_rate_per_minute = N;
+        let h = ResolverHarness::with_config(cfg).await;
+        // The bucket refills while the test runs, so a slow run gets a few more through.
+        let mut passed = 0;
+        loop {
+            let resp = h.get("/posix/v1/passwd").await;
+            if resp.status == StatusCode::TOO_MANY_REQUESTS {
+                break;
+            }
+            assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
+            passed += 1;
+            assert!(passed < 10 * N, "never limited");
+        }
+        assert!(passed >= N, "limited after {passed}");
+        let elsewhere = h
+            .get_from("198.51.100.4".parse().unwrap(), "/posix/v1/passwd")
+            .await;
+        assert_eq!(elsewhere.status, StatusCode::OK);
+
+        let mut cfg = AppConfig::test_fixture();
+        cfg.posix.resolver_rate_per_minute = 0;
+        let h = ResolverHarness::with_config(cfg).await;
+        let past_default = crate::config::PosixConfig::default().resolver_rate_per_minute + 50;
+        for _ in 0..past_default {
+            assert_eq!(h.get("/posix/v1/passwd").await.status, StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn resolver_group_by_name_serves_team_id_for_wheel() {
+        use crate::posix::test_harness::{ORG_ID, ResolverHarness};
+        let h = ResolverHarness::new().await;
+        let team = crate::orgs::teams::create_team(h.db(), ORG_ID, "Wheel", None)
+            .await
+            .unwrap();
+        assert_eq!(team.slug, "wheel");
+        let gid = db::find_or_create_team_gid(h.db(), &team.id, 3_000_000)
+            .await
+            .unwrap();
+        let name = format!("team-{}", team.id);
+
+        let wheel = h.get("/posix/v1/group/name/wheel").await;
+        assert_eq!(wheel.status, StatusCode::NOT_FOUND, "{}", wheel.body);
+
+        let by_name = h.get(&format!("/posix/v1/group/name/{name}")).await;
+        assert_eq!(by_name.status, StatusCode::OK, "{}", by_name.body);
+        assert_eq!(by_name.json()["name"], name.as_str());
+        assert_eq!(by_name.json()["gid"], gid);
+
+        let by_gid = h.get(&format!("/posix/v1/group/gid/{gid}")).await;
+        assert_eq!(by_gid.json()["name"], name.as_str());
+
+        let all = h.get("/posix/v1/group").await.json();
+        let names: Vec<&str> = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|g| g["name"].as_str())
+            .collect();
+        assert_eq!(names, [name.as_str()]);
+    }
+
+    async fn offline_audit_rows(db: &crate::db::DbPool) -> Vec<(String, bool, serde_json::Value)> {
+        use crate::schema::audit_events;
+        use diesel::prelude::*;
+        let load = async {
+            Ok::<_, anyhow::Error>(crate::db_interact!(db, |c| {
+                audit_events::table
+                    .filter(audit_events::action.like("posix.offline.%"))
+                    .select(crate::audit::AuditRow::as_select())
+                    .order(audit_events::created_at)
+                    .load(c)
+            })?)
+        };
+        let rows: Vec<crate::audit::AuditRow> = load.await.unwrap();
+        rows.into_iter()
+            .map(|r| {
+                let ok = r.succeeded();
+                (r.action, ok, serde_json::from_str(&r.metadata).unwrap())
+            })
+            .collect()
+    }
+
+    async fn post_offline_audit(
+        h: &crate::posix::test_harness::ResolverHarness,
+        events: serde_json::Value,
+    ) -> serde_json::Value {
+        let resp = h
+            .post_json(
+                "/posix/v1/offline_audit",
+                &serde_json::json!({ "events": events }),
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
+        resp.json()
+    }
+
+    #[tokio::test]
+    async fn offline_audit_accepts_legacy_and_new_rows() {
+        let h = crate::posix::test_harness::ResolverHarness::new().await;
+        let body = post_offline_audit(
+            &h,
+            serde_json::json!([
+                { "username": "alice", "result": "ok", "reason": "ok", "occurred_at": 1_767_225_600 },
+                { "username": "bob", "result": "denied", "reason": "no_cred", "occurred_at": 1_767_225_601 },
+            ]),
+        )
+        .await;
+        assert_eq!(body["accepted"], 2);
+
+        let rows = offline_audit_rows(h.db()).await;
+        let alice = rows
+            .iter()
+            .find(|(_, _, m)| m["username"] == "alice")
+            .expect("alice row");
+        assert_eq!(alice.0, action::POSIX_OFFLINE_AUTH_SUCCEEDED);
+        assert!(alice.1);
+        assert_eq!(alice.2["occurred_at"], "2026-01-01T00:00:00.000000+00:00");
+        let bob = rows
+            .iter()
+            .find(|(_, _, m)| m["username"] == "bob")
+            .expect("bob row");
+        assert_eq!(bob.0, action::POSIX_OFFLINE_AUTH_FAILED);
+        assert!(!bob.1);
+        assert_eq!(bob.2["reason"], "no_cred");
+    }
+
+    #[tokio::test]
+    async fn offline_audit_skips_a_malformed_event_not_the_batch() {
+        let h = crate::posix::test_harness::ResolverHarness::new().await;
+        let body = post_offline_audit(
+            &h,
+            serde_json::json!([
+                { "username": "alice", "result": "success", "occurred_at": 1_767_225_600 },
+                { "username": 7, "result": "ok" },
+                { "result": "ok" },
+                "not an event",
+                { "username": "carol", "result": ["ok"] },
+                { "username": "bob", "result": "deny" },
+            ]),
+        )
+        .await;
+        assert_eq!(body["accepted"], 2);
+        let mut names: Vec<String> = offline_audit_rows(h.db())
+            .await
+            .into_iter()
+            .map(|(_, _, m)| m["username"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["alice", "bob"]);
+    }
+
+    #[tokio::test]
+    async fn a_text_timestamp_is_accepted_and_stored_empty() {
+        let h = crate::posix::test_harness::ResolverHarness::new().await;
+        let body = post_offline_audit(
+            &h,
+            serde_json::json!([
+                { "username": "alice", "result": "success", "occurred_at": "2026-01-01T00:00:00Z" },
+            ]),
+        )
+        .await;
+        assert_eq!(body["accepted"], 1);
+        let rows = offline_audit_rows(h.db()).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2["occurred_at"], "");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_batch_is_rejected_before_decoding_events() {
+        let h = crate::posix::test_harness::ResolverHarness::new().await;
+        let events: Vec<serde_json::Value> = (0..=OFFLINE_AUDIT_MAX_BATCH)
+            .map(|i| serde_json::json!({ "username": format!("u{i}"), "result": "ok" }))
+            .collect();
+        let resp = h
+            .post_json(
+                "/posix/v1/offline_audit",
+                &serde_json::json!({ "events": events }),
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(offline_audit_rows(h.db()).await.is_empty());
     }
 }

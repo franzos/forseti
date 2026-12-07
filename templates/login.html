@@ -36,6 +36,10 @@
           <p class="font-body-sm text-body-sm {% if msg.severity == "error" %}text-error{% else if msg.severity == "success" %}text-tertiary{% else %}text-on-surface-variant{% endif %}">
             {{ msg.text }}
           </p>
+          {% if msg.id == 4000010 %}
+            <a href="/verification{{ form.return_to_qs }}"
+               class="font-label-sm text-label-sm text-on-secondary-container hover:text-primary transition-colors underline">{{ chrome.t("auth-login-verify-link") }}</a>
+          {% endif %}
         {% endfor %}
       </div>
     {% endif %}

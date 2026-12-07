@@ -32,7 +32,7 @@ async fn verification_code_flips_verified_status() {
     let mail = wait_for_mailcrab(&user.email, "verify your account", Duration::from_secs(15))
         .await
         .expect("verification email arrived");
-    let code = extract_code_from_email(&mail.body).expect("6-digit code");
+    let code = extract_code_from_email(&mail.body).expect("verification code in body");
     // Kratos embeds the flow ID in the verification email link
     // (`?code=<six>&flow=<uuid>`). The code is bound to that flow — using
     // any other flow ID rejects with "The provided code is invalid". The

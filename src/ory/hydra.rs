@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use super::*;
-use crate::backend::oauth::JwkSummary;
+use crate::backend::oauth::{ChallengeGone, JwkSummary};
 use crate::backend::oauth::{
     ConsentRequest, ConsentSession, LoginRequest, LogoutRequest, OAuthClient, RedirectTo,
 };
@@ -20,6 +20,14 @@ use crate::web::urlencode;
 
 fn decode<T: DeserializeOwned>(v: Value) -> Result<T, CallError> {
     serde_json::from_value(v).map_err(|e| CallError::Decode(e.to_string()))
+}
+
+/// A failed login or consent getter; a handled challenge stays a downcastable [`ChallengeGone`].
+fn challenge_error(op: &str, e: CallError) -> anyhow::Error {
+    match e {
+        CallError::Gone(redirect_to) => anyhow::Error::new(ChallengeGone { redirect_to }),
+        e => anyhow::anyhow!("hydra {op} failed: {e}"),
+    }
 }
 
 // --- OAuth client wire shape ---------------------------------------------
@@ -266,7 +274,7 @@ impl HydraBackend {
         send_json(req)
             .await
             .and_then(with_nested_clients)
-            .map_err(|e| anyhow::anyhow!("hydra get_login_request failed: {e}"))
+            .map_err(|e| challenge_error("get_login_request", e))
     }
 
     /// Accept a Hydra login challenge for a Kratos subject. `amr`/`acr` mirror the OIDC claims RPs see;
@@ -332,7 +340,7 @@ impl HydraBackend {
         send_json(req)
             .await
             .and_then(with_nested_clients)
-            .map_err(|e| anyhow::anyhow!("hydra get_consent_request failed: {e}"))
+            .map_err(|e| challenge_error("get_consent_request", e))
     }
 
     /// Accept a Hydra consent challenge with the granted scopes and the id_token and access-token claim payloads (Hydra's `session.id_token` / `session.access_token`).

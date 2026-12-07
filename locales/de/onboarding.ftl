@@ -12,7 +12,7 @@ claim-back-to-signup = Zurück zur Registrierung
 # Code bestätigen (claim_email_confirm.html)
 claim-confirm-page-title = Anspruch bestätigen
 claim-confirm-card-title = Bestätigen Sie Ihren Code
-claim-confirm-subtitle = Geben Sie den 6-stelligen Code ein, den wir soeben gesendet haben. Codes laufen nach 15 Minuten ab.
+claim-confirm-subtitle = Geben Sie den 8-stelligen Code ein, den wir soeben gesendet haben. Codes laufen nach 15 Minuten ab.
 claim-confirm-code-label = Code
 claim-confirm-button = Bestätigen
 claim-confirm-no-code = Keinen Code erhalten?

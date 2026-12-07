@@ -9,7 +9,10 @@
 //! [`server`] carries a third, unrelated protocol: the daemon's HTTP contract
 //! with Forseti. It lives here so the server can test against the same
 //! definitions the daemon parses with — see that module's docs.
+//! [`offline_audit`] is the event the daemon posts to Forseti's
+//! `/posix/v1/offline_audit`, shared the same way.
 
+pub mod offline_audit;
 pub mod server;
 
 use std::io::{self, Read, Write};

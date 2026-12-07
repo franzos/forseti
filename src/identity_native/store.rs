@@ -204,7 +204,8 @@ pub(super) const EMAIL_MAX_CHARS: usize = 320;
 
 /// Whether `email` may be stored and mailed to.
 pub(super) fn is_mailable(email: &str) -> bool {
-    crate::mailer::is_valid_email(email)
+    // A mail provider may fold compatibility characters (U+212A to `k`) and deliver elsewhere.
+    unicode_normalization::is_nfkc(email) && crate::mailer::is_valid_email(email)
 }
 
 fn ensure_mailable(email: &str) -> Result<()> {
@@ -1496,7 +1497,7 @@ pub(super) struct Reset {
     pub(super) offline_secrets: usize,
 }
 
-/// [`mark_verified`] for an address proven by a mailed recovery code. An identity whose address
+/// [`mark_verified`] for an address proven by a mailed recovery or verification code. An identity whose address
 /// was never verified before first loses its live sessions, every credential and WebAuthn key,
 /// every provider link, its offline passphrase, its outstanding codes and its pending address
 /// changes, in the same transaction. The row afterwards and the reset, if one happened; `None`
@@ -1801,6 +1802,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids(&found), [a]);
+    }
+
+    #[test]
+    fn a_kelvin_sign_address_is_not_mailable() {
+        assert!(!is_mailable("\u{212A}evin@x.test"));
+        assert!(is_mailable("kevin@x.test"));
+        assert!(is_mailable("Ädmin@x.test"));
     }
 
     #[tokio::test]

@@ -8,6 +8,8 @@ pub mod offline;
 pub mod resolver;
 pub mod scope;
 pub(crate) mod sequences;
+#[cfg(test)]
+pub(crate) mod test_harness;
 
 use axum::Router;
 use sha2::{Digest, Sha256};

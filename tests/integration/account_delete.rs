@@ -675,7 +675,7 @@ async fn reclaim_delete_leaves_no_referencing_rows_and_keeps_invites() {
     )
     .await
     .expect("claim code email");
-    let code = extract_code_from_email(&mail.body).expect("six-digit code");
+    let code = extract_code_from_email(&mail.body).expect("claim code in body");
     let body = claimer
         .get(format!("{PORTAL}{loc}"))
         .send()

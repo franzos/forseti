@@ -9,6 +9,7 @@ auth-login-aal2-setup-link = Настроить двухфакторную ау�
 auth-login-forgot-password = Забыли пароль?
 auth-login-no-account = Нет аккаунта?
 auth-login-create-account = Создать аккаунт
+auth-login-verify-link = Подтвердить адрес электронной почты
 
 # Общий разделитель (вход + регистрация)
 auth-or-continue-with = Или продолжить через

@@ -9,6 +9,7 @@ auth-login-aal2-setup-link = Configurar a autenticação de dois fatores
 auth-login-forgot-password = Esqueceu-se da palavra-passe?
 auth-login-no-account = Não tem conta?
 auth-login-create-account = Criar conta
+auth-login-verify-link = Verificar o seu endereço de e-mail
 
 # Separador partilhado (início de sessão + registo)
 auth-or-continue-with = Ou continue com
