@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.38] - 2026-12-08
+
+### Changed
+- Sign-out confirmation: clearer wording, "Stay signed in" returns to the app
+
+### Fixed
+- Recovery codes were not listed after generation or reveal on Kratos
+
 ## [0.2.37] - 2026-12-07
 
 ### Security
