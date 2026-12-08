@@ -398,9 +398,9 @@ The case it's built for is forgejo-mcp. It reads the audience of the user's Forg
 | Issuer URL | Exactly as the issuer's discovery document states `issuer`, character for character, trailing slash or not. Forgejo's is its `ROOT_URL` without the trailing slash, e.g. `https://git.example.com`. `https://` only, no credentials, query or fragment, no `localhost` or loopback/private IP literal, at most 2048 characters. |
 | Client ID | The application's client id. Printable ASCII without spaces, at most 255 characters. |
 | Value template | Letters, digits, `_`, `.`, `:` and `-`, with exactly one `{sub}` (the upstream subject) and at most one `{uuid}` (a canonical lowercase UUID the user enters), at most 128 characters. Forgejo: `u:{sub}:{uuid}`. A template without `{uuid}` needs no input; the user just signs in. |
-| ID token algorithm | Optional, the issuer's `id_token_signed_response_alg`: the one ID token signing algorithm accepted, one of `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`. Empty accepts all eight. |
+| ID token algorithm | Optional, the issuer's `id_token_signed_response_alg`: the one ID token signing algorithm accepted, one of `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`. Empty accepts all of them except `ES256`, which is accepted only when set here. |
 
-The save writes one critical `admin.resource.claims_updated` audit row with the previous and new values of all fields, and the list shows a **Self-service** badge on the row. At every link Forseti fetches `<issuer>/.well-known/openid-configuration`; the document's `issuer` must equal the configured value byte for byte, its authorization, token and JWKS endpoints must sit on the issuer's origin, and when it lists `code_challenge_methods_supported` that list must include `S256`. ID tokens must be signed with the row's ID token algorithm, or with one of the eight when it is empty; the key's `kty`, `crv` (P-256 for ES256, P-384 for ES384) and any `alg` must match. The settings page adds each listed issuer's origin to its CSP `form-action`, so no `[security].extra_form_action` entry is needed.
+The save writes one critical `admin.resource.claims_updated` audit row with the previous and new values of all fields, and the list shows a **Self-service** badge on the row. At every link Forseti fetches `<issuer>/.well-known/openid-configuration`; the document's `issuer` must equal the configured value byte for byte, its authorization, token and JWKS endpoints must sit on the issuer's origin, and when it lists `code_challenge_methods_supported` that list must include `S256`. ID tokens must be signed with the row's ID token algorithm, or with RS256, RS384, RS512, PS256, PS384, PS512 or ES384 when it is empty; an issuer that signs ES256 needs the ID token algorithm set to `ES256`, and without it the link fails with a log line saying the provider signs with ES256. The key's `kty`, `crv` (P-256 for ES256, P-384 for ES384) and any `alg` must match. The settings page adds each listed issuer's origin to its CSP `form-action`, so no `[security].extra_form_action` entry is needed.
 
 **A self-service claim is global.** Consent copies a claim by name into tokens for every resource that lists it, so a self-service claim may appear on no other row, neither as that row's self-service claim nor in its access-token claims. Forseti checks both directions on the claims page and the create form (`claim "<name>" is already used by another resource`), and a partial unique index backs it. Ordinary claims can still be shared between rows.
 
@@ -635,7 +635,7 @@ The two-tier code lives at `src/admin/mod.rs::require_admin` (Tier 1) and `src/a
 | `/admin/resources`                    | The resource registry: MCP/API resource servers whose audiences consent may grant. List with corroboration badge, enable/disable toggle, delete. See [The resource registry](#the-resource-registry-adminresources). |
 | `/admin/resources/new`                | Enroll a resource. Org-scoped admins may only register resources on a verified domain of their org. |
 | `/admin/license`                      | View current license status (Unlicensed / Active / Grace / Expired), tier, expiry. Activate or deactivate from here. |
-| `/admin/license/activate`             | POST — verify a pasted signed license blob against the baked-in Ed25519 pubkey and persist.    |
+| `/admin/license/activate`             | POST — verify a pasted signed license blob against the baked-in public keys and persist.       |
 | `/admin/license/deactivate`           | POST — drop the current license row. Premium features fall back to the upsell page.             |
 | `/admin/hosts`                        | Enrolled Linux hosts. Enroll a new host (one-time `host_id:secret` reveal), rotate its secret, or revoke it. See [Linux authentication](#linux-authentication). |
 | `/admin/posix`                        | POSIX accounts. Provision a Kratos identity into a Linux account, manage its SSH keys, enable/disable/delete. Shows the current seat count against the cap. |
@@ -1604,7 +1604,9 @@ Forseti ships an offline-signed license gate under `src/commercial/` that unlock
 
 ### Activation
 
-Paste the license blob you received from sales at `/admin/license` and click **Activate**. Forseti verifies the Ed25519 signature against the public key baked into the binary (`src/commercial/pubkey.bin`); no network call is made during activation. Verified licenses are persisted in the Forseti-owned `forseti_license` table as a singleton row and survive restarts.
+Paste the license blob you received from sales at `/admin/license` and click **Activate**. A license is a base64 blob of about 4.8 KB, signed with ML-DSA-65 and Ed25519 together (the composite `id-MLDSA65-Ed25519-SHA512`); both signatures have to verify against one of the two public keys baked into the binary (`src/commercial/pubkey.der` for licenses issued by hand, `src/commercial/web-pubkey.der` for licenses from the shop). No network call is made during activation. Verified licenses are persisted in the Forseti-owned `forseti_license` table as a singleton row and survive restarts.
+
+Older license keys (the 364-character Ed25519-only format) are not accepted: pasting one shows "This license key uses an older format that this version of Forseti no longer accepts. Request a new license key.", and one already stored in the database leaves Forseti running unlicensed after the upgrade, with `license: persisted blob no longer verifies; operator must re-activate` and the reason in the log. Request a new key and activate it at `/admin/license`.
 
 ### Configuration
 
@@ -1630,10 +1632,10 @@ If you need true revocation (e.g. a customer churns with 9 months left on their 
 
 To rotate the verification key:
 
-1. In the issuer repo (`forseti-license`), run `ory-license keygen --force` to generate a fresh keypair.
-2. Copy `keys/public.bin` into Forseti at `src/commercial/pubkey.bin` and rebuild.
+1. In the issuer repo (`signet`), run `signet-issuer keygen --product forseti --force` (add `--web` for the shop key) to generate a fresh keypair.
+2. Copy `keys/forseti/public.der` into Forseti at `src/commercial/pubkey.der` (or `web-public.der` to `src/commercial/web-pubkey.der`) and rebuild.
 3. Re-issue every outstanding license against the new private key and ship the new blobs to customers.
-4. Roll out the new binary. Forseti logs `license: persisted blob no longer verifies (likely pubkey rotated); operator must re-activate` and falls back to `Unlicensed` for any unmigrated install.
+4. Roll out the new binary. Forseti logs `license: persisted blob no longer verifies; operator must re-activate` and falls back to `Unlicensed` for any unmigrated install.
 
 No overlap window: an install on the new binary won't accept blobs signed by the old key.
 

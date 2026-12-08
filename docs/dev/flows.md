@@ -250,7 +250,7 @@ sequenceDiagram
 
 On the Ory build Kratos runs the provider round trip (see [OIDC / social registration](#oidc--social-registration) and [OIDC login](#oidc-login)). On the native build Forseti does, for the providers in `[[identity.oidc_providers]]`.
 
-`Upstream` (`src/identity_native/upstream.rs:82`) is built at boot by `from_config` (`:129`) without network I/O. `authorize_url` (`:292`) derives the PKCE verifier and the nonce from `state` under the `upstream-pkce` key, so the browser carries nothing secret; `exchange` (`:328`) redeems the code: `oidc` through `discovery::exchange_code_with` and `id_token::verify_claims` (the provider's `id_token_signed_response_alg` when set, else RS256/384/512, PS256/384/512, ES256, ES384; the address is kept only with `email_verified`), GitHub through its token endpoint, `/user` and `/user/emails` (the address marked primary and verified). Discovery is cached for an hour and the JWKS for 10 minutes, with one forced key refresh per minute on an unknown `kid` and the stale copy served for 60 s after a failed refresh; each outbound request times out after 5 s. Links live in `identity_oidc_links`, primary key `(provider, subject)`, `UNIQUE (identity_id, provider)`.
+`Upstream` (`src/identity_native/upstream.rs:82`) is built at boot by `from_config` (`:129`) without network I/O. `authorize_url` (`:292`) derives the PKCE verifier and the nonce from `state` under the `upstream-pkce` key, so the browser carries nothing secret; `exchange` (`:328`) redeems the code: `oidc` through `discovery::exchange_code_with` and `id_token::verify_claims` (the provider's `id_token_signed_response_alg` when set, else RS256/384/512, PS256/384/512, ES384; ES256 only when pinned; the address is kept only with `email_verified`), GitHub through its token endpoint, `/user` and `/user/emails` (the address marked primary and verified). Discovery is cached for an hour and the JWKS for 10 minutes, with one forced key refresh per minute on an unknown `kid` and the stale copy served for 60 s after a failed refresh; each outbound request times out after 5 s. Links live in `identity_oidc_links`, primary key `(provider, subject)`, `UNIQUE (identity_id, provider)`.
 
 **Start** (`start`, `src/identity_native/flows/upstream.rs:189`). `dispatch` sends here a submit with `method=oidc`, or without `method` but with `provider`, `link` or `unlink` (`is_upstream_submit`, `:82`):
 
@@ -894,7 +894,7 @@ Self-service values for registry rows that name an upstream issuer, client id an
 
 `POST /settings/resource-claims/{id}/start`: `settings_resource_claims_start` (`src/settings/resource_claims.rs:308`), CSRF-checked, behind a per-IP bucket of 30 per 10 minutes (`resource_claims_router`, `src/settings/mod.rs:130`) and a per-identity `KeyedQuota` of 10 per 10 minutes. `usable_row` (`src/settings/resource_claims.rs:203`) re-checks enabled, configured and visible. The submitted value must match the template (`claim_template::Template::matches`, `src/claim_template.rs:80`). Discovery (`oidc_rp::discovery::discover`, `src/oidc_rp/discovery.rs:152`) requires the document's `issuer` to equal the configured one and every endpoint on the issuer's origin. A fresh `state` goes into the signed `forseti_claim_link` cookie (`{s,i,r,v}`: state, identity, row, value; 10 minutes, `Path=/settings/resource-claims`, `SameSite=Lax`); the PKCE verifier and nonce are HMACs of `state` under `oidc_rp::link_key(cookie_secret)` (`src/oidc_rp/mod.rs:25`), so the cookie carries no secret.
 
-`GET /settings/resource-claims/callback`: `settings_resource_claims_callback` (`src/settings/resource_claims.rs:397`) and `finish_link` (`src/settings/resource_claims.rs:415`), per-IP bucket of 60 per 10 minutes (`src/settings/mod.rs:145`). Every outcome clears the link cookie. A missing or invalid cookie is logged (`link_missing`) and not audited; with a verified cookie, every failure writes `resource.claim.link_failed` with its reason, in check order: `no_session` (no bounce through login, the code would sit in the return URL), `state_mismatch`, `identity_mismatch`, `upstream_error`, `code_missing`, `not_available` / `template_invalid` / `invalid_value` (the row is re-read; nothing about it is taken from the cookie), `discovery_failed`, `issuer_mismatch` (RFC 9207 `iss`), `exchange_failed`, `jwks_failed`, `id_token_invalid` (`oidc_rp::id_token::verify`, `src/oidc_rp/id_token.rs:108`: the row's pinned algorithm or RS256/384/512, PS256/384/512, ES256, ES384, `iss`, `aud`, `azp`, `exp`, `iat`, nonce), `sub_unrenderable`, `value_mismatch`, `write_failed`. Success writes the key with `kratos::admin_set_metadata_admin_key` (`src/ory/kratos.rs:687`) and audits `resource.claim.linked` (critical).
+`GET /settings/resource-claims/callback`: `settings_resource_claims_callback` (`src/settings/resource_claims.rs:397`) and `finish_link` (`src/settings/resource_claims.rs:415`), per-IP bucket of 60 per 10 minutes (`src/settings/mod.rs:145`). Every outcome clears the link cookie. A missing or invalid cookie is logged (`link_missing`) and not audited; with a verified cookie, every failure writes `resource.claim.link_failed` with its reason, in check order: `no_session` (no bounce through login, the code would sit in the return URL), `state_mismatch`, `identity_mismatch`, `upstream_error`, `code_missing`, `not_available` / `template_invalid` / `invalid_value` (the row is re-read; nothing about it is taken from the cookie), `discovery_failed`, `issuer_mismatch` (RFC 9207 `iss`), `exchange_failed`, `jwks_failed`, `id_token_invalid` (`oidc_rp::id_token::verify`, `src/oidc_rp/id_token.rs:121`: the row's pinned algorithm or RS256/384/512, PS256/384/512, ES384 (ES256 only when pinned), `iss`, `aud`, `azp`, `exp`, `iat`, nonce), `sub_unrenderable`, `value_mismatch`, `write_failed`. Success writes the key with `kratos::admin_set_metadata_admin_key` (`src/ory/kratos.rs:687`) and audits `resource.claim.linked` (critical).
 
 `POST /settings/resource-claims/{id}/remove`: `settings_resource_claims_remove` (`src/settings/resource_claims.rs:578`), CSRF-checked, not rate-limited, same `usable_row` gate. `kratos::admin_remove_metadata_admin_key` (`src/ory/kratos.rs:699`) patches out the key and reports whether it held a value: if so, `resource.claim.removed` (critical); if not, "nothing to remove" and no audit row. Failures are logged, not audited.
 
@@ -1134,11 +1134,11 @@ Admin observability:
 
 ### License activation
 
-Forseti-owned settings page that activates a commercial-tier license blob signed by the offline `forseti-license` issuer. No Kratos flow involved — the license is per-installation, not per-identity.
+Forseti-owned settings page that activates a commercial-tier license blob signed by the offline `signet` issuer or its shop. No Kratos flow involved — the license is per-installation, not per-identity.
 
 `GET /settings/license` — handler `settings_license` (`src/commercial/settings_page.rs:71`), template `templates/commercial/license.html`. Renders the current `LicenseStatus` (Unlicensed / Active / Grace / Expired) plus the activation textarea. Grace state surfaces a yellow banner counting down to the hard-gate date; Expired surfaces a red banner.
 
-`POST /settings/license/activate` — handler `activate` (`src/commercial/settings_page.rs:196`). Decodes the base64 blob, verifies the Ed25519 signature against `src/commercial/pubkey.bin`, classifies against the wall clock, upserts the singleton `forseti_license` row, and atomically swaps the in-memory `ArcSwap<LicenseStatus>` on `AppState`. Emits `audit::action::LICENSE_ACTIVATED` on success; verification failures log at `warn!` and surface a non-technical message via the flash cookie.
+`POST /settings/license/activate` — handler `activate` (`src/commercial/settings_page.rs:201`). Decodes the base64 blob, verifies the ML-DSA-65 + Ed25519 composite signature with the handle's `signetlib::Verifier` (built once from `src/commercial/pubkey.der` and `src/commercial/web-pubkey.der`; a v1 Ed25519-only blob is refused as an unsupported format), classifies against the wall clock, upserts the singleton `forseti_license` row, and atomically swaps the in-memory `ArcSwap<LicenseStatus>` on `AppState`. Emits `audit::action::LICENSE_ACTIVATED` on success; verification failures log at `warn!` and surface a non-technical message via the flash cookie.
 
 ```mermaid
 sequenceDiagram
@@ -1147,17 +1147,17 @@ sequenceDiagram
     participant Forseti
     participant DB as Forseti DB
     Admin->>Forseti: POST /settings/license/activate (blob)
-    Forseti->>Forseti: verify::decode_and_verify(blob)
+    Forseti->>Forseti: verify::decode_and_verify(verifier, blob)
     alt valid signature
         Forseti->>DB: UPSERT forseti_license (singleton)
         Forseti->>Forseti: license.swap(classify(...))
         Forseti-->>Admin: 303 /settings/license (flash: activated)
-    else bad signature / malformed
+    else bad signature / malformed / v1 format
         Forseti-->>Admin: 303 /settings/license (flash: error)
     end
 ```
 
-`POST /settings/license/deactivate` — handler `deactivate` (`src/commercial/settings_page.rs:265`). DELETEs the singleton row, swaps the handle back to `LicenseStatus::Unlicensed`, emits `audit::action::LICENSE_DEACTIVATED`.
+`POST /settings/license/deactivate` — handler `deactivate` (`src/commercial/settings_page.rs:267`). DELETEs the singleton row, swaps the handle back to `LicenseStatus::Unlicensed`, emits `audit::action::LICENSE_DEACTIVATED`.
 
 **Gate at call sites**: `state.license.feature(Feature::Orgs)` returns `Allowed | GraceReadOnly | Locked`. Locked branches render `templates/commercial/upsell.html` via `commercial::upsell::render_upsell`. GraceReadOnly is the soft-gate signal — GET handlers can keep rendering, but POSTs that mutate gated state should refuse with the upsell page.
 

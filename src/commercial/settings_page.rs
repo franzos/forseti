@@ -207,7 +207,10 @@ async fn activate(
     let actor_id = admin.ctx.identity_id;
     let actor_email = admin.ctx.email;
 
-    let (msg, ok, license_id, tier) = match verify::decode_and_verify(&form.blob) {
+    let (msg, ok, license_id, tier) = match verify::decode_and_verify(
+        state.license.verifier(),
+        &form.blob,
+    ) {
         Ok(license) => {
             let next = classify(
                 license.clone(),
@@ -299,4 +302,86 @@ async fn deactivate(
     }
 
     state.flash_redirect("/admin/license", msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+
+    use crate::commercial::verify::test_issuer::{TestIssuer, V1_BLOB};
+    use crate::commercial::{GRACE_DAYS, LicenseHandle, LicenseStatus, store};
+    use crate::config::AppConfig;
+    use crate::orgs::test_harness::{Actor, OrgHarness};
+
+    const ADMIN: &str = "admin@example.test";
+
+    async fn harness(issuer: &TestIssuer) -> (OrgHarness, Actor) {
+        let mut cfg = AppConfig::test_fixture();
+        cfg.admin.allowed_emails = vec![ADMIN.into()];
+        let license = LicenseHandle::new(LicenseStatus::Unlicensed, GRACE_DAYS)
+            .with_verifier(issuer.verifier());
+        let mut admin = Actor::new("admin-id", ADMIN);
+        admin.aal2 = true;
+        (OrgHarness::with_license(cfg, license).await, admin)
+    }
+
+    #[tokio::test]
+    async fn a_full_size_license_activates_and_reloads() {
+        let issuer = TestIssuer::new();
+        let blob = issuer.issue(
+            None,
+            &["orgs", "saml", "linux_auth", "observability"],
+            Some(500),
+        );
+        assert!(blob.len() > 4_500, "v2 blob is only {} chars", blob.len());
+        let (h, admin) = harness(&issuer).await;
+
+        let resp = h
+            .post_form("/admin/license/activate", &admin, &[("blob", &blob)])
+            .await;
+        assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+        let page = h.follow(&resp, &admin).await;
+        assert!(page.body.contains("License activated."), "{}", page.body);
+        assert!(matches!(
+            *h.state.license.status(),
+            LicenseStatus::Active(_)
+        ));
+
+        let audit = h.audit(crate::audit::action::LICENSE_ACTIVATED).await;
+        assert_eq!(audit.len(), 1);
+        assert!(!audit[0].metadata.contains(&blob[..64]));
+
+        let reloaded = store::load(h.db(), &issuer.verifier(), GRACE_DAYS).await;
+        let LicenseStatus::Active(license) = reloaded else {
+            panic!("stored blob did not reload as active");
+        };
+        assert_eq!(license.max_seats, Some(500));
+    }
+
+    #[tokio::test]
+    async fn a_v1_license_is_refused_with_the_format_message() {
+        let issuer = TestIssuer::new();
+        let (h, admin) = harness(&issuer).await;
+
+        let resp = h
+            .post_form("/admin/license/activate", &admin, &[("blob", V1_BLOB)])
+            .await;
+        assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+        let page = h.follow(&resp, &admin).await;
+        assert!(
+            page.body
+                .contains("uses an older format that this version of Forseti no longer accepts"),
+            "{}",
+            page.body
+        );
+        assert!(matches!(
+            *h.state.license.status(),
+            LicenseStatus::Unlicensed
+        ));
+        assert!(
+            h.audit(crate::audit::action::LICENSE_ACTIVATED)
+                .await
+                .is_empty()
+        );
+    }
 }

@@ -338,7 +338,7 @@ mod stubs {
                     json!({"kty": "RSA", "kid": "stub-rsa", "use": "sig", "alg": "RS256", "n": keys::RSA_N, "e": keys::RSA_E})
                 }
                 Self::Ec => {
-                    json!({"kty": "EC", "kid": "stub-ec", "crv": "P-256", "x": keys::EC_X, "y": keys::EC_Y})
+                    json!({"kty": "EC", "kid": "stub-ec", "crv": "P-384", "x": keys::P384_X, "y": keys::P384_Y})
                 }
             }
         }
@@ -351,15 +351,15 @@ mod stubs {
                     EncodingKey::from_rsa_pem(keys::RSA_PEM.as_bytes()),
                 ),
                 Self::Ec => (
-                    "ES256",
+                    "ES384",
                     "stub-ec",
-                    EncodingKey::from_ec_pem(keys::EC_PEM.as_bytes()),
+                    EncodingKey::from_ec_pem(keys::P384_PEM.as_bytes()),
                 ),
             };
             let mut header = Header::new(if alg == "RS256" {
                 Algorithm::RS256
             } else {
-                Algorithm::ES256
+                Algorithm::ES384
             });
             header.kid = Some(kid.into());
             jsonwebtoken::encode(&header, claims, &key.unwrap()).unwrap()

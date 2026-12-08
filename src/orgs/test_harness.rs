@@ -111,10 +111,7 @@ impl OrgHarness {
     }
 
     pub(crate) async fn with_config(cfg: AppConfig) -> Self {
-        let db = crate::db::test_pool().await;
-        let identity = crate::backend::build_identity(&cfg, &db, COOKIE_SECRET);
-        let mut state = AppState::for_test(cfg, db, identity, COOKIE_SECRET);
-        state.license = LicenseHandle::new(
+        let license = LicenseHandle::new(
             LicenseStatus::Active(License {
                 license_id: "test".into(),
                 customer: "Test Co".into(),
@@ -127,6 +124,14 @@ impl OrgHarness {
             }),
             GRACE_DAYS,
         );
+        Self::with_license(cfg, license).await
+    }
+
+    pub(crate) async fn with_license(cfg: AppConfig, license: LicenseHandle) -> Self {
+        let db = crate::db::test_pool().await;
+        let identity = crate::backend::build_identity(&cfg, &db, COOKIE_SECRET);
+        let mut state = AppState::for_test(cfg, db, identity, COOKIE_SECRET);
+        state.license = license;
         let (csrf_token, _) = crate::csrf::ensure_csrf_cookie(
             &HeaderMap::new(),
             COOKIE_SECRET,
@@ -137,6 +142,7 @@ impl OrgHarness {
             .merge(super::invite::router())
             .merge(super::join::router())
             .merge(super::domain_prompt::router())
+            .merge(crate::commercial::settings_page::router())
             .route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 crate::csrf::middleware,

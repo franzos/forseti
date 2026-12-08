@@ -220,8 +220,8 @@ pub(crate) async fn run() -> anyhow::Result<()> {
 
     // `store::load` falls back to `Unlicensed` on missing row or verification failure, so OSS and stale-key deployments boot cleanly.
     let grace_days = commercial::GRACE_DAYS;
-    let initial_status = commercial::store::load(&db, grace_days).await;
-    let license = LicenseHandle::new(initial_status, grace_days);
+    let license = LicenseHandle::new(commercial::LicenseStatus::Unlicensed, grace_days);
+    license.swap(commercial::store::load(&db, license.verifier(), grace_days).await);
     // Status is otherwise only recomputed at boot / activate, so a license that booted Active never crosses into grace.
     background.push(commercial::spawn_reclassify(
         license.clone(),

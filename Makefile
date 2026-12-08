@@ -345,7 +345,7 @@ license-fixtures: ## Mint tests/fixtures/license/{active,expired,web-signed}.blo
 # at licenses.gofranz.com produces, so activating it proves the two-key path.
 	cd $(LICENSE_ISSUER_DIR) && cargo run -p signet-issuer --release --quiet -- \
 		issue --product forseti --tier business \
-		--private-key keys/forseti/web-private.bin \
+		--private-key keys/forseti/web-private.der \
 		--feature orgs --feature saml --feature linux_auth --feature observability \
 		--max-orgs 25 --max-seats 500 \
 		--customer "E2E Web Test" --email "e2e@example.com" \

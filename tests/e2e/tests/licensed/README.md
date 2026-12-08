@@ -29,7 +29,7 @@ How it works:
    seeds the admin, builds Forseti.
 2. Checks out the sibling issuer repo (`ory-frontend-license`, the same minter
    `make license-fixtures` shells out to), decodes the secret key into
-   `keys/private.bin`, and runs the issuer CLI's `issue` subcommand for a
+   `keys/forseti/private.der`, and runs the issuer CLI's `issue` subcommand for a
    **lifetime** `business` blob with `--feature orgs --feature saml`. Output
    goes to `tests/fixtures/license/active.blob` — the path `make e2e-licensed`
    reads. The decoded key file is deleted as soon as the blob is signed.
@@ -52,7 +52,7 @@ and external PRs never go red on a missing secret):
 
 | Secret | What it is |
 | --- | --- |
-| `FORSETI_LICENSE_ISSUER_KEY` | **base64** of the 32-byte Ed25519 private key — the private half of the keypair whose public half is committed at `src/commercial/pubkey.bin`. Produce it with `base64 -w0 keys/private.bin` against the issuer repo's key. |
+| `FORSETI_LICENSE_ISSUER_KEY` | **base64** of the ML-DSA-65 + Ed25519 composite private key (PKCS#8 DER) — the private half of the keypair whose public half is committed at `src/commercial/pubkey.der`. Produce it with `base64 -w0 keys/forseti/private.der` against the issuer repo's key. |
 | `FORSETI_LICENSE_ISSUER_REPO` | `owner/repo` of the private issuer repo (e.g. `franzgeffke/ory-frontend-license`). |
 | `FORSETI_LICENSE_ISSUER_TOKEN` | A PAT (or fine-grained token / deploy key) with read access to that private repo, so the runner can check it out and build the minter. |
 
@@ -62,8 +62,8 @@ and external PRs never go red on a missing secret):
   is short-lived (one CI run), written under `tests/fixtures/license/`, and
   never committed — `.gitignore` keeps that directory out of git and is not
   weakened for this.
-- The key must match `src/commercial/pubkey.bin`. If you ever rotate the issuer
-  keypair, re-commit the new `pubkey.bin` **and** update
+- The key must match `src/commercial/pubkey.der`. If you ever rotate the issuer
+  keypair, re-commit the new `pubkey.der` **and** update
   `FORSETI_LICENSE_ISSUER_KEY` in the same change, or the boot-time
   verification fails and the job's "license is live" check trips.
 - The blob is minted as a lifetime license so it never expires mid-run; the

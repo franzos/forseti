@@ -12,6 +12,7 @@
 
 use chrono::Utc;
 use diesel::prelude::*;
+use signetlib::Verifier;
 
 use crate::commercial::license::{License, LicenseStatus, classify};
 use crate::commercial::verify;
@@ -50,17 +51,17 @@ struct UpsertRow {
 /// Read + verify the persisted license at boot. Returns
 /// [`LicenseStatus::Unlicensed`] when the table is empty (OSS-tier).
 ///
-/// Verification failure on a previously-accepted blob (e.g. someone
-/// rotated the pubkey but didn't re-issue) logs a warning and falls back
-/// to `Unlicensed` so Forseti still boots — the operator has to
-/// re-activate via the settings page.
-pub async fn load(db: &DbPool, grace_days: i64) -> LicenseStatus {
+/// Verification failure on a previously-accepted blob (e.g. a rotated key
+/// that wasn't re-issued, or a v1 blob) logs a warning and falls back to
+/// `Unlicensed` so Forseti still boots — the operator has to re-activate
+/// via the settings page.
+pub async fn load(db: &DbPool, verifier: &Verifier, grace_days: i64) -> LicenseStatus {
     let status = match read_row(db).await {
         Ok(None) => LicenseStatus::Unlicensed,
-        Ok(Some(blob)) => match verify::decode_and_verify(&blob) {
+        Ok(Some(blob)) => match verify::decode_and_verify(verifier, &blob) {
             Ok(license) => classify(license, grace_days, Utc::now()),
             Err(e) => {
-                tracing::warn!(error = %e, "license: persisted blob no longer verifies (likely pubkey rotated); operator must re-activate");
+                tracing::warn!(error = %e, "license: persisted blob no longer verifies; operator must re-activate");
                 LicenseStatus::Unlicensed
             }
         },
@@ -164,4 +165,45 @@ pub async fn clear(db: &DbPool) -> anyhow::Result<()> {
             .map(|_| ())
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commercial::verify::test_issuer::{TestIssuer, V1_BLOB};
+
+    fn placeholder_license() -> License {
+        License {
+            license_id: "v1".into(),
+            customer: "Forseti Test".into(),
+            email: "test@forseti.test".into(),
+            issued_at: Utc::now(),
+            expires_at: None,
+            features: vec![crate::commercial::license::Feature::Orgs],
+            max_orgs: None,
+            max_seats: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_v1_license_boots_unlicensed() {
+        let db = crate::db::test_pool().await;
+        save(&db, V1_BLOB, &placeholder_license()).await.unwrap();
+        let status = load(&db, &verify::embedded_verifier(), 30).await;
+        assert!(matches!(status, LicenseStatus::Unlicensed));
+    }
+
+    #[tokio::test]
+    async fn a_stored_v2_license_reloads() {
+        let issuer = TestIssuer::new();
+        let blob = issuer.issue(None, &["orgs"], None);
+        let license = verify::decode_and_verify(&issuer.verifier(), &blob).unwrap();
+        let db = crate::db::test_pool().await;
+        save(&db, &blob, &license).await.unwrap();
+        assert_eq!(read_row(&db).await.unwrap().as_deref(), Some(blob.as_str()));
+        assert!(matches!(
+            load(&db, &issuer.verifier(), 30).await,
+            LicenseStatus::Active(_)
+        ));
+    }
 }

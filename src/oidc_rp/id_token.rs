@@ -30,7 +30,7 @@ struct Claims {
     nonce: Option<String>,
 }
 
-/// ID token signing algorithms accepted from a provider that pins none.
+/// ID token signing algorithms a provider may pin.
 pub(crate) const ACCEPTED_ALGS: [Algorithm; 8] = [
     Algorithm::RS256,
     Algorithm::RS384,
@@ -44,6 +44,19 @@ pub(crate) const ACCEPTED_ALGS: [Algorithm; 8] = [
 
 pub(crate) const ACCEPTED_ALG_NAMES: &str =
     "RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384";
+
+/// ID token signing algorithms accepted from a provider that pins none: ES256 is opt-in.
+pub(crate) const DEFAULT_ALGS: [Algorithm; 7] = [
+    Algorithm::RS256,
+    Algorithm::RS384,
+    Algorithm::RS512,
+    Algorithm::PS256,
+    Algorithm::PS384,
+    Algorithm::PS512,
+    Algorithm::ES384,
+];
+
+pub(crate) const ES256_NOT_PINNED: &str = "provider signs ID tokens with ES256, which is accepted only when its id_token_signed_response_alg (ID token algorithm) is set to ES256";
 
 /// An `id_token_signed_response_alg` value; `None` unless it names one of [`ACCEPTED_ALGS`].
 pub(crate) fn parse_alg(name: &str) -> Option<Algorithm> {
@@ -104,7 +117,7 @@ fn decoding_key(jwk: &Jwk) -> Result<DecodingKey, &'static str> {
 }
 
 /// Validate `id_token` against the issuer's `jwks` and return its `sub`.
-/// Accepts [`ACCEPTED_ALGS`], or only `pinned` when set; `now` is unix seconds.
+/// Accepts [`DEFAULT_ALGS`], or only `pinned` when set; `now` is unix seconds.
 pub(crate) fn verify(
     id_token: &str,
     jwks: &Jwks,
@@ -177,7 +190,8 @@ fn validate(
     let header = decode_header(id_token).map_err(|_| "ID token header is malformed")?;
     let accepted = match pinned {
         Some(alg) => header.alg == alg,
-        None => ACCEPTED_ALGS.contains(&header.alg),
+        None if header.alg == Algorithm::ES256 => return Err(ES256_NOT_PINNED),
+        None => DEFAULT_ALGS.contains(&header.alg),
     };
     if !accepted {
         return Err("ID token algorithm not accepted");
@@ -372,8 +386,8 @@ XEH6zw62Un2IKQvFhYpW5WvWhJckGsdZ8NLQEYOVgwD9dN/LPiXeKLchPJ/xsRXH
     }
 
     #[test]
-    fn every_accepted_algorithm_verifies_with_a_matching_key() {
-        for alg in ACCEPTED_ALGS {
+    fn every_default_algorithm_verifies_with_a_matching_key() {
+        for alg in DEFAULT_ALGS {
             let token = mint(alg, None, &claims());
             assert_eq!(
                 verify(&token, &all_jwks(), None, ISS, CLIENT, NONCE, NOW),
@@ -381,6 +395,45 @@ XEH6zw62Un2IKQvFhYpW5WvWhJckGsdZ8NLQEYOVgwD9dN/LPiXeKLchPJ/xsRXH
                 "{alg:?}"
             );
         }
+        assert_eq!(
+            DEFAULT_ALGS.to_vec(),
+            ACCEPTED_ALGS
+                .into_iter()
+                .filter(|a| *a != Algorithm::ES256)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn es256_refused_unless_pinned() {
+        let token = mint(Algorithm::ES256, Some("ec-1"), &claims());
+        assert_eq!(check(&token).unwrap_err(), ES256_NOT_PINNED);
+        assert_eq!(
+            verify(
+                &token,
+                &default_jwks(),
+                Some(Algorithm::ES256),
+                ISS,
+                CLIENT,
+                NONCE,
+                NOW
+            )
+            .unwrap(),
+            "42"
+        );
+        assert_eq!(
+            verify(
+                &token,
+                &default_jwks(),
+                Some(Algorithm::ES384),
+                ISS,
+                CLIENT,
+                NONCE,
+                NOW
+            )
+            .unwrap_err(),
+            "ID token algorithm not accepted"
+        );
     }
 
     #[test]
@@ -396,7 +449,16 @@ XEH6zw62Un2IKQvFhYpW5WvWhJckGsdZ8NLQEYOVgwD9dN/LPiXeKLchPJ/xsRXH
         for (alg, key) in cases {
             let token = mint(alg, Some("k"), &claims());
             assert_eq!(
-                verify(&token, &jwks(json!([key])), None, ISS, CLIENT, NONCE, NOW).unwrap_err(),
+                verify(
+                    &token,
+                    &jwks(json!([key])),
+                    Some(alg),
+                    ISS,
+                    CLIENT,
+                    NONCE,
+                    NOW
+                )
+                .unwrap_err(),
                 "no matching signing key",
                 "{alg:?}"
             );
@@ -437,12 +499,16 @@ XEH6zw62Un2IKQvFhYpW5WvWhJckGsdZ8NLQEYOVgwD9dN/LPiXeKLchPJ/xsRXH
         );
     }
 
-    #[test]
-    fn es256_happy_path() {
-        assert_eq!(
-            check(&mint(Algorithm::ES256, Some("ec-1"), &claims())).unwrap(),
-            "42"
-        );
+    fn check_es256(token: &str) -> Result<String, &'static str> {
+        verify(
+            token,
+            &default_jwks(),
+            Some(Algorithm::ES256),
+            ISS,
+            CLIENT,
+            NONCE,
+            NOW,
+        )
     }
 
     #[test]
@@ -452,7 +518,7 @@ XEH6zw62Un2IKQvFhYpW5WvWhJckGsdZ8NLQEYOVgwD9dN/LPiXeKLchPJ/xsRXH
             "42"
         );
         assert_eq!(
-            check(&mint(Algorithm::ES256, None, &claims())).unwrap(),
+            check_es256(&mint(Algorithm::ES256, None, &claims())).unwrap(),
             "42"
         );
     }
@@ -479,7 +545,7 @@ XEH6zw62Un2IKQvFhYpW5WvWhJckGsdZ8NLQEYOVgwD9dN/LPiXeKLchPJ/xsRXH
             "no matching signing key"
         );
         assert_eq!(
-            check(&mint(Algorithm::ES256, Some("rsa-1"), &claims())).unwrap_err(),
+            check_es256(&mint(Algorithm::ES256, Some("rsa-1"), &claims())).unwrap_err(),
             "no matching signing key"
         );
     }
@@ -491,7 +557,19 @@ XEH6zw62Un2IKQvFhYpW5WvWhJckGsdZ8NLQEYOVgwD9dN/LPiXeKLchPJ/xsRXH
         assert!(verify(&token, &enc, None, ISS, CLIENT, NONCE, NOW).is_err());
         let p384 = jwks(json!([{"kty": "EC", "kid": "k", "crv": "P-384", "x": EC_X, "y": EC_Y}]));
         let token = mint(Algorithm::ES256, Some("k"), &claims());
-        assert!(verify(&token, &p384, None, ISS, CLIENT, NONCE, NOW).is_err());
+        assert_eq!(
+            verify(
+                &token,
+                &p384,
+                Some(Algorithm::ES256),
+                ISS,
+                CLIENT,
+                NONCE,
+                NOW
+            )
+            .unwrap_err(),
+            "no matching signing key"
+        );
     }
 
     #[test]
@@ -623,7 +701,10 @@ XEH6zw62Un2IKQvFhYpW5WvWhJckGsdZ8NLQEYOVgwD9dN/LPiXeKLchPJ/xsRXH
                 Some("ec-1"),
                 &with(json!({ "nonce": nonce })),
             );
-            assert_eq!(check(&token).unwrap_err(), "ID token nonce does not match");
+            assert_eq!(
+                check_es256(&token).unwrap_err(),
+                "ID token nonce does not match"
+            );
         }
     }
 

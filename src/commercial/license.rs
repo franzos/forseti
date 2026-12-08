@@ -1,7 +1,7 @@
 //! License data model — what Forseti carries in memory after
 //! [`crate::commercial::verify::decode_and_verify`] has accepted a blob.
 //!
-//! The on-wire `Claims` shape (in `forseti-license/src/claims.rs`) is
+//! The on-wire `Claims` shape (`signetlib::claims::Claims`) is
 //! deliberately stringly-typed for forward compatibility; this module
 //! normalises it into typed enums so the rest of Forseti pattern-matches
 //! against [`Feature`] instead of stringly-typed claims.

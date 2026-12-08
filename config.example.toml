@@ -331,7 +331,8 @@ support_email = "support@example.com"
 # Default `scopes`: ["openid", "email", "profile"] for oidc,
 # ["read:user", "user:email"] for github. Optional `id_token_signed_response_alg`
 # (oidc only) accepts only that ID token algorithm; unset accepts RS256, RS384,
-# RS512, PS256, PS384, PS512, ES256 and ES384. Links are stored by (id, subject):
+# RS512, PS256, PS384, PS512 and ES384. ES256 is accepted only when pinned
+# here. Links are stored by (id, subject):
 # never point an existing `id` at another issuer or kind, add a new entry.
 # [[identity.oidc_providers]]
 # id = "google"

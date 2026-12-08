@@ -101,7 +101,7 @@ enum Source {
 
 struct OidcSource {
     issuer: String,
-    /// `id_token_signed_response_alg`; `None` accepts [`id_token::ACCEPTED_ALGS`].
+    /// `id_token_signed_response_alg`; `None` accepts [`id_token::DEFAULT_ALGS`].
     id_token_alg: Option<jsonwebtoken::Algorithm>,
     cache: Mutex<Cache>,
 }
