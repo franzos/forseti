@@ -99,6 +99,9 @@ pub struct LogoutRequest {
     pub rp_initiated: Option<bool>,
     pub sid: Option<String>,
     pub subject: Option<String>,
+    /// As the client sent it, not yet checked against its registered URIs.
+    #[serde(default)]
+    pub post_logout_redirect_uri: Option<String>,
 }
 
 /// A granted consent.

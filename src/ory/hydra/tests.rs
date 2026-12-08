@@ -1254,6 +1254,7 @@ async fn get_logout_request_sends_the_challenge_and_decodes() {
             rp_initiated: Some(true),
             sid: Some(SID.into()),
             subject: Some(SUBJECT.into()),
+            post_logout_redirect_uri: Some("http://127.0.0.1:9999/bye".into()),
         }
     );
 }

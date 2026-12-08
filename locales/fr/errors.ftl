@@ -3,12 +3,13 @@ error-reference-id = ID de référence :
 error-cta-back-to-sign-in = Retour à la connexion
 
 # Confirmation de déconnexion OAuth
-logout-card-title = Se déconnecter de toutes les applications ?
-logout-card-subtitle = Cela mettra fin à votre session avec { $brand } et notifiera chaque application à laquelle vous vous êtes connecté.
-logout-body-text = L'application qui vous a demandé de vous déconnecter sera informée que la demande est terminée. Certaines applications peuvent conserver des données en cache pendant un court moment ; se déconnecter ici met fin à la session sur { $brand }.
+logout-card-title = Se déconnecter aussi de { $brand } ?
+logout-card-title-direct = Se déconnecter de { $brand } ?
+logout-card-subtitle = Cela met fin à votre session { $brand } et demande à toutes les applications auxquelles vous vous êtes connecté avec elle de vous déconnecter.
+logout-body-text = Si vous restez connecté, votre compte { $brand } et vos autres applications restent connectés et vous revenez à l'application.
 logout-body-text-direct = Certaines applications peuvent conserver des données en cache pendant un court moment ; se déconnecter ici met fin à la session sur { $brand }.
-logout-action-sign-out = Se déconnecter
-logout-action-cancel = Annuler
+logout-action-sign-out = Se déconnecter partout
+logout-action-cancel = Rester connecté
 
 # Titres et corps de dialogue admin utilisés par render_admin_error aux points d'appel disposant d'une locale.
 # Les points d'appel sans locale (fonctions utilitaires, limites d'erreur) conservent leurs littéraux anglais.

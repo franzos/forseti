@@ -3,12 +3,13 @@ error-reference-id = 参考编号：
 error-cta-back-to-sign-in = 返回登录
 
 # OAuth logout confirmation
-logout-card-title = 要退出所有应用吗？
-logout-card-subtitle = 这将结束你在 { $brand } 的会话，并通知你登录过的每个应用。
-logout-body-text = 发起退出请求的应用会收到完成通知。部分应用可能会在短时间内保留本地缓存数据；在此退出会结束你在 { $brand } 的会话。
+logout-card-title = 要同时退出 { $brand } 吗？
+logout-card-title-direct = 要退出 { $brand } 吗？
+logout-card-subtitle = 这将结束你在 { $brand } 的会话，并通知你用它登录的所有应用将你退出。
+logout-body-text = 保持登录后，你的 { $brand } 账户和其他应用将保持登录状态，并返回该应用。
 logout-body-text-direct = 部分应用可能会在短时间内保留本地缓存数据；在此退出会结束你在 { $brand } 的会话。
-logout-action-sign-out = 退出登录
-logout-action-cancel = 取消
+logout-action-sign-out = 全部退出登录
+logout-action-cancel = 保持登录
 
 # Admin dialog titles and bodies used by render_admin_error at call sites that have a locale.
 # Call sites without a locale (helper functions, error boundaries) keep their English literals.

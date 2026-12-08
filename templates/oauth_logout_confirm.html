@@ -1,7 +1,7 @@
 {% extends "card.html" %}
 
-{% block title %}{{ chrome.t("logout-card-title") }} &middot; {{ chrome.brand.name }}{% endblock %}
-{% block card_title %}{{ chrome.t("logout-card-title") }}{% endblock %}
+{% block title %}{% if app_initiated %}{{ chrome.tv1("logout-card-title", "brand", &chrome.brand.name) }}{% else %}{{ chrome.tv1("logout-card-title-direct", "brand", &chrome.brand.name) }}{% endif %} &middot; {{ chrome.brand.name }}{% endblock %}
+{% block card_title %}{% if app_initiated %}{{ chrome.tv1("logout-card-title", "brand", &chrome.brand.name) }}{% else %}{{ chrome.tv1("logout-card-title-direct", "brand", &chrome.brand.name) }}{% endif %}{% endblock %}
 {% block card_subtitle %}
   {{ chrome.tv1("logout-card-subtitle", "brand", &chrome.brand.name) }}
 {% endblock %}
@@ -25,7 +25,7 @@
               class="bg-primary text-on-primary font-label-md text-label-md font-bold px-4 py-2 rounded-lg hover:opacity-90 transition-opacity">
         {{ chrome.t("logout-action-sign-out") }}
       </button>
-      <a href="/"
+      <a href="{{ cancel_url }}"
          class="font-label-md text-label-md text-on-surface-variant border border-outline-variant rounded-lg px-4 py-2 text-center hover:bg-surface-container-high transition-colors">
         {{ chrome.t("logout-action-cancel") }}
       </a>

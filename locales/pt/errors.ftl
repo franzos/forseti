@@ -3,12 +3,13 @@ error-reference-id = ID de referência:
 error-cta-back-to-sign-in = Voltar ao início de sessão
 
 # Confirmação de terminar sessão OAuth
-logout-card-title = Terminar sessão em todas as aplicações?
-logout-card-subtitle = Isto encerrará a sua sessão com o { $brand } e notificará todas as aplicações onde iniciou sessão.
-logout-body-text = A aplicação que lhe pediu para terminar sessão será informada de que o pedido foi concluído. Algumas aplicações podem manter dados locais em cache durante algum tempo; terminar sessão aqui encerra a sessão no { $brand }.
+logout-card-title = Terminar sessão também em { $brand }?
+logout-card-title-direct = Terminar sessão em { $brand }?
+logout-card-subtitle = Isto termina a sua sessão em { $brand } e pede a todas as aplicações em que iniciou sessão com ela que terminem a sua sessão.
+logout-body-text = Se mantiver a sessão iniciada, a sua conta { $brand } e as suas outras aplicações continuam com sessão iniciada e regressa à aplicação.
 logout-body-text-direct = Algumas aplicações podem manter dados locais em cache durante algum tempo; terminar sessão aqui encerra a sessão no { $brand }.
-logout-action-sign-out = Terminar sessão
-logout-action-cancel = Cancelar
+logout-action-sign-out = Terminar sessão em todo o lado
+logout-action-cancel = Manter sessão iniciada
 
 # Títulos e textos de diálogo de administração usados por render_admin_error nas chamadas que têm um locale.
 # As chamadas sem locale (funções auxiliares, limites de erro) mantêm os seus literais em inglês.

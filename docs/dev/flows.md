@@ -601,7 +601,7 @@ Steps:
 
 If Kratos is unreachable the handler still redirects to `/login` so the user sees *something* — their session cookie stays intact, they can retry.
 
-This is the Kratos session logout. OAuth client logout (RP-initiated, Hydra) is handled by `/oauth/logout` (`src/oauth/logout.rs:38`) and is out of scope here.
+This is the Kratos session logout. OAuth client logout (RP-initiated, Hydra) is handled by `/oauth/logout` (`src/oauth/logout.rs:42`) and is out of scope here.
 
 ```mermaid
 sequenceDiagram
@@ -1866,20 +1866,25 @@ skips the screen. The admin list's "Self-registered" pill covers both
 ### OAuth Client Logout (RP-initiated)
 
 `GET /oauth/logout?logout_challenge=...` — handler `oauth_logout`
-(`src/oauth/logout.rs:38`), template `templates/oauth_logout_confirm.html`.
+(`src/oauth/logout.rs:42`), template `templates/oauth_logout_confirm.html`.
 
-`POST /oauth/logout` — `oauth_logout_submit` (`src/oauth/logout.rs:70`).
+`POST /oauth/logout` — `oauth_logout_submit` (`src/oauth/logout.rs:89`).
 
 The GET handler used to tear down the session immediately, which meant a
 malicious link could sign someone out without their interaction. It now
 just validates the challenge (`HydraBackend::get_logout_request`) and renders a
 confirmation page; the actual tear-down only happens on the POST.
 
+The page's "Stay signed in" link goes to the request's
+`post_logout_redirect_uri` while the client registers it (`cancel_target`,
+`src/oauth/logout.rs:69`), without `state`, and to `/` otherwise. The
+challenge is left to expire.
+
 POST path:
 
 1. CSRF check.
 2. Re-fetch the logout request and check that this browser may end it
-   (`caller_may_end`, `src/oauth/logout.rs:113`). Hydra skips its own
+   (`caller_may_end`, `src/oauth/logout.rs:132`). Hydra skips its own
    browser check for RP-initiated logout, so Forseti binds it here:
    - A request without a subject is refused.
    - A browser with a Kratos session may only end its own subject's

@@ -301,6 +301,7 @@ pub(super) async fn get_logout_request(db: &DbPool, challenge: &str) -> Result<L
         rp_initiated: Some(row.client_id.is_some()),
         sid: Some(row.sid),
         subject: Some(row.subject),
+        post_logout_redirect_uri: row.post_logout_redirect_uri,
     })
 }
 

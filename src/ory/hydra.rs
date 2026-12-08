@@ -177,6 +177,23 @@ fn with_nested_clients<T: DeserializeOwned>(mut v: Value) -> Result<T, CallError
     decode(v)
 }
 
+/// Hydra carries the logout parameters only inside `request_url`.
+fn lift_post_logout_uri(mut v: Value) -> Value {
+    let uri = v
+        .get("request_url")
+        .and_then(Value::as_str)
+        .and_then(|u| u.split_once('?'))
+        .and_then(|(_, query)| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .find(|(k, _)| k == "post_logout_redirect_uri")
+        })
+        .map(|(_, uri)| uri.into_owned());
+    if let (Some(uri), Some(obj)) = (uri, v.as_object_mut()) {
+        obj.insert("post_logout_redirect_uri".into(), uri.into());
+    }
+    v
+}
+
 // --- Request bodies -----------------------------------------------------
 
 #[derive(Serialize)]
@@ -410,6 +427,7 @@ impl HydraBackend {
             .query(&[("logout_challenge", challenge)]);
         send_json(req)
             .await
+            .map(lift_post_logout_uri)
             .and_then(with_nested_clients)
             .map_err(|e| anyhow::anyhow!("hydra get_logout_request failed: {e}"))
     }

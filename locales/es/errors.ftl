@@ -3,12 +3,13 @@ error-reference-id = ID de referencia:
 error-cta-back-to-sign-in = Volver al inicio de sesión
 
 # Confirmación de cierre de sesión de OAuth
-logout-card-title = ¿Cerrar sesión en todas las aplicaciones?
-logout-card-subtitle = Esto finalizará su sesión con { $brand } y notificará a todas las aplicaciones en las que inició sesión.
-logout-body-text = Se informará a la aplicación que le pidió cerrar sesión de que la solicitud se ha completado. Algunas aplicaciones pueden conservar datos en caché durante un breve tiempo; cerrar sesión aquí finaliza la sesión en { $brand }.
+logout-card-title = ¿Cerrar sesión también en { $brand }?
+logout-card-title-direct = ¿Cerrar sesión en { $brand }?
+logout-card-subtitle = Esto finaliza su sesión en { $brand } y pide a todas las aplicaciones en las que inició sesión con ella que cierren su sesión.
+logout-body-text = Si mantiene la sesión iniciada, su cuenta de { $brand } y sus otras aplicaciones seguirán con la sesión iniciada y volverá a la aplicación.
 logout-body-text-direct = Algunas aplicaciones pueden conservar datos en caché durante un breve tiempo; cerrar sesión aquí finaliza la sesión en { $brand }.
-logout-action-sign-out = Cerrar sesión
-logout-action-cancel = Cancelar
+logout-action-sign-out = Cerrar sesión en todas partes
+logout-action-cancel = Mantener la sesión iniciada
 
 # Títulos y textos de los diálogos de administración usados por render_admin_error en los puntos de llamada que tienen una configuración regional.
 # Los puntos de llamada sin configuración regional (funciones auxiliares, límites de error) conservan sus literales en inglés.

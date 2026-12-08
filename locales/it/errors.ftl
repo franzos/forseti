@@ -3,12 +3,13 @@ error-reference-id = ID di riferimento:
 error-cta-back-to-sign-in = Torna all'accesso
 
 # Conferma di logout OAuth
-logout-card-title = Uscire da tutte le app?
-logout-card-subtitle = Questo terminerà la tua sessione con { $brand } e notificherà tutte le app a cui hai effettuato l'accesso.
-logout-body-text = L'app che ti ha chiesto di uscire riceverà conferma del completamento della richiesta. Alcune app potrebbero mantenere dati nella cache locale per un breve periodo; uscendo qui termini la sessione su { $brand }.
+logout-card-title = Uscire anche da { $brand }?
+logout-card-title-direct = Uscire da { $brand }?
+logout-card-subtitle = Questo termina la tua sessione su { $brand } e chiede a tutte le app a cui hai effettuato l'accesso con essa di disconnetterti.
+logout-body-text = Se resti connesso, il tuo account { $brand } e le altre app restano connessi e torni all'app.
 logout-body-text-direct = Alcune app potrebbero mantenere dati nella cache locale per un breve periodo; uscendo qui termini la sessione su { $brand }.
-logout-action-sign-out = Esci
-logout-action-cancel = Annulla
+logout-action-sign-out = Esci ovunque
+logout-action-cancel = Resta connesso
 
 # Titoli e testi dei dialoghi admin usati da render_admin_error nei punti di chiamata che hanno una locale.
 # I punti di chiamata senza locale (funzioni di supporto, error boundary) mantengono i loro testi in inglese.

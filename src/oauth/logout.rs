@@ -33,6 +33,7 @@ struct OAuthLogoutConfirmTemplate {
     /// A client named itself on the logout request (`id_token_hint` or
     /// `client_id`), so "the app that asked" is true.
     app_initiated: bool,
+    cancel_url: String,
 }
 
 /// `/oauth/logout?logout_challenge=...` — Hydra's RP-initiated logout
@@ -59,7 +60,23 @@ pub(crate) async fn oauth_logout(
         chrome,
         logout_challenge: challenge,
         app_initiated: req.client.is_some(),
+        cancel_url: cancel_target(&req),
     })
+}
+
+/// Where declining returns: the request's `post_logout_redirect_uri` while the
+/// client registers it, otherwise the portal. No `state`: the logout didn't happen.
+fn cancel_target(req: &LogoutRequest) -> String {
+    req.post_logout_redirect_uri
+        .as_deref()
+        .filter(|uri| crate::oauth::continue_nav::is_http_url(uri))
+        .filter(|uri| {
+            req.client
+                .iter()
+                .flat_map(|c| c.post_logout_redirect_uris.iter().flatten())
+                .any(|registered| registered == uri)
+        })
+        .map_or_else(|| "/".to_string(), str::to_string)
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,5 +149,40 @@ async fn caller_may_end(
     match req.sid.as_deref().filter(|s| !s.is_empty()) {
         Some(sid) => super::login::stale_sid_is_abandoned(state, sid, subject).await,
         None => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::oauth::OAuthClient;
+
+    fn request(uri: Option<&str>, registered: &[&str]) -> LogoutRequest {
+        LogoutRequest {
+            client: Some(OAuthClient {
+                post_logout_redirect_uris: Some(registered.iter().map(|u| u.to_string()).collect()),
+                ..Default::default()
+            }),
+            post_logout_redirect_uri: uri.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cancel_returns_to_a_registered_post_logout_uri_only() {
+        let app = "https://app.example/logged-out";
+        assert_eq!(cancel_target(&request(Some(app), &[app])), app);
+        assert_eq!(
+            cancel_target(&request(Some("https://evil.example/"), &[app])),
+            "/"
+        );
+        assert_eq!(cancel_target(&request(None, &[app])), "/");
+        let js = "javascript:alert(1)";
+        assert_eq!(cancel_target(&request(Some(js), &[js])), "/");
+        let no_client = LogoutRequest {
+            post_logout_redirect_uri: Some(app.into()),
+            ..Default::default()
+        };
+        assert_eq!(cancel_target(&no_client), "/");
     }
 }

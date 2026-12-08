@@ -68,7 +68,7 @@ pub(crate) fn continue_to_app(target: &str, locale: &LanguageIdentifier) -> Resp
     })
 }
 
-fn is_http_url(raw: &str) -> bool {
+pub(crate) fn is_http_url(raw: &str) -> bool {
     url::Url::parse(raw).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
 }
 

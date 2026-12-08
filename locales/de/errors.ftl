@@ -3,12 +3,13 @@ error-reference-id = Referenz-ID:
 error-cta-back-to-sign-in = Zurück zur Anmeldung
 
 # OAuth-Abmeldebestätigung
-logout-card-title = Von allen Apps abmelden?
-logout-card-subtitle = Dadurch wird Ihre Sitzung bei { $brand } beendet und alle Apps, bei denen Sie angemeldet sind, werden benachrichtigt.
-logout-body-text = Die App, die Ihre Abmeldung angefordert hat, wird über den abgeschlossenen Vorgang informiert. Einige Apps behalten möglicherweise kurzzeitig Daten im Cache; die Abmeldung hier beendet die Sitzung bei { $brand }.
+logout-card-title = Auch bei { $brand } abmelden?
+logout-card-title-direct = Bei { $brand } abmelden?
+logout-card-subtitle = Dadurch wird Ihre Sitzung bei { $brand } beendet und alle Apps, bei denen Sie damit angemeldet sind, werden aufgefordert, Sie abzumelden.
+logout-body-text = Wenn Sie angemeldet bleiben, bleiben Ihr { $brand }-Konto und Ihre anderen Apps angemeldet und Sie kehren zur App zurück.
 logout-body-text-direct = Einige Apps behalten möglicherweise kurzzeitig Daten im Cache; die Abmeldung hier beendet die Sitzung bei { $brand }.
-logout-action-sign-out = Abmelden
-logout-action-cancel = Abbrechen
+logout-action-sign-out = Überall abmelden
+logout-action-cancel = Angemeldet bleiben
 
 # Admin-Dialog-Titel und -Texte für render_admin_error an Aufrufstellen mit Locale.
 # Aufrufstellen ohne Locale (Hilfsfunktionen, Fehlergrenzen) behalten ihre englischen Literale.

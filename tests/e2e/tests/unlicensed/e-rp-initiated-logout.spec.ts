@@ -102,14 +102,17 @@ test('RP-initiated logout clears the session and redirects to post_logout_redire
 
   await page.goto(logoutUrl.toString());
 
-  // 5. Assert: confirm page rendered. The portal template's heading is
-  //    "Sign out of all apps?" and the submit button says "Sign out".
-  //    Match the button label rather than the heading copy so a small
-  //    h1 rewrite doesn't flake the test.
+  // 5. Assert: confirm page rendered. Match the submit button rather
+  //    than the heading copy so a small h1 rewrite doesn't flake the test.
   await expect(
     page.locator('form[action="/oauth/logout"] button[type="submit"]'),
   ).toBeVisible();
   expect(page.url()).toMatch(/\/oauth\/logout/);
+  // Declining returns to the app, without `state`.
+  await expect(page.locator('form[action="/oauth/logout"] a')).toHaveAttribute(
+    'href',
+    POST_LOGOUT_URI,
+  );
 
   // 6. Click "Sign out". The portal does the Kratos session teardown +
   //    Hydra accept_logout, then 303s to the post_logout_redirect_uri.

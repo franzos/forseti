@@ -3,12 +3,13 @@ error-reference-id = Reference ID:
 error-cta-back-to-sign-in = Back to sign in
 
 # OAuth logout confirmation
-logout-card-title = Sign out of all apps?
-logout-card-subtitle = This will end your session with { $brand } and notify every app you signed in to.
-logout-body-text = The app that asked you to sign out will be told the request is complete. Some apps may keep local data cached for a short while; signing out here ends the session at { $brand }.
+logout-card-title = Sign out of { $brand } too?
+logout-card-title-direct = Sign out of { $brand }?
+logout-card-subtitle = This ends your { $brand } session and tells every app that uses it to sign you out.
+logout-body-text = Staying signed in keeps your { $brand } account and your other apps signed in, and takes you back to the app.
 logout-body-text-direct = Some apps may keep local data cached for a short while; signing out here ends the session at { $brand }.
-logout-action-sign-out = Sign out
-logout-action-cancel = Cancel
+logout-action-sign-out = Sign out everywhere
+logout-action-cancel = Stay signed in
 
 # Admin dialog titles and bodies used by render_admin_error at call sites that have a locale.
 # Call sites without a locale (helper functions, error boundaries) keep their English literals.
