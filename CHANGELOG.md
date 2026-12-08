@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.39] - 2026-12-08
+
+### Changed
+- License keys are signed with ML-DSA-65 plus Ed25519; v1 keys are no longer accepted
+- Upstream ID tokens signed with ES256 need `id_token_signed_response_alg = "ES256"`
+
 ## [0.2.38] - 2026-12-08
 
 ### Changed
