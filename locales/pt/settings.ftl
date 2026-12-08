@@ -128,6 +128,7 @@ settings-2fa-recovery-desc = Códigos de utilização única que lhe permitem in
 settings-2fa-recovery-active = Ativos
 settings-2fa-recovery-save-strong = Guarde-os agora.
 settings-2fa-recovery-save-suffix = Guarde-os num local seguro. Um gestor de palavras-passe funciona bem.
+settings-2fa-recovery-save-suffix-once = Não serão mostrados novamente. Guarde-os num local seguro. Um gestor de palavras-passe funciona bem.
 settings-2fa-recovery-not-offered = Os códigos de recuperação não são atualmente disponibilizados pelo seu servidor.
 settings-2fa-webauthn-heading = Chaves de segurança e chaves de acesso
 settings-2fa-webauthn-desc = Utilize uma chave de hardware (YubiKey, Titan) ou uma chave de acesso de plataforma (Touch ID, Windows Hello) como segundo fator.

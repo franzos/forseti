@@ -129,7 +129,7 @@
       {% if show_lookup_codes %}
         <div class="bg-surface-container border border-outline-variant rounded-lg p-stack-md">
           <p class="font-body-sm text-body-sm text-on-surface mb-stack-sm">
-            <strong>{{ chrome.t("settings-2fa-recovery-save-strong") }}</strong> {{ chrome.t("settings-2fa-recovery-save-suffix") }}
+            <strong>{{ chrome.t("settings-2fa-recovery-save-strong") }}</strong> {% if lookup_codes_shown_once %}{{ chrome.t("settings-2fa-recovery-save-suffix-once") }}{% else %}{{ chrome.t("settings-2fa-recovery-save-suffix") }}{% endif %}
           </p>
           <ul class="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono text-body-sm text-on-surface">
             {% for code in lookup_codes %}

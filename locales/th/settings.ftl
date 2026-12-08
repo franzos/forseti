@@ -128,6 +128,7 @@ settings-2fa-recovery-desc = รหัสใช้ครั้งเดียว
 settings-2fa-recovery-active = ใช้งานอยู่
 settings-2fa-recovery-save-strong = บันทึกรหัสเหล่านี้ตอนนี้
 settings-2fa-recovery-save-suffix = เก็บไว้ในที่ปลอดภัย โปรแกรมจัดการรหัสผ่านใช้ได้ดี
+settings-2fa-recovery-save-suffix-once = รหัสจะไม่ถูกแสดงอีก เก็บไว้ในที่ปลอดภัย โปรแกรมจัดการรหัสผ่านใช้ได้ดี
 settings-2fa-recovery-not-offered = เซิร์ฟเวอร์ของคุณไม่ได้เสนอรหัสกู้คืนในขณะนี้
 settings-2fa-webauthn-heading = กุญแจความปลอดภัยและ passkey
 settings-2fa-webauthn-desc = ใช้กุญแจฮาร์ดแวร์ (YubiKey, Titan) หรือ passkey ระดับแพลตฟอร์ม (Touch ID, Windows Hello) เป็นปัจจัยที่สองของคุณ

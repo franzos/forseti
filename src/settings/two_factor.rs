@@ -40,6 +40,8 @@ pub(crate) struct Settings2faTemplate {
     /// losing the device means permanent lockout. Drives the warning banner.
     pub(crate) needs_recovery_codes: bool,
     pub(crate) show_lookup_codes: bool,
+    /// The native backend has no reveal, so shown codes can't be fetched again.
+    pub(crate) lookup_codes_shown_once: bool,
     /// Empty when the operator hasn't enabled webauthn in `kratos.yml`.
     pub(crate) webauthn_nodes: Vec<InputView>,
     pub(crate) webauthn_enabled: bool,
@@ -155,6 +157,7 @@ fn render_2fa(
         lookup_enrolled,
         needs_recovery_codes,
         show_lookup_codes,
+        lookup_codes_shown_once: cfg!(feature = "identity-native"),
         webauthn_nodes,
         webauthn_enabled,
         webauthn_scripts,

@@ -128,6 +128,7 @@ settings-2fa-recovery-desc = رموز لمرة واحدة تتيح لك تسجي
 settings-2fa-recovery-active = نشطة
 settings-2fa-recovery-save-strong = احفظها الآن.
 settings-2fa-recovery-save-suffix = خزّنها في مكان آمن. مدير كلمات المرور خيار جيد.
+settings-2fa-recovery-save-suffix-once = لن تُعرَض مرة أخرى. خزّنها في مكان آمن. مدير كلمات المرور خيار جيد.
 settings-2fa-recovery-not-offered = رموز الاسترداد غير متاحة حاليًا من خادمك.
 settings-2fa-webauthn-heading = مفاتيح الأمان ومفاتيح المرور
 settings-2fa-webauthn-desc = استخدم مفتاح أجهزة (YubiKey، Titan) أو مفتاح مرور منصّة (Touch ID، Windows Hello) كعاملك الثاني.

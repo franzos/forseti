@@ -128,6 +128,7 @@ settings-2fa-recovery-desc = Одноразовые коды, позволяющ
 settings-2fa-recovery-active = Активны
 settings-2fa-recovery-save-strong = Сохраните их сейчас.
 settings-2fa-recovery-save-suffix = Храните их в надёжном месте. Хорошо подойдёт менеджер паролей.
+settings-2fa-recovery-save-suffix-once = Они больше не будут показаны. Храните их в надёжном месте. Хорошо подойдёт менеджер паролей.
 settings-2fa-recovery-not-offered = Коды восстановления сейчас не предлагаются вашим сервером.
 settings-2fa-webauthn-heading = Ключи безопасности и passkey
 settings-2fa-webauthn-desc = Используйте аппаратный ключ (YubiKey, Titan) или платформенный passkey (Touch ID, Windows Hello) в качестве второго фактора.

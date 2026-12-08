@@ -128,6 +128,7 @@ settings-2fa-recovery-desc = One-time codes that let you sign in if you lose acc
 settings-2fa-recovery-active = Active
 settings-2fa-recovery-save-strong = Save these now.
 settings-2fa-recovery-save-suffix = Store them somewhere safe. A password manager works well.
+settings-2fa-recovery-save-suffix-once = They will not be shown again. Store them somewhere safe. A password manager works well.
 settings-2fa-recovery-not-offered = Recovery codes are not currently offered by your server.
 settings-2fa-webauthn-heading = Security keys & passkeys
 settings-2fa-webauthn-desc = Use a hardware key (YubiKey, Titan) or a platform passkey (Touch ID, Windows Hello) as your second factor.

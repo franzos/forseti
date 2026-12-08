@@ -128,6 +128,7 @@ settings-2fa-recovery-desc = Einmalcodes, mit denen Sie sich anmelden können, w
 settings-2fa-recovery-active = Aktiv
 settings-2fa-recovery-save-strong = Speichern Sie diese jetzt.
 settings-2fa-recovery-save-suffix = Bewahren Sie sie an einem sicheren Ort auf. Ein Passwort-Manager eignet sich gut.
+settings-2fa-recovery-save-suffix-once = Sie werden nicht erneut angezeigt. Bewahren Sie sie an einem sicheren Ort auf. Ein Passwort-Manager eignet sich gut.
 settings-2fa-recovery-not-offered = Wiederherstellungscodes werden von Ihrem Server derzeit nicht angeboten.
 settings-2fa-webauthn-heading = Sicherheitsschlüssel & Passkeys
 settings-2fa-webauthn-desc = Verwenden Sie einen Hardware-Schlüssel (YubiKey, Titan) oder einen Plattform-Passkey (Touch ID, Windows Hello) als zweiten Faktor.
