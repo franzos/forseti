@@ -10,7 +10,6 @@
 //! TODO: move to `private_key_jwt` (client publishes a JWKS, Forseti holds
 //! the private key) so there's no shared secret at rest.
 
-#[cfg(feature = "oauth-native")]
 use crate::backend::OAuthBackend;
 use crate::backend::OAuthImpl;
 use crate::backend::oauth::OAuthClient;
@@ -181,7 +180,7 @@ mod tests {
         cfg.hydra.admin_url = "http://127.0.0.1:9".to_string();
         cfg.hydra.public_url = "http://127.0.0.1:9".to_string();
         let db = crate::db::test_pool().await;
-        let oauth = crate::backend::build_oauth(&cfg, &db, &[]);
+        let oauth = crate::backend::build_oauth(&cfg, &db, &crate::secrets::Secrets::single(&[]));
         assert_eq!(pam_client_is_public(&oauth, &cfg.posix).await, Ok(false));
     }
 
@@ -191,7 +190,8 @@ mod tests {
         use diesel::RunQueryDsl;
         let cfg = crate::config::AppConfig::test_fixture();
         let db = crate::db::test_pool().await;
-        let oauth = crate::backend::build_oauth(&cfg, &db, &[0x42; 32]);
+        let oauth =
+            crate::backend::build_oauth(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
         assert_eq!(pam_client_is_public(&oauth, &cfg.posix).await, Ok(false));
 
         oauth

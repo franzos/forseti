@@ -449,6 +449,17 @@ diesel::table! {
 }
 
 diesel::table! {
+    identity_auth_failures (identity_id, authenticator) {
+        identity_id -> Text,
+        authenticator -> Text,
+        failures -> Integer,
+        retry_after -> Nullable<Text>,
+        disabled_at -> Nullable<Text>,
+        updated_at -> Text,
+    }
+}
+
+diesel::table! {
     oauth_signing_keys (kid) {
         kid -> Text,
         alg -> Text,
@@ -513,6 +524,7 @@ diesel::table! {
         error -> Nullable<Text>,
         created_at -> Text,
         expires_at -> Text,
+        redirect_uri_sent -> Integer,
     }
 }
 
@@ -566,6 +578,7 @@ diesel::table! {
         created_at -> Text,
         expires_at -> Text,
         used_at -> Nullable<Text>,
+        redirect_uri_sent -> Integer,
     }
 }
 
@@ -593,6 +606,29 @@ diesel::table! {
     oauth_revoked_tokens (jti) {
         jti -> Text,
         expires_at -> Text,
+    }
+}
+
+diesel::table! {
+    oauth_assertion_jtis (issuer, jti) {
+        issuer -> Text,
+        jti -> Text,
+        expires_at -> Text,
+    }
+}
+
+diesel::table! {
+    oauth_trusted_issuers (id) {
+        id -> Text,
+        issuer -> Text,
+        subject -> Text,
+        any_subject -> Integer,
+        kid -> Text,
+        jwk -> Text,
+        scope -> Text,
+        expires_at -> Text,
+        created_at -> Text,
+        created_by -> Text,
     }
 }
 
@@ -703,12 +739,14 @@ diesel::joinable!(identity_credentials -> identities (identity_id));
 diesel::joinable!(identity_sessions -> identities (identity_id));
 diesel::joinable!(identity_oidc_links -> identities (identity_id));
 diesel::joinable!(identity_webauthn_keys -> identities (identity_id));
+diesel::joinable!(identity_auth_failures -> identities (identity_id));
 diesel::allow_tables_to_appear_in_same_query!(
     identities,
     identity_credentials,
     identity_sessions,
     identity_oidc_links,
-    identity_webauthn_keys
+    identity_webauthn_keys,
+    identity_auth_failures
 );
 diesel::allow_tables_to_appear_in_same_query!(posix_group_members, posix_accounts);
 diesel::allow_tables_to_appear_in_same_query!(oauth_consent_grants, oauth_refresh_tokens);

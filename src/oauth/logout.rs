@@ -9,7 +9,6 @@ use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
 use crate::backend::IdentityBackend;
-#[cfg(feature = "oauth-native")]
 use crate::backend::OAuthBackend;
 use crate::backend::oauth::LogoutRequest;
 use crate::csrf::CsrfForm;

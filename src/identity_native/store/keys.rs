@@ -10,6 +10,8 @@ use webauthn_rs::prelude::{AuthenticationResult, Passkey, SecurityKey};
 
 use super::{OwnedWriter, Refused, Writer, admit, identity_lock};
 use crate::db::DbPool;
+use crate::identity_native::failures::{self, Factor};
+use crate::identity_native::session;
 use crate::schema::{identity_credentials, identity_oidc_links, identity_webauthn_keys};
 use crate::{db_interact, serialized_txn};
 
@@ -200,6 +202,7 @@ pub(in crate::identity_native) async fn add(
                 }
                 other => AddAbort::Db(other),
             })?;
+        failures::clear_in(c, &writer.identity_id, &[Factor::Webauthn]).map_err(AddAbort::Db)?;
         Ok(KeyAdded::Added)
     });
     match outcome {
@@ -273,7 +276,7 @@ where
 
 /// Delete the writer's `kind` key `row_id`, behind its [`admit`]. A passkey goes only while the
 /// identity keeps a password, another passkey or a link to one of `configured`; the last second
-/// factor takes the lookup codes with it.
+/// factor takes the lookup codes and the identity's sessions below AAL2 with it.
 pub(in crate::identity_native) async fn remove(
     db: &DbPool,
     writer: Writer<'_>,
@@ -284,6 +287,7 @@ pub(in crate::identity_native) async fn remove(
     let writer = OwnedWriter::from(writer);
     let row_id = row_id.to_string();
     let configured: Vec<String> = configured.iter().map(|p| (*p).to_string()).collect();
+    let now = crate::db::now_rfc3339();
     Ok(serialized_txn!(db, KeyRemoved, DieselError, |c| {
         if let Some(refused) = admit(c, &writer)? {
             return Ok(KeyRemoved::Refused(refused));
@@ -325,20 +329,25 @@ pub(in crate::identity_native) async fn remove(
             }
         }
         diesel::delete(own).execute(c)?;
-        if kind == KeyKind::Webauthn {
-            drop_lookup_without_second_factor(c, identity_id)?;
+        failures::clear_in(c, identity_id, &[Factor::Webauthn])?;
+        if kind == KeyKind::Webauthn && !second_factor_on(c, identity_id)? {
+            lookup_delete(identity_id.clone()).execute(c)?;
+            failures::clear_in(c, identity_id, &[Factor::Lookup])?;
+            session::revoke_below_aal2(c, identity_id, &now)?;
         }
         Ok(KeyRemoved::Removed)
     })?)
 }
 
 /// Delete the identity's TOTP credential, and its lookup codes unless a security key remains.
-/// Returns how many credentials went.
+/// Removing the last second factor also revokes the identity's sessions below AAL2. Returns how
+/// many credentials went.
 pub(in crate::identity_native) async fn remove_totp(
     db: &DbPool,
     identity_id: &str,
 ) -> Result<usize> {
     let identity_id = identity_id.to_string();
+    let now = crate::db::now_rfc3339();
     Ok(serialized_txn!(db, usize, DieselError, |c| {
         identity_lock(identity_id.clone()).execute(c)?;
         let totp = diesel::delete(
@@ -347,16 +356,27 @@ pub(in crate::identity_native) async fn remove_totp(
                 .filter(identity_credentials::kind.eq("totp")),
         )
         .execute(c)?;
-        Ok(totp + drop_lookup_without_second_factor(c, &identity_id)?)
+        let lookup = drop_lookup_without_second_factor(c, &identity_id)?;
+        let mut gone = vec![Factor::Totp];
+        if lookup > 0 {
+            gone.push(Factor::Lookup);
+        }
+        failures::clear_in(c, &identity_id, &gone)?;
+        if totp > 0 && !second_factor_on(c, &identity_id)? {
+            session::revoke_below_aal2(c, &identity_id, &now)?;
+        }
+        Ok(totp + lookup)
     })?)
 }
 
-/// Delete the identity's TOTP credential, lookup codes and security keys; passkeys stay.
+/// Delete the identity's TOTP credential, lookup codes and security keys; passkeys stay. When a
+/// second factor went, the identity's sessions below AAL2 are revoked too.
 pub(in crate::identity_native) async fn reset_second_factors(
     db: &DbPool,
     identity_id: &str,
 ) -> Result<SecondFactorsReset> {
     let identity_id = identity_id.to_string();
+    let now = crate::db::now_rfc3339();
     Ok(serialized_txn!(db, SecondFactorsReset, DieselError, |c| {
         identity_lock(identity_id.clone()).execute(c)?;
         let credential = |c: &mut _, kind: &str| {
@@ -375,6 +395,14 @@ pub(in crate::identity_native) async fn reset_second_factors(
                 .filter(identity_webauthn_keys::kind.eq(KeyKind::Webauthn.as_str())),
         )
         .execute(c)?;
+        if totp + security_keys > 0 {
+            session::revoke_below_aal2(c, &identity_id, &now)?;
+        }
+        failures::clear_in(
+            c,
+            &identity_id,
+            &[Factor::Totp, Factor::Webauthn, Factor::Lookup],
+        )?;
         Ok(SecondFactorsReset {
             totp,
             lookup_secret,
@@ -606,15 +634,20 @@ mod tests {
         rp.finish_passkey_authentication(&response, &state).unwrap()
     }
 
-    /// A verified identity without credentials and a live session of it.
+    /// A verified identity without credentials and a live AAL2 session of it.
     async fn signed_in(db: &DbPool, email: &str) -> (String, String) {
         let identity = store::create(db, email, None, None, true)
             .await
             .unwrap()
             .expect("address is free")
             .id;
+        let session = session_at(db, &identity, "aal2").await;
+        (identity, session)
+    }
+
+    async fn session_at(db: &DbPool, identity_id: &str, aal: &'static str) -> String {
         let session = uuid::Uuid::new_v4().to_string();
-        let (id, sid) = (identity.clone(), session.clone());
+        let (id, sid) = (identity_id.to_string(), session.clone());
         let now = crate::db::now_rfc3339();
         sql(db, move |c| {
             diesel::insert_into(identity_sessions::table)
@@ -622,7 +655,7 @@ mod tests {
                     identity_sessions::id.eq(&sid),
                     identity_sessions::identity_id.eq(&id),
                     identity_sessions::token_hash.eq(format!("h-{sid}")),
-                    identity_sessions::aal.eq("aal1"),
+                    identity_sessions::aal.eq(aal),
                     identity_sessions::methods.eq("[]"),
                     identity_sessions::issued_at.eq(&now),
                     identity_sessions::authenticated_at.eq(&now),
@@ -631,7 +664,14 @@ mod tests {
                 .execute(c)
         })
         .await;
-        (identity, session)
+        session
+    }
+
+    async fn is_live(db: &DbPool, session_id: &str) -> bool {
+        crate::identity_native::session::find_live(db, session_id)
+            .await
+            .unwrap()
+            .is_some()
     }
 
     fn writer<'a>(identity_id: &'a str, session_id: &'a str) -> Writer<'a> {
@@ -1071,5 +1111,122 @@ mod tests {
         assert_eq!(credential_kinds(&db, &other).await.len(), 3);
         assert_eq!(key_kinds(&db, &other).await.len(), 2);
         assert!(reset_second_factors(&db, &id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn removing_the_last_totp_revokes_aal1_sessions() {
+        let db = test_pool().await;
+        let (id, acting) = signed_in(&db, "t@x.test").await;
+        let (other, _) = signed_in(&db, "u@x.test").await;
+        credential(&db, &id, "totp").await;
+        credential(&db, &other, "totp").await;
+        let parked = session_at(&db, &id, "aal1").await;
+        let theirs = session_at(&db, &other, "aal1").await;
+
+        assert_eq!(remove_totp(&db, &id).await.unwrap(), 1);
+        assert!(!is_live(&db, &parked).await);
+        assert!(is_live(&db, &acting).await, "an AAL2 session stays");
+        assert!(is_live(&db, &theirs).await);
+
+        let key = plant(&db, &id, KeyKind::Webauthn).await;
+        let parked = session_at(&db, &id, "aal1").await;
+        assert_eq!(
+            remove(&db, writer(&id, &acting), KeyKind::Webauthn, &key, &[])
+                .await
+                .unwrap(),
+            KeyRemoved::Removed
+        );
+        assert!(!is_live(&db, &parked).await, "the last security key too");
+        assert!(is_live(&db, &acting).await);
+    }
+
+    #[tokio::test]
+    async fn removing_one_of_two_factors_keeps_aal1_sessions() {
+        let db = test_pool().await;
+        let (id, acting) = signed_in(&db, "two@x.test").await;
+        credential(&db, &id, "totp").await;
+        let key = plant(&db, &id, KeyKind::Webauthn).await;
+        let parked = session_at(&db, &id, "aal1").await;
+
+        assert_eq!(remove_totp(&db, &id).await.unwrap(), 1);
+        assert!(is_live(&db, &parked).await, "a security key remains");
+
+        credential(&db, &id, "totp").await;
+        assert_eq!(
+            remove(&db, writer(&id, &acting), KeyKind::Webauthn, &key, &[])
+                .await
+                .unwrap(),
+            KeyRemoved::Removed
+        );
+        assert!(is_live(&db, &parked).await, "TOTP remains");
+
+        let passkey = plant(&db, &id, KeyKind::Passkey).await;
+        remove_totp(&db, &id).await.unwrap();
+        let parked = session_at(&db, &id, "aal1").await;
+        assert_eq!(
+            remove(&db, writer(&id, &acting), KeyKind::Passkey, &passkey, &[])
+                .await
+                .unwrap(),
+            KeyRemoved::LastSignIn
+        );
+        credential(&db, &id, "password").await;
+        assert_eq!(
+            remove(&db, writer(&id, &acting), KeyKind::Passkey, &passkey, &[])
+                .await
+                .unwrap(),
+            KeyRemoved::Removed
+        );
+        assert!(is_live(&db, &parked).await, "a passkey is no second factor");
+    }
+
+    #[tokio::test]
+    async fn removing_a_nonexistent_totp_keeps_aal1_sessions() {
+        let db = test_pool().await;
+        let (id, acting) = signed_in(&db, "none@x.test").await;
+        let parked = session_at(&db, &id, "aal1").await;
+
+        assert_eq!(remove_totp(&db, &id).await.unwrap(), 0);
+        assert!(is_live(&db, &parked).await);
+        assert_eq!(
+            remove(&db, writer(&id, &acting), KeyKind::Webauthn, "missing", &[])
+                .await
+                .unwrap(),
+            KeyRemoved::NotFound
+        );
+        assert!(is_live(&db, &parked).await);
+        assert!(reset_second_factors(&db, &id).await.unwrap().is_empty());
+        assert!(is_live(&db, &parked).await);
+    }
+
+    #[tokio::test]
+    async fn reset_second_factors_revokes_aal1() {
+        let db = test_pool().await;
+        let (id, acting) = signed_in(&db, "r@x.test").await;
+        let (other, _) = signed_in(&db, "o@x.test").await;
+        for identity in [&id, &other] {
+            credential(&db, identity, "totp").await;
+            plant(&db, identity, KeyKind::Webauthn).await;
+        }
+        let parked = session_at(&db, &id, "aal1").await;
+        let theirs = session_at(&db, &other, "aal1").await;
+
+        assert!(!reset_second_factors(&db, &id).await.unwrap().is_empty());
+        assert!(!is_live(&db, &parked).await);
+        assert!(is_live(&db, &acting).await);
+        assert!(is_live(&db, &theirs).await);
+    }
+
+    #[tokio::test]
+    async fn reset_second_factors_clears_the_others() {
+        let db = test_pool().await;
+        let (id, _) = signed_in(&db, "rc@x.test").await;
+        for factor in Factor::ALL {
+            failures::plant(&db, &id, factor, 100).await;
+        }
+        reset_second_factors(&db, &id).await.unwrap();
+        for factor in Factor::ALL {
+            let left = failures::count_of(&db, &id, factor).await;
+            assert_eq!(left, if factor == Factor::Password { 100 } else { 0 });
+        }
     }
 }

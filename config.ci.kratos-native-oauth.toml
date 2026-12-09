@@ -1,0 +1,98 @@
+# Forseti - CI / playground configuration for Kratos identity with the native OAuth backend.
+#
+# For a build with `--no-default-features --features identity-ory,oauth-native` against
+# `make stack-up-kratos-native-oauth` (Kratos, Mailcrab and the mock OIDC upstream, no
+# Hydra). Point at it with FORSETI_CONFIG_PATH=config.ci.kratos-native-oauth.toml. NOT
+# production values.
+
+[kratos]
+public_url = "http://localhost:4433"
+admin_url  = "http://localhost:4434"
+
+# Also the OAuth issuer: the suite and the browser reach Forseti here.
+[self]
+url = "http://localhost:3000"
+
+[security]
+# OAuth signing keys and session logout tokens are sealed with it, so it is fixed.
+cookie_secret = "6369206e61746976652074657374206b6579206e6f742061207365637265742e"
+# The `playground` upstream provider (infra/kratos/kratos.idp-test.yml).
+extra_form_action = ["http://host.containers.internal:8092"]
+
+[brand]
+name          = "Forseti CI"
+support_email = "support@example.com"
+
+# Read by the native identity build only; tests never call HaveIBeenPwned.
+[identity]
+password_breach_check = false
+
+[oauth]
+# Resource the RFC 8707 bridge test binds into the access-token audience.
+allowed_resource_audiences = ["https://mcp.test"]
+
+# Integration fixtures serve CIMD documents from loopback http, so the SSRF
+# guard stands down in CI. Never enable in production. Rate buckets relaxed
+# for the suite's burst traffic.
+[oauth.cimd]
+allow_private_targets = true
+ip_rate_per_minute = 1000
+ip_rate_per_hour   = 10000
+global_rate_per_minute = 1000
+global_rate_per_hour   = 10000
+
+# The suite inits 140+ registration flows from one loopback IP.
+[auth]
+registration_ip_rate_per_minute     = 1000
+registration_ip_rate_per_hour        = 10000
+registration_global_rate_per_minute  = 1000
+registration_global_rate_per_hour    = 10000
+
+# `make seed-admin` plants this identity (password + TOTP). Keep in sync with
+# SEED_ADMIN_EMAIL in infra/seed-admin.sh.
+[admin]
+# `unclaimed-admin@` is allowlisted but deliberately never registered: it is
+# the fixture for the "an allowlisted address nobody has verified is not an
+# operator" regression test.
+allowed_emails = ["admin@example.com", "unclaimed-admin@example.com"]
+
+# Kratos reaches the audit webhook receiver via host.docker.internal:8081, so
+# the internal listener binds on all interfaces.
+[internal]
+bind = "0.0.0.0:8081"
+
+[email]
+enabled = true
+from_address = "no-reply@forseti.test"
+provider = "smtp"
+host = "127.0.0.1"
+port = 1025
+tls = "none"
+
+# Shared bearer with infra/kratos/kratos.yml (`auth.config.value`).
+[audit]
+webhook_token = "dev-playground-token-change-me"
+ip_salt = ""
+audit_retention_days = 90
+
+# Relaxed so the suite's repeat /claim-email hits don't 429 on the shared
+# loopback bucket.
+[claim_email]
+rate_limit_per_minute = 100
+rate_limit_per_hour = 1000
+
+# Public /users/{id} view + members-roster links.
+[profiles]
+enabled = true
+
+# Mounts /sso/{slug} and /sso/callback. Jackson is not in this stack; the
+# suite only exercises the Forseti-side paths.
+[saml]
+jackson_url = "http://127.0.0.1:5225"
+jackson_api_key = "dev-jackson-api-key"
+client_secret_verifier = "dev-client-secret-verifier"
+
+# The device-grant client `make seed-admin-kratos-native-oauth` provisions (posix-init-client).
+[posix]
+pam_client_id = "forseti-linux-pam"
+pam_client_secret = "dev-posix-pam-secret-change-me"

@@ -16,9 +16,11 @@ TAILWIND_RUN  := guix shell glibc gcc-toolchain -- bash -c 'export LD_LIBRARY_PA
 endif
 
 .PHONY: css css-watch dev build check check-native check-features check-matrix clean run run-native run-native-oauth \
-	test-integration test-integration-native test-integration-native-oauth fuzz stack-up stack-up-native \
-	stack-up-native-oauth stack-up-saml stack-up-native-saml stack-wait stack-down \
+	run-kratos-native-oauth test-integration test-integration-native test-integration-native-oauth \
+	test-integration-kratos-native-oauth fuzz stack-up stack-up-native stack-up-native-oauth \
+	stack-up-kratos-native-oauth stack-up-saml stack-up-native-saml stack-wait stack-down \
 	stack-reset stack-logs seed-admin seed-admin-native seed-admin-native-oauth \
+	seed-admin-kratos-native-oauth \
 	e2e e2e-native e2e-expired e2e-licensed e2e-licensed-native e2e-trace license-fixtures \
 	test-linux-host linux-test-seed linux-test-unseed linux-test-build
 
@@ -96,6 +98,13 @@ run-native: ## Run the portal (debug) with the native identity backend
 run-native-oauth: ## Run the portal (debug) with the native identity and OAuth backends
 	cargo run $(ALL_NATIVE_FEATURES)
 
+# The config for a build with Kratos identity and the native OAuth backend.
+KRATOS_NATIVE_OAUTH_CONFIG ?= config.ci.kratos-native-oauth.toml
+
+run-kratos-native-oauth: ## Run the portal (debug) with Kratos identity and the native OAuth backend
+	FORSETI_CONFIG_PATH="$${FORSETI_CONFIG_PATH:-$(KRATOS_NATIVE_OAUTH_CONFIG)}" \
+		cargo run $(NATIVE_OAUTH_FEATURES)
+
 # cargo-fuzz needs nightly, which Guix doesn't ship; run it in a container.
 # FUZZ_SECS bounds the run; TARGET is any name under fuzz/fuzz_targets.
 FUZZ_IMAGE ?= docker.io/rustlang/rust:nightly
@@ -122,6 +131,10 @@ test-integration-native-oauth: ## Rust integration suite against a fully native 
 	FORSETI_CONFIG_PATH="$${FORSETI_CONFIG_PATH:-$(NATIVE_OAUTH_CONFIG)}" \
 		cargo test $(ALL_NATIVE_FEATURES) --test integration -- --test-threads=1
 
+test-integration-kratos-native-oauth: ## Rust integration suite against Kratos identity and native OAuth (stack-up-kratos-native-oauth + run-kratos-native-oauth + seed-admin-kratos-native-oauth)
+	COMPOSE="$(COMPOSE)" FORSETI_CONFIG_PATH="$${FORSETI_CONFIG_PATH:-$(KRATOS_NATIVE_OAUTH_CONFIG)}" \
+		cargo test $(NATIVE_OAUTH_FEATURES) --test integration -- --test-threads=1
+
 # --- Playground stack lifecycle --------------------------------------------
 #
 # Brings the Ory playground (Kratos, Hydra, Mailcrab, Postgres) up and down.
@@ -141,6 +154,10 @@ stack-up-native: ## Bring up Hydra, Mailcrab and the mock OIDC upstream (no Krat
 stack-up-native-oauth: ## Bring up Mailcrab and the mock OIDC upstream (no Kratos, no Hydra); wait for the mock
 	$(COMPOSE) -f $(COMPOSE_FILE) up -d mailslurper mock-oidc
 	@$(MAKE) stack-wait ORY_READY_URLS=http://127.0.0.1:8092/default/.well-known/openid-configuration
+
+stack-up-kratos-native-oauth: ## Bring up Kratos, Mailcrab and the mock OIDC upstream (no Hydra); wait for Kratos and the mock
+	$(COMPOSE) -f $(COMPOSE_FILE) up -d postgres kratos-migrate kratos mailslurper mock-oidc
+	@$(MAKE) stack-wait ORY_READY_URLS="http://127.0.0.1:4433/health/ready http://127.0.0.1:8092/default/.well-known/openid-configuration"
 
 # podman-compose 1.5.0 ignores the COMPOSE_PROFILES env var, so pass the
 # profile as a flag — works for both podman-compose and docker compose.
@@ -185,6 +202,11 @@ seed-admin-native-oauth: ## As seed-admin-native plus the forseti-linux-pam clie
 		cargo run --quiet $(ALL_NATIVE_FEATURES) --example seed_admin_native
 	FORSETI_CONFIG_PATH="$${FORSETI_CONFIG_PATH:-$(NATIVE_OAUTH_CONFIG)}" \
 		cargo run --quiet $(ALL_NATIVE_FEATURES) --bin forseti -- posix-init-client
+
+# The PAM client lands in forseti.db, which must exist (start Forseti once first).
+seed-admin-kratos-native-oauth: seed-admin ## As seed-admin plus the forseti-linux-pam client, for Kratos identity with native OAuth
+	FORSETI_CONFIG_PATH="$${FORSETI_CONFIG_PATH:-$(KRATOS_NATIVE_OAUTH_CONFIG)}" \
+		cargo run --quiet $(NATIVE_OAUTH_FEATURES) --bin forseti -- posix-init-client
 
 # Provision the forseti-linux-pam device-grant OAuth client in Hydra so the
 # device-auth integration tests run (they skip cleanly if it's absent). Needs a

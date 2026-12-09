@@ -8,6 +8,7 @@
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
+use crate::secrets::Secrets;
 use crate::signed_cookie::{SignedCookie, unix_seconds_now};
 
 const APP_REFERRER_COOKIE: &str = "forseti_app_referrer";
@@ -38,7 +39,7 @@ fn codec<'a>(ttl_secs: u64, secure: bool) -> SignedCookie<'a> {
 /// failure → `None` (caller silently omits the banner).
 pub fn read_referrer_cookie(
     headers: &HeaderMap,
-    secret: &[u8],
+    secret: &Secrets,
     ttl_secs: u64,
 ) -> Option<ReferrerPayload> {
     let payload = codec(ttl_secs, false).decode(secret, headers, unix_seconds_now())?;
@@ -49,7 +50,7 @@ pub fn read_referrer_cookie(
 /// payload. Path `/`, HttpOnly, SameSite=Lax, Secure when Forseti is
 /// HTTPS.
 pub fn set_referrer_cookie(
-    secret: &[u8],
+    secret: &Secrets,
     ttl_secs: u64,
     payload: &ReferrerPayload,
     secure: bool,
@@ -71,7 +72,9 @@ mod tests {
     use super::*;
     use axum::http::header::COOKIE;
 
-    const SECRET: &[u8] = b"app-referrer-test-secret";
+    fn secret() -> crate::secrets::Secrets {
+        crate::secrets::Secrets::single(b"app-referrer-test-secret")
+    }
     const TTL: u64 = 60 * 60;
 
     fn sample_payload() -> ReferrerPayload {
@@ -102,11 +105,11 @@ mod tests {
     #[test]
     fn round_trip_returns_payload() {
         let payload = sample_payload();
-        let sc = set_referrer_cookie(SECRET, TTL, &payload, false);
+        let sc = set_referrer_cookie(&secret(), TTL, &payload, false);
         let value = cookie_value_from_set_cookie(&sc);
         let headers = headers_with_app_referrer(&value);
         assert_eq!(
-            read_referrer_cookie(&headers, SECRET, TTL).as_ref(),
+            read_referrer_cookie(&headers, &secret(), TTL).as_ref(),
             Some(&payload),
         );
     }
@@ -115,46 +118,54 @@ mod tests {
     fn round_trip_without_logo_uri() {
         let mut payload = sample_payload();
         payload.logo_uri = None;
-        let sc = set_referrer_cookie(SECRET, TTL, &payload, false);
+        let sc = set_referrer_cookie(&secret(), TTL, &payload, false);
         let value = cookie_value_from_set_cookie(&sc);
         let headers = headers_with_app_referrer(&value);
         assert_eq!(
-            read_referrer_cookie(&headers, SECRET, TTL).as_ref(),
+            read_referrer_cookie(&headers, &secret(), TTL).as_ref(),
             Some(&payload),
         );
     }
 
     #[test]
     fn tampered_mac_returns_none() {
-        let sc = set_referrer_cookie(SECRET, TTL, &sample_payload(), false);
+        let sc = set_referrer_cookie(&secret(), TTL, &sample_payload(), false);
         let value = cookie_value_from_set_cookie(&sc);
         let mut bytes = value.into_bytes();
         let last = bytes.len() - 1;
         bytes[last] = if bytes[last] == b'0' { b'1' } else { b'0' };
         let tampered = String::from_utf8(bytes).unwrap();
         let headers = headers_with_app_referrer(&tampered);
-        assert!(read_referrer_cookie(&headers, SECRET, TTL).is_none());
+        assert!(read_referrer_cookie(&headers, &secret(), TTL).is_none());
     }
 
     #[test]
     fn missing_cookie_returns_none() {
         let headers = HeaderMap::new();
-        assert!(read_referrer_cookie(&headers, SECRET, TTL).is_none());
+        assert!(read_referrer_cookie(&headers, &secret(), TTL).is_none());
     }
 
     #[test]
     fn different_secret_rejects_signature() {
-        let sc = set_referrer_cookie(b"secret-a", TTL, &sample_payload(), false);
+        let sc = set_referrer_cookie(
+            &crate::secrets::Secrets::single(b"secret-a"),
+            TTL,
+            &sample_payload(),
+            false,
+        );
         let value = cookie_value_from_set_cookie(&sc);
         let headers = headers_with_app_referrer(&value);
-        assert!(read_referrer_cookie(&headers, b"secret-b", TTL).is_none());
+        assert!(
+            read_referrer_cookie(&headers, &crate::secrets::Secrets::single(b"secret-b"), TTL)
+                .is_none()
+        );
     }
 
     #[test]
     fn set_cookie_secure_flag_respected() {
-        let sc_secure = set_referrer_cookie(SECRET, TTL, &sample_payload(), true);
+        let sc_secure = set_referrer_cookie(&secret(), TTL, &sample_payload(), true);
         assert!(sc_secure.contains("Secure"));
-        let sc_plain = set_referrer_cookie(SECRET, TTL, &sample_payload(), false);
+        let sc_plain = set_referrer_cookie(&secret(), TTL, &sample_payload(), false);
         assert!(!sc_plain.contains("Secure"));
     }
 

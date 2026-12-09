@@ -870,7 +870,8 @@ mod tests {
             let db = crate::db::test_pool().await;
             let mut cfg = crate::config::AppConfig::test_fixture();
             cfg.self_.url = "http://127.0.0.1:3000".into();
-            let backend = NativeBackend::new(&cfg, &db, &[0x42; 32]);
+            let backend =
+                NativeBackend::new(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
             assert!(backend.webauthn.is_none());
             let webauthn_nodes = |flow: &Flow| {
                 flow.node_keys

@@ -5,6 +5,7 @@
 
 use axum::http::HeaderMap;
 
+use crate::secrets::Secrets;
 use crate::signed_cookie::{SignedCookie, unix_seconds_now};
 
 const KNOWN_ACCOUNTS_COOKIE: &str = "forseti_known_accounts";
@@ -40,7 +41,7 @@ pub(crate) fn remove(ids: Vec<String>, id: &str) -> Vec<String> {
 /// Read + verify the cookie into an ordered id list. Empty on any failure.
 pub(crate) fn read_known_account_ids(
     headers: &HeaderMap,
-    secret: &[u8],
+    secret: &Secrets,
     ttl_secs: u64,
 ) -> Vec<String> {
     let Some(payload) = codec(ttl_secs, false).decode(secret, headers, unix_seconds_now()) else {
@@ -58,7 +59,7 @@ pub(crate) fn read_known_account_ids(
 
 /// Build the `Set-Cookie` header value for the given id list.
 pub(crate) fn set_known_accounts_cookie(
-    secret: &[u8],
+    secret: &Secrets,
     ttl_secs: u64,
     ids: &[String],
     secure: bool,
@@ -80,7 +81,9 @@ mod tests {
     use axum::http::HeaderMap;
     use axum::http::header::COOKIE;
 
-    const SECRET: &[u8] = b"known-accounts-test-secret";
+    fn secret() -> crate::secrets::Secrets {
+        crate::secrets::Secrets::single(b"known-accounts-test-secret")
+    }
     const TTL: u64 = 60 * 60 * 24 * 90;
 
     #[test]
@@ -149,24 +152,24 @@ mod tests {
             "11111111-1111-1111-1111-111111111111".to_string(),
             "22222222-2222-2222-2222-222222222222".to_string(),
         ];
-        let sc = set_known_accounts_cookie(SECRET, TTL, &ids, false);
+        let sc = set_known_accounts_cookie(&secret(), TTL, &ids, false);
         let headers = headers_with(&cookie_value(&sc));
-        assert_eq!(read_known_account_ids(&headers, SECRET, TTL), ids);
+        assert_eq!(read_known_account_ids(&headers, &secret(), TTL), ids);
     }
 
     #[test]
     fn tampered_cookie_returns_empty() {
         let ids = vec!["11111111-1111-1111-1111-111111111111".to_string()];
-        let sc = set_known_accounts_cookie(SECRET, TTL, &ids, false);
+        let sc = set_known_accounts_cookie(&secret(), TTL, &ids, false);
         let mut bytes = cookie_value(&sc).into_bytes();
         let last = bytes.len() - 1;
         bytes[last] = if bytes[last] == b'0' { b'1' } else { b'0' };
         let headers = headers_with(&String::from_utf8(bytes).unwrap());
-        assert!(read_known_account_ids(&headers, SECRET, TTL).is_empty());
+        assert!(read_known_account_ids(&headers, &secret(), TTL).is_empty());
     }
 
     #[test]
     fn missing_cookie_returns_empty() {
-        assert!(read_known_account_ids(&HeaderMap::new(), SECRET, TTL).is_empty());
+        assert!(read_known_account_ids(&HeaderMap::new(), &secret(), TTL).is_empty());
     }
 }

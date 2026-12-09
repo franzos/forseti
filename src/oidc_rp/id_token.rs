@@ -84,7 +84,7 @@ fn usable(jwk: &Jwk, alg: Algorithm) -> bool {
             .is_none_or(|a| a.parse::<Algorithm>().is_ok_and(|a| a == alg))
 }
 
-fn select_key<'a>(
+pub(crate) fn select_key<'a>(
     jwks: &'a Jwks,
     alg: Algorithm,
     kid: Option<&str>,
@@ -101,7 +101,7 @@ fn select_key<'a>(
     }
 }
 
-fn decoding_key(jwk: &Jwk) -> Result<DecodingKey, &'static str> {
+pub(crate) fn decoding_key(jwk: &Jwk) -> Result<DecodingKey, &'static str> {
     let key = if jwk.kty == "RSA" {
         match (jwk.n.as_deref(), jwk.e.as_deref()) {
             (Some(n), Some(e)) => DecodingKey::from_rsa_components(n, e),

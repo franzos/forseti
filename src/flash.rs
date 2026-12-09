@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::DbPool;
 use crate::schema::secret_reveals;
+use crate::secrets::Secrets;
 use crate::signed_cookie::{SignedCookie, unix_seconds_now};
 use crate::{db_interact, serialized_txn};
 
@@ -243,7 +244,7 @@ fn flash_codec<'a>(path: &'a str, ttl_secs: u64, secure: bool) -> SignedCookie<'
 /// `path`. Returns the `Set-Cookie` header value to append to the
 /// redirect response.
 pub fn store_flash(
-    secret: &[u8],
+    secret: &Secrets,
     cookie_ttl_seconds: u64,
     path: &str,
     msg: &str,
@@ -261,7 +262,7 @@ pub fn store_flash(
 ///     (one-shot semantics).
 pub fn take_flash(
     headers: &HeaderMap,
-    secret: &[u8],
+    secret: &Secrets,
     cookie_ttl_seconds: u64,
     path: &str,
     secure: bool,
@@ -299,7 +300,9 @@ mod tests {
     use axum::http::HeaderMap;
     use axum::http::header::COOKIE;
 
-    const SECRET: &[u8] = b"flash-test-secret";
+    fn secret() -> crate::secrets::Secrets {
+        crate::secrets::Secrets::single(b"flash-test-secret")
+    }
     const TTL: u64 = 60;
 
     fn cookie_value_from_set_cookie(sc: &str) -> String {
@@ -318,10 +321,10 @@ mod tests {
 
     #[test]
     fn flash_round_trip_returns_message() {
-        let sc = store_flash(SECRET, TTL, "/admin", "Saved.", false);
+        let sc = store_flash(&secret(), TTL, "/admin", "Saved.", false);
         let value = cookie_value_from_set_cookie(&sc);
         let headers = headers_with_flash(&value);
-        let (msg, clear) = take_flash(&headers, SECRET, TTL, "/admin", false);
+        let (msg, clear) = take_flash(&headers, &secret(), TTL, "/admin", false);
         assert_eq!(msg, "Saved.");
         assert!(clear.is_some());
         assert!(clear.unwrap().contains("Expires=Thu, 01 Jan 1970"));
@@ -330,23 +333,23 @@ mod tests {
     #[test]
     fn flash_round_trip_survives_dots_in_payload() {
         let payload = "Saved profile. Welcome back.";
-        let sc = store_flash(SECRET, TTL, "/admin", payload, false);
+        let sc = store_flash(&secret(), TTL, "/admin", payload, false);
         let value = cookie_value_from_set_cookie(&sc);
         let headers = headers_with_flash(&value);
-        let (msg, _) = take_flash(&headers, SECRET, TTL, "/admin", false);
+        let (msg, _) = take_flash(&headers, &secret(), TTL, "/admin", false);
         assert_eq!(msg, payload);
     }
 
     #[test]
     fn flash_tampered_mac_fails() {
-        let sc = store_flash(SECRET, TTL, "/admin", "Saved.", false);
+        let sc = store_flash(&secret(), TTL, "/admin", "Saved.", false);
         let value = cookie_value_from_set_cookie(&sc);
         let mut bytes: Vec<u8> = value.into_bytes();
         let last = bytes.len() - 1;
         bytes[last] = if bytes[last] == b'0' { b'1' } else { b'0' };
         let tampered = String::from_utf8(bytes).unwrap();
         let headers = headers_with_flash(&tampered);
-        let (msg, clear) = take_flash(&headers, SECRET, TTL, "/admin", false);
+        let (msg, clear) = take_flash(&headers, &secret(), TTL, "/admin", false);
         assert_eq!(msg, "");
         assert!(clear.is_some());
     }
@@ -354,16 +357,16 @@ mod tests {
     #[test]
     fn flash_missing_cookie_returns_empty() {
         let headers = HeaderMap::new();
-        let (result, clear) = take_flash(&headers, SECRET, TTL, "/admin", false);
+        let (result, clear) = take_flash(&headers, &secret(), TTL, "/admin", false);
         assert_eq!(result, "");
         assert!(clear.is_none());
     }
 
     #[test]
     fn flash_cookie_secure_flag_respected() {
-        let sc = store_flash(SECRET, TTL, "/admin", "Saved.", true);
+        let sc = store_flash(&secret(), TTL, "/admin", "Saved.", true);
         assert!(sc.contains("Secure"));
-        let sc_plain = store_flash(SECRET, TTL, "/admin", "Saved.", false);
+        let sc_plain = store_flash(&secret(), TTL, "/admin", "Saved.", false);
         assert!(!sc_plain.contains("Secure"));
     }
 
@@ -417,10 +420,22 @@ mod tests {
 
     #[test]
     fn flash_different_secret_rejects_signature() {
-        let sc = store_flash(b"secret-a", TTL, "/admin", "Saved.", false);
+        let sc = store_flash(
+            &crate::secrets::Secrets::single(b"secret-a"),
+            TTL,
+            "/admin",
+            "Saved.",
+            false,
+        );
         let value = cookie_value_from_set_cookie(&sc);
         let headers = headers_with_flash(&value);
-        let (msg, _) = take_flash(&headers, b"secret-b", TTL, "/admin", false);
+        let (msg, _) = take_flash(
+            &headers,
+            &crate::secrets::Secrets::single(b"secret-b"),
+            TTL,
+            "/admin",
+            false,
+        );
         assert_eq!(msg, "");
     }
 }

@@ -380,7 +380,11 @@ mod tests {
     async fn location(uri: &str, outcome: WhoamiOutcome) -> String {
         let cfg = AppConfig::test_fixture();
         let db = crate::db::test_pool().await;
-        let identity = crate::backend::build_identity(&cfg, &db, &[0x42; 32]);
+        let identity = crate::backend::build_identity(
+            &cfg,
+            &db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        );
         let router =
             crate::admin::router().with_state(AppState::for_test(cfg, db, identity, &[0x42; 32]));
         let mut req = Request::get(uri).body(Body::empty()).unwrap();

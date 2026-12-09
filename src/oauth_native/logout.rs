@@ -14,8 +14,8 @@ use chrono::Utc;
 use diesel::prelude::*;
 
 use super::challenge::ChallengeError;
-use super::keys::KeySet;
-use super::{NativeOAuth, clients, jwt, random_token, sessions, token_hash};
+use super::keys::{Alg, KeySet};
+use super::{NativeOAuth, clients, from_json, jwt, random_token, sessions, token_hash};
 use crate::audit::{self, AuditEvent, action, severity, target_kind};
 use crate::backend::oauth::{LogoutRequest, RedirectTo};
 use crate::db::{DbPool, rfc3339};
@@ -34,7 +34,7 @@ const MAX_REQUEST_BYTES: usize = 16 * 1024;
 /// `state` is stored with the request until the prune.
 const MAX_STATE_BYTES: usize = 2048;
 
-/// Why a logout request was answered with the error page.
+/// Why a logout request was refused: the error page, or `/signed-out` for [`Self::NoSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Refused {
     /// The query or form body is over [`MAX_REQUEST_BYTES`].
@@ -120,7 +120,8 @@ pub(super) async fn post(
     respond(&state, &body, &headers).await
 }
 
-/// A 303 to the confirmation page, or the error page; never a redirect to the client.
+/// A 303 to the confirmation page, to `/signed-out` when there is no session to end, or to the
+/// error page; never a redirect to the client.
 async fn respond(state: &AppState, raw: &[u8], headers: &HeaderMap) -> Response {
     let oauth = &state.oauth;
     let cookie_sid = sessions::read_op_cookie(&oauth.cookie_secret, headers);
@@ -135,6 +136,9 @@ async fn respond(state: &AppState, raw: &[u8], headers: &HeaderMap) -> Response 
             crate::web::urlencode(&challenge)
         ))
         .into_response(),
+        Ok(Err(Refused::NoSession)) => {
+            Redirect::to(&format!("{}/signed-out", oauth.issuer)).into_response()
+        }
         Ok(Err(reason)) => {
             tracing::info!(?reason, "logout request refused");
             Redirect::to("/error").into_response()
@@ -147,7 +151,7 @@ async fn respond(state: &AppState, raw: &[u8], headers: &HeaderMap) -> Response 
 }
 
 /// The client a verified hint was issued to: its single audience.
-fn hint_audience(claims: &serde_json::Value) -> Option<&str> {
+pub(super) fn hint_audience(claims: &serde_json::Value) -> Option<&str> {
     match &claims["aud"] {
         serde_json::Value::String(aud) => Some(aud),
         serde_json::Value::Array(auds) if auds.len() == 1 => auds[0].as_str(),
@@ -375,6 +379,8 @@ async fn honoured_redirect(db: &DbPool, row: &LogoutRow) -> Result<Option<String
 struct Recipient {
     client_id: String,
     uri: String,
+    /// The client's signing algorithm.
+    alg: Alg,
 }
 
 /// Clients with a grant under `sid` and a `backchannel_logout_uri`.
@@ -391,17 +397,24 @@ async fn recipients(db: &DbPool, sid: &str) -> Result<Vec<Recipient>> {
             .select((
                 oauth_clients::client_id,
                 oauth_clients::backchannel_logout_uri,
+                oauth_clients::extra,
             ))
             .order(oauth_clients::client_id)
-            .load::<(String, Option<String>)>(c)
+            .load::<(String, Option<String>, String)>(c)
     })?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(client_id, uri)| {
-            uri.filter(|u| !u.is_empty())
-                .map(|uri| Recipient { client_id, uri })
-        })
-        .collect())
+    let mut out = Vec::new();
+    for (client_id, uri, extra) in rows {
+        let Some(uri) = uri.filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        let alg = Alg::of_client(&from_json(&extra)?);
+        out.push(Recipient {
+            client_id,
+            uri,
+            alg,
+        });
+    }
+    Ok(out)
 }
 
 /// Deletes login session `sid` and its unredeemed codes. Only the call that deleted the row sends
@@ -495,7 +508,7 @@ impl Delivery {
             &self.sid,
             Utc::now().timestamp(),
         );
-        let token = jwt::sign(keys, jwt::Typ::Logout, &claims)
+        let token = jwt::sign(keys, self.recipient.alg, jwt::Typ::Logout, &claims)
             .map_err(|_| "logout token signing failed".to_string())?;
         let resp = crate::outbound::client(self.allow_private)
             .post(url)

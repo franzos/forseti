@@ -121,13 +121,14 @@ impl LegalConfig {
 }
 
 /// Operator-supplied secrets. `cookie_secret` seeds the HMAC keys for every Forseti-signed cookie;
-/// hex string (`openssl rand -hex 32`) or raw bytes, falling back to a per-boot ephemeral key when unset.
+/// one secret or a list ([`CookieSecrets`]), each a hex string (`openssl rand -hex 32`) or raw
+/// bytes, falling back to a per-boot ephemeral key when unset.
 /// `frame_ancestors` and `x_frame_options` drive the browser-facing security headers (`src/app.rs`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 #[serde(deny_unknown_fields)]
 pub struct SecurityConfig {
-    pub cookie_secret: Option<Redacted>,
+    pub cookie_secret: Option<CookieSecrets>,
     /// CSP `frame-ancestors` value. `'self'` blocks third-party framing while
     /// leaving same-origin iframes (e.g. embedded widgets) working.
     #[serde(default = "default_frame_ancestors")]
@@ -153,6 +154,44 @@ impl Default for SecurityConfig {
             x_frame_options: default_true(),
             extra_form_action: Vec::new(),
         }
+    }
+}
+
+/// `[security].cookie_secret`: one secret (string) or a list (array). The first entry seals,
+/// signs and MACs; every entry opens and verifies.
+#[derive(Clone, Deserialize)]
+#[serde(untagged)]
+pub enum CookieSecrets {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl std::fmt::Debug for CookieSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[redacted; {} entries]", self.entries().len())
+    }
+}
+
+impl CookieSecrets {
+    pub fn entries(&self) -> &[String] {
+        match self {
+            CookieSecrets::One(s) => std::slice::from_ref(s),
+            CookieSecrets::Many(v) => v.as_slice(),
+        }
+    }
+
+    /// True for a blank string or `[]`.
+    pub fn is_unset(&self) -> bool {
+        match self {
+            CookieSecrets::One(s) => s.trim().is_empty(),
+            CookieSecrets::Many(v) => v.is_empty(),
+        }
+    }
+}
+
+impl From<&str> for CookieSecrets {
+    fn from(s: &str) -> Self {
+        CookieSecrets::One(s.to_string())
     }
 }
 
@@ -526,6 +565,28 @@ pub struct OAuthConfig {
     /// `0` to disable the per-hour bucket. Read only with `oauth-native`.
     #[serde(default)]
     pub token_rate_per_hour: Option<u32>,
+    /// Access token lifetime of the built-in OAuth server, in seconds. `None`
+    /// falls back to 300. Read only with `oauth-native`.
+    #[serde(default)]
+    #[cfg_attr(not(feature = "oauth-native"), allow(dead_code))]
+    pub access_token_ttl_secs: Option<u32>,
+    /// ID token lifetime of the built-in OAuth server, in seconds. `None`
+    /// falls back to 3600. Read only with `oauth-native`.
+    #[serde(default)]
+    #[cfg_attr(not(feature = "oauth-native"), allow(dead_code))]
+    pub id_token_ttl_secs: Option<u32>,
+    /// Refresh token lifetime of the built-in OAuth server, in seconds,
+    /// counted from each rotation. `None` falls back to 2592000 (30 days).
+    /// Read only with `oauth-native`.
+    #[serde(default)]
+    #[cfg_attr(not(feature = "oauth-native"), allow(dead_code))]
+    pub refresh_token_ttl_secs: Option<u32>,
+    /// How long after consent the built-in OAuth server's refresh tokens of
+    /// one grant can last, in seconds. `None` falls back to 7776000 (90
+    /// days). Read only with `oauth-native`.
+    #[serde(default)]
+    #[cfg_attr(not(feature = "oauth-native"), allow(dead_code))]
+    pub refresh_token_max_age_secs: Option<u32>,
     /// How long Hydra remembers the login SSO session, in seconds. Mainly
     /// governs `prompt=none` silent renewals, since Forseti re-validates the
     /// live Kratos session on every login regardless; it should track the
@@ -1052,67 +1113,37 @@ pub struct IdentityConfig {
     #[serde(default = "default_privileged_session_minutes")]
     pub privileged_session_minutes: u32,
     /// Absolute lifetime of a sign-in session, in hours.
-    #[cfg(feature = "identity-native")]
+    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
     #[serde(default = "default_session_lifespan_hours")]
     pub session_lifespan_hours: u32,
     /// Shortest accepted password, in characters (8 to 256).
-    #[cfg(feature = "identity-native")]
+    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
     #[serde(default = "default_password_min_length")]
     pub password_min_length: usize,
     /// Reject passwords found in the HaveIBeenPwned range API. A failed lookup lets the password through.
-    #[cfg(feature = "identity-native")]
-    #[serde(default)]
+    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
+    #[serde(default = "default_password_breach_check")]
     pub password_breach_check: bool,
     /// Login form submits per client IP per minute; `0` turns the bucket off.
-    #[cfg(feature = "identity-native")]
+    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
     #[serde(default = "default_login_ip_rate_per_minute")]
     pub login_ip_rate_per_minute: u32,
     /// Login form submits per client IP per hour; `0` turns the bucket off.
-    #[cfg(feature = "identity-native")]
+    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
     #[serde(default = "default_login_ip_rate_per_hour")]
     pub login_ip_rate_per_hour: u32,
     /// Password attempts per email address per 15 minutes, counted whether or not the account
     /// exists; `0` turns the limit off.
-    #[cfg(feature = "identity-native")]
+    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
     #[serde(default = "default_login_identifier_rate_per_15m")]
     pub login_identifier_rate_per_15m: u32,
     /// Upstream sign-in providers, `[[identity.oidc_providers]]`.
-    #[cfg(feature = "identity-native")]
+    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
     #[serde(default)]
     pub oidc_providers: Vec<OidcProviderConfig>,
-    /// Native-build keys, accepted and ignored so one config file serves every build.
-    #[cfg(not(feature = "identity-native"))]
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub session_lifespan_hours: IgnoredAny,
-    #[cfg(not(feature = "identity-native"))]
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub password_min_length: IgnoredAny,
-    #[cfg(not(feature = "identity-native"))]
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub password_breach_check: IgnoredAny,
-    #[cfg(not(feature = "identity-native"))]
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub login_ip_rate_per_minute: IgnoredAny,
-    #[cfg(not(feature = "identity-native"))]
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub login_ip_rate_per_hour: IgnoredAny,
-    #[cfg(not(feature = "identity-native"))]
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub login_identifier_rate_per_15m: IgnoredAny,
-    #[cfg(not(feature = "identity-native"))]
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub oidc_providers: IgnoredAny,
 }
 
 /// Protocol of an upstream sign-in provider.
-#[cfg(feature = "identity-native")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OidcProviderKind {
@@ -1124,7 +1155,7 @@ pub enum OidcProviderKind {
 
 /// One `[[identity.oidc_providers]]` entry; checked at boot by
 /// `identity_native::upstream::Upstream::from_config`.
-#[cfg(feature = "identity-native")]
+#[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcProviderConfig {
@@ -1153,34 +1184,13 @@ impl Default for IdentityConfig {
         Self {
             unverified_ttl_days: default_unverified_ttl_days(),
             privileged_session_minutes: default_privileged_session_minutes(),
-            #[cfg(feature = "identity-native")]
             session_lifespan_hours: default_session_lifespan_hours(),
-            #[cfg(feature = "identity-native")]
             password_min_length: default_password_min_length(),
-            #[cfg(feature = "identity-native")]
-            password_breach_check: false,
-            #[cfg(feature = "identity-native")]
+            password_breach_check: default_password_breach_check(),
             login_ip_rate_per_minute: default_login_ip_rate_per_minute(),
-            #[cfg(feature = "identity-native")]
             login_ip_rate_per_hour: default_login_ip_rate_per_hour(),
-            #[cfg(feature = "identity-native")]
             login_identifier_rate_per_15m: default_login_identifier_rate_per_15m(),
-            #[cfg(feature = "identity-native")]
             oidc_providers: Vec::new(),
-            #[cfg(not(feature = "identity-native"))]
-            session_lifespan_hours: IgnoredAny,
-            #[cfg(not(feature = "identity-native"))]
-            password_min_length: IgnoredAny,
-            #[cfg(not(feature = "identity-native"))]
-            password_breach_check: IgnoredAny,
-            #[cfg(not(feature = "identity-native"))]
-            login_ip_rate_per_minute: IgnoredAny,
-            #[cfg(not(feature = "identity-native"))]
-            login_ip_rate_per_hour: IgnoredAny,
-            #[cfg(not(feature = "identity-native"))]
-            login_identifier_rate_per_15m: IgnoredAny,
-            #[cfg(not(feature = "identity-native"))]
-            oidc_providers: IgnoredAny,
         }
     }
 }
@@ -1199,27 +1209,26 @@ fn default_privileged_session_minutes() -> u32 {
     15
 }
 
-#[cfg(feature = "identity-native")]
 fn default_session_lifespan_hours() -> u32 {
     24
 }
 
-#[cfg(feature = "identity-native")]
 fn default_password_min_length() -> usize {
     8
 }
 
-#[cfg(feature = "identity-native")]
+fn default_password_breach_check() -> bool {
+    true
+}
+
 fn default_login_ip_rate_per_minute() -> u32 {
     20
 }
 
-#[cfg(feature = "identity-native")]
 fn default_login_ip_rate_per_hour() -> u32 {
     200
 }
 
-#[cfg(feature = "identity-native")]
 fn default_login_identifier_rate_per_15m() -> u32 {
     10
 }
@@ -1935,7 +1944,10 @@ impl AppConfig {
             audit: AuditConfig::default(),
             internal: InternalConfig::default(),
             license: LicenseConfig::default(),
-            identity: IdentityConfig::default(),
+            identity: IdentityConfig {
+                password_breach_check: false,
+                ..IdentityConfig::default()
+            },
             email: None,
             profiles: ProfilesConfig::default(),
             webhook: WebhookConfig::default(),
@@ -2417,7 +2429,6 @@ mod tests {
         assert!(cfg_with_email(Some(cfg)).validate_email().is_ok());
     }
 
-    #[cfg(feature = "identity-native")]
     #[test]
     fn oidc_providers_parse_from_toml() {
         #[derive(Deserialize)]
@@ -2614,6 +2625,38 @@ mod tests {
     }
 
     #[test]
+    fn cookie_secret_accepts_a_string_or_a_list() {
+        let entries = |cfg: AppConfig| cfg.security.cookie_secret.unwrap().entries().to_vec();
+        let one = parse_with("[security]\ncookie_secret = \"a\"").unwrap();
+        assert_eq!(entries(one), ["a"]);
+        let many = parse_with("[security]\ncookie_secret = [\"a\", \"b\"]").unwrap();
+        assert_eq!(entries(many), ["a", "b"]);
+        assert!(parse_with("").unwrap().security.cookie_secret.is_none());
+        assert!(parse_with("[security]\ncookie_secret = 1").is_err());
+
+        // `Env` parses each value the same way before merging it.
+        let from_env = |raw: &str| -> AppConfig {
+            Figment::new()
+                .merge(Toml::string(BASE_TOML))
+                .merge(figment::providers::Serialized::default(
+                    "security.cookie_secret",
+                    raw.parse::<figment::value::Value>().unwrap(),
+                ))
+                .extract()
+                .unwrap()
+        };
+        let hex = "ab".repeat(32);
+        assert_eq!(entries(from_env(&hex)), [hex]);
+        assert_eq!(entries(from_env("[\"a\", \"b\"]")), ["a", "b"]);
+
+        assert!(CookieSecrets::One("  ".into()).is_unset());
+        assert!(CookieSecrets::Many(Vec::new()).is_unset());
+        assert!(!CookieSecrets::Many(vec![String::new()]).is_unset());
+        let dump = format!("{:?}", CookieSecrets::Many(vec!["s3cret".into()]));
+        assert!(!dump.contains("s3cret"), "{dump}");
+    }
+
+    #[test]
     fn webhook_signing_alg_accepts_eddsa_and_es384_only() {
         assert_eq!(
             parse_with("").unwrap().webhook.signing_alg,
@@ -2677,7 +2720,6 @@ mod tests {
         sections.push("[kratos]");
         #[cfg(feature = "oauth-ory")]
         sections.push("[hydra]");
-        #[cfg(feature = "identity-native")]
         sections
             .push("[[identity.oidc_providers]]\nid = \"g\"\nkind = \"oidc\"\nclient_id = \"c\"");
         for section in sections {
@@ -2713,6 +2755,77 @@ mod tests {
         )
         .expect("native identity keys are accepted on the Ory identity build");
         assert_eq!(cfg.identity.privileged_session_minutes, 20);
+    }
+
+    #[test]
+    fn identity_config_parses_native_keys_on_every_build() {
+        let cfg = parse_with(
+            r#"
+            [identity]
+            session_lifespan_hours = 48
+            password_min_length = 12
+            password_breach_check = false
+            login_ip_rate_per_minute = 30
+            login_ip_rate_per_hour = 300
+            login_identifier_rate_per_15m = 5
+
+            [[identity.oidc_providers]]
+            id = "google"
+            kind = "oidc"
+            issuer = "https://accounts.google.com"
+            client_id = "c"
+            "#,
+        )
+        .expect("native identity keys parse");
+        let i = &cfg.identity;
+        assert_eq!(i.session_lifespan_hours, 48);
+        assert_eq!(i.password_min_length, 12);
+        assert!(!i.password_breach_check);
+        assert_eq!(i.login_ip_rate_per_minute, 30);
+        assert_eq!(i.login_ip_rate_per_hour, 300);
+        assert_eq!(i.login_identifier_rate_per_15m, 5);
+        let [google] = &i.oidc_providers[..] else {
+            panic!("one provider");
+        };
+        assert_eq!(google.kind, OidcProviderKind::Oidc);
+    }
+
+    #[test]
+    fn oauth_lifetime_keys_parse_on_every_build() {
+        let o = parse_with(
+            "[oauth]\naccess_token_ttl_secs = 600\nid_token_ttl_secs = 7200\n\
+             refresh_token_ttl_secs = 86400\nrefresh_token_max_age_secs = 604800",
+        )
+        .expect("lifetime keys parse")
+        .oauth;
+        assert_eq!(
+            (
+                o.access_token_ttl_secs,
+                o.id_token_ttl_secs,
+                o.refresh_token_ttl_secs,
+                o.refresh_token_max_age_secs
+            ),
+            (Some(600), Some(7200), Some(86_400), Some(604_800))
+        );
+        let unset = parse_with("").unwrap().oauth;
+        assert_eq!(unset.access_token_ttl_secs, None);
+        assert_eq!(unset.refresh_token_max_age_secs, None);
+    }
+
+    #[test]
+    fn breach_check_defaults_on() {
+        assert!(IdentityConfig::default().password_breach_check);
+        assert!(parse_with("").unwrap().identity.password_breach_check);
+        assert!(
+            parse_with("[identity]\nprivileged_session_minutes = 20")
+                .unwrap()
+                .identity
+                .password_breach_check
+        );
+        assert!(
+            !AppConfig::test_fixture().identity.password_breach_check,
+            "tests never call HaveIBeenPwned"
+        );
     }
 
     #[cfg(feature = "identity-native")]

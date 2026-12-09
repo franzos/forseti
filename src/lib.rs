@@ -12,6 +12,8 @@ compile_error!(
 mod accounts;
 mod admin;
 mod app;
+#[cfg(any(feature = "identity-native", feature = "oauth-native"))]
+mod argon2_pool;
 mod audit;
 mod auth;
 mod backend;
@@ -59,11 +61,14 @@ mod profiles;
 mod protected_resource;
 mod rate_limit;
 mod render;
+#[cfg(any(feature = "identity-native", feature = "oauth-native"))]
+mod reseal;
 mod resource_registry;
 mod saml;
 mod schema;
 #[cfg(any(feature = "identity-native", feature = "oauth-native"))]
 mod seal;
+mod secrets;
 mod session_view;
 mod settings;
 mod short_code;
@@ -81,7 +86,6 @@ pub mod native_test_support;
 
 pub(crate) use web::{FlowQuery, render_error_boundary, safe_return_to};
 
-#[cfg(feature = "oauth-native")]
 use backend::OAuthBackend;
 use clap::Parser as _;
 use cli::{Cli, Cmd};
@@ -194,14 +198,20 @@ pub async fn run_cli() -> anyhow::Result<()> {
             }
         }
         #[cfg(feature = "oauth-native")]
-        Some(Cmd::RotateOauthKey) => {
+        Some(Cmd::RotateOauthKey { alg }) => {
+            let Some(alg) = oauth_native::Alg::from_name(&alg) else {
+                eprintln!("rotate-oauth-key: --alg must be RS256 or ES256");
+                std::process::exit(2);
+            };
             let cfg = config::AppConfig::load()?;
             let oauth_backend = cli_oauth(&cfg, &bootstrap_db(&cfg).await?);
-            match oauth_backend.rotate_key().await {
+            match oauth_backend.rotate_key(alg).await {
                 Ok(rotated) => {
                     println!(
-                        "rotate-oauth-key: retired {}, active {}",
-                        rotated.retired, rotated.active
+                        "rotate-oauth-key: {} retired {}, active {}",
+                        rotated.alg.name(),
+                        rotated.retired,
+                        rotated.active
                     );
                     println!(
                         "  running instances sign with the new key after their next key reload, within an hour"
@@ -213,6 +223,13 @@ pub async fn run_cli() -> anyhow::Result<()> {
                     std::process::exit(1);
                 }
             }
+        }
+        #[cfg(any(feature = "identity-native", feature = "oauth-native"))]
+        Some(Cmd::Reseal) => {
+            let cfg = config::AppConfig::load()?;
+            let db = bootstrap_db(&cfg).await?;
+            let cookie_secret = app::native_cookie_secret(&cfg);
+            std::process::exit(reseal::cli(&db, &cookie_secret).await);
         }
         Some(Cmd::ReconcileClientMetadata) => {
             let cfg = config::AppConfig::load()?;
@@ -248,7 +265,7 @@ fn init_cli_tracing() {
 
 #[cfg(feature = "oauth-ory")]
 fn cli_oauth(cfg: &config::AppConfig, db: &db::DbPool) -> std::sync::Arc<backend::OAuthImpl> {
-    backend::build_oauth(cfg, db, &[])
+    backend::build_oauth(cfg, db, &secrets::Secrets::single(&[]))
 }
 
 #[cfg(feature = "oauth-native")]
@@ -275,7 +292,7 @@ async fn cli_load_signing_keys(oauth: &backend::OAuthImpl) {
 // Kratos ignores the cookie secret; resolving it here would add the server's boot checks to the CLI.
 #[cfg(feature = "identity-ory")]
 fn cli_identity(cfg: &config::AppConfig, db: &db::DbPool) -> std::sync::Arc<backend::IdentityImpl> {
-    backend::build_identity(cfg, db, &[])
+    backend::build_identity(cfg, db, &secrets::Secrets::single(&[]))
 }
 
 #[cfg(feature = "identity-native")]

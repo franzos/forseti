@@ -9,6 +9,8 @@ use super::{AfterEffect, Context, FlowRecord, Saved, Submission, SubmitOutcome, 
 use crate::audit::{AuditEvent, action, target_kind};
 use crate::backend::identity::{Aal, FlowInit, FlowKind, RecoveryCode, browser_init_url};
 use crate::identity_native::codes::{Purpose, UsedCode};
+use crate::identity_native::failures::{self, Factor};
+use crate::identity_native::mail::Notice;
 use crate::identity_native::session::{self, Device, Issued};
 use crate::identity_native::store::{self, IdentityRow};
 use crate::identity_native::ui::Message;
@@ -53,7 +55,7 @@ async fn check_code(
             .await?
     };
     let recovered = match used {
-        Some(used) => recovered_identity(backend, &flow, &used).await?,
+        Some(used) => recovered_identity(backend, &flow, &used, true).await?,
         None => None,
     };
     let Some((row, reset)) = recovered else {
@@ -89,6 +91,10 @@ async fn check_code(
             after,
         });
     };
+    // A reset identity's address was never proven before this code.
+    if reset.is_none() {
+        backend.queue_notice(&row, Notice::RecoveryCompleted).await;
+    }
     let location = match handoff(backend, &issued, &flow.row.id).await {
         Ok(settings) => format!("/settings?flow={}", crate::web::urlencode(&settings)),
         Err(e) => {
@@ -158,12 +164,14 @@ pub(super) fn recovered_event(
 
 /// The active identity a used code recovers, still holding the address the code was bound to,
 /// and the reset done to it. A mailed code proved that mailbox, so the address is marked
-/// verified, as Kratos does for self-service recovery codes, and a never-verified identity loses
-/// whatever was set up on it before; an admin-minted code proved nothing and changes nothing.
+/// verified, as Kratos does for self-service recovery codes, a never-verified identity loses
+/// whatever was set up on it before, and `end_sessions` revokes the identity's sessions and clears
+/// its failure counts; an admin-minted code proved nothing and changes nothing but those counts.
 pub(super) async fn recovered_identity(
     backend: &NativeBackend,
     flow: &FlowRecord,
     used: &UsedCode,
+    end_sessions: bool,
 ) -> Result<Option<(IdentityRow, Option<store::Reset>)>> {
     let Some(identity_id) = used.identity_id.as_deref() else {
         return Ok(None);
@@ -175,9 +183,10 @@ pub(super) async fn recovered_identity(
         return Ok(None);
     }
     if flow.ctx.admin_code {
+        failures::clear(&backend.db, &row.id, &Factor::ALL).await?;
         return Ok(Some((row, None)));
     }
-    store::verify_recovered(&backend.db, &row.id, &row.email).await
+    store::verify_recovered(&backend.db, &row.id, &row.email, end_sessions).await
 }
 
 /// The settings flow a completed recovery hands over to, on the password page; its id.
@@ -717,9 +726,66 @@ mod tests {
             session::find_live(&db, &other_session.id)
                 .await
                 .unwrap()
-                .is_some(),
-            "other identity sessions stay, as with the configured Kratos"
+                .is_none(),
+            "a recovery ends the identity's earlier sessions"
         );
+    }
+
+    #[tokio::test]
+    async fn notice_is_sent_after_a_completed_recovery() {
+        let (db, backend) = setup().await;
+        identity_with_password(&db, "notice-rec@x.test", true).await;
+        let browser = Browser::new();
+        let id = flow(&backend, &browser).await;
+        ask(&backend, &browser, &id, "notice-rec@x.test").await;
+        assert!(
+            backend.notices("notice-rec@x.test").await.is_empty(),
+            "asking for a code is no change"
+        );
+        let code = backend.mailed("notice-rec@x.test").await[0].code.clone();
+        let done = enter(&backend, &browser, &id, &code).await;
+        let settings = handoff_id(&done);
+        assert_eq!(
+            backend.notices("notice-rec@x.test").await,
+            [Notice::RecoveryCompleted]
+        );
+
+        // The new password on the handoff page adds no second notice.
+        let changed = submit(
+            &backend,
+            &signed_in(&browser, &done),
+            FlowKind::Settings,
+            &settings,
+            &[("method", "password"), ("password", NEW_PASSWORD)],
+        )
+        .await;
+        assert!(audit_lines(&changed)[0].contains("password.changed"));
+        assert_eq!(
+            backend.notices("notice-rec@x.test").await,
+            [Notice::RecoveryCompleted]
+        );
+
+        // An admin code proves no mailbox, so the address hears about it.
+        let identity = identity_with_password(&db, "notice-admin@x.test", true).await;
+        let minted = backend.admin_create_recovery_code(&identity).await.unwrap();
+        let id = minted
+            .recovery_link
+            .rsplit("flow=")
+            .next()
+            .unwrap()
+            .to_string();
+        let done = enter(&backend, &Browser::new(), &id, &minted.recovery_code).await;
+        handoff_id(&done);
+        assert_eq!(
+            backend.notices("notice-admin@x.test").await,
+            [Notice::RecoveryCompleted]
+        );
+
+        // A never-verified identity is reset, not notified.
+        identity_with_password(&db, "notice-nv@x.test", false).await;
+        let (_, _, done) = recover(&backend, "notice-nv@x.test").await;
+        handoff_id(&done);
+        assert!(backend.notices("notice-nv@x.test").await.is_empty());
     }
 
     #[tokio::test]
@@ -1162,6 +1228,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_clears_every_counter() {
+        let (db, backend) = setup().await;
+        let mailed = identity_with_password(&db, "mailed@x.test", true).await;
+        let minted = identity_with_password(&db, "minted@x.test", true).await;
+        for identity in [&mailed, &minted] {
+            for factor in Factor::ALL {
+                failures::plant(&db, identity, factor, 100).await;
+            }
+        }
+        assert_eq!(
+            login(&backend, "mailed@x.test", PASSWORD).await.1,
+            [4_000_006]
+        );
+
+        let (_, _, done) = recover(&backend, "mailed@x.test").await;
+        handoff_id(&done);
+        let code = backend.admin_create_recovery_code(&minted).await.unwrap();
+        let id = code.recovery_link.rsplit("flow=").next().unwrap();
+        handoff_id(&enter(&backend, &Browser::new(), id, &code.recovery_code).await);
+        for identity in [&mailed, &minted] {
+            for factor in Factor::ALL {
+                assert_eq!(
+                    failures::count_of(&db, identity, factor).await,
+                    0,
+                    "{factor:?}"
+                );
+            }
+        }
+        assert!(login(&backend, "mailed@x.test", PASSWORD).await.0);
+    }
+
+    #[tokio::test]
     async fn an_admin_code_works_with_the_address_guess_budget_spent() {
         let (db, backend) = setup().await;
         let identity = identity_with_password(&db, "locked@x.test", true).await;
@@ -1199,7 +1297,7 @@ mod tests {
             handoff_id(&done);
             assert_eq!(done.after, None, "{email}");
             assert!(!audit_lines(&done)[0].contains("unverified_reset"));
-            assert!(signed_in_now(&backend, &squatter).await, "{email}");
+            assert!(!signed_in_now(&backend, &squatter).await, "{email}");
             assert_eq!(left(&backend, &identity).await, [true; 6], "{email}");
             let row = store::row_by_id(&db, &identity).await.unwrap().unwrap();
             assert!(row.email_verified_at.is_some(), "{email}");

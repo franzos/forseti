@@ -1,5 +1,6 @@
 //! The token endpoint (RFC 6749 section 3.2): client authentication, the `authorization_code`,
-//! `refresh_token` and device code grants, and the tokens they mint.
+//! `refresh_token`, `client_credentials`, device code and JWT bearer grants, and the tokens they
+//! mint.
 
 use anyhow::Result;
 use axum::body::Body;
@@ -11,11 +12,16 @@ use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 
-use super::clients::{self, ClientAuthError, ClientCredentials};
+use super::assertion::{self, AssertionError};
+use super::clients::{self, ClientAuthError, ClientCredentials, JWT_BEARER};
 use super::device::{self, DEVICE_CODE_GRANT};
+use super::grantless::{Grantless, mint_grantless};
 use super::jwt::{self, AccessTokenFor, IdTokenFor, Typ};
+use super::keys::Alg;
+use super::lifetimes::{GrantKind, TokenTtls};
 use super::tokens::{self, CodeExchange, Invalid, Issued, RefreshExchange};
-use super::{ACCESS_TOKEN_TTL_SECS, NativeOAuth, from_json};
+use super::trusted_issuers::{self, GrantError};
+use super::{NativeOAuth, from_json};
 use crate::backend::oauth::OAuthClient;
 use crate::db::DbPool;
 use crate::state::AppState;
@@ -26,6 +32,7 @@ pub(super) const MAX_BODY_BYTES: usize = 16 * 1024;
 
 const AUTHORIZATION_CODE: &str = "authorization_code";
 pub(super) const REFRESH_TOKEN: &str = "refresh_token";
+const CLIENT_CREDENTIALS: &str = "client_credentials";
 const BASIC_CHALLENGE: &str = "Basic realm=\"oauth2\"";
 /// The longest wait for an Argon2 permit, rounded up.
 const BUSY_RETRY_AFTER_SECS: &str = "3";
@@ -235,15 +242,20 @@ fn presented(headers: &HeaderMap, form: &Form) -> Result<Presented, Response> {
     }
 }
 
-/// RFC 6749 section 2.3 client authentication of a token, revocation or introspection request.
-/// With `confidential`, a request without a secret is refused before any lookup. `Err` is the
-/// response to send: 401 `invalid_client`, 400 for two methods at once, 503 for a busy hasher.
+/// RFC 6749 section 2.3 client authentication of a token, revocation, introspection or device
+/// authorization request: a client assertion when the form carries one, a secret or a bare
+/// `client_id` otherwise. With `confidential`, a request with neither an assertion nor a secret
+/// is refused before any lookup. `Err` is the response to send: 401 `invalid_client`, 400 for two
+/// methods at once, 503 for a busy hasher.
 pub(super) async fn authenticate_client(
     oauth: &NativeOAuth,
     headers: &HeaderMap,
     form: &Form,
     confidential: bool,
 ) -> Result<OAuthClient, Response> {
+    if form.get("client_assertion").is_some() || form.get("client_assertion_type").is_some() {
+        return authenticate_assertion(oauth, headers, form).await;
+    }
     let presented = presented(headers, form)?;
     if confidential && presented.secret.is_none() {
         return Err(invalid_client(presented.basic));
@@ -257,6 +269,42 @@ pub(super) async fn authenticate_client(
         Err(ClientAuthError::Busy) => Err(busy()),
         Err(ClientAuthError::Failed(e)) => {
             tracing::error!(error = ?e, "oauth client authentication failed");
+            Err(server_error())
+        }
+    }
+}
+
+/// RFC 7523 section 2.2. An assertion next to a secret, Basic or another `client_id` is two
+/// methods at once.
+async fn authenticate_assertion(
+    oauth: &NativeOAuth,
+    headers: &HeaderMap,
+    form: &Form,
+) -> Result<OAuthClient, Response> {
+    let (Some(assertion_type), Some(assertion)) = (
+        form.get("client_assertion_type"),
+        form.get("client_assertion"),
+    ) else {
+        return Err(invalid_request(
+            "client_assertion and client_assertion_type go together",
+        ));
+    };
+    if basic_credentials(headers).is_some() || form.get("client_secret").is_some() {
+        return Err(invalid_request(
+            "the client used more than one authentication method",
+        ));
+    }
+    match assertion::authenticate(oauth, assertion_type, assertion, form.get("client_id")).await {
+        Ok(client) => Ok(client),
+        Err(AssertionError::ClientIdMismatch) => Err(invalid_request(
+            "client_id does not name the client of the assertion",
+        )),
+        Err(AssertionError::Refused(reason)) => {
+            tracing::info!(reason, "oauth client assertion refused");
+            Err(invalid_client(false))
+        }
+        Err(AssertionError::Failed(e)) => {
+            tracing::error!(error = ?e, "oauth client assertion check failed");
             Err(server_error())
         }
     }
@@ -290,18 +338,23 @@ pub(super) async fn token(
         return invalid_request("a parameter is repeated");
     }
     let grant_type = match form.get("grant_type") {
-        Some(g @ (AUTHORIZATION_CODE | REFRESH_TOKEN | DEVICE_CODE_GRANT)) => g,
+        Some(
+            g @ (AUTHORIZATION_CODE | REFRESH_TOKEN | DEVICE_CODE_GRANT | CLIENT_CREDENTIALS
+            | JWT_BEARER),
+        ) => g,
         Some(_) => {
             return json_error(
                 StatusCode::BAD_REQUEST,
                 "unsupported_grant_type",
-                "only authorization_code, refresh_token and the device code grant are supported",
+                "only authorization_code, refresh_token, client_credentials, the device code \
+                 grant and the JWT bearer grant are supported",
             );
         }
         None => return invalid_request("grant_type is missing"),
     };
     let oauth = &state.oauth;
-    let client = match authenticate_client(oauth, &headers, &form, false).await {
+    let confidential = matches!(grant_type, CLIENT_CREDENTIALS | JWT_BEARER);
+    let client = match authenticate_client(oauth, &headers, &form, confidential).await {
         Ok(client) => client,
         Err(resp) => return resp,
     };
@@ -318,6 +371,50 @@ pub(super) async fn token(
 
     let now = Utc::now();
     let resource = form.all("resource");
+    if matches!(grant_type, CLIENT_CREDENTIALS | JWT_BEARER) {
+        let scope = form.get("scope").map(space_list).unwrap_or_default();
+        let (grantless, kind) = if grant_type == JWT_BEARER {
+            let Some(assertion) = form.get("assertion") else {
+                return invalid_request("assertion is missing");
+            };
+            let redeemed = trusted_issuers::redeem(
+                oauth, client_id, &client, assertion, &scope, &resource, now,
+            )
+            .await;
+            match redeemed {
+                Ok(g) => (g, GrantKind::JwtBearer),
+                Err(GrantError::Refused(t, reason)) => {
+                    tracing::info!(client_id, grant_type, error = %t, reason, "oauth token request refused");
+                    return json_error(StatusCode::BAD_REQUEST, t.code(), t.description());
+                }
+                Err(GrantError::Failed(e)) => {
+                    tracing::error!(error = ?e, client_id, grant_type, "oauth token request failed");
+                    return server_error();
+                }
+            }
+        } else {
+            match Grantless::client_credentials(client_id, &client, &scope, &resource) {
+                Ok(g) => (g, GrantKind::ClientCredentials),
+                Err(t) => {
+                    tracing::info!(client_id, grant_type, error = %t, "oauth token request refused");
+                    return json_error(StatusCode::BAD_REQUEST, t.code(), t.description());
+                }
+            }
+        };
+        return match mint_grantless(oauth, &client, &grantless, kind, now) {
+            Ok(body) => token_response(&body),
+            Err(e) => {
+                tracing::error!(error = ?e, client_id, "minting oauth tokens failed");
+                server_error()
+            }
+        };
+    }
+    let kind = match grant_type {
+        AUTHORIZATION_CODE => GrantKind::AuthorizationCode,
+        REFRESH_TOKEN => GrantKind::RefreshToken,
+        _ => GrantKind::DeviceAuthorization,
+    };
+    let ttls = oauth.lifetimes.for_client(&client, kind);
     let result = match grant_type {
         AUTHORIZATION_CODE => {
             let Some(code) = form.get("code") else {
@@ -331,7 +428,7 @@ pub(super) async fn token(
                 resource: &resource,
                 refresh_allowed: allows_grant(&client, REFRESH_TOKEN),
             };
-            tokens::redeem_code(&oauth.db, &x, now).await
+            tokens::redeem_code(&oauth.db, &x, &ttls, now).await
         }
         REFRESH_TOKEN => {
             let Some(refresh_token) = form.get("refresh_token") else {
@@ -344,13 +441,13 @@ pub(super) async fn token(
                 scope: scope.as_deref(),
                 resource: &resource,
             };
-            tokens::refresh(&oauth.db, &x, now).await
+            tokens::refresh(&oauth.db, &x, &ttls, now).await
         }
         _ => {
             let Some(device_code) = form.get("device_code") else {
                 return invalid_request("device_code is missing");
             };
-            match device::poll(&oauth.db, &client, device_code, &resource, now).await {
+            match device::poll(&oauth.db, &client, device_code, &resource, &ttls, now).await {
                 Ok(polled) => match polled.into_issued() {
                     Ok(issued) => Ok(issued),
                     Err((error, description)) => {
@@ -376,18 +473,22 @@ pub(super) async fn token(
             };
         }
     };
-    match mint(oauth, client_id, &issued, now).await {
-        Ok(body) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            body.to_string(),
-        )
-            .into_response(),
+    match mint(oauth, &client, &issued, &ttls, now).await {
+        Ok(body) => token_response(&body),
         Err(e) => {
             tracing::error!(error = ?e, client_id, "minting oauth tokens failed");
             server_error()
         }
     }
+}
+
+fn token_response(body: &Value) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
 }
 
 /// Every claim name a registry row copies into access tokens. A failed read promotes none: the
@@ -402,14 +503,18 @@ async fn promoted_claims(db: &DbPool) -> Vec<String> {
     }
 }
 
-/// The token response for `issued`; an ID token when this response's scope holds `openid`.
+/// The token response for `issued` to `client`, signed in the client's algorithm; an ID token when
+/// this response's scope holds `openid`.
 pub(super) async fn mint(
     oauth: &NativeOAuth,
-    client_id: &str,
+    client: &OAuthClient,
     issued: &Issued,
+    ttls: &TokenTtls,
     now: DateTime<Utc>,
 ) -> Result<Value> {
     let keys = &oauth.keys()?;
+    let alg = Alg::of_client(&client.extra);
+    let client_id = issued.grant.client_id.as_str();
     let promoted = promoted_claims(&oauth.db).await;
     let access_snapshot: Map<String, Value> = from_json(&issued.grant.access_token_claims)?;
     let id_snapshot = match from_json::<Value>(&issued.grant.id_token_claims)? {
@@ -424,16 +529,17 @@ pub(super) async fn mint(
         audience: &issued.audience,
         scope: &issued.scope,
         acr: issued.acr.as_deref(),
-        grant_id: &issued.grant.id,
+        grant_id: Some(&issued.grant.id),
         snapshot: &access_snapshot,
         promoted: &promoted,
         now,
+        ttl_secs: ttls.access,
     });
-    let access_token = jwt::sign(keys, Typ::AccessToken, &access_claims)?;
+    let access_token = jwt::sign(keys, alg, Typ::AccessToken, &access_claims)?;
     let mut body = json!({
         "access_token": access_token,
         "token_type": "bearer",
-        "expires_in": ACCESS_TOKEN_TTL_SECS,
+        "expires_in": ttls.access,
         "scope": issued.scope.join(" "),
     });
     if issued.scope.iter().any(|s| s == "openid") {
@@ -449,8 +555,9 @@ pub(super) async fn mint(
             access_token: &access_token,
             snapshot: &id_snapshot,
             now,
+            ttl_secs: ttls.id,
         });
-        body["id_token"] = json!(jwt::sign(keys, Typ::IdToken, &id_claims)?);
+        body["id_token"] = json!(jwt::sign(keys, alg, Typ::IdToken, &id_claims)?);
     }
     if let Some(refresh_token) = &issued.refresh_token {
         body["refresh_token"] = json!(refresh_token);

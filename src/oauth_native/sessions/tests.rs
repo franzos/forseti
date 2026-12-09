@@ -2,6 +2,7 @@ use axum::http::header::COOKIE;
 
 use super::*;
 use crate::backend::OAuthBackend;
+use crate::backend::oauth::LoginAccept;
 use crate::oauth_native::authorize::{LoginStep, Prompt, login_step};
 use crate::oauth_native::challenge::{ChallengeError, Resumed};
 use crate::oauth_native::test_support::*;
@@ -15,7 +16,15 @@ async fn login(
 ) -> (Started, Option<(String, i64)>) {
     let s = start(o, "app", "").await;
     let r = o
-        .accept_login_request(&s.challenge, subject, remember, remember_for, vec![], None)
+        .accept_login_request(
+            &s.challenge,
+            LoginAccept {
+                remember_for,
+                amr: vec![],
+                acr: None,
+                ..login_accept(subject, remember)
+            },
+        )
         .await
         .unwrap();
     match resume(o, &s, &r).await.unwrap() {
@@ -189,7 +198,7 @@ fn cookie_headers(set_cookie: &str) -> HeaderMap {
 
 #[test]
 fn the_op_cookie_round_trips_and_refuses_tampering_and_other_keys() {
-    let secret = [0x42; 32];
+    let secret = crate::secrets::Secrets::single(&[0x42; 32]);
     let set = set_op_cookie(&secret, "sid-1", 3600, true);
     assert!(set.starts_with("forseti_op="), "{set}");
     for attr in [
@@ -206,7 +215,13 @@ fn the_op_cookie_round_trips_and_refuses_tampering_and_other_keys() {
         read_op_cookie(&secret, &cookie_headers(&set)).as_deref(),
         Some("sid-1")
     );
-    assert_eq!(read_op_cookie(&[0x43; 32], &cookie_headers(&set)), None);
+    assert_eq!(
+        read_op_cookie(
+            &crate::secrets::Secrets::single(&[0x43; 32]),
+            &cookie_headers(&set)
+        ),
+        None
+    );
 
     let pair = set.split(';').next().unwrap();
     let mut tampered = pair.to_string();

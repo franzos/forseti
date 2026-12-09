@@ -16,7 +16,6 @@ use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
-#[cfg(feature = "oauth-native")]
 use crate::backend::OAuthBackend;
 use crate::csrf::CsrfForm;
 use crate::extractors::RequireSession;

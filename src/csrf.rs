@@ -34,6 +34,7 @@ use rand::distr::Alphanumeric;
 use serde::de::DeserializeOwned;
 use sha2::Sha256;
 
+use crate::secrets::Secrets;
 use crate::state::AppState;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -91,9 +92,9 @@ fn sign_random(secret: &[u8], random: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
-/// True when `token` is `<random>.<hex hmac>` with a valid signature under this
-/// deployment's derived CSRF key.
-pub fn token_is_valid(secret: &[u8], token: &str) -> bool {
+/// True when `token` is `<random>.<hex hmac>` with a valid signature under the CSRF key derived
+/// from any of `secrets`.
+pub fn token_is_valid(secrets: &Secrets, token: &str) -> bool {
     let Some((random, tag_hex)) = token.split_once('.') else {
         return false;
     };
@@ -103,10 +104,15 @@ pub fn token_is_valid(secret: &[u8], token: &str) -> bool {
     let Ok(tag) = hex::decode(tag_hex) else {
         return false;
     };
-    let key = derive_key(secret);
-    let mut mac = HmacSha256::new_from_slice(&key).expect("HMAC-SHA256 accepts any key length");
-    mac.update(random.as_bytes());
-    mac.verify_slice(&tag).is_ok()
+    // Every entry is checked, so the time taken does not say which one matched.
+    let mut valid = false;
+    for secret in secrets.all() {
+        let key = derive_key(secret);
+        let mut mac = HmacSha256::new_from_slice(&key).expect("HMAC-SHA256 accepts any key length");
+        mac.update(random.as_bytes());
+        valid |= mac.verify_slice(&tag).is_ok();
+    }
+    valid
 }
 
 /// Verify that the form's `_csrf` value matches the request's CSRF cookie.
@@ -130,27 +136,27 @@ pub fn verify_csrf(headers: &HeaderMap, form_token: &str) -> bool {
 /// `(token, None)` when reusing the existing one.
 pub fn ensure_csrf_cookie(
     headers: &HeaderMap,
-    secret: &[u8],
+    secrets: &Secrets,
     secure: bool,
 ) -> (String, Option<String>) {
     let name = csrf_cookie_name(secure);
     if let Some(existing) = crate::cookies::read_cookie(headers, name)
-        && token_is_valid(secret, &existing)
+        && token_is_valid(secrets, &existing)
     {
         return (existing, None);
     }
-    let token = mint_token(secret);
+    let token = mint_token(secrets);
     let cookie = build_csrf_cookie(name, &token, secure);
     (token, Some(cookie))
 }
 
-fn mint_token(secret: &[u8]) -> String {
+fn mint_token(secrets: &Secrets) -> String {
     let random: String = rand::rng()
         .sample_iter(&Alphanumeric)
         .take(32)
         .map(char::from)
         .collect();
-    let tag = sign_random(secret, &random);
+    let tag = sign_random(secrets.first(), &random);
     format!("{random}.{tag}")
 }
 
@@ -218,9 +224,9 @@ fn origin_allowed(headers: &HeaderMap, self_origin: Option<&str>) -> bool {
 /// reads (equality in [`verify_csrf`], the [`crate::extractors::Csrf`] fallback) never see a
 /// tossed/forged value. Two rules: the name must be exactly [`csrf_cookie_name`] for the current
 /// scheme, since a sibling subdomain can plant a `Domain=`-scoped `forseti_csrf` but not a
-/// `__Host-` cookie; and the value must verify under this deployment's key. Non-CSRF cookies pass
+/// `__Host-` cookie; and the value must verify under one of this deployment's keys. Non-CSRF cookies pass
 /// through untouched.
-fn strip_invalid_csrf_cookies(headers: &mut HeaderMap, secret: &[u8], secure: bool) {
+fn strip_invalid_csrf_cookies(headers: &mut HeaderMap, secrets: &Secrets, secure: bool) {
     let minted = csrf_cookie_name(secure);
     let lines: Vec<String> = headers
         .get_all(COOKIE)
@@ -236,7 +242,7 @@ fn strip_invalid_csrf_cookies(headers: &mut HeaderMap, secret: &[u8], secure: bo
         .flat_map(|line| Cookie::split_parse(line.clone()).filter_map(Result::ok))
         .filter(|c| {
             let is_csrf = c.name() == CSRF_COOKIE_NAME || c.name() == CSRF_COOKIE_NAME_SECURE;
-            if is_csrf && (c.name() != minted || !token_is_valid(secret, c.value())) {
+            if is_csrf && (c.name() != minted || !token_is_valid(secrets, c.value())) {
                 changed = true;
                 return false;
             }
@@ -369,7 +375,9 @@ mod tests {
     use axum::http::HeaderMap;
     use axum::http::header::COOKIE;
 
-    const SECRET: &[u8] = b"csrf-test-operator-secret";
+    fn secret() -> Secrets {
+        Secrets::single(b"csrf-test-operator-secret")
+    }
 
     fn headers_with_csrf(token: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -413,12 +421,12 @@ mod tests {
     #[test]
     fn ensure_csrf_cookie_mints_when_absent() {
         let headers = HeaderMap::new();
-        let (token, set_cookie) = ensure_csrf_cookie(&headers, SECRET, false);
+        let (token, set_cookie) = ensure_csrf_cookie(&headers, &secret(), false);
         let (random, tag) = token.split_once('.').expect("token is random.tag");
         assert_eq!(random.len(), 32);
         assert!(random.chars().all(|c| c.is_ascii_alphanumeric()));
         assert_eq!(tag.len(), 64);
-        assert!(token_is_valid(SECRET, &token));
+        assert!(token_is_valid(&secret(), &token));
         assert!(set_cookie.is_some());
         let sc = set_cookie.unwrap();
         assert!(sc.starts_with(&format!("{}=", CSRF_COOKIE_NAME)));
@@ -428,9 +436,9 @@ mod tests {
 
     #[test]
     fn ensure_csrf_cookie_reuses_existing_signed_token() {
-        let existing = mint_token(SECRET);
+        let existing = mint_token(&secret());
         let headers = headers_with_csrf(&existing);
-        let (token, set_cookie) = ensure_csrf_cookie(&headers, SECRET, false);
+        let (token, set_cookie) = ensure_csrf_cookie(&headers, &secret(), false);
         assert_eq!(token, existing);
         assert!(set_cookie.is_none());
     }
@@ -438,17 +446,17 @@ mod tests {
     #[test]
     fn ensure_csrf_cookie_replaces_unsigned_token() {
         let headers = headers_with_csrf("tossed-unsigned-value");
-        let (token, set_cookie) = ensure_csrf_cookie(&headers, SECRET, false);
+        let (token, set_cookie) = ensure_csrf_cookie(&headers, &secret(), false);
         assert_ne!(token, "tossed-unsigned-value");
-        assert!(token_is_valid(SECRET, &token));
+        assert!(token_is_valid(&secret(), &token));
         assert!(set_cookie.is_some());
     }
 
     #[test]
     fn ensure_csrf_cookie_replaces_token_signed_with_other_secret() {
-        let foreign = mint_token(b"some-other-secret");
+        let foreign = mint_token(&Secrets::single(b"some-other-secret"));
         let headers = headers_with_csrf(&foreign);
-        let (token, set_cookie) = ensure_csrf_cookie(&headers, SECRET, false);
+        let (token, set_cookie) = ensure_csrf_cookie(&headers, &secret(), false);
         assert_ne!(token, foreign);
         assert!(set_cookie.is_some());
     }
@@ -456,7 +464,7 @@ mod tests {
     #[test]
     fn ensure_csrf_cookie_secure_uses_host_prefix() {
         let headers = HeaderMap::new();
-        let (_, set_cookie) = ensure_csrf_cookie(&headers, SECRET, true);
+        let (_, set_cookie) = ensure_csrf_cookie(&headers, &secret(), true);
         let sc = set_cookie.unwrap();
         assert!(sc.starts_with(&format!("{}=", CSRF_COOKIE_NAME_SECURE)));
         assert!(sc.contains("Secure"));
@@ -467,7 +475,7 @@ mod tests {
     #[test]
     fn ensure_csrf_cookie_http_keeps_unprefixed_name() {
         let headers = HeaderMap::new();
-        let (_, set_cookie) = ensure_csrf_cookie(&headers, SECRET, false);
+        let (_, set_cookie) = ensure_csrf_cookie(&headers, &secret(), false);
         let sc = set_cookie.unwrap();
         assert!(sc.starts_with(&format!("{}=", CSRF_COOKIE_NAME)));
         assert!(!sc.contains("Secure"));
@@ -475,7 +483,7 @@ mod tests {
 
     #[test]
     fn verify_csrf_accepts_host_prefixed_cookie() {
-        let token = mint_token(SECRET);
+        let token = mint_token(&secret());
         let mut headers = HeaderMap::new();
         headers.insert(
             COOKIE,
@@ -488,13 +496,36 @@ mod tests {
 
     #[test]
     fn token_is_valid_rejects_malformed_and_forged() {
-        assert!(!token_is_valid(SECRET, ""));
-        assert!(!token_is_valid(SECRET, "no-dot-at-all"));
-        assert!(!token_is_valid(SECRET, ".deadbeef"));
-        assert!(!token_is_valid(SECRET, "random.nothex"));
-        let token = mint_token(SECRET);
-        assert!(token_is_valid(SECRET, &token));
-        assert!(!token_is_valid(b"different-secret", &token));
+        assert!(!token_is_valid(&secret(), ""));
+        assert!(!token_is_valid(&secret(), "no-dot-at-all"));
+        assert!(!token_is_valid(&secret(), ".deadbeef"));
+        assert!(!token_is_valid(&secret(), "random.nothex"));
+        let token = mint_token(&secret());
+        assert!(token_is_valid(&secret(), &token));
+        assert!(!token_is_valid(
+            &Secrets::single(b"different-secret"),
+            &token
+        ));
+    }
+
+    #[test]
+    fn csrf_token_from_an_older_entry_verifies() {
+        let older = mint_token(&secret());
+        let list = Secrets::new(vec![
+            b"csrf-test-newer-secret".as_slice().into(),
+            b"csrf-test-operator-secret".as_slice().into(),
+        ]);
+        assert!(token_is_valid(&list, &older));
+        let headers = headers_with_csrf(&older);
+        let (token, set_cookie) = ensure_csrf_cookie(&headers, &list, false);
+        assert_eq!(token, older);
+        assert!(set_cookie.is_none());
+        let fresh = mint_token(&list);
+        assert!(token_is_valid(
+            &Secrets::single(b"csrf-test-newer-secret"),
+            &fresh
+        ));
+        assert!(!token_is_valid(&secret(), &fresh));
     }
 
     #[test]
@@ -506,7 +537,7 @@ mod tests {
                 .parse()
                 .unwrap(),
         );
-        strip_invalid_csrf_cookies(&mut headers, SECRET, false);
+        strip_invalid_csrf_cookies(&mut headers, &secret(), false);
         let raw = headers.get(COOKIE).unwrap().to_str().unwrap();
         assert!(!raw.contains("tossed"));
         assert!(raw.contains("other=1"));
@@ -516,33 +547,33 @@ mod tests {
 
     #[test]
     fn strip_invalid_csrf_cookies_keeps_signed_value() {
-        let token = mint_token(SECRET);
+        let token = mint_token(&secret());
         let mut headers = headers_with_csrf(&token);
-        strip_invalid_csrf_cookies(&mut headers, SECRET, false);
+        strip_invalid_csrf_cookies(&mut headers, &secret(), false);
         assert_eq!(read_csrf_cookie(&headers).as_deref(), Some(token.as_str()));
     }
 
     #[test]
     fn strip_invalid_csrf_cookies_removes_header_when_only_cookie_was_forged() {
         let mut headers = headers_with_csrf("tossed");
-        strip_invalid_csrf_cookies(&mut headers, SECRET, false);
+        strip_invalid_csrf_cookies(&mut headers, &secret(), false);
         assert!(headers.get(COOKIE).is_none());
     }
 
     #[test]
     fn strip_invalid_csrf_cookies_drops_signed_unprefixed_cookie_on_https() {
         // Cookie tossing: a sibling subdomain plants a validly signed, Domain-scoped `forseti_csrf`.
-        let tossed = mint_token(SECRET);
+        let tossed = mint_token(&secret());
         let mut headers = headers_with_csrf(&tossed);
-        strip_invalid_csrf_cookies(&mut headers, SECRET, true);
+        strip_invalid_csrf_cookies(&mut headers, &secret(), true);
         assert!(read_csrf_cookie(&headers).is_none());
         assert!(!verify_csrf(&headers, &tossed));
     }
 
     #[test]
     fn strip_invalid_csrf_cookies_prefers_host_prefixed_over_tossed_sibling_cookie() {
-        let ours = mint_token(SECRET);
-        let tossed = mint_token(SECRET);
+        let ours = mint_token(&secret());
+        let tossed = mint_token(&secret());
         let mut headers = HeaderMap::new();
         headers.insert(
             COOKIE,
@@ -550,13 +581,13 @@ mod tests {
                 .parse()
                 .unwrap(),
         );
-        strip_invalid_csrf_cookies(&mut headers, SECRET, true);
+        strip_invalid_csrf_cookies(&mut headers, &secret(), true);
         assert_eq!(read_csrf_cookie(&headers).as_deref(), Some(ours.as_str()));
     }
 
     #[test]
     fn strip_invalid_csrf_cookies_drops_host_prefixed_cookie_on_http() {
-        let token = mint_token(SECRET);
+        let token = mint_token(&secret());
         let mut headers = HeaderMap::new();
         headers.insert(
             COOKIE,
@@ -564,7 +595,7 @@ mod tests {
                 .parse()
                 .unwrap(),
         );
-        strip_invalid_csrf_cookies(&mut headers, SECRET, false);
+        strip_invalid_csrf_cookies(&mut headers, &secret(), false);
         assert!(read_csrf_cookie(&headers).is_none());
     }
 

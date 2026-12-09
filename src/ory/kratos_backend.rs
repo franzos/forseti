@@ -31,6 +31,15 @@ impl KratosBackend {
             https: cfg.self_.is_https(),
         })
     }
+
+    /// Admin-revokes every active session of the identity except `keep`; returns how many.
+    pub(crate) async fn admin_revoke_identity_sessions_except(
+        &self,
+        identity_id: &str,
+        keep: &str,
+    ) -> Result<u64> {
+        kratos::admin_revoke_identity_sessions_except(&self.clients, identity_id, keep).await
+    }
 }
 
 /// Create an identity with an unverified `email` through the admin API; returns its id.

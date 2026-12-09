@@ -1,6 +1,7 @@
 //! OAuth client, request, session and discovery types. Field names follow
 //! the Hydra admin API, so responses deserialize into them directly.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -67,7 +68,8 @@ pub struct OidcContext {
 pub struct LoginRequest {
     pub client: OAuthClient,
     pub oidc_context: Option<OidcContext>,
-    /// The authorization request URL as the client sent it.
+    /// The authorization request URL as the client sent it; on native OAuth, with a request
+    /// object's parameters in place of the query's.
     pub request_url: String,
     pub requested_scope: Option<Vec<String>>,
     /// The OP login session (`sid`).
@@ -122,22 +124,54 @@ pub struct RedirectTo {
     pub redirect_to: String,
 }
 
-/// Hydra's 410 for a login or consent challenge that was already handled: the browser goes to `redirect_to`.
-#[cfg(feature = "oauth-ory")]
+/// A login or consent challenge that was already handled: the browser goes to `redirect_to`.
 #[derive(Debug)]
 pub(crate) struct ChallengeGone {
     pub redirect_to: String,
 }
 
-#[cfg(feature = "oauth-ory")]
 impl std::fmt::Display for ChallengeGone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("oauth challenge already handled (410 Gone)")
     }
 }
 
-#[cfg(feature = "oauth-ory")]
 impl std::error::Error for ChallengeGone {}
+
+/// A login the handler accepts for `subject`.
+#[derive(Debug, Clone)]
+pub(crate) struct LoginAccept {
+    pub subject: String,
+    pub remember: bool,
+    pub remember_for: i64,
+    pub amr: Vec<String>,
+    pub acr: Option<String>,
+    /// When the session authenticated (OIDC Core 2 `auth_time`); Hydra stamps its own.
+    pub auth_time: DateTime<Utc>,
+}
+
+/// How the consent was reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GrantPath {
+    /// A remembered consent or the client's `skip_consent`: no human saw the audience.
+    Auto,
+    /// The user clicked Allow on the consent screen.
+    Interactive { remember: bool },
+}
+
+impl GrantPath {
+    pub(crate) fn remember(self) -> bool {
+        match self {
+            // Remembered, so the server can answer the next `prompt=none` itself.
+            GrantPath::Auto => true,
+            GrantPath::Interactive { remember } => remember,
+        }
+    }
+
+    pub(crate) fn user_approved(self) -> bool {
+        matches!(self, GrantPath::Interactive { .. })
+    }
+}
 
 /// Projected device-authz response (RFC 8628 §3.2). All fields are
 /// required on a real Hydra response; we surface concrete types so the

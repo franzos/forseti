@@ -227,6 +227,7 @@ pub(crate) const RESERVED_CLAIMS: &[&str] = &[
     "at_hash",
     "scope",
     "gid",
+    "tiid",
     "acr",
     "amr",
     "sid",
@@ -278,8 +279,8 @@ pub fn parse_scopes_supported(raw: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for s in raw {
         let valid = (1..=MAX_SCOPE_LEN).contains(&s.len())
-            && s.bytes()
-                .all(|b| matches!(b, 0x21 | 0x23..=0x5B | 0x5D..=0x7E) && b != b'*');
+            && crate::oauth::is_scope_token(s)
+            && !s.contains('*');
         if valid && !out.contains(s) {
             out.push(s.clone());
             if out.len() == MAX_ROW_SCOPES {
@@ -790,6 +791,7 @@ mod tests {
             "nonce",
             "scope",
             "gid",
+            "tiid",
             "acr",
             "amr",
             "sid",

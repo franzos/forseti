@@ -53,7 +53,11 @@ impl ResolverHarness {
     /// The resolver router built from `cfg`, with host [`HOST_ID`] enrolled in [`ORG_ID`].
     pub(crate) async fn with_config(cfg: AppConfig) -> Self {
         let db = crate::db::test_pool().await;
-        let identity = crate::backend::build_identity(&cfg, &db, COOKIE_SECRET);
+        let identity = crate::backend::build_identity(
+            &cfg,
+            &db,
+            &crate::secrets::Secrets::single(COOKIE_SECRET),
+        );
         let state = AppState::for_test(cfg, db, identity, COOKIE_SECRET);
         crate::posix::db::insert_host(
             &state.db,

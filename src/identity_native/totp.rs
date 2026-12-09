@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 
 use super::random_bytes;
-use super::seal::SealKey;
+use super::seal::{Resealed, SealKey};
 
 pub(super) const STEP_SECS: u64 = 30;
 const DIGITS: u32 = 6;
@@ -45,6 +45,21 @@ impl TotpConfig {
     /// The plain secret; `None` when it does not open under this key and identity.
     pub(super) fn open(&self, key: &SealKey, identity_id: &str) -> Option<Vec<u8>> {
         key.open(SEAL_CREDENTIAL, identity_id, &self.secret)
+    }
+
+    /// The stored `config` with its secret resealed under the first key, as [`SealKey::reseal`]
+    /// decides.
+    pub(super) fn reseal(config: &str, key: &SealKey, identity_id: &str) -> Resealed {
+        let Ok(mut parsed) = serde_json::from_str::<Self>(config) else {
+            return Resealed::Unreadable;
+        };
+        match key.reseal(SEAL_CREDENTIAL, identity_id, &parsed.secret) {
+            Resealed::New(secret) => {
+                parsed.secret = secret;
+                Resealed::New(serde_json::to_string(&parsed).expect("TOTP config serialises"))
+            }
+            other => other,
+        }
     }
 }
 

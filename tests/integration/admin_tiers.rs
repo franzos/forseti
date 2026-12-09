@@ -100,7 +100,8 @@ async fn org_owner_is_refused_on_identity_and_session_admin_body() {
     );
 
     let vid = &victim.identity_id;
-    let gets = [
+    let native_only = cfg!(feature = "oauth-native").then(|| "/admin/trusted-issuers".to_string());
+    let gets: Vec<String> = [
         "/admin/identities".to_string(),
         format!("/admin/identities/{vid}"),
         format!("/admin/identities/{vid}/disable"),
@@ -108,7 +109,10 @@ async fn org_owner_is_refused_on_identity_and_session_admin_body() {
         format!("/admin/identity-picker?return_to=/admin/posix/new&org={slug}"),
         "/admin/sessions".to_string(),
         "/admin/sessions/00000000-0000-0000-0000-000000000000/revoke".to_string(),
-    ];
+    ]
+    .into_iter()
+    .chain(native_only.clone())
+    .collect();
     for path in &gets {
         let sep = if path.contains('?') {
             String::new()
@@ -131,12 +135,15 @@ async fn org_owner_is_refused_on_identity_and_session_admin_body() {
         );
     }
 
-    let posts = [
+    let posts: Vec<String> = [
         format!("/admin/identities/{vid}/recovery"),
         format!("/admin/identities/{vid}/disable"),
         format!("/admin/identities/{vid}/enable"),
         format!("/admin/identities/{vid}/delete"),
-    ];
+    ]
+    .into_iter()
+    .chain(native_only)
+    .collect();
     for path in &posts {
         let url = format!("{PORTAL}{path}?org={slug}");
         let res = owner

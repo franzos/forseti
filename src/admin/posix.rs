@@ -676,7 +676,7 @@ pub async fn delete_confirm(Path(id): Path<String>, admin: RequireAdmin, csrf: C
             .to_string(),
         action_url: format!("/admin/posix/{}/delete", crate::web::urlencode(&id)),
         cancel_url: format!("/admin/posix/{}", crate::web::urlencode(&id)),
-        submit_label: "Delete account",
+        submit_label: "Delete account".to_string(),
     })
 }
 
@@ -824,7 +824,8 @@ mod tests {
         cfg.admin.allowed_emails = vec!["admin@example.test".into()];
         let db = crate::db::test_pool().await;
         let secret = [0x42; 32];
-        let identity = crate::backend::build_identity(&cfg, &db, &secret);
+        let identity =
+            crate::backend::build_identity(&cfg, &db, &crate::secrets::Secrets::single(&secret));
         let mut state = AppState::for_test(cfg, db, identity, &secret);
         state.license = crate::commercial::LicenseHandle::new(
             LicenseStatus::Active(License {

@@ -14,10 +14,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::NativeBackend;
 use super::codes::Purpose;
+use super::store::IdentityRow;
 use crate::config::{AppConfig, EmailConfig, SelfConfig};
 use crate::db::DbPool;
 use crate::db_interact;
 use crate::schema::identity_mail_outbox;
+use crate::seal::{SealKey, Tally};
 
 /// Seconds between drains when nothing wakes the worker.
 pub(crate) const TICK_SECS: u64 = 5;
@@ -50,6 +52,28 @@ struct Payload {
     link: Option<String>,
 }
 
+/// `identity_mail_outbox.kind` of a notice.
+const NOTICE: &str = "notice";
+
+/// A change to an account that its owner is told about by mail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Notice {
+    PasswordChanged,
+    SecondFactorAdded,
+    SecondFactorRemoved,
+    PasskeyAdded,
+    PasskeyRemoved,
+    RecoveryCompleted,
+    AddressChanged,
+}
+
+/// The sealed payload of a notice.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct NoticePayload {
+    notice: Notice,
+}
+
 #[derive(Queryable, Selectable, Insertable, Debug, Clone)]
 #[diesel(table_name = identity_mail_outbox)]
 pub(super) struct OutboxRow {
@@ -66,6 +90,33 @@ pub(super) struct OutboxRow {
     pub(super) sent_at: Option<String>,
 }
 
+/// Reseal the payload of every queued mail under the first entry of `key`.
+pub(super) async fn reseal_queued(db: &DbPool, key: &SealKey) -> Result<Tally> {
+    let rows: Vec<(String, String)> = db_interact!(db, |c| {
+        identity_mail_outbox::table
+            .filter(identity_mail_outbox::state.eq(state::QUEUED))
+            .select((identity_mail_outbox::id, identity_mail_outbox::payload))
+            .load(c)
+    })?;
+    let mut tally = Tally::default();
+    for (id, old) in rows {
+        let Some(new) = tally.needs_write(key.reseal(SEAL_PAYLOAD, &id, &old)) else {
+            continue;
+        };
+        let updated = db_interact!(db, |c| {
+            diesel::update(
+                identity_mail_outbox::table
+                    .find(&id)
+                    .filter(identity_mail_outbox::payload.eq(&old)),
+            )
+            .set(identity_mail_outbox::payload.eq(&new))
+            .execute(c)
+        })?;
+        tally.written(updated > 0);
+    }
+    Ok(tally)
+}
+
 fn subject(purpose: Purpose, code: &str) -> String {
     match purpose {
         Purpose::Verification => format!("Use code {code} to verify your account"),
@@ -79,6 +130,48 @@ fn body(payload: &Payload) -> String {
         Some(link) => format!("{}\n\n{link}\n", payload.code),
         None => format!("{}\n", payload.code),
     }
+}
+
+/// Subject and body of `notice` for a change at `created_at`.
+fn notice_mail(notice: Notice, site: &str, self_url: &str, created_at: &str) -> (String, String) {
+    let (subject, what) = match notice {
+        Notice::PasswordChanged => (
+            "Your password was changed",
+            format!("The password of your {site} account was changed"),
+        ),
+        Notice::SecondFactorAdded => (
+            "A second factor was added to your account",
+            format!("A second factor was added to your {site} account"),
+        ),
+        Notice::SecondFactorRemoved => (
+            "A second factor was removed from your account",
+            format!("A second factor was removed from your {site} account"),
+        ),
+        Notice::PasskeyAdded => (
+            "A passkey was added to your account",
+            format!("A passkey was added to your {site} account"),
+        ),
+        Notice::PasskeyRemoved => (
+            "A passkey was removed from your account",
+            format!("A passkey was removed from your {site} account"),
+        ),
+        Notice::RecoveryCompleted => (
+            "Your account was recovered",
+            format!("Your {site} account was recovered with a recovery code"),
+        ),
+        Notice::AddressChanged => (
+            "Your email address was changed",
+            format!("The email address of your {site} account was changed from this address"),
+        ),
+    };
+    let at = DateTime::parse_from_rfc3339(created_at).map_or_else(
+        |_| created_at.to_string(),
+        |t| t.with_timezone(&Utc).format("%Y-%m-%d %H:%M").to_string(),
+    );
+    let body = format!(
+        "{what} at {at} UTC.\n\nIf this was not you, recover your account at {self_url}/recovery\n"
+    );
+    (subject.to_string(), body)
 }
 
 impl NativeBackend {
@@ -121,9 +214,53 @@ impl NativeBackend {
         }
     }
 
+    /// Queue `notice` to the address `row` holds, when that address is verified. Runs after the
+    /// change is stored; a failure is logged and not returned.
+    pub(super) async fn queue_notice(&self, row: &IdentityRow, notice: Notice) {
+        if row.email_verified_at.is_none() {
+            return;
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let plain = serde_json::to_vec(&NoticePayload { notice }).expect("notice serialises");
+        let now = crate::db::now_rfc3339();
+        let mail = OutboxRow {
+            payload: self.keys.seal.seal(SEAL_PAYLOAD, &id, &plain),
+            id,
+            identity_id: Some(row.id.clone()),
+            recipient: row.email.clone(),
+            kind: NOTICE.to_string(),
+            state: state::QUEUED.to_string(),
+            attempts: 0,
+            next_attempt_at: now.clone(),
+            last_error: None,
+            created_at: now,
+            sent_at: None,
+        };
+        let inserted = async {
+            Ok::<_, anyhow::Error>(db_interact!(self.db, |c| {
+                diesel::insert_into(identity_mail_outbox::table)
+                    .values(&mail)
+                    .execute(c)
+            })?)
+        };
+        match inserted.await {
+            Ok(_) => self.wake_mail(),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), identity_id = %row.id, ?notice, "notice mail not queued");
+            }
+        }
+    }
+
     fn open_payload(&self, row: &OutboxRow) -> Option<Payload> {
         let plain = self.keys.seal.open(SEAL_PAYLOAD, &row.id, &row.payload)?;
         serde_json::from_slice(&plain).ok()
+    }
+
+    fn open_notice(&self, row: &OutboxRow) -> Option<Notice> {
+        let plain = self.keys.seal.open(SEAL_PAYLOAD, &row.id, &row.payload)?;
+        serde_json::from_slice::<NoticePayload>(&plain)
+            .ok()
+            .map(|p| p.notice)
     }
 
     /// Outbox rows in `state`, at most `cap`.
@@ -274,11 +411,8 @@ async fn deliver<S: Sender>(
     lease: &str,
     send_timeout: Duration,
 ) {
-    let purpose = Purpose::parse(&row.kind);
-    let outcome = match (purpose, backend.open_payload(&row)) {
-        _ if aged_out(&row.created_at, Utc::now()) => Outcome::Expired,
-        (Some(purpose), Some(payload)) => {
-            let (subject, body) = (subject(purpose, &payload.code), body(&payload));
+    let outcome = match compose(backend, &row) {
+        Ok((subject, body)) => {
             let send = sender.send(&row.recipient, &subject, &body);
             match tokio::time::timeout(send_timeout, send).await {
                 Ok(Ok(())) => Outcome::Sent,
@@ -286,11 +420,32 @@ async fn deliver<S: Sender>(
                 Err(_) => Outcome::Failed(format!("no answer within {send_timeout:?}")),
             }
         }
-        _ => Outcome::Unreadable,
+        Err(outcome) => outcome,
     };
     if let Err(e) = record(&backend.db, &row, lease, outcome).await {
         // The lease runs out and the row is tried again.
         tracing::error!(error = %e, row_id = %row.id, "identity mail bookkeeping failed");
+    }
+}
+
+/// Subject and body of `row`, or why it cannot go out. A notice carries no code, so it does not
+/// expire.
+fn compose(backend: &NativeBackend, row: &OutboxRow) -> Result<(String, String), Outcome> {
+    if row.kind == NOTICE {
+        let notice = backend.open_notice(row).ok_or(Outcome::Unreadable)?;
+        return Ok(notice_mail(
+            notice,
+            &backend.site_name,
+            &backend.self_url,
+            &row.created_at,
+        ));
+    }
+    if aged_out(&row.created_at, Utc::now()) {
+        return Err(Outcome::Expired);
+    }
+    match (Purpose::parse(&row.kind), backend.open_payload(row)) {
+        (Some(purpose), Some(payload)) => Ok((subject(purpose, &payload.code), body(&payload))),
+        _ => Err(Outcome::Unreadable),
     }
 }
 
@@ -417,6 +572,17 @@ impl NativeBackend {
             .collect()
     }
 
+    /// Notices queued to `recipient` whose payload still opens, oldest first.
+    pub(super) async fn notices(&self, recipient: &str) -> Vec<Notice> {
+        self.outbox_for(recipient)
+            .await
+            .expect("outbox readable")
+            .iter()
+            .filter(|row| row.kind == NOTICE)
+            .filter_map(|row| self.open_notice(row))
+            .collect()
+    }
+
     /// Every outbox row for `recipient`, oldest first.
     pub(super) async fn outbox_for(&self, recipient: &str) -> Result<Vec<OutboxRow>> {
         let recipient = recipient.to_string();
@@ -439,6 +605,7 @@ mod tests {
     use crate::backend::IdentityBackend;
     use crate::backend::identity::CourierStatus;
     use crate::identity_native::test_support::identity_with_password;
+    use crate::secrets::Secrets;
 
     /// Records every send; fails while `fail` is set.
     #[derive(Default)]
@@ -847,6 +1014,149 @@ mod tests {
             degraded.starts_with("ready (degraded: mail worker stale, 6"),
             "{degraded}"
         );
+    }
+
+    const EVERY_NOTICE: [Notice; 7] = [
+        Notice::PasswordChanged,
+        Notice::SecondFactorAdded,
+        Notice::SecondFactorRemoved,
+        Notice::PasskeyAdded,
+        Notice::PasskeyRemoved,
+        Notice::RecoveryCompleted,
+        Notice::AddressChanged,
+    ];
+
+    async fn verified_row(backend: &NativeBackend, email: &str) -> IdentityRow {
+        let id = identity_with_password(&backend.db, email, true).await;
+        super::super::store::row_by_id(&backend.db, &id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn notice_carries_no_code() {
+        let (_, backend, sender) = setup().await;
+        let row = verified_row(&backend, "note@x.test").await;
+        for notice in EVERY_NOTICE {
+            backend.queue_notice(&row, notice).await;
+        }
+        let rows = backend.outbox_for("note@x.test").await.unwrap();
+        assert_eq!(rows.len(), EVERY_NOTICE.len());
+        for row in &rows {
+            assert_eq!(
+                (row.kind.as_str(), row.state.as_str()),
+                ("notice", "queued")
+            );
+            assert!(!row.payload.contains("notice"), "the payload is sealed");
+        }
+        assert_eq!(backend.notices("note@x.test").await, EVERY_NOTICE);
+        assert!(
+            backend.mailed("note@x.test").await.is_empty(),
+            "no code mail"
+        );
+
+        drain_once(&backend, &sender).await.unwrap();
+        let sent = sender.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), EVERY_NOTICE.len());
+        let mut subjects = Vec::new();
+        for (to, subject, body) in &sent {
+            assert_eq!(to, "note@x.test");
+            assert_eq!(first_code(subject), None, "{subject}");
+            assert_eq!(first_code(body), None, "{body}");
+            for taken in [
+                "verify your account",
+                "recover access",
+                "Confirm your email",
+            ] {
+                assert!(!subject.contains(taken), "{subject}");
+            }
+            assert!(
+                body.contains("Test account") && body.contains(" UTC."),
+                "{body}"
+            );
+            assert!(
+                body.ends_with(
+                    "If this was not you, recover your account at http://localhost:3000/recovery\n"
+                ),
+                "{body}"
+            );
+            assert!(!body.contains('?') && !body.contains('!'), "{body}");
+            subjects.push(subject.clone());
+        }
+        subjects.sort();
+        subjects.dedup();
+        assert_eq!(subjects.len(), EVERY_NOTICE.len(), "one subject per event");
+
+        let (subject, body) = notice_mail(
+            Notice::PasswordChanged,
+            "Test",
+            "http://localhost:3000",
+            "2026-12-09T14:03:27.123456+00:00",
+        );
+        assert_eq!(subject, "Your password was changed");
+        assert_eq!(
+            body,
+            "The password of your Test account was changed at 2026-12-09 14:03 UTC.\n\nIf this was not you, recover your account at http://localhost:3000/recovery\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn notice_is_not_expired_after_15_minutes() {
+        let (db, backend, sender) = setup().await;
+        let row = verified_row(&backend, "slow@x.test").await;
+        backend.queue_notice(&row, Notice::PasswordChanged).await;
+        let queued = only_row(&backend, "slow@x.test").await;
+        set(&db, &queued.id, 0, &ago(1), &ago(60)).await;
+
+        sender.fail.store(true, Ordering::SeqCst);
+        drain_once(&backend, &sender).await.unwrap();
+        let retried = only_row(&backend, "slow@x.test").await;
+        assert_eq!((retried.state.as_str(), retried.attempts), ("queued", 1));
+        assert!(retried.last_error.as_deref().unwrap().contains("451"));
+
+        set(&db, &queued.id, 1, &ago(1), &ago(60)).await;
+        sender.fail.store(false, Ordering::SeqCst);
+        drain_once(&backend, &sender).await.unwrap();
+        let sent = only_row(&backend, "slow@x.test").await;
+        assert_eq!((sent.state.as_str(), sent.attempts), ("sent", 2));
+        assert_eq!(sent.payload, "");
+        assert_eq!(sender.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn no_notice_goes_to_an_unverified_address() {
+        let (_, backend, _) = setup().await;
+        let id = identity_with_password(&backend.db, "unproven@x.test", false).await;
+        let row = super::super::store::row_by_id(&backend.db, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        backend.queue_notice(&row, Notice::PasswordChanged).await;
+        assert!(
+            backend
+                .outbox_for("unproven@x.test")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_notice_is_resealed() {
+        let db = crate::db::test_pool().await;
+        let (old, new) = ([0x42; 32], [0x24; 32]);
+        let cfg = AppConfig::test_fixture();
+        let before = NativeBackend::new(&cfg, &db, &Secrets::single(&old));
+        let row = verified_row(&before, "reseal@x.test").await;
+        before.queue_notice(&row, Notice::PasskeyAdded).await;
+
+        let both = Secrets::new(vec![new.as_slice().into(), old.as_slice().into()]);
+        let tally = super::super::reseal_mail(&db, &both).await.unwrap();
+        assert_eq!((tally.resealed, tally.unreadable), (1, 0));
+        let after = NativeBackend::new(&cfg, &db, &Secrets::single(&new));
+        assert_eq!(after.notices("reseal@x.test").await, [Notice::PasskeyAdded]);
+        assert!(before.notices("reseal@x.test").await.is_empty());
     }
 
     #[test]

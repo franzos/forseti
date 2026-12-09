@@ -35,9 +35,18 @@ impl NativeBackend {
         identity
     }
 
-    /// Deletes the identity's TOTP, lookup codes and security keys; passkeys and sessions stay.
+    /// Deletes the identity's TOTP, lookup codes and security keys and revokes its sessions below
+    /// AAL2; passkeys stay. The identity's address gets a notice when anything went.
     pub(crate) async fn admin_reset_second_factors(&self, id: &str) -> Result<SecondFactorsReset> {
-        store::keys::reset_second_factors(&self.db, id).await
+        let row = store::row_by_id(&self.db, id).await?;
+        let reset = store::keys::reset_second_factors(&self.db, id).await?;
+        if let Some(row) = row
+            && !reset.is_empty()
+        {
+            self.queue_notice(&row, mail::Notice::SecondFactorRemoved)
+                .await;
+        }
+        Ok(reset)
     }
 }
 

@@ -64,8 +64,9 @@
 //! ## Events covered
 //!
 //! Flow-driven only: `identity.created` (registration), `password.changed`
-//! (settings.password; also ends the user's other browsers' app sessions
-//! and grants), `password.recovered` (recovery),
+//! (settings.password; also revokes the user's other Kratos sessions and
+//! ends the other browsers' app sessions and grants), `password.recovered`
+//! (recovery),
 //! `verification.completed` (verification), `mfa.*` (settings.{totp,
 //! webauthn, lookup}), `auth.login` / `auth.login_failed` (login flow).
 //! Admin-API identity writes (update/delete) are emitted from Forseti's
@@ -252,10 +253,11 @@ pub async fn receive(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// A password change ends the user's other browsers' app sessions and grants
-/// (RFC 9700 §4.14.2, ASVS V3.3.3). A change through recovery lands here too:
-/// Kratos sets the new password in a settings flow. `password.recovered`
-/// alone changes nothing, and the SAML bridge signs in through it.
+/// A password change ends the user's other Kratos sessions and the other
+/// browsers' app sessions and grants (RFC 9700 §4.14.2, ASVS V3.3.3). A change
+/// through recovery lands here too: Kratos sets the new password in a settings
+/// flow. `password.recovered` alone changes nothing, and the SAML bridge signs
+/// in through it. Each step that fails is logged and the next one still runs.
 async fn end_other_browsers_after_password_change(state: &AppState, payload: &KratosAuditPayload) {
     let Some(identity_id) = payload.actor_id.as_deref().filter(|s| !s.is_empty()) else {
         return;
@@ -268,10 +270,21 @@ async fn end_other_browsers_after_password_change(state: &AppState, payload: &Kr
     else {
         tracing::warn!(
             identity_id,
-            "kratos audit webhook: password change without a session id; other browsers' app sessions stay",
+            "kratos audit webhook: password change without a session id; other sessions stay",
         );
         return;
     };
+    if let Err(e) = state
+        .identity
+        .admin_revoke_identity_sessions_except(identity_id, ksid)
+        .await
+    {
+        tracing::warn!(
+            identity_id,
+            error = %e,
+            "kratos audit webhook: password change; other Kratos sessions not all revoked",
+        );
+    }
     if !crate::oauth::op_sessions::end_op_sessions_for_subject(
         &state.db,
         &state.oauth,
@@ -400,5 +413,109 @@ mod tests {
     #[test]
     fn webhook_token_empty_list_never_matches() {
         assert_eq!(match_webhook_token(&[], "anything"), None);
+    }
+
+    mod revocation {
+        use std::sync::{Arc, Mutex};
+
+        use axum::extract::{Json, Query, State};
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+
+        use super::super::{ActionQuery, KratosAuditPayload, receive};
+        use crate::config::{AppConfig, WebhookTokens};
+        use crate::state::AppState;
+
+        const SESSIONS: &str = include_str!("../ory/fixtures/kratos/identity_sessions.json");
+        const ACTING: &str = "9f32043a-c310-42e2-83de-6cc7ba9485e8";
+        const IDENTITY: &str = "79a2099c-af9b-4cd9-941b-2aeca5187330";
+
+        /// A Kratos admin API that lists the fixture sessions and accepts every revoke; records
+        /// `METHOD path?query`.
+        async fn kratos_admin() -> (String, Arc<Mutex<Vec<String>>>) {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let log = seen.clone();
+            let app = axum::Router::new().fallback(
+                move |method: axum::http::Method, uri: axum::http::Uri| {
+                    let log = log.clone();
+                    async move {
+                        log.lock().unwrap().push(format!("{method} {uri}"));
+                        if method == axum::http::Method::GET {
+                            (
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                SESSIONS,
+                            )
+                                .into_response()
+                        } else {
+                            StatusCode::NO_CONTENT.into_response()
+                        }
+                    }
+                },
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (base, seen)
+        }
+
+        async fn deliver(action: &str) -> Vec<String> {
+            let (admin, seen) = kratos_admin().await;
+            let token = "t".repeat(32);
+            let mut cfg = AppConfig::test_fixture();
+            cfg.audit.webhook_token = WebhookTokens::One(token.clone());
+            #[cfg(feature = "oauth-ory")]
+            {
+                cfg.hydra.admin_url = "http://127.0.0.1:1".into();
+            }
+            let db = crate::db::test_pool().await;
+            let identity = crate::ory::test_kratos_backend("http://127.0.0.1:1", &admin);
+            let state = AppState::for_test(cfg, db, identity, &[0x42; 32]);
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            let payload = KratosAuditPayload {
+                actor_id: Some(IDENTITY.to_string()),
+                actor_email: Some("a@x.test".to_string()),
+                target_id: None,
+                issued_at: None,
+                metadata: serde_json::json!({ "kratos_session_id": ACTING }),
+            };
+            let resp = receive(
+                State(state),
+                Query(ActionQuery {
+                    action: action.to_string(),
+                }),
+                headers,
+                Ok(Json(payload)),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+            seen.lock().unwrap().clone()
+        }
+
+        #[tokio::test]
+        async fn password_changed_revokes_other_sessions_except_the_acting_one() {
+            let seen = deliver("password.changed").await;
+            assert_eq!(
+                seen[0],
+                format!("GET /admin/identities/{IDENTITY}/sessions?page_size=250&active=true")
+            );
+            let revoked: Vec<&String> = seen[1..].iter().collect();
+            assert_eq!(
+                revoked,
+                [
+                    "DELETE /admin/sessions/682ef623-7845-4e74-a777-5e971b6d1cf1",
+                    "DELETE /admin/sessions/126ccd9f-0822-4572-8d08-ed40c487954c",
+                    "DELETE /admin/sessions/bfc45c96-ce3c-4180-bd75-e5b6544f4622",
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn password_recovered_revokes_nothing() {
+            assert!(deliver("password.recovered").await.is_empty());
+        }
     }
 }

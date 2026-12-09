@@ -9,12 +9,14 @@ use crate::db::DbPool;
 use crate::rate_limit::KeyedQuota;
 use crate::seal;
 use crate::seal::random_bytes;
+use crate::secrets::Secrets;
 use crate::signed_cookie::derive_subkey;
 use crate::webhook::WorkerHandle;
 
 mod backend;
 mod codes;
 mod errors;
+mod failures;
 mod flows;
 mod lookup;
 pub(crate) mod mail;
@@ -42,11 +44,11 @@ pub struct NativeBackend {
     self_url: String,
     /// `[self].url` is https: session cookies are `Secure` and `__Host-` prefixed.
     https: bool,
-    /// Issuer shown in authenticator apps.
-    totp_issuer: String,
+    /// `[brand].name`, or Forseti: the issuer in authenticator apps and the site in notice mail.
+    site_name: String,
     keys: Keys,
-    /// Operator cookie secret; [`crate::signed_cookie::SignedCookie`] derives per-cookie keys from it.
-    cookie_secret: Box<[u8]>,
+    /// Operator cookie secrets; [`crate::signed_cookie::SignedCookie`] derives per-cookie keys from them.
+    cookie_secret: Secrets,
     limiters: Limiters,
     hash_permits: Arc<Semaphore>,
     breach_check: Option<password::BreachCheck>,
@@ -119,27 +121,28 @@ struct Keys {
     upstream_pkce: upstream::PkceKey,
 }
 
+const SEAL_LABEL: &[u8] = b"forseti::identity::seal::v1";
+
+/// Reseal every TOTP credential secret under the first entry of `secrets`.
+pub(crate) async fn reseal_totp(db: &DbPool, secrets: &Secrets) -> anyhow::Result<seal::Tally> {
+    store::reseal_totp(db, &seal::SealKey::from_secrets(secrets, SEAL_LABEL)).await
+}
+
+/// Reseal every queued mail payload under the first entry of `secrets`.
+pub(crate) async fn reseal_mail(db: &DbPool, secrets: &Secrets) -> anyhow::Result<seal::Tally> {
+    mail::reseal_queued(db, &seal::SealKey::from_secrets(secrets, SEAL_LABEL)).await
+}
+
 impl Keys {
-    fn derive(cookie_secret: &[u8]) -> Self {
+    fn derive(secrets: &Secrets) -> Self {
         Self {
-            seal: seal::SealKey::new(&derive_subkey(
-                cookie_secret,
-                b"forseti::identity::seal::v1",
-            )),
-            code_mac: codes::MacKey::new(derive_subkey(
-                cookie_secret,
-                b"forseti::identity::code-mac::v1",
-            )),
-            lookup_mac: codes::MacKey::new(derive_subkey(
-                cookie_secret,
-                b"forseti::identity::lookup-mac::v1",
-            )),
-            logout: codes::MacKey::new(derive_subkey(
-                cookie_secret,
-                b"forseti::identity::logout::v1",
-            )),
+            seal: seal::SealKey::from_secrets(secrets, SEAL_LABEL),
+            code_mac: codes::MacKey::from_secrets(secrets, b"forseti::identity::code-mac::v1"),
+            lookup_mac: codes::MacKey::from_secrets(secrets, b"forseti::identity::lookup-mac::v1"),
+            logout: codes::MacKey::from_secrets(secrets, b"forseti::identity::logout::v1"),
+            // Derived per request, never verified against a stored value: the first entry only.
             upstream_pkce: upstream::PkceKey(derive_subkey(
-                cookie_secret,
+                secrets.first(),
                 b"forseti::identity::upstream-pkce::v1",
             )),
         }
@@ -147,12 +150,27 @@ impl Keys {
 }
 
 impl NativeBackend {
-    pub fn new(cfg: &AppConfig, db: &DbPool, cookie_secret: &[u8]) -> Arc<Self> {
-        Arc::new(Self::build(cfg, db, cookie_secret))
+    /// A backend with Argon2 permits of its own.
+    pub fn new(cfg: &AppConfig, db: &DbPool, cookie_secret: &Secrets) -> Arc<Self> {
+        Self::with_permits(cfg, db, cookie_secret, crate::argon2_pool::permits())
     }
 
-    fn build(cfg: &AppConfig, db: &DbPool, cookie_secret: &[u8]) -> Self {
-        let hash_concurrency = std::thread::available_parallelism().map_or(1, usize::from);
+    /// `hash_permits` bounds Argon2 runs; the server shares one with the OAuth backend.
+    pub fn with_permits(
+        cfg: &AppConfig,
+        db: &DbPool,
+        cookie_secret: &Secrets,
+        hash_permits: Arc<Semaphore>,
+    ) -> Arc<Self> {
+        Arc::new(Self::build(cfg, db, cookie_secret, hash_permits))
+    }
+
+    fn build(
+        cfg: &AppConfig,
+        db: &DbPool,
+        cookie_secret: &Secrets,
+        hash_permits: Arc<Semaphore>,
+    ) -> Self {
         let brand = cfg.brand.name.trim();
         let site_name = if brand.is_empty() { "Forseti" } else { brand };
         Self {
@@ -160,11 +178,11 @@ impl NativeBackend {
             settings: cfg.identity.clone(),
             self_url: cfg.self_.url.trim_end_matches('/').to_string(),
             https: cfg.self_.is_https(),
-            totp_issuer: site_name.to_string(),
+            site_name: site_name.to_string(),
             keys: Keys::derive(cookie_secret),
-            cookie_secret: cookie_secret.into(),
+            cookie_secret: cookie_secret.clone(),
             limiters: Limiters::new(&cfg.identity),
-            hash_permits: Arc::new(Semaphore::new(hash_concurrency)),
+            hash_permits,
             breach_check: cfg
                 .identity
                 .password_breach_check
@@ -188,9 +206,18 @@ impl NativeBackend {
         &self.mail_worker
     }
 
+    #[cfg(all(test, feature = "oauth-native"))]
+    pub(crate) fn hash_permits(&self) -> &Arc<Semaphore> {
+        &self.hash_permits
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(db: &DbPool) -> Arc<Self> {
-        Self::new(&AppConfig::test_fixture(), db, &[0x42; 32])
+        Self::new(
+            &AppConfig::test_fixture(),
+            db,
+            &Secrets::single(&[0x42; 32]),
+        )
     }
 
     /// [`NativeBackend::new`] with the GitHub provider's endpoints at `github`.
@@ -201,7 +228,12 @@ impl NativeBackend {
         cookie_secret: &[u8],
         github: upstream::GithubUrls,
     ) -> Arc<Self> {
-        let mut built = Self::build(cfg, db, cookie_secret);
+        let mut built = Self::build(
+            cfg,
+            db,
+            &Secrets::single(cookie_secret),
+            crate::argon2_pool::permits(),
+        );
         built.upstream = built.upstream.with_github_urls(github);
         Arc::new(built)
     }
@@ -214,7 +246,7 @@ mod tests {
     #[test]
     fn keys_use_their_labels_and_stay_out_of_debug() {
         let secret = [0x42; 32];
-        let keys = Keys::derive(&secret);
+        let keys = Keys::derive(&Secrets::single(&secret));
         let sealed = keys.seal.seal("p", "b", b"x");
         let by_label = seal::SealKey::new(&derive_subkey(&secret, b"forseti::identity::seal::v1"));
         assert_eq!(by_label.open("p", "b", &sealed).as_deref(), Some(&b"x"[..]));

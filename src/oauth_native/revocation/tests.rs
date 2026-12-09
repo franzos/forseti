@@ -533,7 +533,7 @@ async fn introspection_of_a_refresh_token() {
     assert_eq!(got["aud"], json!([API]));
     assert_eq!(got["iss"], ISSUER);
     let ttl = got["exp"].as_i64().unwrap() - got["iat"].as_i64().unwrap();
-    assert_eq!(ttl, crate::oauth_native::REFRESH_TOKEN_TTL_SECS);
+    assert_eq!(ttl, 30 * 24 * 60 * 60);
 
     let (_, newest) = rotated(&a, BASIC, &t.refresh).await;
     assert_eq!(
@@ -554,7 +554,13 @@ async fn an_expired_access_token_is_inactive() {
         claims["iat"] = json!(exp - 300);
         claims["nbf"] = json!(exp - 300);
         claims["exp"] = json!(exp);
-        let expired = jwt::sign(&keys, Typ::AccessToken, &claims).unwrap();
+        let expired = jwt::sign(
+            &keys,
+            crate::oauth_native::Alg::Rs256,
+            Typ::AccessToken,
+            &claims,
+        )
+        .unwrap();
         assert_eq!(
             introspect_by(&a, POST, &expired).await,
             json!({"active": false})
@@ -579,6 +585,87 @@ async fn introspection_needs_a_confidential_client() {
     }
     let r = post(&a.internal, INTROSPECT_PATH, POST, &[]).await;
     assert_error(&r, StatusCode::BAD_REQUEST, "invalid_request");
+}
+
+async fn m2m_token(a: &Apps) -> String {
+    let (status, body) = client_credentials(&a.public, "m2m", &[("scope", "read")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["access_token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn grantless_token_introspects_active_until_the_jti_is_denied() {
+    use crate::backend::OAuthBackend;
+    let a = apps().await;
+    let (db, oauth) = (&a.state.db, &a.state.oauth);
+    oauth.create_client(m2m_client("m2m")).await.unwrap();
+    let token = m2m_token(&a).await;
+    let claims = claims_of(&a, &token);
+    let want = json!({
+        "active": true,
+        "scope": "read",
+        "client_id": "m2m",
+        "sub": "m2m",
+        "exp": claims["exp"],
+        "iat": claims["iat"],
+        "nbf": claims["nbf"],
+        "aud": [API],
+        "iss": ISSUER,
+        "jti": claims["jti"],
+        "token_type": "bearer",
+    });
+    assert_eq!(introspect_by(&a, POST, &token).await, want);
+    assert_eq!(
+        introspect_by(&a, By::Basic("m2m", "m2m-secret"), &token).await,
+        want
+    );
+
+    // Another client's revocation changes nothing.
+    assert_ok_empty(&revoke_by(&a, BASIC, &token).await);
+    assert!(denylist(db).await.is_empty());
+    assert!(active(&a, &token).await);
+
+    assert_ok_empty(&revoke_by(&a, By::Basic("m2m", "m2m-secret"), &token).await);
+    let until = DateTime::from_timestamp(claims["exp"].as_i64().unwrap() + 60, 0).unwrap();
+    assert_eq!(
+        denylist(db).await,
+        [(claims["jti"].as_str().unwrap().to_string(), rfc3339(until))]
+    );
+    assert!(!active(&a, &token).await);
+
+    // A grant id that names no grant is never live.
+    let keys = oauth.keys().unwrap();
+    let mut forged = claims_of(&a, &m2m_token(&a).await);
+    forged["gid"] = json!("no-such-grant");
+    let forged = jwt::sign(
+        &keys,
+        crate::oauth_native::Alg::Rs256,
+        Typ::AccessToken,
+        &forged,
+    )
+    .unwrap();
+    assert!(!active(&a, &forged).await);
+
+    // Deleting the client ends its tokens; registering the id again does not revive them.
+    let live = m2m_token(&a).await;
+    assert!(active(&a, &live).await);
+    let mut older = claims_of(&a, &live);
+    oauth.delete_client("m2m").await.unwrap();
+    assert!(!active(&a, &live).await);
+    oauth.create_client(m2m_client("m2m")).await.unwrap();
+    for name in ["iat", "nbf"] {
+        older[name] = json!(older[name].as_i64().unwrap() - 60);
+    }
+    older["jti"] = json!(uuid::Uuid::new_v4().to_string());
+    let older = jwt::sign(
+        &keys,
+        crate::oauth_native::Alg::Rs256,
+        Typ::AccessToken,
+        &older,
+    )
+    .unwrap();
+    assert!(!active(&a, &older).await);
+    assert!(active(&a, &m2m_token(&a).await).await);
 }
 
 #[tokio::test]

@@ -5,10 +5,12 @@ use anyhow::{Result, anyhow};
 use webauthn_rs::prelude::AuthenticationResult;
 
 use super::{FlowRecord, Submission, SubmitOutcome, Submitted};
+use crate::argon2_pool::HashError;
 use crate::audit::{AuditEvent, action, target_kind};
 use crate::backend::identity::Aal;
+use crate::identity_native::failures::{self, Charge, Factor};
 use crate::identity_native::lookup::{self, LookupConfig};
-use crate::identity_native::password::{self, HashError, PasswordConfig};
+use crate::identity_native::password::{self, PasswordConfig};
 use crate::identity_native::session::{self, SessionRow, StepUp};
 use crate::identity_native::store::keys::{self, Key, KeyKind, KeyUsed};
 use crate::identity_native::store::{self, IdentityRow};
@@ -173,6 +175,44 @@ async fn password_matches(
     }
 }
 
+/// A password attempt the failure count refuses gets the dummy verify and the wrong-password
+/// answer, so the refusal does not show that the account exists.
+async fn refuse_password(
+    backend: &NativeBackend,
+    flow: FlowRecord,
+    row: &IdentityRow,
+    password: &str,
+    reason: &str,
+) -> Result<Submitted> {
+    if password_matches(backend, password, None).await?.is_none() {
+        return reject(backend, flow, THROTTLED, Vec::new()).await;
+    }
+    let event = failed_event(&flow, Some(row), "password", reason);
+    reject(backend, flow, INVALID_CREDENTIALS, vec![event]).await
+}
+
+/// Settle `charge` with the outcome of its verification, which `verdict` reads: a match resets
+/// the count, a mismatch keeps the charge, and a verification that gave no verdict (hashing at
+/// capacity, an error) is refunded.
+async fn settle<T>(
+    backend: &NativeBackend,
+    charge: Option<Charge>,
+    outcome: Result<T>,
+    verdict: impl FnOnce(&T) -> Option<bool>,
+) -> Result<T> {
+    let Some(charge) = charge else {
+        return outcome;
+    };
+    let settled = match outcome.as_ref().ok().and_then(verdict) {
+        Some(true) => failures::record_success(&backend.db, &charge).await,
+        Some(false) => Ok(()),
+        None => failures::refund(&backend.db, charge).await,
+    };
+    let value = outcome?;
+    settled?;
+    Ok(value)
+}
+
 /// `identifier` and `password`. Unknown accounts, wrong passwords, inactive identities and
 /// over-long identifiers get the same answer after one Argon2 verify; an unverified address is
 /// reported only once the password verified.
@@ -207,7 +247,15 @@ async fn password_login(backend: &NativeBackend, mut s: Submission<'_>) -> Resul
     let target = store::login_target(&backend.db, &identifier).await?;
     let (row, config) = target.map_or((None, None), |(r, c)| (Some(r), c));
     let phc = phc_of(config.as_deref())?;
-    let Some(matches) = password_matches(backend, password, phc).await? else {
+    let charge = match row.as_ref().filter(|_| phc.is_some()) {
+        Some(known) => match failures::charge(&backend.db, &known.id, Factor::Password).await? {
+            Ok(charge) => Some(charge),
+            Err(reason) => return refuse_password(backend, s.flow, known, password, reason).await,
+        },
+        None => None,
+    };
+    let matched = password_matches(backend, password, phc).await;
+    let Some(matches) = settle(backend, charge, matched, |m| *m).await? else {
         return reject(backend, s.flow, THROTTLED, Vec::new()).await;
     };
     let row = match row {
@@ -273,15 +321,6 @@ async fn passkey_login(
         let event = anonymous(&s.flow);
         return reject(backend, s.flow, INVALID_CREDENTIALS, vec![event]).await;
     };
-    // Answers as a bad credential: a throttle message would confirm the credential exists.
-    if !backend
-        .limiters
-        .second_factor
-        .admit(&passkey_budget(&row.identity_id))
-    {
-        let event = failed_event(&s.flow, None, "passkey", "throttled");
-        return reject(backend, s.flow, INVALID_CREDENTIALS, vec![event]).await;
-    }
     let Ok(Key::Passkey(passkey)) = row.key() else {
         // The parse error can quote the credential, so only the row id is logged.
         tracing::warn!(key = %row.id, "webauthn: stored key unreadable");
@@ -295,6 +334,15 @@ async fn passkey_login(
     }
     // The signature verified: the row's identity is the sender's.
     let identity = store::row_by_id(&backend.db, &row.identity_id).await?;
+    // Charged only now, so assertions that do not verify cannot spend the owner's budget.
+    if !backend
+        .limiters
+        .second_factor
+        .admit(&passkey_budget(&row.identity_id))
+    {
+        let event = failed_event(&s.flow, identity.as_ref(), "passkey", "throttled");
+        return reject(backend, s.flow, THROTTLED, vec![event]).await;
+    }
     let used = match verified {
         Ok(result) => applied(keys::apply_use(&backend.db, &row, &result).await?),
         Err(refusal) => Err(refusal),
@@ -349,7 +397,16 @@ async fn refresh(
     let config = store::credential(&backend.db, &row.id, "password").await?;
     let phc = phc_of(config.as_ref().map(|c| c.config.as_str()))?;
     let password = s.form.get("password").unwrap_or_default();
-    let Some(matches) = password_matches(backend, password, phc).await? else {
+    let charge = if phc.is_some() {
+        match failures::charge(&backend.db, &row.id, Factor::Password).await? {
+            Ok(charge) => Some(charge),
+            Err(reason) => return refuse_password(backend, s.flow, &row, password, reason).await,
+        }
+    } else {
+        None
+    };
+    let matched = password_matches(backend, password, phc).await;
+    let Some(matches) = settle(backend, charge, matched, |m| *m).await? else {
         return reject(backend, s.flow, THROTTLED, Vec::new()).await;
     };
     if !matches || !store::is_active(&row) {
@@ -388,18 +445,27 @@ async fn refresh_passkey(
         let event = failed_event(&s.flow, Some(&row), "passkey", "throttled");
         return reject(backend, s.flow, THROTTLED, vec![event]).await;
     }
-    let used = match (
-        backend.webauthn.as_ref(),
-        backend.take(&mut s.flow, Slot::Passkey).await?,
-    ) {
-        (Some(rp), Some(ceremony)) => {
-            match webauthn::verify_passkey_refresh(rp, ceremony, response) {
-                Ok(result) => record_use(backend, &row.id, KeyKind::Passkey, &result).await?,
-                Err(refusal) => Err(refusal),
-            }
+    let charge = match failures::charge(&backend.db, &row.id, Factor::Webauthn).await? {
+        Ok(charge) => charge,
+        Err(reason) => {
+            let event = failed_event(&s.flow, Some(&row), "passkey", reason);
+            return reject(backend, s.flow, THROTTLED, vec![event]).await;
         }
-        _ => Err(Refusal::Invalid),
     };
+    let used = async {
+        let ceremony = backend.take(&mut s.flow, Slot::Passkey).await?;
+        Ok::<_, anyhow::Error>(match (backend.webauthn.as_ref(), ceremony) {
+            (Some(rp), Some(ceremony)) => {
+                match webauthn::verify_passkey_refresh(rp, ceremony, response) {
+                    Ok(result) => record_use(backend, &row.id, KeyKind::Passkey, &result).await?,
+                    Err(refusal) => Err(refusal),
+                }
+            }
+            _ => Err(Refusal::Invalid),
+        })
+    }
+    .await;
+    let used = settle(backend, Some(charge), used, |u| Some(u.is_ok())).await?;
     if let Err(refusal) = used {
         let event = failed_event(&s.flow, Some(&row), "passkey", refusal.reason());
         return reject(backend, s.flow, INVALID_CREDENTIALS, vec![event]).await;
@@ -453,8 +519,22 @@ async fn second_factor(
         let event = failed_event(&s.flow, Some(&row), method, "throttled");
         return reject(backend, s.flow, THROTTLED, vec![event]).await;
     }
+    let factor = match method {
+        "totp" => Factor::Totp,
+        "lookup_secret" => Factor::Lookup,
+        _ => Factor::Webauthn,
+    };
+    let charge = match failures::charge(&backend.db, &identity_id, factor).await? {
+        Ok(charge) => Some(charge),
+        Err(reason) => {
+            let event = failed_event(&s.flow, Some(&row), method, reason);
+            return reject(backend, s.flow, THROTTLED, vec![event]).await;
+        }
+    };
     if let Some(response) = key_response {
-        if let Err(refusal) = use_key(backend, &mut s.flow, &identity_id, response).await? {
+        let used = use_key(backend, &mut s.flow, &identity_id, response).await;
+        let used = settle(backend, charge, used, |u| Some(u.is_ok())).await?;
+        if let Err(refusal) = used {
             let event = failed_event(&s.flow, Some(&row), method, refusal.reason());
             return reject(backend, s.flow, INVALID_CREDENTIALS, vec![event]).await;
         }
@@ -465,9 +545,10 @@ async fn second_factor(
         };
         let code = s.form.get(field).unwrap_or_default();
         let accepted = match method {
-            "totp" => consume_totp(backend, &identity_id, code).await?,
-            _ => consume_lookup(backend, &identity_id, code).await?,
+            "totp" => consume_totp(backend, &identity_id, code).await,
+            _ => consume_lookup(backend, &identity_id, code).await,
         };
+        let accepted = settle(backend, charge, accepted, |a| Some(*a)).await?;
         if !accepted {
             let event = failed_event(&s.flow, Some(&row), method, "invalid_code");
             s.flow.add_node_message(field, error(invalid));
@@ -619,7 +700,7 @@ mod tests {
 
     async fn setup_with(cfg: AppConfig) -> (DbPool, Arc<NativeBackend>) {
         let db = crate::db::test_pool().await;
-        let backend = NativeBackend::new(&cfg, &db, &[0x42; 32]);
+        let backend = NativeBackend::new(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
         (db, backend)
     }
 
@@ -808,7 +889,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_accounts_and_wrong_passwords_get_the_same_answer() {
-        use crate::identity_native::password::argon2_runs;
+        use crate::argon2_pool::argon2_runs;
         let (db, backend) = setup().await;
         identity_with_password(&db, "known@x.test", true).await;
         identity_with_password(&db, "pending@x.test", false).await;
@@ -1397,6 +1478,174 @@ mod tests {
 
     const SECOND_FACTOR_LIMIT: usize = crate::identity_native::SECOND_FACTOR_ATTEMPTS;
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_attempts_cannot_outrun_the_schedule() {
+        let mut cfg = AppConfig::test_fixture();
+        cfg.identity.login_identifier_rate_per_15m = 100;
+        let (db, backend) = setup_with(cfg).await;
+        let identity = identity_with_password(&db, "race@x.test", true).await;
+        failures::plant(&db, &identity, Factor::Password, 9).await;
+        for (step, count) in [(0, 10), (1, 11)] {
+            if step == 1 {
+                failures::expire_wait(&db, &identity, Factor::Password).await;
+            }
+            let mut tasks = tokio::task::JoinSet::new();
+            for _ in 0..5 {
+                let backend = backend.clone();
+                tasks.spawn(async move {
+                    let browser = Browser::new();
+                    let id = start(&backend, &browser, InitParams::default()).await;
+                    let done =
+                        password(&backend, &browser, &id, "race@x.test", "wrong horse").await;
+                    assert_eq!(messages(&backend, &id).await.0, [4_000_006]);
+                    actions(&done)[0].contains("invalid_credentials")
+                });
+            }
+            let mut verified = 0;
+            while let Some(done) = tasks.join_next().await {
+                verified += usize::from(done.unwrap());
+            }
+            assert_eq!(verified, 1, "one real verification at step {step}");
+            assert_eq!(
+                failures::count_of(&db, &identity, Factor::Password).await,
+                count
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_attempts_are_not_counted() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "nc@x.test", true).await;
+        let secret = plant_totp(&backend, &identity).await;
+        plant_lookup_codes(&backend, &identity).await;
+        let browser = sign_in(&backend, "nc@x.test").await;
+
+        failures::plant(&db, &identity, Factor::Password, 9).await;
+        let other = Browser::new();
+        let id = start(&backend, &other, InitParams::default()).await;
+        for _ in 0..3 {
+            password(&backend, &other, &id, "nc@x.test", "wrong horse battery").await;
+            assert_eq!(messages(&backend, &id).await.0, [4_000_006]);
+        }
+        assert_eq!(
+            failures::count_of(&db, &identity, Factor::Password).await,
+            10,
+            "the wrong password in the open state counts, the two refused do not"
+        );
+
+        failures::plant(&db, &identity, Factor::Totp, 9).await;
+        let id = start(&backend, &browser, aal2()).await;
+        let wrong = [("method", "totp"), ("totp_code", "000000")];
+        submit(&backend, &browser, &id, &wrong).await;
+        assert_eq!(failures::count_of(&db, &identity, Factor::Totp).await, 10);
+        let code = totp_code(&secret, totp::unix_now());
+        let done = submit(
+            &backend,
+            &browser,
+            &id,
+            &[("method", "totp"), ("totp_code", &code)],
+        )
+        .await;
+        assert_eq!(done.outcome, SubmitOutcome::Page);
+        assert_eq!(messages(&backend, &id).await.0, [9_000_001]);
+        assert!(actions(&done)[0].contains("throttled"));
+        submit(&backend, &browser, &id, &wrong).await;
+        assert_eq!(failures::count_of(&db, &identity, Factor::Totp).await, 10);
+
+        failures::plant(&db, &identity, Factor::Totp, 90).await;
+        let done = submit(
+            &backend,
+            &browser,
+            &id,
+            &[("method", "totp"), ("totp_code", &code)],
+        )
+        .await;
+        assert_eq!(messages(&backend, &id).await.0, [9_000_001]);
+        assert!(actions(&done)[0].contains("disabled"));
+        assert_eq!(failures::count_of(&db, &identity, Factor::Totp).await, 100);
+        submit(
+            &backend,
+            &browser,
+            &id,
+            &[
+                ("method", "lookup_secret"),
+                ("lookup_secret", "aaaa-bbbb-cccc"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            failures::count_of(&db, &identity, Factor::Lookup).await,
+            1,
+            "lookup codes count on their own"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_state_refuses_the_correct_password_as_invalid_credentials() {
+        use crate::argon2_pool::argon2_runs;
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "ws@x.test", true).await;
+        let signed_in = sign_in(&backend, "ws@x.test").await;
+        failures::plant(&db, &identity, Factor::Password, 10).await;
+        for (more, reason) in [(0, "throttled"), (90, "disabled")] {
+            failures::plant(&db, &identity, Factor::Password, more).await;
+            let browser = Browser::new();
+            let id = start(&backend, &browser, InitParams::default()).await;
+            let before = argon2_runs::count(&backend.hash_permits);
+            let done = password(&backend, &browser, &id, "ws@x.test", PASSWORD).await;
+            assert_eq!(argon2_runs::count(&backend.hash_permits) - before, 1);
+            assert_eq!(done.outcome, SubmitOutcome::Page);
+            assert!(session_cookie(&done).is_none());
+            assert_eq!(messages(&backend, &id).await.0, [4_000_006]);
+            let audit = actions(&done);
+            assert!(audit[0].contains("auth.login_failed"), "{}", audit[0]);
+            assert!(audit[0].contains(reason), "{}", audit[0]);
+
+            let id = start(&backend, &signed_in, refresh_params()).await;
+            let done = submit(
+                &backend,
+                &signed_in,
+                &id,
+                &[("method", "password"), ("password", PASSWORD)],
+            )
+            .await;
+            assert_eq!(done.outcome, SubmitOutcome::Page, "refresh: {reason}");
+            assert_eq!(messages(&backend, &id).await.0, [4_000_006]);
+            assert!(actions(&done)[0].contains(reason));
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_identifier_answer_is_unchanged() {
+        use crate::argon2_pool::argon2_runs;
+        let (db, backend) = setup().await;
+        let waiting = identity_with_password(&db, "wait@x.test", true).await;
+        failures::plant(&db, &waiting, Factor::Password, 10).await;
+        let disabled = identity_with_password(&db, "off@x.test", true).await;
+        failures::plant(&db, &disabled, Factor::Password, 100).await;
+        identity_with_password(&db, "known@x.test", true).await;
+        let mut seen = Vec::new();
+        for (identifier, pw) in [
+            ("nobody@x.test", PASSWORD),
+            ("known@x.test", "wrong horse battery"),
+            ("wait@x.test", PASSWORD),
+            ("off@x.test", PASSWORD),
+        ] {
+            let browser = Browser::new();
+            let id = start(&backend, &browser, InitParams::default()).await;
+            let before = argon2_runs::count(&backend.hash_permits);
+            let done = password(&backend, &browser, &id, identifier, pw).await;
+            assert_eq!(argon2_runs::count(&backend.hash_permits) - before, 1);
+            assert_eq!(done.outcome, SubmitOutcome::Page);
+            assert!(actions(&done)[0].contains("auth.login_failed"));
+            let rec = backend.load_flow(&id).await.unwrap().unwrap();
+            seen.push((rec.row.state, rec.ctx.messages, rec.ctx.node_messages));
+        }
+        assert_eq!(seen[0].1[0].id, 4_000_006);
+        assert!(seen.iter().all(|s| *s == seen[0]), "{seen:?}");
+    }
+
     use serde_json::Value;
 
     use crate::identity_native::store::keys::{Key, KeyRow};
@@ -1704,6 +1953,10 @@ mod tests {
             "a throttled attempt spends no challenge"
         );
         assert_eq!(key_row(&db, &identity).await.sign_count, 0);
+        let half = i32::try_from(SECOND_FACTOR_LIMIT / 2).unwrap();
+        for factor in [Factor::Webauthn, Factor::Lookup] {
+            assert_eq!(failures::count_of(&db, &identity, factor).await, half);
+        }
         assert!(matches!(
             whoami(&backend, browser.session.as_deref().unwrap()).await,
             WhoamiOutcome::InsufficientAal
@@ -2021,28 +2274,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn passkey_attempts_count_per_identity_once_the_credential_matches() {
+    async fn passkey_budget_is_charged_after_the_signature_verifies() {
         let (db, backend) = setup().await;
         let identity = passwordless(&db, "count@x.test", true).await;
         let mut token = plant_passkey(&backend, &identity).await;
         let handle = token.user_handle.clone();
         let browser = Browser::new();
         let id = start(&backend, &browser, InitParams::default()).await;
-
         token.user_handle = Some(uuid::Uuid::new_v4().as_bytes().to_vec());
         for _ in 0..SECOND_FACTOR_LIMIT {
             let done = use_passkey(&backend, &browser, &id, &mut token).await;
             passkey_refused(&backend, &id, &done, 4_000_006, "invalid_credentials", None).await;
         }
         token.user_handle = handle;
-        for _ in 0..SECOND_FACTOR_LIMIT {
+        for _ in 0..2 * SECOND_FACTOR_LIMIT {
             let done =
                 use_passkey_from(&backend, &browser, &id, &mut token, "http://evil.test").await;
             passkey_refused(&backend, &id, &done, 4_000_006, "invalid_credentials", None).await;
         }
+        for _ in 0..SECOND_FACTOR_LIMIT {
+            passkey_sign_in(&backend, &mut token).await;
+        }
+        let version = key_row(&db, &identity).await.version;
         let done = use_passkey(&backend, &browser, &id, &mut token).await;
-        passkey_refused(&backend, &id, &done, 4_000_006, "throttled", None).await;
-        assert_eq!(key_row(&db, &identity).await.version, 0);
+        passkey_refused(
+            &backend,
+            &id,
+            &done,
+            9_000_001,
+            "throttled",
+            Some(&identity),
+        )
+        .await;
+        assert_eq!(
+            key_row(&db, &identity).await.version,
+            version,
+            "a throttled use is not recorded"
+        );
         assert!(
             backend.limiters.second_factor.admit(&identity),
             "the second-factor step keeps its own budget"
@@ -2170,6 +2438,10 @@ mod tests {
             Some(&identity),
         )
         .await;
+        assert_eq!(
+            failures::count_of(&db, &identity, Factor::Webauthn).await,
+            i32::try_from(SECOND_FACTOR_LIMIT - 1).unwrap()
+        );
         assert!(
             backend
                 .limiters
@@ -2193,7 +2465,7 @@ mod tests {
 
         let mut cfg = AppConfig::test_fixture();
         cfg.self_.url = "http://127.0.0.1:3000".into();
-        let no_rp = NativeBackend::new(&cfg, &db, &[0x42; 32]);
+        let no_rp = NativeBackend::new(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
         assert!(no_rp.webauthn.is_none());
 
         for (backend, identity, password, passkey) in [

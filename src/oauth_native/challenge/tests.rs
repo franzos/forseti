@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::backend::OAuthBackend;
-use crate::backend::oauth::{ConsentRequest, LoginRequest, OAuthClient};
+use crate::backend::oauth::{ChallengeGone, ConsentRequest, LoginRequest, OAuthClient};
 use crate::oauth_native::challenge;
 use crate::oauth_native::test_support::*;
 use crate::oauth_native::test_support::{accept_consent, accept_login, resume, to_consent};
@@ -97,10 +97,8 @@ async fn login_accept_answers_with_a_resume_url_and_every_replay_is_refused() {
         .reject_login_request(&s.challenge, "access_denied", "x")
         .await;
     assert_eq!(refusal(&rejected.unwrap_err()), used);
-    assert_eq!(
-        refusal(&o.get_login_request(&s.challenge).await.unwrap_err()),
-        used
-    );
+    let e = o.get_login_request(&s.challenge).await.unwrap_err();
+    assert!(e.downcast_ref::<ChallengeGone>().is_some(), "{e}");
     assert_eq!(flow_state(&o.db, &s.id).await, after);
     assert_eq!(
         refusal(&o.get_login_request("unknown").await.unwrap_err()),
@@ -201,10 +199,8 @@ async fn consent_transitions_refuse_replays_and_early_calls() {
         .await
         .unwrap_err();
     assert_eq!(refusal(&e), used);
-    assert_eq!(
-        refusal(&o.get_consent_request(&consent).await.unwrap_err()),
-        used
-    );
+    let e = o.get_consent_request(&consent).await.unwrap_err();
+    assert!(e.downcast_ref::<ChallengeGone>().is_some(), "{e}");
     assert_eq!(flow_state(&o.db, &s.id).await, after);
     assert_eq!(grant_count(&o.db, "alice").await, 1);
     assert!(matches!(
@@ -312,6 +308,175 @@ async fn a_remembered_login_accepts_only_its_own_subject() {
         assert_eq!(flow_state(&o.db, &s.id).await, before);
     }
     accept_login(&o, &s, "alice", true).await.unwrap();
+}
+
+/// The OP session `alice` holds after one remembered login.
+async fn alices_session(o: &NativeOAuth) -> sessions::LoginSession {
+    let first = start(o, "app", "").await;
+    to_consent(o, &first, "alice", true).await;
+    let sid = sid_of(&o.db, &first.id).await;
+    sessions::find(&o.db, &sid).await.unwrap().unwrap()
+}
+
+fn with_hint(hint: &str) -> String {
+    raw_query(
+        "app",
+        &format!("&id_token_hint={}", crate::web::urlencode(hint)),
+    )
+}
+
+#[tokio::test]
+async fn subject_not_matching_the_hint_gets_login_required() {
+    let o = backend().await;
+    o.init().await.unwrap();
+    register(&o, "app").await;
+    let bobs = id_token(&o, "app", "bob", "sid-b", 3600);
+
+    let s = start_raw(&o, &with_hint(&bobs), None).await;
+    let r = accept_login(&o, &s, "alice", true).await.unwrap();
+    match resume(&o, &s, &r).await.unwrap() {
+        Resumed::Error {
+            error, delivery, ..
+        } => {
+            assert_eq!(error, "login_required");
+            assert_eq!(delivery.redirect_uri, REDIRECT);
+            assert_eq!(delivery.state.as_deref(), Some("xyz"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        sessions::find(&o.db, &sid_of(&o.db, &s.id).await)
+            .await
+            .unwrap()
+            .is_none(),
+        "no OP session for a refused login"
+    );
+
+    // A remembered login fixes the subject at authorize; the hint still decides.
+    let session = alices_session(&o).await;
+    let s = start_raw(&o, &with_hint(&bobs), Some(&session)).await;
+    assert!(o.get_login_request(&s.challenge).await.unwrap().skip);
+    let r = accept_login(&o, &s, "alice", true).await.unwrap();
+    assert!(matches!(
+        resume(&o, &s, &r).await.unwrap(),
+        Resumed::Error { error, .. } if error == "login_required"
+    ));
+    assert_eq!(grant_count(&o.db, "alice").await, 0);
+}
+
+#[tokio::test]
+async fn a_hint_issued_to_another_client_gets_login_required_at_accept() {
+    let o = backend().await;
+    o.init().await.unwrap();
+    register(&o, "app").await;
+    let for_other = id_token(&o, "other", "alice", "sid-a", 3600);
+    let s = start_raw(&o, &with_hint(&for_other), None).await;
+    let r = accept_login(&o, &s, "alice", true).await.unwrap();
+    assert!(matches!(
+        resume(&o, &s, &r).await.unwrap(),
+        Resumed::Error { error, .. } if error == "login_required"
+    ));
+}
+
+#[tokio::test]
+async fn matching_hint_completes() {
+    let o = backend().await;
+    o.init().await.unwrap();
+    register(&o, "app").await;
+    // OIDC Core 3.1.2.1: an expired ID token is still a hint.
+    let expired = id_token(&o, "app", "alice", "sid-a", -3600);
+
+    let s = start_raw(&o, &with_hint(&expired), None).await;
+    let consent = to_consent(&o, &s, "alice", true).await;
+    let r = accept_consent(&o, &consent, &["openid", "email"], &[], true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        resume(&o, &s, &r).await.unwrap(),
+        Resumed::Code { .. }
+    ));
+
+    let session = alices_session(&o).await;
+    let s = start_raw(&o, &with_hint(&expired), Some(&session)).await;
+    to_consent(&o, &s, "alice", true).await;
+}
+
+#[tokio::test]
+async fn auth_time_is_the_handlers_session_time() {
+    let o = backend().await;
+    register(&o, "app").await;
+    let earlier = Utc::now() - chrono::Duration::hours(2);
+    let accepted = |auth_time| LoginAccept {
+        auth_time,
+        ..login_accept("alice", true)
+    };
+
+    let s = start(&o, "app", "").await;
+    let r = o
+        .accept_login_request(&s.challenge, accepted(earlier))
+        .await
+        .unwrap();
+    let consent = match resume(&o, &s, &r).await.unwrap() {
+        Resumed::Consent { challenge, .. } => challenge,
+        other => panic!("{other:?}"),
+    };
+    let r = accept_consent(&o, &consent, &["openid"], &[], true)
+        .await
+        .unwrap();
+    let Resumed::Code { code, .. } = resume(&o, &s, &r).await.unwrap() else {
+        panic!("expected a code");
+    };
+    let (_, code_auth_time, ..) = code_row(&o.db, &code).await.unwrap();
+    assert_eq!(code_auth_time, crate::db::rfc3339(earlier));
+    let sid = sid_of(&o.db, &s.id).await;
+    let session = sessions::find(&o.db, &sid).await.unwrap().unwrap();
+    assert_eq!(
+        crate::db::rfc3339(session.auth_time),
+        crate::db::rfc3339(earlier)
+    );
+
+    // A skipped login keeps the session's time; a time ahead of the server's is cut to now.
+    let s = start_raw(&o, &raw_query("app", ""), Some(&session)).await;
+    let r = o
+        .accept_login_request(&s.challenge, accepted(Utc::now()))
+        .await
+        .unwrap();
+    resume(&o, &s, &r).await.unwrap();
+    assert_eq!(
+        login_auth_time(&o.db, &s.id).await,
+        crate::db::rfc3339(earlier)
+    );
+
+    let s = start(&o, "app", "").await;
+    let r = o
+        .accept_login_request(
+            &s.challenge,
+            accepted(Utc::now() + chrono::Duration::hours(1)),
+        )
+        .await
+        .unwrap();
+    resume(&o, &s, &r).await.unwrap();
+    let stamped = crate::oauth_native::parse_time(&login_auth_time(&o.db, &s.id).await).unwrap();
+    assert!(stamped <= Utc::now(), "{stamped}");
+}
+
+/// The `auth_time` the accepted login of request `id` stored.
+async fn login_auth_time(db: &crate::db::DbPool, id: &str) -> String {
+    let id = id.to_string();
+    let r: anyhow::Result<Option<String>> = async {
+        Ok(crate::db_interact!(db, |c| {
+            oauth_authorize_requests::table
+                .find(id)
+                .select(oauth_authorize_requests::login_result)
+                .first(c)
+        })?)
+    }
+    .await;
+    let raw = r.unwrap().unwrap();
+    serde_json::from_str::<serde_json::Value>(&raw).unwrap()["auth_time"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 
 #[tokio::test]
@@ -611,6 +776,93 @@ async fn a_user_approved_grant_keeps_skipping_after_automatic_ones() {
 }
 
 #[tokio::test]
+async fn consent_accept_goes_through_the_trait_with_the_grant_path() {
+    let o = backend().await;
+    register_skip_consent(&o, "app", true).await;
+    for (path, flags) in [
+        (GrantPath::Auto, (1, 0, 1)),
+        (GrantPath::Interactive { remember: false }, (0, 0, 0)),
+    ] {
+        let s = start(&o, "app", "").await;
+        let consent = to_consent(&o, &s, "alice", true).await;
+        OAuthBackend::accept_consent_request(
+            &*o,
+            &consent,
+            strings(&["openid"]),
+            vec![],
+            path,
+            serde_json::json!({}),
+            Map::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(grant_flags(&o.db, &s.id).await, flags, "{path:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_handled_login_challenge_returns_challenge_gone_with_the_request_url() {
+    let o = backend().await;
+    register(&o, "app").await;
+    for reject in [false, true] {
+        let s = start(&o, "app", "").await;
+        let request_url = o.get_login_request(&s.challenge).await.unwrap().request_url;
+        if reject {
+            o.reject_login_request(&s.challenge, "access_denied", "x")
+                .await
+                .unwrap();
+        } else {
+            accept_login(&o, &s, "alice", true).await.unwrap();
+        }
+        let after = flow_state(&o.db, &s.id).await;
+        let e = o.get_login_request(&s.challenge).await.unwrap_err();
+        let gone = e
+            .downcast_ref::<ChallengeGone>()
+            .expect("a handled challenge is gone");
+        assert_eq!(gone.redirect_to, request_url);
+        let e = accept_login(&o, &s, "alice", true).await.unwrap_err();
+        assert_eq!(refusal(&e), Some(ChallengeError::Used));
+        assert_eq!(flow_state(&o.db, &s.id).await, after);
+    }
+}
+
+#[tokio::test]
+async fn a_handled_consent_challenge_returns_challenge_gone_with_the_request_url() {
+    let o = backend().await;
+    register(&o, "app").await;
+    for reject in [false, true] {
+        let s = start(&o, "app", "").await;
+        let consent = to_consent(&o, &s, "alice", true).await;
+        let request_url = o
+            .get_consent_request(&consent)
+            .await
+            .unwrap()
+            .request_url
+            .unwrap();
+        if reject {
+            o.reject_consent_request(&consent, "access_denied", "x")
+                .await
+                .unwrap();
+        } else {
+            accept_consent(&o, &consent, &["openid"], &[], true)
+                .await
+                .unwrap();
+        }
+        let after = flow_state(&o.db, &s.id).await;
+        let e = o.get_consent_request(&consent).await.unwrap_err();
+        let gone = e
+            .downcast_ref::<ChallengeGone>()
+            .expect("a handled challenge is gone");
+        assert_eq!(gone.redirect_to, request_url);
+        let e = accept_consent(&o, &consent, &["openid"], &[], true)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal(&e), Some(ChallengeError::Used));
+        assert_eq!(flow_state(&o.db, &s.id).await, after);
+    }
+}
+
+#[tokio::test]
 async fn an_automatic_accept_of_a_skipped_request_is_stored_skipped_not_auto() {
     let o = backend().await;
     register_skip_consent(&o, "app", true).await;
@@ -625,7 +877,9 @@ async fn an_automatic_accept_of_a_skipped_request_is_stored_skipped_not_auto() {
     assert_eq!(grant_flags(&o.db, &s.id).await, (1, 1, 0));
 }
 
-const SECRET: &[u8] = &[0x42; 32];
+fn secret() -> crate::secrets::Secrets {
+    crate::secrets::Secrets::single(&[0x42; 32])
+}
 const FLOW_A: &str = "0b9a3c1e-6f2d-4e8a-9c3b-1d2e3f4a5b6c";
 const FLOW_B: &str = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
 
@@ -649,7 +903,7 @@ fn value_of(set_cookie: &str) -> String {
 
 #[test]
 fn a_binding_is_scoped_to_its_flows_resume_path() {
-    let set = bind(SECRET, FLOW_A, true);
+    let set = bind(&secret(), FLOW_A, true);
     assert!(set.starts_with("forseti_flow="), "{set}");
     let path = format!("Path=/oauth2/auth/resume/{FLOW_A}");
     for attr in [
@@ -662,25 +916,32 @@ fn a_binding_is_scoped_to_its_flows_resume_path() {
         assert!(set.contains(attr), "{attr}: {set}");
     }
     let headers = jar(&[stored(&set)]);
-    assert!(is_bound(SECRET, &headers, FLOW_A));
-    assert!(!is_bound(SECRET, &headers, FLOW_B), "A's value on B's path");
-    assert!(!is_bound(&[0x43; 32], &headers, FLOW_A));
-    assert!(!is_bound(SECRET, &jar(&[]), FLOW_A));
+    assert!(is_bound(&secret(), &headers, FLOW_A));
+    assert!(
+        !is_bound(&secret(), &headers, FLOW_B),
+        "A's value on B's path"
+    );
+    assert!(!is_bound(
+        &crate::secrets::Secrets::single(&[0x43; 32]),
+        &headers,
+        FLOW_A
+    ));
+    assert!(!is_bound(&secret(), &jar(&[]), FLOW_A));
 
     let other_name = jar(&[format!("forseti_op={}", value_of(&set))]);
-    assert!(!is_bound(SECRET, &other_name, FLOW_A));
+    assert!(!is_bound(&secret(), &other_name, FLOW_A));
 }
 
 #[test]
 fn an_expired_binding_is_not_bound() {
     let path = resume_path(FLOW_A);
     let old = binding_cookie(&path, false).encode(
-        SECRET,
+        &secret(),
         &[],
         unix_seconds_now() - FLOW_TTL_SECS.unsigned_abs() - 1,
     );
     assert!(!is_bound(
-        SECRET,
+        &secret(),
         &jar(&[format!("forseti_flow={old}")]),
         FLOW_A
     ));
@@ -688,11 +949,11 @@ fn an_expired_binding_is_not_bound() {
 
 #[test]
 fn any_valid_value_among_same_named_cookies_binds() {
-    let set = bind(SECRET, FLOW_A, false);
+    let set = bind(&secret(), FLOW_A, false);
     let junk = "forseti_flow=1.00.00".to_string();
-    let other_flow = stored(&bind(SECRET, FLOW_B, false));
+    let other_flow = stored(&bind(&secret(), FLOW_B, false));
     let headers = jar(&[junk.clone(), other_flow, stored(&set), junk]);
-    assert!(is_bound(SECRET, &headers, FLOW_A));
+    assert!(is_bound(&secret(), &headers, FLOW_A));
 }
 
 #[test]
@@ -1017,11 +1278,11 @@ async fn a_device_request_always_shows_the_consent_screen() {
 
     let before = flow_state(&o.db, &s.id).await;
     let auto = o
-        .accept_consent_on(
-            GrantPath::Auto,
+        .accept_consent_request(
             &consent,
             strings(&["openid"]),
             vec![],
+            GrantPath::Auto,
             serde_json::json!({}),
             serde_json::Map::new(),
         )

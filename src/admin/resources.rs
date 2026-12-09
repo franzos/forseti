@@ -814,7 +814,7 @@ pub async fn delete_confirm(
             .to_string(),
         action_url: with_org(&format!("/admin/resources/{id}/delete"), &scope),
         cancel_url: with_org("/admin/resources", &scope),
-        submit_label: "Delete resource",
+        submit_label: "Delete resource".to_string(),
     })
 }
 

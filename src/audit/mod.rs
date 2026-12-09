@@ -249,6 +249,11 @@ pub mod action {
     pub const ADMIN_SAML_CONNECTION_CREATED: &str = "admin.saml.connection_created";
     pub const ADMIN_SAML_CONNECTION_DELETED: &str = "admin.saml.connection_deleted";
     pub const ADMIN_SAML_CONNECTION_TOGGLED: &str = "admin.saml.connection_toggled";
+    // JWT bearer grant trusted issuers (`src/admin/trusted_issuers.rs`)
+    #[cfg(feature = "oauth-native")]
+    pub const ADMIN_TRUSTED_ISSUER_ADDED: &str = "admin.trusted_issuer.added";
+    #[cfg(feature = "oauth-native")]
+    pub const ADMIN_TRUSTED_ISSUER_DELETED: &str = "admin.trusted_issuer.deleted";
 }
 
 #[allow(dead_code)]
@@ -282,6 +287,8 @@ pub mod target_kind {
     pub const ORG: &str = "org";
     pub const TEAM: &str = "team";
     pub const SAML_CONNECTION: &str = "saml_connection";
+    #[cfg(feature = "oauth-native")]
+    pub const TRUSTED_ISSUER: &str = "trusted_issuer";
 }
 
 // --- safe metadata -------------------------------------------------------

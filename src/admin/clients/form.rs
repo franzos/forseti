@@ -9,6 +9,31 @@ use serde::Deserialize;
 
 use crate::backend::oauth::OAuthClient;
 
+/// The client field that picks the signing algorithm of the client's tokens on native OAuth.
+pub(super) const ID_TOKEN_ALG: &str = "id_token_signed_response_alg";
+/// The client's public JWK Set and its URL, on native OAuth.
+pub(super) const JWKS: &str = "jwks";
+pub(super) const JWKS_URI: &str = "jwks_uri";
+/// The client's registered request object URIs, on native OAuth.
+pub(super) const REQUEST_URIS: &str = "request_uris";
+
+const JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
+
+/// The grants `client_form.html` and `client_show.html` have a checkbox for; the JWT bearer one is
+/// rendered on native OAuth builds only.
+const FORM_GRANTS: &[&str] = &[
+    "authorization_code",
+    "refresh_token",
+    "client_credentials",
+    "urn:ietf:params:oauth:grant-type:device_code",
+    JWT_BEARER,
+];
+
+/// Whether this build renders a checkbox for `grant`.
+fn renders_grant(grant: &str) -> bool {
+    FORM_GRANTS.contains(&grant) && (cfg!(feature = "oauth-native") || grant != JWT_BEARER)
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct ClientForm {
     pub(super) name: String,
@@ -39,6 +64,18 @@ pub(crate) struct ClientForm {
     #[serde(default)]
     pub(super) frontchannel_logout_session_required: Option<String>,
     pub(super) token_endpoint_auth_method: String,
+    /// RS256 or ES256; rendered on native OAuth builds only.
+    #[serde(default)]
+    pub(super) id_token_signed_response_alg: String,
+    /// The client's public JWK Set as JSON; rendered on native OAuth builds only.
+    #[serde(default)]
+    pub(super) jwks: String,
+    /// URL of the client's JWK Set; rendered on native OAuth builds only.
+    #[serde(default)]
+    pub(super) jwks_uri: String,
+    /// One `request_uri` per line; rendered on native OAuth builds only.
+    #[serde(default)]
+    pub(super) request_uris: String,
     /// Multi-line audience list. Parsed with the same comma/whitespace
     /// rule as redirect_uris.
     #[serde(default)]
@@ -138,9 +175,15 @@ impl ClientForm {
         };
 
         c.client_name = Some(parse_string(&self.name, c.client_name.as_ref()));
-        // Grants are checkboxes: an empty Vec on update means "unchecked
-        // everything", which we honour rather than keeping the old value.
-        c.grant_types = Some(self.grant_types.clone());
+        // Grants are checkboxes: an unchecked box drops its grant, a grant
+        // without a box is kept.
+        let unrendered = c
+            .grant_types
+            .iter()
+            .flatten()
+            .filter(|g| !renders_grant(g) && !self.grant_types.contains(g))
+            .cloned();
+        c.grant_types = Some(self.grant_types.iter().cloned().chain(unrendered).collect());
         c.response_types = Some(parse_list(&self.response_types, c.response_types.as_ref()));
         c.scope = Some(parse_string(&self.scope, c.scope.as_ref()));
         c.redirect_uris = Some(parse_list(&self.redirect_uris, c.redirect_uris.as_ref()));
@@ -152,10 +195,15 @@ impl ClientForm {
             &self.backchannel_logout_uri,
             c.backchannel_logout_uri.as_ref(),
         );
-        c.frontchannel_logout_uri = parse_optional(
-            &self.frontchannel_logout_uri,
-            c.frontchannel_logout_uri.as_ref(),
-        );
+        // The native store refuses one, so a saved edit clears a stored value it cannot show.
+        c.frontchannel_logout_uri = if cfg!(feature = "oauth-native") {
+            None
+        } else {
+            parse_optional(
+                &self.frontchannel_logout_uri,
+                c.frontchannel_logout_uri.as_ref(),
+            )
+        };
         // Checkboxes — absence means false; always honour the form.
         c.backchannel_logout_session_required =
             Some(self.backchannel_logout_session_required_flag());
@@ -165,6 +213,44 @@ impl ClientForm {
             &self.token_endpoint_auth_method,
             c.token_endpoint_auth_method.as_ref(),
         ));
+        let alg = self.id_token_signed_response_alg.trim();
+        if cfg!(feature = "oauth-native") && !alg.is_empty() {
+            c.extra.insert(
+                ID_TOKEN_ALG.to_string(),
+                serde_json::Value::String(alg.to_string()),
+            );
+        }
+        // The key and request URI fields are rendered with the stored values, so an empty one
+        // clears it.
+        if cfg!(feature = "oauth-native") {
+            c.extra.remove(JWKS);
+            c.extra.remove(JWKS_URI);
+            let jwks = self.jwks.trim();
+            if !jwks.is_empty() {
+                // Text that isn't JSON goes to the store as a string, which refuses it.
+                let set = serde_json::from_str(jwks)
+                    .unwrap_or_else(|_| serde_json::Value::String(jwks.to_string()));
+                c.extra.insert(JWKS.to_string(), set);
+            }
+            let uri = self.jwks_uri.trim();
+            if !uri.is_empty() {
+                c.extra.insert(
+                    JWKS_URI.to_string(),
+                    serde_json::Value::String(uri.to_string()),
+                );
+            }
+            c.extra.remove(REQUEST_URIS);
+            // Split on whitespace only: a comma is valid inside a URI's query.
+            let request_uris: Vec<String> = self
+                .request_uris
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            if !request_uris.is_empty() {
+                c.extra
+                    .insert(REQUEST_URIS.to_string(), request_uris.into());
+            }
+        }
         // Audience: same parse rules as redirect_uris. Empty list on
         // update means "leave alone"; non-empty replaces wholesale.
         c.audience = Some(parse_list(&self.audience, c.audience.as_ref()));
@@ -220,5 +306,249 @@ impl ClientForm {
             }
         }
         c.metadata = Some(metadata);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(frontchannel: &str) -> ClientForm {
+        ClientForm {
+            name: "App".to_string(),
+            grant_types: vec!["authorization_code".to_string()],
+            response_types: "code".to_string(),
+            scope: "openid".to_string(),
+            redirect_uris: "https://app.example/cb".to_string(),
+            post_logout_redirect_uris: String::new(),
+            backchannel_logout_uri: String::new(),
+            frontchannel_logout_uri: frontchannel.to_string(),
+            backchannel_logout_session_required: None,
+            frontchannel_logout_session_required: None,
+            token_endpoint_auth_method: "client_secret_basic".to_string(),
+            id_token_signed_response_alg: String::new(),
+            jwks: String::new(),
+            jwks_uri: String::new(),
+            request_uris: String::new(),
+            audience: String::new(),
+            require_pkce: None,
+            skip_consent: None,
+            account_deletion_url: String::new(),
+            client_type: String::new(),
+            template: String::new(),
+        }
+    }
+
+    #[test]
+    fn saving_keeps_the_signing_alg_unless_native_posts_another() {
+        let mut extra = serde_json::Map::new();
+        extra.insert(ID_TOKEN_ALG.to_string(), "ES256".into());
+        let stored = OAuthClient {
+            extra,
+            ..OAuthClient::default()
+        };
+        let alg = |c: &OAuthClient| c.extra.get(ID_TOKEN_ALG).cloned();
+        let mut posted = form("");
+        for (value, native_wants) in [("", "ES256"), ("ES256", "ES256"), ("RS256", "RS256")] {
+            posted.id_token_signed_response_alg = value.to_string();
+            let saved = posted.to_oauth2_client(Some(stored.clone()));
+            let want = if cfg!(feature = "oauth-native") {
+                native_wants
+            } else {
+                "ES256"
+            };
+            assert_eq!(alg(&saved), Some(want.into()), "{value:?}");
+        }
+        posted.id_token_signed_response_alg = "ES256".to_string();
+        let created = posted.to_oauth2_client(None);
+        let want = cfg!(feature = "oauth-native").then(|| "ES256".into());
+        assert_eq!(alg(&created), want);
+    }
+
+    /// The `grant_types` checkbox values `template` renders.
+    fn rendered_grants(template: &str) -> Vec<String> {
+        template
+            .split("name=\"grant_types\"")
+            .skip(1)
+            .filter_map(|rest| {
+                let value = rest.split_once("value=\"")?.1;
+                Some(value.split_once('"')?.0.to_string())
+            })
+            .collect()
+    }
+
+    /// What the browser posts for `stored` from the edit form: the rendered boxes it holds.
+    fn posted_by_the_edit_form(stored: &OAuthClient) -> ClientForm {
+        let held = stored.grant_types.clone().unwrap_or_default();
+        let mut posted = form("");
+        posted.grant_types =
+            rendered_grants(include_str!("../../../templates/admin/client_show.html"))
+                .into_iter()
+                .filter(|g| held.contains(g) && renders_grant(g))
+                .collect();
+        posted
+    }
+
+    #[test]
+    fn saving_the_pam_client_keeps_the_device_grant() {
+        let pam = crate::oauth::device::pam_client_model("forseti-linux-pam", "s3cret");
+        let device = "urn:ietf:params:oauth:grant-type:device_code";
+        for template in [
+            include_str!("../../../templates/admin/client_show.html"),
+            include_str!("../../../templates/admin/client_form.html"),
+        ] {
+            assert_eq!(rendered_grants(template), FORM_GRANTS);
+        }
+        let saved = posted_by_the_edit_form(&pam).to_oauth2_client(Some(pam));
+        assert_eq!(saved.grant_types, Some(vec![device.to_string()]));
+    }
+
+    #[test]
+    fn saving_keeps_grants_the_form_does_not_render() {
+        let jwt_bearer = "urn:ietf:params:oauth:grant-type:jwt-bearer";
+        let stored = OAuthClient {
+            grant_types: Some(vec![
+                "authorization_code".to_string(),
+                jwt_bearer.to_string(),
+                "refresh_token".to_string(),
+            ]),
+            ..OAuthClient::default()
+        };
+        let mut posted = posted_by_the_edit_form(&stored);
+        posted.grant_types.retain(|g| g != "refresh_token");
+        let saved = posted.to_oauth2_client(Some(stored));
+        assert_eq!(
+            saved.grant_types,
+            Some(vec![
+                "authorization_code".to_string(),
+                jwt_bearer.to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn the_jwt_bearer_box_drops_the_grant_on_native_only() {
+        let stored = OAuthClient {
+            grant_types: Some(vec![
+                "client_credentials".to_string(),
+                JWT_BEARER.to_string(),
+            ]),
+            ..OAuthClient::default()
+        };
+        let mut posted = form("");
+        posted.grant_types = vec!["client_credentials".to_string()];
+        let saved = posted.to_oauth2_client(Some(stored));
+        let mut want = vec!["client_credentials".to_string()];
+        if cfg!(feature = "oauth-ory") {
+            want.push(JWT_BEARER.to_string());
+        }
+        assert_eq!(saved.grant_types, Some(want));
+    }
+
+    #[test]
+    fn saving_round_trips_the_client_keys_on_native() {
+        let set =
+            serde_json::json!({ "keys": [{ "kty": "EC", "crv": "P-256", "x": "x", "y": "y" }] });
+        let mut extra = serde_json::Map::new();
+        extra.insert(JWKS.to_string(), set.clone());
+        extra.insert(JWKS_URI.to_string(), "https://rp.example/jwks".into());
+        let stored = OAuthClient {
+            extra,
+            ..OAuthClient::default()
+        };
+        // The edit form renders the stored values, so an unchanged save posts them back.
+        let mut posted = form("");
+        posted.jwks = serde_json::to_string_pretty(&set).unwrap();
+        posted.jwks_uri = "https://rp.example/jwks".to_string();
+        let saved = posted.to_oauth2_client(Some(stored.clone()));
+        assert_eq!(saved.extra.get(JWKS), Some(&set));
+        assert_eq!(
+            saved.extra.get(JWKS_URI),
+            Some(&"https://rp.example/jwks".into())
+        );
+
+        let cleared = form("").to_oauth2_client(Some(stored.clone()));
+        let not_json = ClientForm {
+            jwks: "-----BEGIN PUBLIC KEY-----".to_string(),
+            ..form("")
+        }
+        .to_oauth2_client(None);
+        if cfg!(feature = "oauth-native") {
+            assert!(!cleared.extra.contains_key(JWKS));
+            assert!(!cleared.extra.contains_key(JWKS_URI));
+            assert_eq!(
+                not_json.extra.get(JWKS),
+                Some(&"-----BEGIN PUBLIC KEY-----".into())
+            );
+        } else {
+            assert_eq!(cleared.extra, stored.extra);
+            assert!(!not_json.extra.contains_key(JWKS));
+        }
+    }
+
+    #[test]
+    fn saving_round_trips_the_request_uris_on_native() {
+        let uris = serde_json::json!(["https://rp.example/a", "https://rp.example/b"]);
+        let mut extra = serde_json::Map::new();
+        extra.insert(REQUEST_URIS.to_string(), uris.clone());
+        let stored = OAuthClient {
+            extra,
+            ..OAuthClient::default()
+        };
+        let mut posted = form("");
+        posted.request_uris = "https://rp.example/a\nhttps://rp.example/b".to_string();
+        let saved = posted.to_oauth2_client(Some(stored.clone()));
+        assert_eq!(saved.extra.get(REQUEST_URIS), Some(&uris));
+
+        let cleared = form("").to_oauth2_client(Some(stored.clone()));
+        if cfg!(feature = "oauth-native") {
+            assert!(!cleared.extra.contains_key(REQUEST_URIS));
+        } else {
+            assert_eq!(cleared.extra, stored.extra);
+            let created = posted.to_oauth2_client(None);
+            assert!(!created.extra.contains_key(REQUEST_URIS));
+        }
+    }
+
+    #[test]
+    fn request_uris_split_on_whitespace_only() {
+        let mut posted = form("");
+        posted.request_uris =
+            "https://rp.example/r?a=1,2\r\n  https://rp.example/b \nhttps://rp.example/c"
+                .to_string();
+        let saved = posted.to_oauth2_client(None);
+        if cfg!(feature = "oauth-native") {
+            assert_eq!(
+                saved.extra.get(REQUEST_URIS),
+                Some(&serde_json::json!([
+                    "https://rp.example/r?a=1,2",
+                    "https://rp.example/b",
+                    "https://rp.example/c"
+                ]))
+            );
+        }
+    }
+
+    #[test]
+    fn frontchannel_uri_is_dropped_on_native_and_kept_on_ory() {
+        let stored = OAuthClient {
+            frontchannel_logout_uri: Some("https://app.example/fcl".to_string()),
+            ..OAuthClient::default()
+        };
+        let edited = form("").to_oauth2_client(Some(stored));
+        let created = form("https://app.example/new").to_oauth2_client(None);
+        if cfg!(feature = "oauth-native") {
+            assert_eq!(edited.frontchannel_logout_uri, None);
+            assert_eq!(created.frontchannel_logout_uri, None);
+        } else {
+            assert_eq!(
+                edited.frontchannel_logout_uri.as_deref(),
+                Some("https://app.example/fcl")
+            );
+            assert_eq!(
+                created.frontchannel_logout_uri.as_deref(),
+                Some("https://app.example/new")
+            );
+        }
     }
 }

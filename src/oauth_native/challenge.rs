@@ -17,13 +17,15 @@ use super::grants::{self, CodeFor, GrantRow};
 use super::response::Navigation;
 use super::sessions::{self, LoginSession, SessionRow};
 use super::{FLOW_TTL_SECS, NativeOAuth, clients, from_json, random_token, to_json, token_hash};
-use crate::backend::oauth::{ConsentRequest, LoginRequest, OidcContext, RedirectTo};
+use crate::backend::oauth::{
+    ChallengeGone, ConsentRequest, GrantPath, LoginAccept, LoginRequest, OidcContext, RedirectTo,
+};
 use crate::db::{DbPool, rfc3339};
-use crate::oauth::consent::GrantPath;
 use crate::schema::{
     oauth_authorization_codes, oauth_authorize_requests, oauth_consent_grants, oauth_device_codes,
     oauth_login_sessions,
 };
+use crate::secrets::Secrets;
 use crate::signed_cookie::{SignedCookie, unix_seconds_now};
 use crate::{db_interact, serialized_txn};
 
@@ -142,6 +144,7 @@ struct FlowRow {
     error: Option<String>,
     created_at: String,
     expires_at: String,
+    redirect_uri_sent: i32,
 }
 
 impl FlowRow {
@@ -251,7 +254,7 @@ fn binding_cookie(path: &str, secure: bool) -> SignedCookie<'_> {
 }
 
 /// The `Set-Cookie` that binds the request `flow_id` to this browser for the request's lifetime.
-pub(super) fn bind(secret: &[u8], flow_id: &str, secure: bool) -> String {
+pub(super) fn bind(secret: &Secrets, flow_id: &str, secure: bool) -> String {
     let path = resume_path(flow_id);
     let codec = binding_cookie(&path, secure);
     let value = codec.encode(secret, &[], unix_seconds_now());
@@ -260,7 +263,7 @@ pub(super) fn bind(secret: &[u8], flow_id: &str, secure: bool) -> String {
 
 /// Whether this browser holds a valid binding for `flow_id`. Any one of several same-named
 /// cookies (another domain or path can add one) is enough.
-pub(super) fn is_bound(secret: &[u8], headers: &HeaderMap, flow_id: &str) -> bool {
+pub(super) fn is_bound(secret: &Secrets, headers: &HeaderMap, flow_id: &str) -> bool {
     let path = resume_path(flow_id);
     let codec = binding_cookie(&path, false);
     let now = unix_seconds_now();
@@ -328,6 +331,7 @@ pub(super) async fn create(
         error: None,
         created_at: rfc3339(now),
         expires_at: rfc3339(now + chrono::Duration::seconds(FLOW_TTL_SECS)),
+        redirect_uri_sent: i32::from(req.redirect_uri_sent),
     };
     let id = row.id.clone();
     let now = rfc3339(now);
@@ -380,6 +384,7 @@ pub(super) async fn accept_user_code(oauth: &NativeOAuth, user_code: &str) -> Re
         error: None,
         created_at: rfc3339(now),
         expires_at: rfc3339(now + chrono::Duration::seconds(FLOW_TTL_SECS)),
+        redirect_uri_sent: 1,
     };
     let (user_code, now) = (user_code.to_string(), rfc3339(now));
     settle(serialized_txn!(oauth.db, (), Abort, |c| {
@@ -462,16 +467,34 @@ fn is_live(row: &FlowRow, now: DateTime<Utc>) -> bool {
 
 /// The unexpired request whose challenge is in `state`.
 async fn pending(db: &DbPool, by: Lookup, state: &str) -> Result<FlowRow> {
+    pending_or(db, by, state, |_| ChallengeError::Used.into()).await
+}
+
+/// [`pending`], with `past` deciding the error for an unexpired request no longer in `state`.
+async fn pending_or(
+    db: &DbPool,
+    by: Lookup,
+    state: &str,
+    past: impl FnOnce(FlowRow) -> anyhow::Error,
+) -> Result<FlowRow> {
     match find(db, by).await? {
         Some(row) if !is_live(&row, Utc::now()) => Err(ChallengeError::Unknown.into()),
         Some(row) if row.state == state => Ok(row),
-        Some(_) => Err(ChallengeError::Used.into()),
+        Some(row) => Err(past(row)),
         None => Err(ChallengeError::Unknown.into()),
     }
 }
 
+/// A reload of the stored authorize request restarts it on the live OP session.
+fn gone(row: FlowRow) -> anyhow::Error {
+    ChallengeGone {
+        redirect_to: row.request_url,
+    }
+    .into()
+}
+
 pub(super) async fn get_login_request(db: &DbPool, challenge: &str) -> Result<LoginRequest> {
-    let row = pending(db, Lookup::Login(token_hash(challenge)), LOGIN).await?;
+    let row = pending_or(db, Lookup::Login(token_hash(challenge)), LOGIN, gone).await?;
     let client = clients::get(db, &row.client_id)
         .await?
         .ok_or(ChallengeError::Unknown)?;
@@ -489,12 +512,17 @@ pub(super) async fn get_login_request(db: &DbPool, challenge: &str) -> Result<Lo
 pub(super) async fn accept_login(
     oauth: &NativeOAuth,
     challenge: &str,
-    subject: &str,
-    remember: bool,
-    remember_for: i64,
-    amr: Vec<String>,
-    acr: Option<String>,
+    accept: LoginAccept,
 ) -> Result<RedirectTo> {
+    let LoginAccept {
+        subject,
+        remember,
+        remember_for,
+        amr,
+        acr,
+        auth_time,
+    } = accept;
+    let subject = subject.as_str();
     let db = &oauth.db;
     let row = pending(db, Lookup::Login(token_hash(challenge)), LOGIN).await?;
     let flow_id = row.id.clone();
@@ -513,8 +541,19 @@ pub(super) async fn accept_login(
             .ok_or(ChallengeError::SessionGone)?
             .auth_time
     } else {
-        now
+        auth_time.min(now)
     };
+    if !matches_hint(oauth, &row.request_url, &row.client_id, subject).await {
+        let by = Lookup::Login(token_hash(challenge));
+        return reject(
+            oauth,
+            by,
+            LOGIN,
+            "login_required",
+            "The signed-in user is not the one id_token_hint names.",
+        )
+        .await;
+    }
     let window = sessions::remember_window(remember_for);
     let amr_json = to_json(&amr)?;
     let result = to_json(&LoginResult {
@@ -527,7 +566,7 @@ pub(super) async fn accept_login(
     let session = (!skipped).then(|| SessionRow {
         sid: row.session_id.clone(),
         subject: subject.to_string(),
-        auth_time: rfc3339(now),
+        auth_time: rfc3339(auth_time),
         acr,
         amr: amr_json,
         remember: i32::from(remember),
@@ -583,6 +622,25 @@ pub(super) async fn accept_login(
     })
 }
 
+/// Whether the request's `id_token_hint`, if any, still verifies, was issued to `client_id` and
+/// names `subject` (OIDC Core 3.1.2.1).
+async fn matches_hint(
+    oauth: &NativeOAuth,
+    request_url: &str,
+    client_id: &str,
+    subject: &str,
+) -> bool {
+    let Some(hint) = crate::oauth::login::request_url_param(request_url, "id_token_hint")
+        .filter(|h| !h.is_empty())
+    else {
+        return true;
+    };
+    oauth.verify_hint(&hint).await.is_ok_and(|claims| {
+        super::logout::hint_audience(&claims) == Some(client_id)
+            && claims["sub"].as_str() == Some(subject)
+    })
+}
+
 /// Moves the request with challenge `by`, in `from`, to `rejected` with the handler's error.
 async fn reject(
     oauth: &NativeOAuth,
@@ -633,7 +691,7 @@ pub(super) async fn reject_login(
 }
 
 pub(super) async fn get_consent_request(db: &DbPool, challenge: &str) -> Result<ConsentRequest> {
-    let row = pending(db, Lookup::Consent(token_hash(challenge)), CONSENT).await?;
+    let row = pending_or(db, Lookup::Consent(token_hash(challenge)), CONSENT, gone).await?;
     let mut client = clients::get(db, &row.client_id)
         .await?
         .ok_or(ChallengeError::Unknown)?;
@@ -896,6 +954,7 @@ async fn issue_code(
             &CodeFor {
                 grant: &grant,
                 redirect_uri: &row.redirect_uri,
+                redirect_uri_sent: row.redirect_uri_sent != 0,
                 code_challenge: row.code_challenge.as_deref(),
                 nonce: row.nonce.as_deref(),
                 auth_time: &login.auth_time,
@@ -1016,6 +1075,7 @@ async fn approve_device(
             &CodeFor {
                 grant: &grant,
                 redirect_uri: "",
+                redirect_uri_sent: true,
                 code_challenge: None,
                 nonce: None,
                 auth_time: &login.auth_time,

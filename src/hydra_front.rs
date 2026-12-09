@@ -523,7 +523,11 @@ mod tests {
         cfg.hydra.public_url = upstream.to_string();
         cfg.hydra.front_proxy = true;
         let db = crate::db::test_pool().await;
-        let identity = crate::backend::build_identity(&cfg, &db, &[0x42; 32]);
+        let identity = crate::backend::build_identity(
+            &cfg,
+            &db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        );
         let router = router(&cfg.hydra);
         router
             .with_state(AppState::for_test(cfg, db, identity, &[0x42; 32]))

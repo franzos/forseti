@@ -75,7 +75,7 @@ pub fn overrides_from_org(org: &crate::orgs::db::Org) -> TokenOverrides {
 pub fn apply_active_org_theme(
     chrome: crate::page_chrome::PageChrome,
     brand: &crate::config::BrandConfig,
-    cookie_secret: &[u8],
+    cookie_secret: &crate::secrets::Secrets,
     cookie_ttl_secs: u64,
     memberships: &[crate::orgs::db::Membership],
     headers: &axum::http::HeaderMap,
@@ -342,7 +342,11 @@ mod tests {
         )
     }
 
-    fn headers_active_org(org_id: &str, secret: &[u8], ttl: u64) -> axum::http::HeaderMap {
+    fn headers_active_org(
+        org_id: &str,
+        secret: &crate::secrets::Secrets,
+        ttl: u64,
+    ) -> axum::http::HeaderMap {
         let sc = crate::orgs::cookie::set_active_org_cookie(secret, ttl, org_id, false);
         let value = sc.split_once('=').unwrap().1.split(';').next().unwrap();
         let mut h = axum::http::HeaderMap::new();
@@ -353,7 +357,9 @@ mod tests {
         h
     }
 
-    const THEME_SECRET: &[u8] = b"themed-chrome-test-secret";
+    fn theme_secret() -> crate::secrets::Secrets {
+        crate::secrets::Secrets::single(b"themed-chrome-test-secret")
+    }
     const THEME_TTL: u64 = 3600;
 
     #[test]
@@ -408,11 +414,11 @@ mod tests {
         // The active-org cookie is validly signed but names an org the caller
         // is not a member of; the only membership is the Default org.
         let memberships = vec![membership(crate::orgs::DEFAULT_ORG_ID, "default", None, 0)];
-        let headers = headers_active_org("evil-org", THEME_SECRET, THEME_TTL);
+        let headers = headers_active_org("evil-org", &theme_secret(), THEME_TTL);
         let themed = apply_active_org_theme(
             base_chrome(&brand),
             &brand,
-            THEME_SECRET,
+            &theme_secret(),
             THEME_TTL,
             &memberships,
             &headers,
@@ -422,7 +428,7 @@ mod tests {
         let leaked = apply_active_org_theme(
             base_chrome(&brand),
             &brand,
-            THEME_SECRET,
+            &theme_secret(),
             THEME_TTL,
             &[membership("evil-org", "evil", Some("#ff00ff"), 1)],
             &headers,
@@ -445,11 +451,11 @@ mod tests {
             Some("#ff00ff"),
             1,
         )];
-        let headers = headers_active_org(crate::orgs::DEFAULT_ORG_ID, THEME_SECRET, THEME_TTL);
+        let headers = headers_active_org(crate::orgs::DEFAULT_ORG_ID, &theme_secret(), THEME_TTL);
         let themed = apply_active_org_theme(
             base_chrome(&brand),
             &brand,
-            THEME_SECRET,
+            &theme_secret(),
             THEME_TTL,
             &memberships,
             &headers,
@@ -462,11 +468,11 @@ mod tests {
     fn nondefault_member_themes_and_sets_logo() {
         let brand = brand_with_primary("#010203");
         let memberships = vec![membership("acme", "acme", Some("#abcdef"), 1)];
-        let headers = headers_active_org("acme", THEME_SECRET, THEME_TTL);
+        let headers = headers_active_org("acme", &theme_secret(), THEME_TTL);
         let themed = apply_active_org_theme(
             base_chrome(&brand),
             &brand,
-            THEME_SECRET,
+            &theme_secret(),
             THEME_TTL,
             &memberships,
             &headers,
@@ -479,11 +485,11 @@ mod tests {
     fn nondefault_member_without_logo_leaves_slug_unset() {
         let brand = brand_with_primary("#010203");
         let memberships = vec![membership("acme", "acme", Some("#abcdef"), 0)];
-        let headers = headers_active_org("acme", THEME_SECRET, THEME_TTL);
+        let headers = headers_active_org("acme", &theme_secret(), THEME_TTL);
         let themed = apply_active_org_theme(
             base_chrome(&brand),
             &brand,
-            THEME_SECRET,
+            &theme_secret(),
             THEME_TTL,
             &memberships,
             &headers,

@@ -55,12 +55,15 @@ pub(super) struct NewCode {
     pub(super) created_at: String,
     pub(super) expires_at: String,
     pub(super) used_at: Option<String>,
+    pub(super) redirect_uri_sent: i32,
 }
 
 /// What a code carries besides the grant's scope and audience.
 pub(super) struct CodeFor<'a> {
     pub(super) grant: &'a GrantRow,
     pub(super) redirect_uri: &'a str,
+    /// Whether the authorization request sent `redirect_uri`.
+    pub(super) redirect_uri_sent: bool,
     pub(super) code_challenge: Option<&'a str>,
     pub(super) nonce: Option<&'a str>,
     pub(super) auth_time: &'a str,
@@ -89,6 +92,7 @@ pub(super) fn new_code(c: &CodeFor<'_>, now: DateTime<Utc>) -> (String, NewCode)
         created_at: rfc3339(now),
         expires_at: rfc3339(now + chrono::Duration::seconds(CODE_TTL_SECS)),
         used_at: None,
+        redirect_uri_sent: i32::from(c.redirect_uri_sent),
     };
     (code, row)
 }

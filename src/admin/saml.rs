@@ -463,7 +463,7 @@ pub async fn delete_confirm(
         ),
         action_url: format!("/admin/saml/{}/delete", crate::web::urlencode(&org_id)),
         cancel_url: "/admin/saml".to_string(),
-        submit_label: "Delete connection",
+        submit_label: "Delete connection".to_string(),
     })
 }
 

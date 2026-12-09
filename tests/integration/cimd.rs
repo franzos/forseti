@@ -336,6 +336,16 @@ pub(crate) fn jwt_aud(claims: &serde_json::Value) -> Vec<String> {
     }
 }
 
+/// The `aud` of an access token whose grant holds no audience: empty from Hydra, the issuer from
+/// the native server (RFC 9068 section 3).
+fn unbound_aud() -> Vec<String> {
+    if is_native_oauth() {
+        vec![oauth_issuer().to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Best-effort cleanup of a shim-created Hydra client (URL-shaped id).
 async fn cleanup_cimd_client(client_id: &str) {
     oauth_delete_client(client_id).await;
@@ -1140,9 +1150,10 @@ async fn registry_disabled_resource_is_denied() {
 
     let aud = cimd_flow_aud(resource, 43432, "cimd-registry-disabled").await;
     delete_registry_resource(resource);
-    assert!(
-        aud.is_empty(),
-        "a disabled registry row must not bind an audience; got {aud:?}"
+    assert_eq!(
+        aud,
+        unbound_aud(),
+        "a disabled registry row must not bind an audience"
     );
 }
 
@@ -1158,9 +1169,10 @@ async fn unregistered_resource_is_denied() {
         "cimd-registry-none",
     )
     .await;
-    assert!(
-        aud.is_empty(),
-        "an unregistered resource must not bind an audience; got {aud:?}"
+    assert_eq!(
+        aud,
+        unbound_aud(),
+        "an unregistered resource must not bind an audience"
     );
 }
 

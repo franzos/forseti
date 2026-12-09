@@ -57,6 +57,13 @@ pub(crate) fn canonical_resource(raw: &str) -> Option<String> {
     (!canonical.is_empty()).then(|| canonical.to_string())
 }
 
+/// RFC 6749 3.3 `scope-token`: one or more of `%x21 / %x23-5B / %x5D-7E`.
+pub(crate) fn is_scope_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| matches!(b, 0x21 | 0x23..=0x5B | 0x5D..=0x7E))
+}
+
 pub(crate) fn router(oauth_cfg: &OAuthConfig, proxy_cfg: &ProxyConfig) -> Router<AppState> {
     Router::new()
         .route("/oauth/login", get(login::oauth_login))

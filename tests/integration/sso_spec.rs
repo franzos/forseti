@@ -427,6 +427,19 @@ async fn password_change_signs_out_other_browsers_and_kills_grants() {
         login_session_ends(&sid_b, 15).await,
         "the other browser's OAuth login session must end"
     );
+    // On Ory the Kratos webhook revokes asynchronously.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while whoami_is_active(&b.client).await && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(
+        !whoami_is_active(&b.client).await,
+        "the other browser's identity session must end"
+    );
+    assert!(
+        whoami_is_active(&a.client).await,
+        "the browser that changed the password stays signed in"
+    );
     assert!(
         !refresh_succeeds(&id, &secret, &refresh_b).await,
         "the other browser's grant must die"

@@ -22,6 +22,7 @@ use crate::page_chrome::{PageChrome, ThemedChrome};
 use crate::render::render;
 use crate::render_error_boundary;
 use crate::resource_registry::{self, Row, SelfService};
+use crate::secrets::Secrets;
 use crate::signed_cookie::{SignedCookie, unix_seconds_now};
 use crate::state::AppState;
 
@@ -60,7 +61,7 @@ fn link_cookie(secure: bool) -> SignedCookie<'static> {
 }
 
 /// `Set-Cookie` value carrying `link`.
-pub(crate) fn encode_link(secret: &[u8], secure: bool, link: &LinkState, now: u64) -> String {
+pub(crate) fn encode_link(secret: &Secrets, secure: bool, link: &LinkState, now: u64) -> String {
     let codec = link_cookie(secure);
     // Serializing a struct of strings and an integer cannot fail.
     let payload = serde_json::to_vec(link).unwrap_or_default();
@@ -69,7 +70,7 @@ pub(crate) fn encode_link(secret: &[u8], secure: bool, link: &LinkState, now: u6
 
 /// The verified link state from the request's cookie, if any.
 pub(crate) fn decode_link(
-    secret: &[u8],
+    secret: &Secrets,
     secure: bool,
     headers: &HeaderMap,
     now: u64,
@@ -635,20 +636,44 @@ mod tests {
 
     #[test]
     fn link_cookie_round_trips() {
-        let set = encode_link(b"secret", true, &link(), 1_000);
+        let set = encode_link(
+            &crate::secrets::Secrets::single(b"secret"),
+            true,
+            &link(),
+            1_000,
+        );
         assert!(set.starts_with("forseti_claim_link="), "{set}");
         assert!(set.contains("Path=/settings/resource-claims"), "{set}");
         assert!(set.contains("SameSite=Lax"), "{set}");
         assert!(set.contains("HttpOnly") && set.contains("Secure"), "{set}");
         let h = request_with(&set);
-        assert_eq!(decode_link(b"secret", true, &h, 1_599), Some(link()));
+        assert_eq!(
+            decode_link(&crate::secrets::Secrets::single(b"secret"), true, &h, 1_599),
+            Some(link())
+        );
     }
 
     #[test]
     fn link_cookie_rejects_expiry_and_another_key() {
-        let h = request_with(&encode_link(b"secret", false, &link(), 1_000));
-        assert_eq!(decode_link(b"secret", false, &h, 1_601), None);
-        assert_eq!(decode_link(b"other", false, &h, 1_001), None);
+        let h = request_with(&encode_link(
+            &crate::secrets::Secrets::single(b"secret"),
+            false,
+            &link(),
+            1_000,
+        ));
+        assert_eq!(
+            decode_link(
+                &crate::secrets::Secrets::single(b"secret"),
+                false,
+                &h,
+                1_601
+            ),
+            None
+        );
+        assert_eq!(
+            decode_link(&crate::secrets::Secrets::single(b"other"), false, &h, 1_001),
+            None
+        );
     }
 
     #[test]

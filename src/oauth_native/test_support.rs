@@ -10,7 +10,7 @@ use super::challenge::{self, ChallengeError, Resumed};
 use super::sessions::LoginSession;
 use super::{NativeOAuth, clients};
 use crate::backend::OAuthBackend;
-use crate::backend::oauth::{OAuthClient, RedirectTo};
+use crate::backend::oauth::{GrantPath, LoginAccept, OAuthClient, RedirectTo};
 use crate::config::AppConfig;
 use crate::db::DbPool;
 use crate::db_interact;
@@ -22,7 +22,11 @@ pub(super) const REDIRECT: &str = "https://app.example/cb";
 pub(super) const API: &str = "https://api.example";
 
 pub(super) async fn backend_on(db: &DbPool) -> Arc<NativeOAuth> {
-    NativeOAuth::new(&AppConfig::test_fixture(), db, &[0x42; 32])
+    NativeOAuth::new(
+        &AppConfig::test_fixture(),
+        db,
+        &crate::secrets::Secrets::single(&[0x42; 32]),
+    )
 }
 
 pub(super) async fn backend() -> Arc<NativeOAuth> {
@@ -113,15 +117,42 @@ pub(super) async fn accept_login(
     subject: &str,
     remember: bool,
 ) -> anyhow::Result<RedirectTo> {
-    o.accept_login_request(
-        &s.challenge,
-        subject,
+    o.accept_login_request(&s.challenge, login_accept(subject, remember))
+        .await
+}
+
+/// A login for `subject` that authenticated just now.
+pub(super) fn login_accept(subject: &str, remember: bool) -> LoginAccept {
+    LoginAccept {
+        subject: subject.to_string(),
         remember,
-        86_400,
-        vec!["pwd".to_string()],
-        Some("aal1".to_string()),
+        remember_for: 86_400,
+        amr: vec!["pwd".to_string()],
+        acr: Some("aal1".to_string()),
+        auth_time: chrono::Utc::now(),
+    }
+}
+
+/// An ID token for `client_id` as this server signs them, expiring `exp_in` seconds from now.
+pub(super) fn id_token(
+    o: &NativeOAuth,
+    client_id: &str,
+    subject: &str,
+    sid: &str,
+    exp_in: i64,
+) -> String {
+    let now = chrono::Utc::now().timestamp();
+    let claims = json!({
+        "iss": o.issuer, "sub": subject, "aud": [client_id], "iat": now, "exp": now + exp_in,
+        "sid": sid, "auth_time": now,
+    });
+    super::jwt::sign(
+        &o.keys().unwrap(),
+        crate::oauth_native::Alg::Rs256,
+        super::jwt::Typ::IdToken,
+        &claims,
     )
-    .await
+    .unwrap()
 }
 
 /// Login accepted and resumed: the consent challenge.
@@ -151,7 +182,7 @@ pub(super) async fn accept_consent(
         consent,
         scope.iter().map(|s| (*s).to_string()).collect(),
         audience.iter().map(|a| (*a).to_string()).collect(),
-        remember,
+        GrantPath::Interactive { remember },
         json!({"email": "alice@example.com"}),
         access,
     )
@@ -217,15 +248,24 @@ pub(super) const OFFLINE: &[&str] = &["openid", "email", "offline_access"];
 /// The native routes on a fresh state at [`ISSUER`], with the offline clients `basic`, `post` and
 /// `pub` registered by those auth methods; each confidential one's secret is `<id>-secret`.
 pub(super) async fn token_app() -> (axum::Router, crate::state::AppState) {
+    token_app_with(|_| {}).await
+}
+
+/// [`token_app`] on a config `tweak` adjusted.
+pub(super) async fn token_app_with(
+    tweak: impl FnOnce(&mut AppConfig),
+) -> (axum::Router, crate::state::AppState) {
     let mut cfg = AppConfig::test_fixture();
     cfg.self_.url = format!("{ISSUER}/");
+    tweak(&mut cfg);
     // Refused at once, so the provider probe does not wait on DNS.
     #[cfg(feature = "identity-ory")]
     {
         cfg.kratos.public_url = "http://127.0.0.1:1".to_string();
     }
     let db = crate::db::test_pool().await;
-    let identity = crate::backend::build_identity(&cfg, &db, &[0x42; 32]);
+    let identity =
+        crate::backend::build_identity(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
     let state = crate::state::AppState::for_test(cfg, db, identity, &[0x42; 32]);
     state.oauth.init().await.unwrap();
     let app = axum::Router::new()
@@ -408,11 +448,11 @@ pub(super) async fn expire_session(db: &DbPool, sid: &str) {
 
 /// Accepts `consent` as the consent handler's automatic path does.
 pub(super) async fn accept_auto(o: &NativeOAuth, consent: &str) -> RedirectTo {
-    o.accept_consent_on(
-        crate::oauth::consent::GrantPath::Auto,
+    o.accept_consent_request(
         consent,
         strings(&["openid", "email"]),
         strings(&[API]),
+        GrantPath::Auto,
         json!({"email": "alice@example.com"}),
         Map::new(),
     )
@@ -511,6 +551,7 @@ pub(super) async fn approve_device(
         &CodeFor {
             grant: &grant,
             redirect_uri: "",
+            redirect_uri_sent: true,
             code_challenge: None,
             nonce: None,
             auth_time: &auth_time,
@@ -679,4 +720,48 @@ pub(super) async fn device_code_row(db: &DbPool, device_code: &str) -> Option<De
 
 pub(super) fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// A confidential client of the `client_credentials` grant only, scope `read write`, audience
+/// [`API`]; its secret is `<id>-secret`.
+pub(super) fn m2m_client(id: &str) -> OAuthClient {
+    OAuthClient {
+        grant_types: Some(strings(&["client_credentials"])),
+        redirect_uris: None,
+        scope: Some("read write".to_string()),
+        client_secret: Some(format!("{id}-secret")),
+        ..client(id)
+    }
+}
+
+/// The status and JSON body of a `client_credentials` request by `id` over Basic with its
+/// `<id>-secret`, plus `extra` form pairs.
+pub(super) async fn client_credentials(
+    app: &axum::Router,
+    id: &str,
+    extra: &[(&str, &str)],
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use axum::http::header;
+    use base64::Engine as _;
+    use tower::ServiceExt as _;
+    let mut pairs = vec![("grant_type", "client_credentials")];
+    pairs.extend_from_slice(extra);
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs)
+        .finish();
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{id}:{id}-secret"));
+    let req = axum::http::Request::post("/oauth2/token")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::AUTHORIZATION, format!("Basic {basic}"))
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    let resp = app.clone().oneshot(with_peer(req)).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
 }

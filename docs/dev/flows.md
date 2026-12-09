@@ -148,7 +148,7 @@ Same `groups.oidc` rendering as registration. Clicking a provider button POSTs t
 
 #### 2FA / AAL2 step-up
 
-When an OAuth client requests `acr_values=aal2` (handled in `oauth_login`, `src/oauth/login.rs:22` — out of scope for this section), or when something else demands a stronger session, the user lands on `/login?aal=aal2&return_to=...`. The handler forces Kratos to issue a fresh login flow with `aal=aal2` in the init URL (`src/ory/kratos_backend.rs:83`). Kratos then renders TOTP / lookup_secret / webauthn nodes in `groups.other` (no dedicated group slot — they fall through `GroupedNodes::from_flow` at `src/flow_view.rs:99`). The template's `groups.other` branch (`templates/login.html:99-117`) renders these generically.
+When an OAuth client requests `acr_values=aal2` (handled in `oauth_login`, `src/oauth/login.rs:31` — out of scope for this section), or when something else demands a stronger session, the user lands on `/login?aal=aal2&return_to=...`. The handler forces Kratos to issue a fresh login flow with `aal=aal2` in the init URL (`src/ory/kratos_backend.rs:83`). Kratos then renders TOTP / lookup_secret / webauthn nodes in `groups.other` (no dedicated group slot — they fall through `GroupedNodes::from_flow` at `src/flow_view.rs:99`). The template's `groups.other` branch (`templates/login.html:99-117`) renders these generically.
 
 #### AAL enforcement model
 
@@ -440,6 +440,7 @@ Edge cases:
 - Expired code → `flow_messages` carries the error; user can request a new code.
 - Privileged window lapses before the user submits the new password → JS replaces the countdown with "Your recovery window expired. Start again" linking to `/recovery` (`templates/settings_password_handoff.html:94-100`).
 - `/recovery` accessed by an already-signed-in user → no short-circuit; Kratos handles re-auth itself.
+- Other sessions: the `password.recovered` webhook is audit-only, so the user's other sessions end only when the new password is set on the handoff page (`password.changed`, Settings below). A recovery abandoned before that leaves them signed in.
 - Admin-issued recovery codes: operators can mint a one-shot code via the admin UI (`admin_create_recovery_code`, `src/ory/kratos.rs:733`) and hand it over out-of-band — same `/recovery` flow, code path only.
 
 #### Native build
@@ -447,11 +448,11 @@ Edge cases:
 `POST /self-service/recovery` shares a per-IP limit with verification submits. `submit` (`src/identity_native/flows/recovery.rs:23`) has two inputs:
 
 - **Email**: `request_code` (`src/identity_native/flows/verification.rs:89`) moves the flow to `sent_email` for every address. A code (8 Crockford base32 characters, 15 minutes, 5 guesses, at most 15 guesses per address per hour across codes) and its mail are queued only for an active identity with that address and while the address is under its hourly mail quota; otherwise the flow's earlier code is dropped. The mail carries the code only, no link.
-- **Code**: `check_code` (`:40`) spends one guess. A match goes through `recovered_identity` (`:163`), which marks the address verified (a mailed code proved the mailbox) and resets a never-verified identity (below); then the flow is marked spent, an AAL1 session with method `code_recovery` is issued, and `handoff` (`:184`) creates a settings flow with `recovery_handoff` set and a `request_url` containing `/self-service/recovery`, so `settings_section_from_flow` routes it to the password page and the handoff template shows as on the Ory build. The route writes `password.recovered` and 303s to `/settings?flow=<id>`.
+- **Code**: `check_code` (`:40`) spends one guess. A match goes through `recovered_identity` (`:163`), which marks the address verified (a mailed code proved the mailbox), revokes every live session of the identity and resets a never-verified identity (below), in one transaction (`store::verify_recovered`); then the flow is marked spent, an AAL1 session with method `code_recovery` is issued, and `handoff` (`:184`) creates a settings flow with `recovery_handoff` set and a `request_url` containing `/self-service/recovery`, so `settings_section_from_flow` routes it to the password page and the handoff template shows as on the Ory build. The route writes `password.recovered` and 303s to `/settings?flow=<id>`. Once the session is issued, `check_code` queues a `recovery_completed` notice (`NativeBackend::queue_notice`, `src/identity_native/mail.rs`) to the identity's address, for a mailed or an admin code, unless the code reset a never-verified identity. A password set on the handoff flow (`recovery_handoff`) sends no `password_changed` notice after it.
 
 An identity with TOTP still needs AAL2 for settings, so the recovery session steps up first, exactly as above.
 
-**Never-verified reset.** For a mailed code, `store::verify_recovered` (`src/identity_native/store.rs:1367`) takes the identity row lock and reads `first_verified_at`. When it is null, the same transaction revokes the identity's live sessions, deletes every credential (password, TOTP, backup codes, passkeys and security keys), every provider link and its `oidc_links` first-seen rows, the offline passphrase, the identity's codes and its pending address-change flows, then sets `email_verified_at` and `first_verified_at`. `check_code` returns `AfterEffect::AccountReset`, and the route (`submit`, `src/identity_native/routes.rs:345`) calls `end_op_sessions_for_subject` with no kept session and `GrantRevocation::Revoke`, logging at `error` when Hydra does not confirm all of it. Only then does the recovering browser get its session; the handoff asks for a new password. `password.recovered` carries `unverified_reset`, `sessions_revoked`, `methods_removed`, `links_removed` and `offline_access_removed`. If the flow cannot be finished after a reset, the audit row and the after-effect still go out and the browser gets the expired-flow error. A verified identity's recovery resets nothing, and an admin code (below) neither verifies nor resets.
+**Never-verified reset.** For a mailed code, `store::verify_recovered` (`src/identity_native/store.rs:1367`) takes the identity row lock and reads `first_verified_at`. When it is null, the same transaction revokes the identity's live sessions, deletes every credential (password, TOTP, backup codes, passkeys and security keys), every provider link and its `oidc_links` first-seen rows, the offline passphrase, the identity's codes and its pending address-change flows, then sets `email_verified_at` and `first_verified_at`. `check_code` returns `AfterEffect::AccountReset`, and the route (`submit`, `src/identity_native/routes.rs:345`) calls `end_op_sessions_for_subject` with no kept session and `GrantRevocation::Revoke`, logging at `error` when Hydra does not confirm all of it. Only then does the recovering browser get its session; the handoff asks for a new password. `password.recovered` carries `unverified_reset`, `sessions_revoked`, `methods_removed`, `links_removed` and `offline_access_removed`. If the flow cannot be finished after a reset, the audit row and the after-effect still go out and the browser gets the expired-flow error. A verified identity's recovery revokes its sessions and resets nothing else; its OP sessions and grants are not ended. An admin code (below) neither verifies, revokes nor resets. A verification code entered without the identity's session goes through `verify_recovered` without the session revocation, so only a reset revokes there.
 
 ```mermaid
 sequenceDiagram
@@ -685,10 +686,12 @@ The pages and `fetch_settings_subpage` are the same; the flow comes from `init_f
 `POST /self-service/settings` is limited per client IP. A `link` or `unlink` submit goes to `flows/upstream.rs` (see [Upstream sign-in (native build)](#upstream-sign-in-native-build)); every other submit to `submit` (`src/identity_native/flows/settings.rs:40`), which dispatches on `method`:
 
 - `profile` (`:224`): a name change saves at once. A new address needs the privileged window (else 303 to `/login?refresh=true&return_to=<page>`), the per-identity change quota and the address's mail quota (9000001 when either is spent). The address itself does not change: `store::update_profile` (`src/identity_native/store.rs:745`) writes the names, drops the identity's earlier pending address changes with their codes, and stores an address-change verification flow (`address_change_flow`, `src/identity_native/flows.rs:693`) with its code and outbox row for the new address, in one transaction. The identity keeps its address, verified mark and sign-in until that code is entered (Email Verification, native build, above). A taken address gives 4000007 and writes nothing. Audits `profile.updated`, with `address_change: requested` when an address was asked for.
-- `password` (`change_password`, `:280`): privileged window and change quota, then policy, Argon2id hash and credential replace. Audits `password.changed`; the route then calls `end_op_sessions_for_subject` sparing the current session, so the other browsers' OP sessions and grants end while their identity sessions stay.
-- `totp` (`totp_method`, `:324`): a code for the pending secret sealed on the flow stores the credential (the enrolment step counts as used), raises the current session to AAL2 with a new token and audits `mfa.totp.enrolled`; an identity without `first_verified_at` gets 4000010 instead. `totp_unlink` deletes TOTP, and the backup codes unless a security key remains (`keys::remove_totp`, `src/identity_native/store/keys.rs:337`), and audits `mfa.totp.disabled`.
-- `webauthn` and `passkey` (`keys_method`, `:488`): the 2FA page posts one form with `method=webauthn`, so the action is the one non-empty field among `webauthn_register`, `passkey_settings_register`, `webauthn_remove` and `passkey_remove`; none or several give 4000001. Both actions need the privileged window and the change quota. `add_key` (`:506`) also needs `first_verified_at`, takes the ceremony from its slot, verifies it (`register_key` / `register_passkey`; a passkey's user handle must be the identity id) and stores the row through `keys::add` (`:183`), where a credential id already registered anywhere gives 4000007. A first security key raises the session to AAL2 with a new token. `remove_key` (`:575`) deletes through `keys::remove` (`:277`), scoped to the identity and the kind: the last way to sign in is refused, and the last second factor takes the backup codes with it. Audits `mfa.webauthn.added` / `mfa.webauthn.removed` with `kind`.
+- `password` (`change_password`, `:280`): privileged window and change quota, then policy, Argon2id hash and credential replace. `store::write_credential` revokes the identity's other live sessions in the transaction that stores the password, behind the writer's identity row lock and live-session check, sparing the writer's session (`session::revoke_live_in`). Audits `password.changed`; the route then calls `end_op_sessions_for_subject` sparing the current session, so the other browsers' OP sessions and grants end too.
+- `totp` (`totp_method`, `:324`): a code for the pending secret sealed on the flow stores the credential (the enrolment step counts as used), raises the current session to AAL2 with a new token and audits `mfa.totp.enrolled`; an identity without `first_verified_at` gets 4000010 instead. `totp_unlink` deletes TOTP, and the backup codes unless a security key remains (`keys::remove_totp`, `src/identity_native/store/keys.rs`), and audits `mfa.totp.disabled`. When a TOTP row went and no security key remains, the same transaction revokes the identity's live sessions whose AAL is not `aal2` (`session::revoke_below_aal2`); the submitting session is AAL2 and stays.
+- `webauthn` and `passkey` (`keys_method`, `:488`): the 2FA page posts one form with `method=webauthn`, so the action is the one non-empty field among `webauthn_register`, `passkey_settings_register`, `webauthn_remove` and `passkey_remove`; none or several give 4000001. Both actions need the privileged window and the change quota. `add_key` (`:506`) also needs `first_verified_at`, takes the ceremony from its slot, verifies it (`register_key` / `register_passkey`; a passkey's user handle must be the identity id) and stores the row through `keys::add` (`:183`), where a credential id already registered anywhere gives 4000007. A first security key raises the session to AAL2 with a new token. `remove_key` (`:575`) deletes through `keys::remove` (`:278`), scoped to the identity and the kind: the last way to sign in is refused, and the last second factor takes the backup codes and the identity's sessions below AAL2 with it, in the same transaction. A passkey is no second factor, so removing one revokes nothing. Audits `mfa.webauthn.added` / `mfa.webauthn.removed` with `kind`.
 - `lookup_secret` (`lookup_method`, `:384`): regenerate keeps 10 new codes sealed on the flow and shows them; confirm clears them from the flow, then stores their MACs (`mfa.lookup.regenerated`), so one set can be stored only once; both answer 4000010 without `first_verified_at`. Disable deletes them (`mfa.lookup.disabled`).
+
+After a stored password change, TOTP enrolment or unlink, or key add or remove, the submit calls `NativeBackend::queue_notice` (`src/identity_native/mail.rs`): `password_changed` (skipped on a recovery handoff flow), `second_factor_added` / `second_factor_removed` for TOTP and security keys, `passkey_added` / `passkey_removed` for passkeys. Applying an address change (`store::apply_address_change` returns the row before and after) queues `address_changed` to the old address, and the admin `reset_second_factors` queues `second_factor_removed` when it deleted anything. Backup codes send none. A notice is an outbox row with `kind = "notice"` and the sealed payload `{"notice": "<event>"}`, queued only when the address is verified; the worker renders fixed English text with `[brand].name`, the row's `created_at` in UTC and `<self>/recovery`, and skips the code expiry for it. Queueing runs after the change commits and logs a failure instead of returning it.
 
 The profile, password, TOTP, backup-code and provider-link writes go through `store::admit`, which takes the identity row lock and re-checks inside the write's transaction that the session is still live and, for TOTP, backup codes and links, that `first_verified_at` is set; a session revoked in between gets the sign-in redirect and nothing is written. A stored change marks the flow `success` (message 1050001) and redirects to the flow's `return_to`, or back to the flow without one; a concurrent save of the flow is reloaded and retried.
 
@@ -761,11 +764,20 @@ After a successful change Kratos's `settings.after.password` hook posts
 session id (`metadata.kratos_session_id`, from `ctx.session` in
 `infra/kratos/audit_event.jsonnet`). The receiver
 (`end_other_browsers_after_password_change`, `src/audit/kratos_webhook.rs`)
-ends the user's other browsers' Hydra `sid`s and revokes their grants,
-sparing this browser (RFC 9700 §4.14.2). A change made through recovery lands
-here too, since the new password is set in this settings flow;
-`password.recovered` alone changes nothing, and the SAML bridge signs in
-through it. Without a session id in the payload the step is skipped with a
+first calls `KratosBackend::admin_revoke_identity_sessions_except`
+(`kratos::admin_revoke_identity_sessions_except`, `src/ory/kratos.rs`): it
+walks `GET /admin/identities/{id}/sessions?active=true` through every
+`Link: rel="next"` page (Kratos sends relative links, resolved by
+`ory::next_link` against the request URL) and sends `DELETE
+/admin/sessions/{id}` for each session but this browser's; a 404 counts as
+done, and every revoke is tried before a failure is reported. It then ends the
+user's other browsers' Hydra `sid`s and revokes their grants, sparing this
+browser (RFC 9700 §4.14.2). A failure in either step is logged at `warn` and
+the other step still runs. A change made through recovery lands here too,
+since the new password is set in this settings flow; `password.recovered`
+alone changes nothing, and the SAML bridge signs in through it. A recovery
+abandoned before the new password is set therefore leaves the other sessions
+signed in. Without a session id in the payload both steps are skipped with a
 warning.
 
 ```mermaid
@@ -871,12 +883,12 @@ flag is set.
 Ory calls:
 
 - `kratos::whoami`
-- `HydraBackend::list_consent_sessions_by_subject` (`src/ory/hydra.rs:1001`)
+- `HydraBackend::list_consent_sessions_by_subject` (`src/ory/hydra.rs:816`)
 
 `POST /settings/authorized-apps/{client_id}/revoke` —
 `settings_authorized_apps_revoke` (`src/settings/authorized_apps.rs:214`).
 Verifies CSRF, re-checks the session, calls
-`HydraBackend::revoke_consent_sessions_for_client` (`src/ory/hydra.rs:1117`) — which
+`HydraBackend::revoke_consent_sessions_for_client` (`src/ory/hydra.rs:916`) — which
 hits Hydra's `DELETE /admin/oauth2/auth/sessions/consent?subject=…&client=…` —
 and 303s back to the list with a flash. Audited as
 `action::OAUTH_CONSENT_REVOKED` (`src/audit/mod.rs:111`) with the client
@@ -1227,12 +1239,13 @@ Hydra's admin API. The Hydra wrappers live in `src/ory/hydra.rs`.
 
 With `--features oauth-native`, `OAuthImpl` is `NativeOAuth` (`src/oauth_native/mod.rs:65`) and the same `/oauth/login`, `/oauth/register`, `/oauth/consent`, `/oauth/logout` and `/oauth/device` handlers run unchanged against its `OAuthBackend` impl (`src/oauth_native/backend.rs:11`). The challenges are Forseti's own: requests live in `oauth_authorize_requests`, and every state change is a conditional `UPDATE ... WHERE state = <expected>`, so of two concurrent accepts or resumes exactly one wins.
 
-- **Authorize** (`authorize_get`, `src/oauth_native/routes.rs:179`; GET at `/oauth2/authorize` and `/oauth2/auth`, a POST is answered with a 303 to the same request as a GET, `authorize_post`, `:216`): a URL-shaped `client_id` first goes through `resolve_cimd` (`:200`), which admits it under the CIMD per-IP limit (`CimdIpLimit`, `:46`) and calls `oauth::cimd::resolve` (see [CIMD authorization shim](#cimd-authorization-shim-get-oauth2authorize)); a request with a repeated parameter skips it. Then `authorize_request` (`:223`): `validate` (`src/oauth_native/authorize.rs:194`) checks the client and redirect URI first (a failure there goes to `/error`), then everything else answers at the redirect URI with `iss`. `login_step` (`:544`) reads the `forseti_op` cookie's login session and decides skip, show login, `/oauth/register` (`prompt=create`) or `login_required`. `challenge::create` (`src/oauth_native/challenge.rs:288`) stores the request, and the browser gets a 303 to `/oauth/login?login_challenge=...` (or `/oauth/register`) plus a `forseti_flow` cookie with `Path=/oauth2/auth/resume/{flow_id}` binding that one request to it (`challenge::bind`, `:254`).
-- **Login accept** (`accept_login`, `src/oauth_native/challenge.rs:489`): moves the request to `login_accepted`, writes the login session for a fresh login, and returns `/oauth2/auth/resume/{flow_id}?verifier=...` as `redirect_to`.
-- **Resume** (`resume`, `src/oauth_native/routes.rs:322`; `challenge::resume`, `src/oauth_native/challenge.rs:776`): a path id that isn't the verifier's request is refused, and only a browser holding a valid binding cookie for that path (`challenge::is_bound`, `:263`) may consume the verifier; a refused resume consumes nothing. From `login_accepted`, `to_consent` (`:824`) computes the consent skip (`grants::consent_skip`, `src/oauth_native/grants.rs:112`, which ignores `auto_granted` grants), sets `forseti_op` for a fresh remembered login and redirects to `/oauth/consent?consent_challenge=...`. From `consent_accepted`, `issue_code` (`:873`) stores the code against the grant `accept_consent` (`:687`) wrote, and `response::success` (`src/oauth_native/response.rs:36`) delivers `code`, `state` and `iss` by query redirect or `form_post`. A rejected request goes back through `deliver_rejection` (`:928`). The code and error responses clear the binding cookie.
-- **Consent accept** (`NativeOAuth::accept_consent_on`, `src/oauth_native/mod.rs:229`): `finalize_consent` passes the handler's `GrantPath`; a grant reached on the no-screen path without an earlier grant is stored with `auto_granted = 1` and never backs a later consent skip.
-- **Token** (`token`, `src/oauth_native/token_endpoint.rs:280`): `authenticate_client` (`:241`) authenticates the client by its registered method, then the code is redeemed (`redeem_code`, `src/oauth_native/tokens.rs:353`), the refresh token rotated (`refresh`, `:539`) or the device code redeemed (`redeem_device_code`, `:372`; both redemptions share `consume`, `:393`), then `mint` (`src/oauth_native/token_endpoint.rs:406`) signs the `at+jwt` access token and, with `openid`, the ID token. A replayed code or refresh token deletes the refresh tokens of its family; a replayed authorization code also sets the grant's `tokens_revoked_at`.
-- **Revocation and introspection** (`src/oauth_native/revocation.rs`): `revoke` (`:61`, `POST /oauth2/revoke`) puts an access token of the caller on the `oauth_revoked_tokens` denylist by `jti` until `exp` plus 60 s, or hands anything else to `tokens::revoke_refresh` (`src/oauth_native/tokens.rs:254`), which deletes the caller's refresh token family and sets the grant's `tokens_revoked_at`. `introspect` (`revocation.rs:156`, `POST /oauth2/introspect`) is mounted on the internal listener (`routes::internal_router`, `src/oauth_native/routes.rs:162`) for confidential clients. Userinfo and introspection read both through `live_grant` (`revocation.rs:133`).
+- **Authorize** (`authorize_get`, `src/oauth_native/routes.rs:189`; GET at `/oauth2/authorize` and `/oauth2/auth`, a POST is answered with a 303 to the same request as a GET, `authorize_post`, `:226`): a URL-shaped `client_id` first goes through `resolve_cimd` (`:210`), which admits it under the CIMD per-IP limit (`CimdIpLimit`, `:46`) and calls `oauth::cimd::resolve` (see [CIMD authorization shim](#cimd-authorization-shim-get-oauth2authorize)); a request with a repeated parameter skips it. Then `authorize_request` (`:233`): `validate` (`src/oauth_native/authorize.rs:196`) checks the client and redirect URI first (a failure there goes to `/error`), then everything else answers at the redirect URI with `iss`. `checked_redirect_uri` (`:409`) takes the client's only registered URI for a request without `redirect_uri` and without `openid`, and the request and code rows store `redirect_uri_sent = 0`. An `id_token_hint` must pass `NativeOAuth::verify_hint`, have the requesting `client_id` as its single audience (`logout::hint_audience`) and carry a `sub`, else `invalid_request` at the redirect URI. `login_step` (`:557`) reads the `forseti_op` cookie's login session and decides skip, show login, `/oauth/register` (`prompt=create`) or `login_required`. `challenge::create` (`src/oauth_native/challenge.rs:291`) stores the request, and the browser gets a 303 to `/oauth/login?login_challenge=...` (or `/oauth/register`) plus a `forseti_flow` cookie with `Path=/oauth2/auth/resume/{flow_id}` binding that one request to it (`challenge::bind`, `:257`).
+- **Login accept** (`accept_login`, `src/oauth_native/challenge.rs:512`): takes a `LoginAccept` whose `auth_time` the login handler reads off the identity session (`reauth::session_auth_time`, now when absent). A fresh login stores that time, capped at now, as the login result's and the new login session's `auth_time`; a skipped login keeps the stored session's. When the stored request URL carries an `id_token_hint` that no longer verifies, was issued to another client or names another `sub` (`matches_hint`, `:627`), the request is rejected with `login_required` instead, skipped or not. Otherwise it moves the request to `login_accepted`, writes the login session for a fresh login, and returns `/oauth2/auth/resume/{flow_id}?verifier=...` as `redirect_to`. The Hydra impl drops `auth_time`; Hydra stamps its own.
+- **Resume** (`resume`, `src/oauth_native/routes.rs:349`; `challenge::resume`, `src/oauth_native/challenge.rs:834`): a path id that isn't the verifier's request is refused, and only a browser holding a valid binding cookie for that path (`challenge::is_bound`, `:266`) may consume the verifier; a refused resume consumes nothing. From `login_accepted`, `to_consent` (`:882`) computes the consent skip (`grants::consent_skip`, `src/oauth_native/grants.rs:112`, which ignores `auto_granted` grants), sets `forseti_op` for a fresh remembered login and redirects to `/oauth/consent?consent_challenge=...`. From `consent_accepted`, `issue_code` (`:931`) stores the code against the grant `accept_consent` (`:745`) wrote, and `response::success` (`src/oauth_native/response.rs:36`) delivers `code`, `state` and `iss` by query redirect or `form_post`. A rejected request goes back through `deliver_rejection` (`:987`). The code and error responses clear the binding cookie.
+- **Login and consent reads** (`get_login_request`, `get_consent_request`, `src/oauth_native/challenge.rs:496`, `:693`): a live request already past the challenge's step answers `ChallengeGone` with the stored authorize request URL as `redirect_to` (`pending_or`, `gone`, `:474`, `:489`), so a reload restarts the request on the live OP session. Accept and reject of such a challenge answer `ChallengeError::Used`; an expired or unknown one is `ChallengeError::Unknown`.
+- **Consent accept** (`accept_consent_request`, `src/oauth_native/backend.rs:41`, into `accept_consent`): `finalize_consent` passes the handler's `GrantPath` through the trait; a grant reached on the no-screen path (`GrantPath::Auto`) without an earlier grant is stored with `auto_granted = 1` and never backs a later consent skip.
+- **Token** (`token`, `src/oauth_native/token_endpoint.rs:281`): `authenticate_client` (`:242`) authenticates the client by its registered method, `Lifetimes::for_client` (`src/oauth_native/lifetimes.rs`) picks the token lifetimes for the client and grant, then the code is redeemed (`redeem_code`, `src/oauth_native/tokens.rs:372`; `redirect_uri` byte for byte, or absent when the code row has `redirect_uri_sent = 0`), the refresh token rotated (`refresh`, `:572`) or the device code redeemed (`redeem_device_code`, `:393`; both redemptions share `consume`, `:416`), then `mint` (`src/oauth_native/token_endpoint.rs:413`) signs the `at+jwt` access token and, with `openid`, the ID token. A replayed code or refresh token deletes the refresh tokens of its family; a replayed authorization code or refresh token also sets the grant's `tokens_revoked_at`. A refresh token expires at the latest at the grant's `handled_at` plus `[oauth].refresh_token_max_age_secs`, and a refresh past that is `invalid_grant`.
+- **Revocation and introspection** (`src/oauth_native/revocation.rs`): `revoke` (`:61`, `POST /oauth2/revoke`) puts an access token of the caller on the `oauth_revoked_tokens` denylist by `jti` until `exp` plus 60 s, or hands anything else to `tokens::revoke_refresh` (`src/oauth_native/tokens.rs:257`), which deletes the caller's refresh token family and sets the grant's `tokens_revoked_at`. `introspect` (`revocation.rs:156`, `POST /oauth2/introspect`) is mounted on the internal listener (`routes::internal_router`, `src/oauth_native/routes.rs:163`) for confidential clients. Userinfo and introspection read both through `live_grant` (`revocation.rs:133`).
 - **Keys** (`src/oauth_native/keys.rs`, `src/oauth_native/mod.rs`): the loaded `KeySet` sits in an `ArcSwapOption`. `reload_keys` (`mod.rs:122`) reloads at most once per 2 s; `verify_jwt` and `verify_hint` (`:146`, `:160`) reload once on an unknown `kid` and retry, `published_keys` (`:206`) reloads when the stored `kid` list differs, and the hourly maintenance pass reloads too. `keys::rotate` (`keys.rs:147`), behind `forseti rotate-oauth-key` (`src/lib.rs:196`), checks every row opens under the seal, then retires the active row and inserts a new one in one transaction.
 
 On `oauth-native` the ungated `src/oauth/cimd.rs` runs inside the authorize handler; the Hydra-only shim (`src/oauth/cimd_shim.rs`) is not mounted.
@@ -1262,7 +1275,7 @@ sequenceDiagram
     F->>RP: access_token (at+jwt), id_token, refresh_token
 ```
 
-**Device flow** (`src/oauth_native/device.rs`). `POST /oauth2/device/auth` (`device::authorize`, `:351`) authenticates the client, checks the device grant and scope, and stores an `oauth_device_codes` row (device code hashed, user code `XXXX-XXXX`, 600 s, interval 5 s, at most 1000 undecided rows per client); the POSIX module calls the same code in process (`device::start`, `poll_token`). On `/oauth/device` confirm, `accept_user_code_request` normalises the typed code (`device::accept_user_code`, `:152`) and `challenge::accept_user_code` (`src/oauth_native/challenge.rs:349`) moves the row to `accepted` and stores a flow row with `response_mode = device` and no redirect URI in one transaction, returning the login URL. Login and consent run unforked, but consent skip is never consulted and `accept_consent` refuses an automatic accept. Resume needs no binding cookie for a device flow, sets no `forseti_op`, and `approve_device` (`:971`) stores a code row keyed by the device code hash and moves the device row to `approved` (or `denied` on rejection), then answers `/oauth/device/done`. The poll at the token endpoint redeems it once through `redeem_device_code`; RFC 8628 errors, with `slow_down` raising the interval by 5 s. `/oauth/device` itself only approves a POSIX `device_sessions` row whose device code owns that user code (`posix::db::device_session_by_user_code`, the `oauth-native` variant, `src/posix/db.rs:1329`).
+**Device flow** (`src/oauth_native/device.rs`). `POST /oauth2/device/auth` (`device::authorize`, `:351`) authenticates the client, checks the device grant and scope, and stores an `oauth_device_codes` row (device code hashed, user code `XXXX-XXXX`, 600 s, interval 5 s, at most 1000 undecided rows per client); the POSIX module calls the same code in process (`device::start`, `poll_token`). On `/oauth/device` confirm, `accept_user_code_request` normalises the typed code (`device::accept_user_code`, `:152`) and `challenge::accept_user_code` (`src/oauth_native/challenge.rs:353`) moves the row to `accepted` and stores a flow row with `response_mode = device` and no redirect URI in one transaction, returning the login URL. Login and consent run unforked, but consent skip is never consulted and `accept_consent` refuses an automatic accept. Resume needs no binding cookie for a device flow, sets no `forseti_op`, and `approve_device` (`:1030`) stores a code row keyed by the device code hash and moves the device row to `approved` (or `denied` on rejection), then answers `/oauth/device/done`. The poll at the token endpoint redeems it once through `redeem_device_code`; RFC 8628 errors, with `slow_down` raising the interval by 5 s. `/oauth/device` itself only approves a POSIX `device_sessions` row whose device code owns that user code (`posix::db::device_session_by_user_code`, the `oauth-native` variant, `src/posix/db.rs:1329`).
 
 **Logout** (`src/oauth_native/logout.rs`). `GET|POST /oauth2/sessions/logout` (`get`, `post`, `:102`, `:115`) parses the parameters (`Params::parse`, `:68`: 16 KiB cap, `state` up to 2048 bytes, no repeats) and `open` (`:161`) stores an `oauth_logout_requests` row: with an `id_token_hint` (`NativeOAuth::verify_hint`, signature, issuer and `typ`, `exp` ignored) the hint's `aud`, `sid` and `sub`, a matching `client_id`, a registered http(s) `post_logout_redirect_uri`, and as `browser_sid` the `forseti_op` session when it is another session of the hint's `sub`; without one the `forseti_op` session and no redirect URI. Every refusal is a 303 to `/error`, success a 303 to `/oauth/logout?logout_challenge=...`. The shared `/oauth/logout` POST calls `accept_logout_request` (`:311`), which ends the session, then `browser_sid` if it still belongs to the request's subject, consumes the row once, and returns the redirect URI with `state` if still registered, else `/signed-out`.
 
@@ -1290,13 +1303,13 @@ sequenceDiagram
 ### OAuth Login
 
 `GET /oauth/login?login_challenge=...` — handler `oauth_login`
-(`src/oauth/login.rs:22`). This is the first step of every OAuth2 authorization
+(`src/oauth/login.rs:31`). This is the first step of every OAuth2 authorization
 request — Hydra redirects the user here once it's received the `/oauth2/auth`
 call from the relying party.
 
 Behaviour:
 
-1. `HydraBackend::get_login_request` to resolve the challenge.
+1. `OAuthBackend::get_login_request` to resolve the challenge.
 2. `prompt` is read from the challenge's `request_url` (`reauth::parse_prompt`).
    `none` combined with any other value is rejected with `invalid_request`
    (behind Hydra v26 this rarely triggers: with `login` in the value Hydra
@@ -1345,22 +1358,25 @@ Behaviour:
 7. Otherwise: record the Hydra `sid` (`op_sessions::record`; a failed write
    rejects with `temporarily_unavailable`, since logout couldn't find an
    unrecorded `sid`), then
-   `HydraBackend::accept_login_request` with `subject = identity.id`,
+   `OAuthBackend::accept_login_request` with `subject = identity.id`,
    `remember = true`, `amr` mapped onto RFC 8176 values from
    `session.authentication_methods` (left out for an upstream-provider-only
-   login, whose methods Forseti doesn't know), and `acr = session_aal`.
-   Returns a redirect to either the consent endpoint or directly back to the
-   RP (Hydra decides).
+   login, whose methods Forseti doesn't know), `acr = session_aal` and
+   `auth_time` from `reauth::session_auth_time` (now when the session has
+   none), all in one `LoginAccept`. Hydra ignores `auth_time`; the built-in
+   server puts it in the ID token. Returns a redirect to either the consent
+   endpoint or directly back to the RP (Hydra decides).
 
 Failures while the challenge is valid (Hydra accept errors, a session
 without an identity) reject it back to the RP with `server_error` or
 `temporarily_unavailable` (`login::reject`); only a challenge Hydra can't
-resolve lands on `/error`. A challenge Hydra already handled (410 with a
-`redirect_to`, surfaced as `ChallengeGone`) gets a 303 to that `redirect_to`,
-the original authorize URL.
+resolve lands on `/error`. A challenge already handled (Hydra's 410 with a
+`redirect_to`, or on the built-in OAuth build a request past the login step,
+its stored authorize URL as `redirect_to`), surfaced as `ChallengeGone`, gets
+a 303 to that `redirect_to`, the original authorize URL.
 
 `GET /oauth/register?login_challenge=...` — `oauth_register`
-(`src/oauth/login.rs`), Hydra's `urls.registration`. The authorize shim
+(`src/oauth/login.rs:583`), Hydra's `urls.registration`. The authorize shim
 rewrites `prompt=create` (Initiating User Registration 1.0) to Hydra's
 `prompt=registration`, and Hydra sends the challenge here. A signed-out
 visitor goes to `/registration` with the challenge as `return_to` (and the
@@ -1438,9 +1454,9 @@ page posts to Forseti's own flow, which hops to the provider (see
 ### Consent
 
 `GET /oauth/consent?consent_challenge=...` — handler `oauth_consent`
-(`src/oauth/consent.rs:79`), template `templates/consent.html`.
+(`src/oauth/consent.rs:111`), template `templates/consent.html`.
 
-`POST /oauth/consent` — `oauth_consent_submit` (`src/oauth/consent.rs:376`).
+`POST /oauth/consent` — `oauth_consent_submit` (`src/oauth/consent.rs:483`).
 
 Two paths through this handler:
 
@@ -1472,7 +1488,7 @@ auto-granting or rendering the page, the handler verifies the Kratos session
 subject matches Hydra's claimed subject — without this check a crafted
 consent link bound to identity A could be auto-granted while identity B is
 signed in, or show A's email and requested scopes to whoever holds the
-challenge. Mismatch (`reject_unless_session_subject`, `src/oauth/consent.rs:743`) → 302 to `/error` with a warning log; the challenge is left untouched, so its owner can still decide it, and on the Hydra build the client gets no `access_denied` (the request expires at Hydra if nobody decides). Same on both builds.
+challenge. Mismatch (`reject_unless_session_subject`, `src/oauth/consent.rs:746`) → 302 to `/error` with a warning log; the challenge is left untouched, so its owner can still decide it, and on the Hydra build the client gets no `access_denied` (the request expires at Hydra if nobody decides). Same on both builds.
 
 With `prompt=none`, a consent that isn't auto-granted is rejected with
 `consent_required` instead of rendering the page.
@@ -1502,22 +1518,25 @@ Submission decisions: the handler fetches the consent request once and
 checks the session subject owns it before acting on any decision, deny
 included, so a deny posted from another account's browser hits the subject
 gate (`/error`, request untouched) and is never recorded as the owner's
-decision. `switch_account` (`src/oauth/consent.rs:778`, both entry points)
+decision. `switch_account` (`src/oauth/consent.rs:781`, both entry points)
 runs the same gate before the session teardown, the audit event and the
 restart redirect, since the restart URL carries the owner's authorize
 parameters. A failed fetch answers `/error` and rejects nothing.
 
-- `decision = deny` → `HydraBackend::reject_consent_request` with
+- `decision = deny` → `OAuthBackend::reject_consent_request` with
   `access_denied`. RP gets an OAuth2 error redirect.
-- `decision = accept` → `finalize_consent` (`src/oauth/consent.rs:1341`).
+- `decision = accept` → `finalize_consent` (`src/oauth/consent.rs:1307`).
   Resolves the audience policy (below), fetches the identity, folds
   traits into id_token claims by granted scope
-  (`build_id_token_claims`, `src/oauth/consent.rs:1110`), copies the
+  (`build_id_token_claims`, `src/oauth/consent.rs:1649`), copies the
   `metadata_admin` keys named by the registry rows of the granted audiences
   into `session.access_token` (`access_token_claim_keys`,
   `build_access_token_claims`), then
-  `HydraBackend::accept_consent_request` with the granted audiences and
-  `remember = form.remember == "true"`. Once Hydra accepts, the consent
+  `OAuthBackend::accept_consent_request` with the granted audiences and
+  `GrantPath::Interactive { remember: form.remember == "true" }`; the
+  auto-grant passes `GrantPath::Auto` (`src/backend/oauth.rs:141`). Hydra
+  sends `path.remember()` as `remember`, which is true for `Auto`; the
+  built-in build stores the path on the grant. Once the accept succeeds, the consent
   request is recorded against its login session (`op_sessions::record_consent`,
   `hydra_consent_grants`) so a security event ending that `sid` can revoke
   the grant (see [Logout](#logout)). The auto-grant path records it the same
@@ -1526,7 +1545,7 @@ parameters. A failed fetch answers `/error` and rejects nothing.
 Audience resolution (both grant paths go through `finalize_consent`, so
 neither can miss it):
 
-- `resolve_granted_audience` (`src/oauth/consent.rs:900`) unions both
+- `resolve_granted_audience` (`src/oauth/consent.rs:889`) unions both
   carriers — Hydra's `requested_access_token_audience` (its non-standard
   `audience=` parameter) and RFC 8707 `resource=` values parsed off the
   challenge's `request_url` — and default-denies anything that is not on
@@ -1540,12 +1559,12 @@ neither can miss it):
   (`operator_written_audiences`, `src/oauth/consent.rs:766`) — CIMD/DCR
   rows and row-less clients never count.
 - Granted audiences are then healed onto the client record
-  (`HydraBackend::add_client_audiences`, `src/ory/hydra.rs:969`) because fosite
+  (`OAuthBackend::add_client_audiences`, `src/ory/hydra.rs:784` on Hydra) because fosite
   re-validates the granted audience against the client record on the
   **refresh** grant, not the code exchange.
 - Scopes are then downscoped to the granted audience
   (`downscope_for_audience` / `downscope_registry`,
-  `src/oauth/consent.rs:1170`, RFC 8707 section 2.2): a scope listed only
+  `src/oauth/consent.rs:1193`, RFC 8707 section 2.2): a scope listed only
   by registry rows (not base, supported, `scope_descriptions` or
   `client_scope_extra`) stays only when a counted row in the granted
   audience lists it. Scopes in no registry list pass through. An
@@ -1555,7 +1574,7 @@ neither can miss it):
 
 Both decisions emit an audit row (`oauth.consent.granted` or
 `oauth.consent.denied`) with the user as actor. `actor_email` is resolved
-via `lookup_identity_email` (`src/oauth/consent.rs:319`) — a best-effort
+via `lookup_identity_email` (`src/oauth/consent.rs:1136`) — a best-effort
 admin lookup that returns empty if Kratos is unreachable, in which case
 the row still carries `actor_id`.
 
@@ -1600,7 +1619,7 @@ sequenceDiagram
             P-->>U: 302 → /error (challenge left pending)
         else match
             P->>K: admin_get_identity(subject)
-            P->>H: accept_consent_request(c2, scopes, claims)
+            P->>H: accept_consent_request(c2, scopes, Auto, claims)
             H-->>U: 302 → RP
         end
     else interactive
@@ -1612,7 +1631,7 @@ sequenceDiagram
             P->>H: reject_consent_request(access_denied)
         else decision=accept
             P->>K: admin_get_identity(subject)
-            P->>H: accept_consent_request(c2, grant_scope, audience, remember, id_token_claims)
+            P->>H: accept_consent_request(c2, grant_scope, audience, Interactive{remember}, id_token_claims)
             P->>P: record consent_request_id against the sid
         end
         H-->>U: 302 → RP (with code or error)
@@ -1623,9 +1642,10 @@ Edge cases:
 
 - Hydra `get_login_request` / `get_consent_request` failure on the first
   GET, or `get_consent_request` failure on the POST → 302 to `/error`
-  (nothing is rejected). On the first GET, a challenge Hydra already
-  handled (410 with a `redirect_to`, `ChallengeGone`) → 303 to that
-  `redirect_to`, the original authorize URL. Later failures while the challenge is valid
+  (nothing is rejected). On the first GET, a challenge already handled
+  (Hydra's 410 with a `redirect_to`, or on the built-in OAuth build a request
+  past the consent step, `ChallengeGone`) → 303 to that `redirect_to`, the
+  original authorize URL. Later failures while the challenge is valid
   reject it back to the RP (`consent::reject_to_client`) with
   `server_error` or `temporarily_unavailable`.
 - CSRF failure on POST → 403 plain text.
@@ -1757,7 +1777,7 @@ sequenceDiagram
         P->>P: validate_doc (src/oauth/cimd.rs:387): client_id byte-equal, auth method none,<br/>code flow only, https/loopback redirect URIs
         P->>P: match_redirect_uri (src/oauth/cimd.rs:456): exact, or loopback any-port
         P->>P: discover_scopes (src/oauth/cimd.rs:576): global allowlist, then registry rows named by resource=,<br/>then one throttled RFC 9728 re-fetch of a named row
-        P->>H: GET /admin/clients/{id} (get_client_opt, src/ory/hydra.rs:904)
+        P->>H: GET /admin/clients/{id} (get_client_opt, src/ory/hydra.rs:732)
         alt warm path: doc hash unchanged && redirect_uri and allowed scopes already on row
             Note over P: skip every write (src/oauth/cimd.rs:250)
         else cold path
@@ -1893,7 +1913,7 @@ POST path:
      its own cookie when the logout completes), and an RP-initiated one
      only when the Kratos session recorded against the request's `sid` is
      already gone - the same rule `/oauth/login` applies to a stale
-     remembered sid (`stale_sid_is_abandoned`, `src/oauth/login.rs:623`).
+     remembered sid (`stale_sid_is_abandoned`, `src/oauth/login.rs:693`).
      No `sid` → refused.
 
    A refusal, a failed lookup, or an error in the check → 302 to `/error`,
@@ -2196,12 +2216,12 @@ Templates: `clients_list.html`, `client_form.html`, `client_show.html`,
 
 Ory calls (all `HydraBackend` methods):
 
-- `list_clients(limit=50, page_token, filter_name)` — `src/ory/hydra.rs:866`
-- `get_client(id)` — `src/ory/hydra.rs:897`
-- `create_client(payload)` — `src/ory/hydra.rs:912`
-- `update_client(id, payload)` — `src/ory/hydra.rs:926`
-- `rotate_client_secret(id)` — `src/ory/hydra.rs:987`
-- `delete_client(id)` — `src/ory/hydra.rs:938`
+- `list_clients(limit=50, page_token, filter_name)` — `src/ory/hydra.rs:702`
+- `get_client(id)` — `src/ory/hydra.rs:725`
+- `create_client(payload)` — `src/ory/hydra.rs:740`
+- `update_client(id, payload)` — `src/ory/hydra.rs:754`
+- `rotate_client_secret(id)` — `src/ory/hydra.rs:802`
+- `delete_client(id)` — `src/ory/hydra.rs:766`
 
 Edit semantics: on update, an empty form field means "leave alone"
 (`parse_list` / `parse_string` in `ClientForm::to_oauth2_client`,
@@ -2266,7 +2286,7 @@ Connection-details card: `client_show.html` shows the issuer + OIDC
 endpoints the integrator needs for the other end, sourced from
 `AppState::openid_configuration()` (`src/state.rs:75`), which fetches Hydra's
 `/.well-known/openid-configuration` via `fetch_discovery`
-(`src/ory/discovery.rs`) and caches it with a TTL. On a cold fetch failure
+(`src/ory/hydra.rs:988`) and caches it with a TTL. On a cold fetch failure
 the resolver returns an empty doc + `discovery_ok = false`; the card's
 per-row `is_empty()` guards then hide every endpoint, so a wrong issuer is
 never shown — the operator sees a "couldn't reach Hydra" note plus the
@@ -2294,7 +2314,7 @@ Templates: `identities_list.html`, `identity_show.html`, `confirm.html`.
 
 On the native build, `disable` ends the identity's sessions: `store::set_state` (`src/identity_native/store.rs:1097`) revokes its live sessions in the transaction that changes the state, and the liveness and listing queries (`session::is_live_for`, `live_for_identity`, `list_all`) only count sessions of an active identity. Enabling restores none.
 
-`reset_second_factors` exists on the native build only (the Ory build registers no route) and shows as "Reset 2FA" for an identity with TOTP or a security key. It calls `keys::reset_second_factors` (`src/identity_native/store/keys.rs:355`), which deletes TOTP, backup codes and security keys in one transaction and leaves passkeys and sessions. It audits `admin.identity.second_factors_reset` (critical) with the kinds removed; with nothing to remove it only sets a flash.
+`reset_second_factors` exists on the native build only (the Ory build registers no route) and shows as "Reset 2FA" for an identity with TOTP or a security key. It calls `keys::reset_second_factors` (`src/identity_native/store/keys.rs:365`), which deletes TOTP, backup codes and security keys in one transaction and, when TOTP or a security key went, revokes the identity's sessions below AAL2 in it; passkeys and AAL2 sessions stay. It audits `admin.identity.second_factors_reset` (critical) with the kinds removed; with nothing to remove it only sets a flash.
 
 `delete` (POST) calls `identity::delete::delete_identity` with
 `DeleteReason::Admin` and the admin as actor (see [Identity
@@ -2391,6 +2411,37 @@ logs and still revokes the Kratos session.
 
 Note the confirm copy: "If this is your own session you'll be signed out."
 The admin's own session lives in the same list and can be revoked.
+
+### Trusted issuers
+
+`/admin/trusted-issuers`: `src/admin/trusted_issuers.rs`, native OAuth builds only (`trusted_issuers_router` in `src/admin/mod.rs` is empty on `oauth-ory`, and the nav link reads `admin::TRUSTED_ISSUERS`). Forseti-tier (`RequireAdmin`); `?org=` is not honoured. Rows in `oauth_trusted_issuers` that the JWT bearer grant accepts (`src/oauth_native/trusted_issuers.rs`).
+
+| Route | Method | Handler | File |
+| --- | --- | --- | --- |
+| `/admin/trusted-issuers` | GET | `list` | `src/admin/trusted_issuers.rs` |
+| `/admin/trusted-issuers` | POST | `add` | `src/admin/trusted_issuers.rs` |
+| `/admin/trusted-issuers/{id}/delete` | GET | `delete_confirm` | `src/admin/trusted_issuers.rs` |
+| `/admin/trusted-issuers/{id}/delete` | POST | `delete` | `src/admin/trusted_issuers.rs` |
+
+Template: `trusted_issuers.html` (list, warning and add form on one page), `confirm.html`.
+
+`add` takes issuer, subject or the any-subject checkbox, one public JWK, the allowed scope and a number of days (1 to 365), and calls `trusted_issuers::add`, which checks them (the key with `assertion::check_single_key`, the `kid` taken from the JWK) and stores the row with `created_by` = the admin's identity id. A refusal, the `(issuer, subject, kid)` uniqueness included, re-renders the page with the form and a localised message. Add and delete each write one critical audit row, `admin.trusted_issuer.added` / `admin.trusted_issuer.deleted`, target `trusted_issuer`, metadata row id, issuer, subject, `any_subject`, `kid`, scope and expiry, never the key. Deleting a row makes the access tokens minted on it (claim `tiid`) introspect inactive. No Ory call.
+
+```mermaid
+sequenceDiagram
+    participant A as Admin browser
+    participant F as Forseti
+    participant DB as Forseti DB
+    A->>F: POST /admin/trusted-issuers (_csrf, issuer, subject|any_subject, jwk, scope, days)
+    F->>F: RequireAdmin (session, AAL2, allowlist), CsrfForm
+    F->>DB: INSERT oauth_trusted_issuers
+    F->>DB: audit admin.trusted_issuer.added
+    F-->>A: 303 /admin/trusted-issuers
+    A->>F: POST /admin/trusted-issuers/{id}/delete (_csrf, confirm=yes)
+    F->>DB: DELETE oauth_trusted_issuers
+    F->>DB: audit admin.trusted_issuer.deleted
+    F-->>A: 303 /admin/trusted-issuers
+```
 
 ### POSIX accounts
 
@@ -2591,8 +2642,8 @@ with the error text in the detail column, without aborting the page):
 
 - `kratos::health_alive` (`src/ory/kratos.rs:896`)
 - `kratos::health_ready` (`src/ory/kratos.rs:901`)
-- `HydraBackend::health_alive` (`src/ory/hydra.rs:1161`)
-- `HydraBackend::health_ready` (`src/ory/hydra.rs:1165`)
+- `HydraBackend::health_alive` (`src/ory/hydra.rs:950`)
+- `HydraBackend::health_ready` (`src/ory/hydra.rs:954`)
 
 Plus:
 
@@ -2834,6 +2885,7 @@ The gate runs via the `RequireAdminScoped` extractor (`src/extractors.rs:145`), 
 | `/admin/audit/{event_id}` | yes | direct compare against the row's `org_id` column | Row tagged via `.org(...)` on the originating `AuditEvent`. Untagged rows are invisible to org-scoped views by design (the gap noted in the audit log section). |
 | `/admin/audit` (list) | yes | filter pushed into SQL via `AuditFilter.org_id` | Each row's `org_id` matched at query time. |
 | `/admin/status` | no (Forseti-tier-only) | — | Cluster-wide health probe; no org dimension. |
+| `/admin/trusted-issuers/*` | no (Forseti-tier-only) | | Native OAuth builds only. A trusted issuer's key can mint tokens through every client that holds the JWT bearer grant, across orgs. |
 | `/admin/resources/*` | yes | `load_row_in_scope` (`src/admin/resources.rs:401`) — direct compare against the row's `org_id`; same "Not found" for missing and sibling-org rows | Org-scoped create is additionally gated on the resource host being a **verified domain** of the org (`orgs::domains::get_domain`, fail closed). List filters rows to the scope org; Forseti-tier picks the target org in the create form. |
 
 #### 404-shape probe defence

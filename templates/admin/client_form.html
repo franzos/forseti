@@ -87,6 +87,24 @@
           <code class="font-mono">client_credentials</code>
           <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-grant-client-creds-hint") }}</span>
         </label>
+        <label class="flex items-center gap-2 font-body-md text-body-md">
+          <input type="checkbox"
+                 name="grant_types"
+                 value="urn:ietf:params:oauth:grant-type:device_code"
+                 {% if self.has_grant("urn:ietf:params:oauth:grant-type:device_code") %}checked{% endif %}>
+          <code class="font-mono">urn:ietf:params:oauth:grant-type:device_code</code>
+          <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-grant-device-hint") }}</span>
+        </label>
+        {% if native_oauth %}
+        <label class="flex items-center gap-2 font-body-md text-body-md">
+          <input type="checkbox"
+                 name="grant_types"
+                 value="urn:ietf:params:oauth:grant-type:jwt-bearer"
+                 {% if self.has_grant("urn:ietf:params:oauth:grant-type:jwt-bearer") %}checked{% endif %}>
+          <code class="font-mono">urn:ietf:params:oauth:grant-type:jwt-bearer</code>
+          <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-grant-jwt-bearer-hint") }}</span>
+        </label>
+        {% endif %}
       </div>
     </fieldset>
 
@@ -149,6 +167,7 @@
         <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-backchannel-sid-prefix") }} <code class="font-mono">sid</code> {{ chrome.t("admin-client-field-backchannel-sid-suffix") }}</span>
       </label>
 
+      {% if !native_oauth %}
       <label class="flex flex-col gap-1 mt-stack-sm">
         <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-frontchannel-uri") }}</span>
         <input type="url"
@@ -164,6 +183,7 @@
                {% if frontchannel_logout_session_required %}checked{% endif %}>
         <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-frontchannel-sid-prefix") }} <code class="font-mono">iss</code> {{ chrome.t("admin-client-field-frontchannel-sid-middle") }} <code class="font-mono">sid</code> {{ chrome.t("admin-client-field-frontchannel-sid-suffix") }}</span>
       </label>
+      {% endif %}
     </fieldset>
 
     <label class="flex flex-col gap-1">
@@ -180,8 +200,50 @@
         </option>
         <option value="none"
                 {% if token_endpoint_auth_method == "none" %}selected{% endif %}>none {{ chrome.t("admin-client-token-auth-none-hint") }}</option>
+        {% if native_oauth %}
+        <option value="private_key_jwt"
+                {% if token_endpoint_auth_method == "private_key_jwt" %}selected{% endif %}>
+          private_key_jwt {{ chrome.t("admin-client-token-auth-private-key-jwt-hint") }}
+        </option>
+        {% endif %}
       </select>
     </label>
+
+    {% if native_oauth %}
+    <label class="flex flex-col gap-1">
+      <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-id-token-alg") }}</span>
+      <select name="id_token_signed_response_alg"
+              class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2 font-mono">
+        <option value="RS256"
+                {% if id_token_signed_response_alg != "ES256" %}selected{% endif %}>RS256</option>
+        <option value="ES256"
+                {% if id_token_signed_response_alg == "ES256" %}selected{% endif %}>ES256</option>
+      </select>
+    </label>
+    <label class="flex flex-col gap-1">
+      <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-jwks") }}</span>
+      <textarea name="jwks"
+                rows="4"
+                class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2 font-mono">{{ jwks }}</textarea>
+    </label>
+    <label class="flex flex-col gap-1">
+      <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-jwks-uri") }}</span>
+      <input type="url"
+             name="jwks_uri"
+             value="{{ jwks_uri }}"
+             placeholder="https://app.example.com/.well-known/jwks.json"
+             class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2 font-mono">
+      <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-field-jwks-hint") }}</span>
+    </label>
+    <label class="flex flex-col gap-1">
+      <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-request-uris") }}</span>
+      <textarea name="request_uris"
+                rows="2"
+                placeholder="https://app.example.com/request.jwt"
+                class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2 font-mono">{{ request_uris }}</textarea>
+      <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-field-request-uris-hint") }}</span>
+    </label>
+    {% endif %}
 
     {% if audience_visible %}
       <label class="flex flex-col gap-1">

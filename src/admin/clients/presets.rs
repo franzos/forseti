@@ -156,7 +156,8 @@ impl Preset {
             },
             Self::M2M => PresetDefaults {
                 grant_types: &["client_credentials"],
-                response_types: "token",
+                // RFC 7591 section 2: `token` is the implicit grant; client_credentials has none.
+                response_types: "",
                 // M2M has no user, no openid. Operator fills custom scopes.
                 scope: "",
                 token_endpoint_auth_method: "client_secret_post",

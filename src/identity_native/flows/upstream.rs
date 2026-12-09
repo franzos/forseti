@@ -1072,7 +1072,7 @@ mod tests {
         let db = crate::db::test_pool().await;
         let mut cfg = crate::config::AppConfig::test_fixture();
         cfg.admin.allowed_emails = vec!["Root@X.test".into(), "Ädmin@x.test".into()];
-        let backend = NativeBackend::new(&cfg, &db, &[0x42; 32]);
+        let backend = NativeBackend::new(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
         for (email, listed) in [
             ("root@x.TEST", true),
             ("ädmin@X.test", true),
@@ -1151,7 +1151,7 @@ mod tests {
             scopes: None,
             id_token_signed_response_alg: None,
         }];
-        let backend = NativeBackend::new(&cfg, &db, &[0x42; 32]);
+        let backend = NativeBackend::new(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
         let identity = identity_with_password(&db, "gh@x.test", true).await;
         store::insert_link(&db, &identity, "gh", "4242")
             .await

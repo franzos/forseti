@@ -17,6 +17,7 @@ use crate::extractors::OptionalSession;
 use crate::flow_view::*;
 use crate::page_chrome::{Chrome, PageChrome};
 use crate::render::render;
+use crate::secrets::Secrets;
 use crate::state::AppState;
 use crate::{FlowQuery, render_error_boundary, safe_return_to};
 
@@ -229,7 +230,7 @@ fn invite_token_in(cfg: &crate::config::AppConfig, return_to: &str) -> Option<St
 async fn apply_brand_hint(
     db: &crate::db::DbPool,
     brand: &crate::config::BrandConfig,
-    cookie_secret: &[u8],
+    cookie_secret: &Secrets,
     headers: &HeaderMap,
     chrome: PageChrome,
 ) -> PageChrome {
@@ -374,7 +375,9 @@ mod tests {
     use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 
     const TEST_MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations/sqlite");
-    const SECRET: &[u8] = b"registration-brand-hint-test-secret";
+    fn secret() -> crate::secrets::Secrets {
+        crate::secrets::Secrets::single(b"registration-brand-hint-test-secret")
+    }
 
     /// Single-connection `:memory:` pool, mirroring `orgs::db`'s test helper.
     async fn test_pool() -> DbPool {
@@ -419,7 +422,7 @@ mod tests {
     }
 
     fn headers_with_brand_hint(slug: &str) -> HeaderMap {
-        let set_cookie = set_brand_hint(SECRET, slug, false);
+        let set_cookie = set_brand_hint(&secret(), slug, false);
         let value = set_cookie
             .split_once('=')
             .unwrap()
@@ -446,7 +449,7 @@ mod tests {
             .expect("update_theme");
 
         let headers = headers_with_brand_hint("acme");
-        let themed = apply_brand_hint(&db, &brand(), SECRET, &headers, chrome()).await;
+        let themed = apply_brand_hint(&db, &brand(), &secret(), &headers, chrome()).await;
         assert!(themed.theme_css_root.contains("#123456"));
     }
 
@@ -462,7 +465,7 @@ mod tests {
 
         let default_css = chrome().theme_css_root;
         let headers = headers_with_brand_hint("acme");
-        let themed = apply_brand_hint(&db, &brand(), SECRET, &headers, chrome()).await;
+        let themed = apply_brand_hint(&db, &brand(), &secret(), &headers, chrome()).await;
         assert_eq!(themed.theme_css_root, default_css);
     }
 
@@ -471,7 +474,7 @@ mod tests {
         let db = test_pool().await;
         let default_css = chrome().theme_css_root;
         let headers = headers_with_brand_hint("nope");
-        let themed = apply_brand_hint(&db, &brand(), SECRET, &headers, chrome()).await;
+        let themed = apply_brand_hint(&db, &brand(), &secret(), &headers, chrome()).await;
         assert_eq!(themed.theme_css_root, default_css);
     }
 
@@ -479,7 +482,7 @@ mod tests {
     async fn absent_cookie_leaves_global_theme() {
         let db = test_pool().await;
         let default_css = chrome().theme_css_root;
-        let themed = apply_brand_hint(&db, &brand(), SECRET, &HeaderMap::new(), chrome()).await;
+        let themed = apply_brand_hint(&db, &brand(), &secret(), &HeaderMap::new(), chrome()).await;
         assert_eq!(themed.theme_css_root, default_css);
     }
 }

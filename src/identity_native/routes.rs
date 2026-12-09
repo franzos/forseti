@@ -468,7 +468,7 @@ mod tests {
         let db = test_pool().await;
         let backend = match github {
             Some(stub) => NativeBackend::with_github(&cfg, &db, SECRET, stub.urls()),
-            None => NativeBackend::new(&cfg, &db, SECRET),
+            None => NativeBackend::new(&cfg, &db, &crate::secrets::Secrets::single(SECRET)),
         };
         let router = super::router(&cfg)
             .merge(crate::auth::router(&cfg.proxy, &cfg.auth))
@@ -1339,8 +1339,8 @@ mod tests {
             session::find_live(&app.db, &elsewhere)
                 .await
                 .unwrap()
-                .is_some(),
-            "identity sessions stay"
+                .is_none(),
+            "the other browser's identity session ended"
         );
     }
 
@@ -4860,7 +4860,7 @@ mod tests {
 
     #[cfg(feature = "oauth-ory")]
     #[tokio::test]
-    async fn admin_second_factor_reset_keeps_passkeys_and_sessions_and_is_audited() {
+    async fn admin_second_factor_reset_keeps_passkeys_ends_aal1_sessions_and_is_audited() {
         use store::keys::{self, KeyKind};
         let (app, admin, cookie, csrf) = admin_app().await;
         let target = app.user("t@x.test").await;
@@ -4901,7 +4901,7 @@ mod tests {
             session::find_live(&app.db, &aal1_session)
                 .await
                 .unwrap()
-                .is_some()
+                .is_none()
         );
 
         let resets = |rows: Vec<crate::audit::AuditRow>| {

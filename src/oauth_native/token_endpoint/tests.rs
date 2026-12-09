@@ -353,15 +353,13 @@ async fn grant_types_are_enforced() {
     assert_eq!(a.status, StatusCode::OK, "{}", a.body);
     assert!(a.body.get("refresh_token").is_none());
 
-    for grant_type in ["password", "client_credentials"] {
-        let a = post_token(
-            &app,
-            &form(&[("grant_type", grant_type)]),
-            Some(("basic", "basic-secret")),
-        )
-        .await;
-        assert_error(&a, StatusCode::BAD_REQUEST, "unsupported_grant_type");
-    }
+    let a = post_token(
+        &app,
+        &form(&[("grant_type", "password")]),
+        Some(("basic", "basic-secret")),
+    )
+    .await;
+    assert_error(&a, StatusCode::BAD_REQUEST, "unsupported_grant_type");
     let device = form(&[
         ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
         ("device_code", "x"),
@@ -491,4 +489,227 @@ async fn refresh_returns_new_tokens_and_an_id_token_without_nonce() {
         StatusCode::BAD_REQUEST,
         "invalid_grant",
     );
+}
+
+#[tokio::test]
+async fn client_credentials_for_a_confidential_client() {
+    let (app, state) = app().await;
+    let keys = &state.oauth.keys().unwrap();
+    state.oauth.create_client(m2m_client("m2m")).await.unwrap();
+    state
+        .oauth
+        .create_client(OAuthClient {
+            token_endpoint_auth_method: Some(clients::AUTH_POST.to_string()),
+            audience: None,
+            ..m2m_client("m2m-post")
+        })
+        .await
+        .unwrap();
+
+    let body = form(&[
+        ("grant_type", "client_credentials"),
+        ("scope", "read"),
+        ("resource", API),
+    ]);
+    let a = post_token(&app, &body, Some(("m2m", "m2m-secret"))).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert_no_store(&a);
+    let mut members: Vec<&String> = a.body.as_object().unwrap().keys().collect();
+    members.sort();
+    assert_eq!(
+        members,
+        ["access_token", "expires_in", "scope", "token_type"]
+    );
+    assert_eq!(a.body["token_type"], "bearer");
+    assert_eq!(a.body["expires_in"], 300);
+    assert_eq!(a.body["scope"], "read");
+
+    let access = a.body["access_token"].as_str().unwrap();
+    let header = jsonwebtoken::decode_header(access).unwrap();
+    assert_eq!(header.typ.as_deref(), Some("at+jwt"));
+    let mut at = jwt::verify(keys, ISSUER, access, Typ::AccessToken, Some(API)).unwrap();
+    let at = at.as_object_mut().unwrap();
+    let (iat, jti) = (at["iat"].as_i64().unwrap(), at["jti"].clone());
+    assert!(uuid::Uuid::parse_str(jti.as_str().unwrap()).is_ok());
+    assert_eq!(
+        Value::Object(at.clone()),
+        json!({
+            "iss": ISSUER,
+            "sub": "m2m",
+            "aud": [API],
+            "client_id": "m2m",
+            "iat": iat,
+            "nbf": iat,
+            "exp": iat + 300,
+            "jti": jti,
+            "scope": "read",
+            "scp": ["read"],
+            "ext": {},
+        })
+    );
+    assert_eq!(grant_count(&state.db, "m2m").await, 0);
+
+    // No scope asks for none; no resource keeps the registered audience.
+    let a = post_token(
+        &app,
+        &form(&[("grant_type", "client_credentials")]),
+        Some(("m2m", "m2m-secret")),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert_eq!(a.body["scope"], "");
+    let at = jwt::verify(
+        keys,
+        ISSUER,
+        a.body["access_token"].as_str().unwrap(),
+        Typ::AccessToken,
+        None,
+    )
+    .unwrap();
+    assert_eq!(at["aud"], json!([API]));
+    assert_eq!(at["scp"], json!([]));
+
+    // client_secret_post, and no registered audience names the issuer.
+    let a = post_token(
+        &app,
+        &form(&[
+            ("grant_type", "client_credentials"),
+            ("scope", "read write"),
+            ("client_id", "m2m-post"),
+            ("client_secret", "m2m-post-secret"),
+        ]),
+        None,
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    let at = jwt::verify(
+        keys,
+        ISSUER,
+        a.body["access_token"].as_str().unwrap(),
+        Typ::AccessToken,
+        None,
+    )
+    .unwrap();
+    assert_eq!(at["aud"], json!([ISSUER]));
+    assert_eq!(at["sub"], "m2m-post");
+    assert_eq!(at["scp"], json!(["read", "write"]));
+
+    let basic = Some(("m2m", "m2m-secret"));
+    for (pairs, error) in [
+        (vec![("scope", "admin")], "invalid_scope"),
+        (vec![("scope", "read admin")], "invalid_scope"),
+        (
+            vec![("resource", "https://other.example")],
+            "invalid_target",
+        ),
+    ] {
+        let mut pairs = pairs;
+        pairs.push(("grant_type", "client_credentials"));
+        let a = post_token(&app, &form(&pairs), basic).await;
+        assert_error(&a, StatusCode::BAD_REQUEST, error);
+    }
+
+    // The client's lifespan for this grant applies.
+    let mut longer = state.oauth.get_client("m2m").await.unwrap();
+    longer.extra.insert(
+        "client_credentials_grant_access_token_lifespan".into(),
+        json!("10m"),
+    );
+    state.oauth.update_client("m2m", longer).await.unwrap();
+    let a = post_token(&app, &form(&[("grant_type", "client_credentials")]), basic).await;
+    assert_eq!(a.body["expires_in"], 600, "{}", a.body);
+}
+
+#[tokio::test]
+async fn public_client_gets_invalid_client() {
+    let (app, state) = app().await;
+    let public = OAuthClient {
+        token_endpoint_auth_method: Some(clients::AUTH_NONE.to_string()),
+        ..m2m_client("pub-m2m")
+    };
+    assert!(state.oauth.create_client(public).await.is_err());
+
+    let grant = [("grant_type", "client_credentials")];
+    let a = post_token(&app, &form(&[grant[0], ("client_id", "pub")]), None).await;
+    assert_error(&a, StatusCode::UNAUTHORIZED, "invalid_client");
+    assert!(!a.headers.contains_key(header::WWW_AUTHENTICATE));
+    let a = post_token(&app, &form(&grant), Some(("pub", "pub-secret"))).await;
+    assert_error(&a, StatusCode::UNAUTHORIZED, "invalid_client");
+    assert_eq!(
+        a.headers[header::WWW_AUTHENTICATE],
+        "Basic realm=\"oauth2\""
+    );
+    let a = post_token(&app, &form(&grant), Some(("ghost", "x"))).await;
+    assert_error(&a, StatusCode::UNAUTHORIZED, "invalid_client");
+}
+
+#[tokio::test]
+async fn grant_not_registered_is_unauthorized_client() {
+    let (app, state) = app().await;
+    let mut code_only = client("code-only");
+    code_only.client_secret = Some("code-only-secret".to_string());
+    state.oauth.create_client(code_only).await.unwrap();
+    let grant = form(&[("grant_type", "client_credentials")]);
+    for (id, secret) in [("basic", "basic-secret"), ("code-only", "code-only-secret")] {
+        let a = post_token(&app, &grant, Some((id, secret))).await;
+        assert_error(&a, StatusCode::BAD_REQUEST, "unauthorized_client");
+    }
+}
+
+#[tokio::test]
+async fn openid_scope_is_invalid_scope() {
+    let (app, state) = app().await;
+    state
+        .oauth
+        .create_client(OAuthClient {
+            scope: Some("openid offline_access offline read".to_string()),
+            ..m2m_client("m2m")
+        })
+        .await
+        .unwrap();
+    let basic = Some(("m2m", "m2m-secret"));
+    for scope in ["openid", "offline_access", "offline", "read openid"] {
+        let a = post_token(
+            &app,
+            &form(&[("grant_type", "client_credentials"), ("scope", scope)]),
+            basic,
+        )
+        .await;
+        assert_error(&a, StatusCode::BAD_REQUEST, "invalid_scope");
+    }
+    let a = post_token(
+        &app,
+        &form(&[("grant_type", "client_credentials"), ("scope", "read")]),
+        basic,
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert!(a.body.get("id_token").is_none());
+}
+
+#[tokio::test]
+async fn grantless_token_follows_the_client_alg() {
+    let (app, state) = app().await;
+    let keys = &state.oauth.keys().unwrap();
+    let mut es = m2m_client("m2m-es");
+    es.extra
+        .insert("id_token_signed_response_alg".into(), json!("ES256"));
+    state.oauth.create_client(es).await.unwrap();
+    state
+        .oauth
+        .create_client(m2m_client("m2m-rs"))
+        .await
+        .unwrap();
+    for (id, alg) in [("m2m-es", Alg::Es256), ("m2m-rs", Alg::Rs256)] {
+        let (status, body) = client_credentials(&app, id, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let access = body["access_token"].as_str().unwrap();
+        let header = jsonwebtoken::decode_header(access).unwrap();
+        assert_eq!(header.alg, alg.jwt(), "{id}");
+        assert_eq!(
+            header.kid.as_deref(),
+            Some(keys.signing_for(alg).kid.as_str())
+        );
+        assert!(jwt::verify(keys, ISSUER, access, Typ::AccessToken, None).is_ok());
+    }
 }

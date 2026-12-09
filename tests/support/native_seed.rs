@@ -32,10 +32,15 @@ pub fn open(path: &Path) -> Connection {
     conn
 }
 
-/// The key material of the running server: `FORSETI_SECURITY__COOKIE_SECRET`, else
-/// `[security].cookie_secret` of the config named by `FORSETI_CONFIG_PATH` (default `config.toml`).
+/// The key material of the running server: `FORSETI_SECURITY__COOKIE_SECRET`, else the first
+/// `[security].cookie_secret` entry of the config named by `FORSETI_CONFIG_PATH` (default `config.toml`).
 pub fn cookie_secret() -> Vec<u8> {
     let raw = match std::env::var("FORSETI_SECURITY__COOKIE_SECRET") {
+        Ok(v) if v.trim_start().starts_with('[') => format!("v = {v}")
+            .parse::<toml_edit::DocumentMut>()
+            .ok()
+            .and_then(|doc| Some(doc.get("v")?.as_array()?.get(0)?.as_str()?.to_string()))
+            .expect("FORSETI_SECURITY__COOKIE_SECRET is a list with a first string entry"),
         Ok(v) if !v.trim().is_empty() => v,
         _ => {
             let path =
@@ -45,9 +50,16 @@ pub fn cookie_secret() -> Vec<u8> {
             let doc: toml_edit::DocumentMut = text
                 .parse()
                 .unwrap_or_else(|e| panic!("parse the server config {path}: {e}"));
-            doc.get("security")
-                .and_then(|s| s.get("cookie_secret"))
+            let entry = doc.get("security").and_then(|s| s.get("cookie_secret"));
+            // A list seals under its first entry.
+            entry
                 .and_then(|v| v.as_str())
+                .or_else(|| {
+                    entry
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.get(0))
+                        .and_then(|v| v.as_str())
+                })
                 .unwrap_or_else(|| panic!("{path} has no [security].cookie_secret"))
                 .to_string()
         }

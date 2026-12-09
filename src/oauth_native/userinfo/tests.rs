@@ -92,7 +92,7 @@ async fn a_valid_token_returns_sub_and_the_snapshot() {
     assert_eq!(a.status, StatusCode::OK, "{}", a.body);
     assert_eq!(a.headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(a.headers[header::CONTENT_TYPE], "application/json");
-    assert!(a.headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    assert_eq!(a.headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
     assert_eq!(a.body, want);
 
     let req = Request::get(USERINFO_PATH)
@@ -135,7 +135,13 @@ async fn an_expired_token_is_refused() {
     claims["iat"] = json!(past - 300);
     claims["nbf"] = json!(past - 300);
     claims["exp"] = json!(past);
-    let expired = jwt::sign(&keys, Typ::AccessToken, &claims).unwrap();
+    let expired = jwt::sign(
+        &keys,
+        crate::oauth_native::Alg::Rs256,
+        Typ::AccessToken,
+        &claims,
+    )
+    .unwrap();
     let a = send(&app, get_with(&expired)).await;
     assert_bearer_error(&a, StatusCode::UNAUTHORIZED, INVALID_TOKEN);
 }
@@ -164,6 +170,31 @@ async fn a_revoked_grant_refuses_its_tokens() {
         .await
         .unwrap();
     let a = send(&app, get_with(t["access_token"].as_str().unwrap())).await;
+    assert_bearer_error(&a, StatusCode::UNAUTHORIZED, INVALID_TOKEN);
+}
+
+#[tokio::test]
+async fn grantless_token_is_refused_at_userinfo() {
+    let (app, state) = token_app().await;
+    state.oauth.create_client(m2m_client("m2m")).await.unwrap();
+    let (status, body) = client_credentials(&app, "m2m", &[("scope", "read")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let access = body["access_token"].as_str().unwrap();
+    let a = send(&app, get_with(access)).await;
+    assert_bearer_error(&a, StatusCode::UNAUTHORIZED, INVALID_TOKEN);
+
+    // Not even with `openid` in its scope.
+    let keys = state.oauth.keys().unwrap();
+    let mut claims = jwt::verify(&keys, ISSUER, access, Typ::AccessToken, None).unwrap();
+    claims["scope"] = json!("openid");
+    let forged = jwt::sign(
+        &keys,
+        crate::oauth_native::Alg::Rs256,
+        Typ::AccessToken,
+        &claims,
+    )
+    .unwrap();
+    let a = send(&app, get_with(&forged)).await;
     assert_bearer_error(&a, StatusCode::UNAUTHORIZED, INVALID_TOKEN);
 }
 
@@ -226,12 +257,25 @@ async fn a_token_signed_after_a_rotation_elsewhere_is_accepted() {
     )
     .unwrap();
 
-    let elsewhere = crate::oauth_native::NativeOAuth::new(&state.cfg, &state.db, &[0x42; 32]);
-    let rotated = elsewhere.rotate_key().await.unwrap();
+    let elsewhere = crate::oauth_native::NativeOAuth::new(
+        &state.cfg,
+        &state.db,
+        &crate::secrets::Secrets::single(&[0x42; 32]),
+    );
+    let rotated = elsewhere
+        .rotate_key(crate::oauth_native::Alg::Rs256)
+        .await
+        .unwrap();
     elsewhere.init().await.unwrap();
     let new = &elsewhere.keys().unwrap();
     assert_eq!(new.signing().kid, rotated.active);
-    let token = jwt::sign(new, Typ::AccessToken, &claims).unwrap();
+    let token = jwt::sign(
+        new,
+        crate::oauth_native::Alg::Rs256,
+        Typ::AccessToken,
+        &claims,
+    )
+    .unwrap();
 
     let a = send(&app, get_with(&token)).await;
     assert_eq!(a.status, StatusCode::OK, "{}", a.body);

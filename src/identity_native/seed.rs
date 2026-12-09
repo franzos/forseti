@@ -4,18 +4,21 @@
 
 use super::Keys;
 use super::codes::session_token_hash;
-use super::password::{PasswordConfig, hash_blocking};
+use super::password::{PasswordConfig, normalise};
 use super::totp::TotpConfig;
+use crate::secrets::Secrets;
 
-/// The key material the server derives from a `[security].cookie_secret` value.
+/// The key material the server derives from one `[security].cookie_secret` entry.
 pub fn cookie_secret(configured: &str) -> Vec<u8> {
-    crate::app::resolve_cookie_secret(Some(configured), "http://localhost").to_vec()
+    crate::app::resolve_cookie_secret(Some(&configured.into()), "http://localhost")
+        .first()
+        .to_vec()
 }
 
 /// `identity_credentials.config` of a `password` credential for `password`.
 pub fn password_config(password: &str) -> anyhow::Result<String> {
     let config = PasswordConfig {
-        hashed_password: hash_blocking(password)?,
+        hashed_password: crate::argon2_pool::hash_blocking(normalise(password).as_bytes())?,
     };
     Ok(serde_json::to_string(&config)?)
 }
@@ -27,7 +30,7 @@ pub fn totp_config(
     identity_id: &str,
     secret: &[u8],
 ) -> anyhow::Result<String> {
-    let keys = Keys::derive(cookie_secret);
+    let keys = Keys::derive(&Secrets::single(cookie_secret));
     Ok(serde_json::to_string(&TotpConfig::new(
         &keys.seal,
         identity_id,

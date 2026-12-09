@@ -129,12 +129,16 @@ impl OrgHarness {
 
     pub(crate) async fn with_license(cfg: AppConfig, license: LicenseHandle) -> Self {
         let db = crate::db::test_pool().await;
-        let identity = crate::backend::build_identity(&cfg, &db, COOKIE_SECRET);
+        let identity = crate::backend::build_identity(
+            &cfg,
+            &db,
+            &crate::secrets::Secrets::single(COOKIE_SECRET),
+        );
         let mut state = AppState::for_test(cfg, db, identity, COOKIE_SECRET);
         state.license = license;
         let (csrf_token, _) = crate::csrf::ensure_csrf_cookie(
             &HeaderMap::new(),
-            COOKIE_SECRET,
+            &crate::secrets::Secrets::single(COOKIE_SECRET),
             state.cfg.self_.is_https(),
         );
         let router = Router::new()
@@ -251,7 +255,7 @@ impl OrgHarness {
         }
         if let Some(org) = &actor.active_org {
             let set = super::cookie::set_active_org_cookie(
-                COOKIE_SECRET,
+                &crate::secrets::Secrets::single(COOKIE_SECRET),
                 self.state.cfg.orgs.active_org_cookie_ttl_seconds,
                 org,
                 secure,
@@ -306,7 +310,11 @@ mod tests {
             .await;
         assert_eq!(unsigned.status, StatusCode::FORBIDDEN);
 
-        let (other, _) = crate::csrf::ensure_csrf_cookie(&HeaderMap::new(), COOKIE_SECRET, false);
+        let (other, _) = crate::csrf::ensure_csrf_cookie(
+            &HeaderMap::new(),
+            &crate::secrets::Secrets::single(COOKIE_SECRET),
+            false,
+        );
         let mismatched = h
             .post_form_with_csrf("/invite/accept", &actor, &h.csrf_token, &other, &fields)
             .await;

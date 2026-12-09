@@ -6,7 +6,7 @@ use axum::http::Uri;
 use serde_json::json;
 
 use super::*;
-use crate::backend::oauth::{DeviceTokenOutcome, IdTokenClaims, OidcContext};
+use crate::backend::oauth::{DeviceTokenOutcome, IdTokenClaims, LoginAccept, OidcContext};
 
 const CLIENT: &str = include_str!("../fixtures/hydra/client.json");
 const CLIENT_CREATED: &str = include_str!("../fixtures/hydra/client_created.json");
@@ -962,15 +962,19 @@ async fn redirects_are_not_followed() {
 #[tokio::test]
 async fn accept_login_request_sends_the_body() {
     let stub = Stub::new(vec![ok(REDIRECT_TO), ok(REDIRECT_TO)]).await;
+    let accept = |remember, remember_for, amr, acr| LoginAccept {
+        subject: "subject-1".to_string(),
+        remember,
+        remember_for,
+        amr,
+        acr,
+        auth_time: chrono::Utc::now(),
+    };
     let got = stub
         .hydra
         .accept_login_request(
             "ch",
-            "subject-1",
-            true,
-            3600,
-            strings(&["pwd", "totp"]),
-            Some("aal2".into()),
+            accept(true, 3600, strings(&["pwd", "totp"]), Some("aal2".into())),
         )
         .await
         .unwrap();
@@ -979,7 +983,7 @@ async fn accept_login_request_sends_the_body() {
         fixture(REDIRECT_TO)["redirect_to"].as_str().unwrap()
     );
     stub.hydra
-        .accept_login_request("ch", "subject-1", false, 0, vec![], None)
+        .accept_login_request("ch", accept(false, 0, vec![], None))
         .await
         .unwrap();
     let seen = stub.seen();
@@ -1127,7 +1131,8 @@ async fn handler_redirect(stub: &Stub, uri: &str) -> (u16, String) {
     let mut cfg = crate::config::AppConfig::test_fixture();
     cfg.hydra.admin_url.clone_from(&stub.admin);
     let db = crate::db::test_pool().await;
-    let identity = crate::backend::build_identity(&cfg, &db, &[0x42; 32]);
+    let identity =
+        crate::backend::build_identity(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
     let router = axum::Router::new()
         .route(
             "/oauth/login",
@@ -1175,7 +1180,7 @@ async fn accept_consent_request_sends_the_body() {
             "ch",
             strings(&["openid", "email"]),
             strings(&["https://api.test"]),
-            true,
+            GrantPath::Auto,
             json!({"email": "a@example.com"}),
             Map::new(),
         )
@@ -1186,7 +1191,7 @@ async fn accept_consent_request_sends_the_body() {
             "ch",
             vec![],
             vec![],
-            false,
+            GrantPath::Interactive { remember: false },
             Value::Null,
             object(json!({"org": "o"})),
         )
@@ -1843,4 +1848,67 @@ async fn discovery_fetches_and_decodes() {
     assert_eq!(doc.response_types_supported.len(), 6);
     assert_eq!(doc.token_endpoint_auth_methods_supported.len(), 4);
     assert!(doc.backchannel_logout_supported && doc.frontchannel_logout_supported);
+}
+
+#[test]
+fn issuer_and_form_action_origins_follow_the_public_url() {
+    let hydra = HydraBackend {
+        clients: Arc::new(OryClients::new(
+            "http://hydra:4444/pub",
+            "http://hydra:4445/adm",
+        )),
+    };
+    assert_eq!(hydra.issuer(), "http://hydra:4444/pub");
+    assert_eq!(hydra.form_action_origins(), vec!["http://hydra:4444"]);
+}
+
+#[test]
+fn deserializes_partial_doc() {
+    let json = r#"{"issuer":"https://i","token_endpoint":"https://i/oauth2/token"}"#;
+    let d: OidcDiscovery = serde_json::from_str(json).unwrap();
+    assert_eq!(d.issuer, "https://i");
+    assert_eq!(d.userinfo_endpoint, ""); // missing → default
+}
+
+#[test]
+fn default_doc_is_all_empty() {
+    let d = OidcDiscovery::default();
+    assert!(d.issuer.is_empty() && d.token_endpoint.is_empty());
+    assert!(d.scopes_supported.is_empty());
+    assert!(!d.backchannel_logout_supported);
+}
+
+#[test]
+fn deserializes_capability_fields() {
+    let json = r#"{
+        "issuer":"https://i",
+        "scopes_supported":["openid","offline","email"],
+        "grant_types_supported":["authorization_code","refresh_token"],
+        "response_types_supported":["code"],
+        "token_endpoint_auth_methods_supported":["client_secret_basic","none"],
+        "code_challenge_methods_supported":["S256"],
+        "id_token_signing_alg_values_supported":["RS256"],
+        "subject_types_supported":["public"],
+        "registration_endpoint":"https://i/oauth2/register",
+        "revocation_endpoint":"https://i/oauth2/revoke",
+        "backchannel_logout_supported":true,
+        "frontchannel_logout_supported":true
+    }"#;
+    let d: OidcDiscovery = serde_json::from_str(json).unwrap();
+    assert_eq!(d.scopes_supported, ["openid", "offline", "email"]);
+    assert_eq!(d.code_challenge_methods_supported, ["S256"]);
+    assert_eq!(d.registration_endpoint, "https://i/oauth2/register");
+    assert_eq!(d.revocation_endpoint, "https://i/oauth2/revoke");
+    assert!(d.backchannel_logout_supported);
+    assert!(d.frontchannel_logout_supported);
+}
+
+#[test]
+fn capability_fields_default_when_missing() {
+    let json = r#"{"issuer":"https://i"}"#;
+    let d: OidcDiscovery = serde_json::from_str(json).unwrap();
+    assert!(d.grant_types_supported.is_empty());
+    assert!(d.subject_types_supported.is_empty());
+    assert!(d.registration_endpoint.is_empty());
+    assert!(!d.frontchannel_logout_supported);
 }

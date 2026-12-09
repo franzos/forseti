@@ -11,9 +11,9 @@ use serde::Deserialize;
 use crate::audit::{self, AuditCtx, AuditEvent, action, severity, target_kind};
 use crate::audit_metadata;
 use crate::backend::IdentityBackend;
-#[cfg(feature = "oauth-native")]
 use crate::backend::OAuthBackend;
 use crate::backend::identity::{Identity, WhoamiOutcome};
+use crate::backend::oauth::GrantPath;
 use crate::csrf::CsrfForm;
 use crate::extractors::{Csrf, OptionalSession};
 use crate::locale::LanguageIdentifier;
@@ -121,7 +121,6 @@ pub(crate) async fn oauth_consent(
     let req = match state.oauth.get_consent_request(&challenge).await {
         Ok(r) => r,
         Err(e) => {
-            #[cfg(feature = "oauth-ory")]
             if let Some(gone) = e.downcast_ref::<crate::backend::oauth::ChallengeGone>() {
                 return Redirect::to(&gone.redirect_to).into_response();
             }
@@ -1281,29 +1280,6 @@ fn resolve_claim_active_org(
     }
 }
 
-/// How the consent was reached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GrantPath {
-    /// Hydra `skip` or the client's `skip_consent`: no human saw the audience.
-    Auto,
-    /// The user clicked Allow on the consent screen.
-    Interactive { remember: bool },
-}
-
-impl GrantPath {
-    pub(crate) fn remember(self) -> bool {
-        match self {
-            // Remembered, so Hydra can answer the next `prompt=none` itself.
-            GrantPath::Auto => true,
-            GrantPath::Interactive { remember } => remember,
-        }
-    }
-
-    fn user_approved(self) -> bool {
-        matches!(self, GrantPath::Interactive { .. })
-    }
-}
-
 /// Inputs to [`finalize_consent`].
 struct ConsentGrant<'a> {
     challenge: &'a str,
@@ -1540,27 +1516,13 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
     let claim_keys = access_token_claim_keys(state, &grant_audience).await;
     let access_token_session = build_access_token_claims(identity.as_ref(), &claim_keys);
 
-    #[cfg(feature = "oauth-ory")]
     let accepted = state
         .oauth
         .accept_consent_request(
             challenge,
             grant_scope.clone(),
             grant_audience,
-            path.remember(),
-            id_token_session,
-            access_token_session,
-        )
-        .await;
-    // Native stores whether the grant was automatic; the trait has no place for it.
-    #[cfg(feature = "oauth-native")]
-    let accepted = state
-        .oauth
-        .accept_consent_on(
             path,
-            challenge,
-            grant_scope.clone(),
-            grant_audience,
             id_token_session,
             access_token_session,
         )

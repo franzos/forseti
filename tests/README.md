@@ -41,6 +41,23 @@ make seed-admin                           # prints the FORSETI_ADMIN_TEST_* expo
 credential straight into Kratos's Postgres (its import API can't take TOTP).
 The seeded `admin@example.com` must be in Forseti's `[admin].allowed_emails`.
 
+## Backend pairs
+
+The test binary is built for one identity/OAuth backend pair, and the server
+it runs against must be built for the same pair. Each pair has its own
+config, stack, seed and test target; CI runs all four.
+
+| Features                       | Config                               | Stack                          | Seed                                     | Test                                   |
+|--------------------------------|--------------------------------------|--------------------------------|------------------------------------------|----------------------------------------|
+| `identity-ory,oauth-ory`       | `config.ci.toml`                     | `stack-up`                     | `seed-admin`, `seed-posix-client`        | `test-integration`                     |
+| `identity-native,oauth-ory`    | `config.ci.native.toml`              | `stack-up-native`              | `seed-admin-native`, `seed-posix-client` | `test-integration-native`              |
+| `identity-ory,oauth-native`    | `config.ci.kratos-native-oauth.toml` | `stack-up-kratos-native-oauth` | `seed-admin-kratos-native-oauth`         | `test-integration-kratos-native-oauth` |
+| `identity-native,oauth-native` | `config.ci.native-oauth.toml`        | `stack-up-native-oauth`        | `seed-admin-native-oauth`                | `test-integration-native-oauth`        |
+
+Start Forseti with `FORSETI_CONFIG_PATH` set to the pair's config before
+seeding: the native seeds write into `forseti.db`. Tests that do not apply to
+a backend print `SKIPPED-NATIVE` or `SKIPPED-NATIVE-OAUTH` and count as passed.
+
 ## Layout
 
 | File                                  | Coverage                                              |

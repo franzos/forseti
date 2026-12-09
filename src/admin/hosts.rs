@@ -538,7 +538,7 @@ pub async fn revoke_confirm(Path(id): Path<String>, admin: RequireAdmin, csrf: C
         body: "After revocation this host can no longer authenticate to the resolver. Its secret stops working immediately. Re-enrolling mints a fresh host id and secret.".to_string(),
         action_url: format!("/admin/hosts/{}/revoke", crate::web::urlencode(&id)),
         cancel_url: "/admin/hosts".to_string(),
-        submit_label: "Revoke host",
+        submit_label: "Revoke host".to_string(),
     })
 }
 
@@ -601,7 +601,7 @@ pub async fn rotate_confirm(Path(id): Path<String>, admin: RequireAdmin, csrf: C
         body: "A fresh secret is minted and revealed once. The old secret stops working immediately server-side, but already-connected clients keep using their cached secret until it expires (up to their configured TTL).".to_string(),
         action_url: format!("/admin/hosts/{}/rotate", crate::web::urlencode(&id)),
         cancel_url: "/admin/hosts".to_string(),
-        submit_label: "Rotate secret",
+        submit_label: "Rotate secret".to_string(),
     })
 }
 

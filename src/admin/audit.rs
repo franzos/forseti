@@ -16,7 +16,6 @@ use serde::Deserialize;
 use crate::admin::{AdminSection, render_admin_error};
 use crate::audit;
 use crate::backend::IdentityBackend;
-#[cfg(feature = "oauth-native")]
 use crate::backend::OAuthBackend;
 use crate::extractors::{Csrf, RequireAdminScoped};
 use crate::format::humanise_timestamp;

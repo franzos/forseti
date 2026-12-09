@@ -74,38 +74,62 @@ jobs:
           command: check advisories
 
   integration:
-    name: rust integration
+    name: rust integration (${{ matrix.features }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - features: identity-ory,oauth-ory
+            config: config.ci.toml
+            stack: make stack-up COMPOSE="docker compose"
+            seed: make seed-admin COMPOSE="docker compose" && make seed-posix-client
+            test: make test-integration COMPOSE="docker compose"
+          - features: identity-native,oauth-ory
+            config: config.ci.native.toml
+            stack: make stack-up-native COMPOSE="docker compose"
+            seed: make seed-admin-native && make seed-posix-client
+            test: make test-integration-native
+          - features: identity-ory,oauth-native
+            config: config.ci.kratos-native-oauth.toml
+            stack: make stack-up-kratos-native-oauth COMPOSE="docker compose"
+            seed: make seed-admin-kratos-native-oauth COMPOSE="docker compose"
+            test: make test-integration-kratos-native-oauth COMPOSE="docker compose"
+          - features: identity-native,oauth-native
+            config: config.ci.native-oauth.toml
+            stack: make stack-up-native-oauth COMPOSE="docker compose"
+            seed: make seed-admin-native-oauth
+            test: make test-integration-native-oauth
+    env:
+      FORSETI_CONFIG_PATH: ${{ matrix.config }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          key: ${{ matrix.features }}
 
-      # The host-side test client reaches Hydra at its issuer host
-      # (host.containers.internal:4444, see tests/integration/common.rs). A dev
-      # box resolves that via /etc/hosts; the runner doesn't, so map it here.
+      # The host-side test client reaches Hydra and the mock OIDC upstream at
+      # host.containers.internal (see tests/integration/common.rs). A dev box
+      # resolves that via /etc/hosts; the runner doesn't, so map it here.
       # Kratos -> host webhooks use host.docker.internal, handled inside the
       # container by the compose `extra_hosts: host-gateway` mapping.
-      - name: Map Hydra issuer host to loopback
+      - name: Map host.containers.internal to loopback
         run: echo "127.0.0.1 host.containers.internal" | sudo tee -a /etc/hosts
 
-      # Clean slate every run: stack-up brings the playground up and blocks
-      # until Kratos + Hydra report ready.
-      - name: Bring up Ory playground
-        run: make stack-up COMPOSE="docker compose"
-
-      # Plant a deterministic admin (password + TOTP) so the admin-gated tests
-      # run. Exports FORSETI_ADMIN_TEST_* to $GITHUB_ENV for later steps; the
-      # seeded email matches config.ci.toml's [admin].allowed_emails.
-      - name: Seed admin identity
-        run: make seed-admin COMPOSE="docker compose"
+      # Clean slate every run: the stack target blocks until its services
+      # report ready.
+      - name: Bring up the playground
+        run: ${{ matrix.stack }}
 
       - name: Build Forseti
-        run: cargo build --locked --bin forseti
+        run: cargo build --locked --bin forseti --no-default-features --features ${{ matrix.features }}
 
+      # Forseti starts before the seed: the native seeds write into forseti.db,
+      # which the server creates.
       - name: Start Forseti and wait for health
         run: |
-          FORSETI_CONFIG_PATH=config.ci.toml ./target/debug/forseti > forseti.log 2>&1 &
+          ./target/debug/forseti > forseti.log 2>&1 &
           echo $! > forseti.pid
           for i in $(seq 1 45); do
             if curl -fsS http://127.0.0.1:3000/healthz >/dev/null 2>&1; then
@@ -115,13 +139,14 @@ jobs:
           done
           echo "Forseti failed to become healthy:"; cat forseti.log; exit 1
 
-      # Provision the forseti-linux-pam device-grant client in Hydra so the
-      # device-auth tests exercise the real flow instead of skipping.
-      - name: Provision the PAM device-grant client
-        run: FORSETI_CONFIG_PATH=config.ci.toml make seed-posix-client
+      # Plant a deterministic admin (password + TOTP) and the forseti-linux-pam
+      # device-grant client. Exports FORSETI_ADMIN_TEST_* to $GITHUB_ENV for the
+      # test step; the seeded email matches [admin].allowed_emails.
+      - name: Seed the admin and the PAM device-grant client
+        run: ${{ matrix.seed }}
 
       - name: Run integration tests
-        run: make test-integration COMPOSE="docker compose"
+        run: ${{ matrix.test }}
 
       - name: Forseti logs
         if: always()

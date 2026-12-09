@@ -5,11 +5,12 @@ use anyhow::Result;
 
 use super::verification::{address_problem, too_long};
 use super::{FlowRecord, Form, PendingTraits, Submission, SubmitOutcome, Submitted};
+use crate::argon2_pool::HashError;
 use crate::audit::{AuditEvent, action, target_kind};
 use crate::backend::identity::Aal;
 use crate::identity_native::NativeBackend;
 use crate::identity_native::codes::Purpose;
-use crate::identity_native::password::{self, HashError, PasswordConfig, PolicyError};
+use crate::identity_native::password::{self, PasswordConfig, PolicyError};
 use crate::identity_native::session::Issued;
 use crate::identity_native::store::keys::{Key, NewKey};
 use crate::identity_native::store::{
@@ -593,7 +594,12 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let db = crate::db::test_pool().await;
-        let mut built = NativeBackend::build(&AppConfig::test_fixture(), &db, &[0x42; 32]);
+        let mut built = NativeBackend::build(
+            &AppConfig::test_fixture(),
+            &db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+            crate::argon2_pool::permits(),
+        );
         built.breach_check = Some(BreachCheck::at(format!("http://{addr}")));
         let backend = Arc::new(built);
         let browser = Browser::new();

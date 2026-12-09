@@ -391,6 +391,46 @@ pub async fn list_identity_sessions_all(
     clients: &KratosClients,
     identity_id: &str,
 ) -> Result<Vec<Session>> {
+    walk_identity_sessions(clients, identity_id, false).await
+}
+
+/// Admin-revoke every active session of the identity except `keep`, over every page of the
+/// listing. A session already gone counts as done. Every revoke is tried; returns how many
+/// were revoked, or an error naming how many failed.
+pub async fn admin_revoke_identity_sessions_except(
+    clients: &KratosClients,
+    identity_id: &str,
+    keep: &str,
+) -> Result<u64> {
+    let mut revoked = 0;
+    let mut failed = 0;
+    for session in walk_identity_sessions(clients, identity_id, true).await? {
+        if session.id == keep {
+            continue;
+        }
+        let req = clients
+            .kratos_admin
+            .request(Method::DELETE, &session_path(&session.id));
+        match send(req).await {
+            Ok(_) => revoked += 1,
+            Err(e) if e.is_not_found() => {}
+            Err(e) => {
+                tracing::warn!(error = %e, session_id = %session.id, "kratos admin disable_session failed");
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        anyhow::bail!("kratos admin disable_session failed for {failed} sessions");
+    }
+    Ok(revoked)
+}
+
+async fn walk_identity_sessions(
+    clients: &KratosClients,
+    identity_id: &str,
+    active_only: bool,
+) -> Result<Vec<Session>> {
     let ep = &clients.kratos_admin;
     let base = format!(
         "{}{}",
@@ -404,6 +444,9 @@ pub async fn list_identity_sessions_all(
             .http
             .get(&base)
             .query(&[("page_size", SESSION_LIST_PAGE_SIZE.to_string())]);
+        if active_only {
+            req = req.query(&[("active", "true")]);
+        }
         if let Some(tok) = page_token.as_deref() {
             req = req.query(&[("page_token", tok)]);
         }
@@ -418,7 +461,7 @@ pub async fn list_identity_sessions_all(
                 "kratos list_identity_sessions returned {status}: {body}"
             ));
         }
-        let next = super::next_link(resp.headers());
+        let next = super::next_link(resp.url(), resp.headers());
         let batch: Vec<wire::Session> = resp
             .json()
             .await

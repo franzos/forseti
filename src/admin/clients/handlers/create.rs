@@ -11,7 +11,6 @@ use crate::admin::AdminSection;
 use crate::admin::with_org;
 use crate::audit::{self, AuditCtx, action, target_kind};
 use crate::audit_metadata;
-#[cfg(feature = "oauth-native")]
 use crate::backend::OAuthBackend;
 use crate::csrf::CsrfForm;
 use crate::extractors::Csrf;
@@ -65,7 +64,16 @@ struct ClientFormTemplate {
     frontchannel_logout_uri: String,
     frontchannel_logout_uri_hint: String,
     frontchannel_logout_session_required: bool,
+    /// Hides the front-channel fields, which the native store refuses.
+    native_oauth: bool,
     token_endpoint_auth_method: String,
+    /// Native OAuth only; empty selects RS256.
+    id_token_signed_response_alg: String,
+    /// Native OAuth only: the client's public JWK Set as posted, and its URL.
+    jwks: String,
+    jwks_uri: String,
+    /// Native OAuth only: one `request_uri` per line, as posted.
+    request_uris: String,
     skip_consent: bool,
     /// Whether the audience textarea is rendered. Set per preset; always
     /// shown on edit via the show page.
@@ -144,7 +152,12 @@ impl ClientFormTemplate {
             frontchannel_logout_uri: form.frontchannel_logout_uri.clone(),
             frontchannel_logout_uri_hint: hint(|d| d.frontchannel_logout_uri_hint),
             frontchannel_logout_session_required: form.frontchannel_logout_session_required_flag(),
+            native_oauth: cfg!(feature = "oauth-native"),
             token_endpoint_auth_method: form.token_endpoint_auth_method.clone(),
+            id_token_signed_response_alg: form.id_token_signed_response_alg.clone(),
+            jwks: form.jwks.clone(),
+            jwks_uri: form.jwks_uri.clone(),
+            request_uris: form.request_uris.clone(),
             skip_consent: form.skip_consent_flag(),
             // Template flag is authoritative when a template is present;
             // otherwise a known preset honours its visibility default and an
@@ -198,6 +211,10 @@ fn seed_form_from_preset(preset: Preset) -> ClientForm {
         backchannel_logout_session_required: None,
         frontchannel_logout_session_required: None,
         token_endpoint_auth_method: defaults.token_endpoint_auth_method.to_string(),
+        id_token_signed_response_alg: String::new(),
+        jwks: String::new(),
+        jwks_uri: String::new(),
+        request_uris: String::new(),
         audience: String::new(),
         require_pkce: defaults.require_pkce.then(|| "on".to_string()),
         skip_consent: None,
@@ -533,5 +550,26 @@ mod template_seed_tests {
         // Custom-scheme mobile URIs are dropped (Hydra is HTTPS-only); the
         // third URI is Immich's HTTPS mobile relay.
         assert_eq!(lines[2], "https://YOUR_DOMAIN/api/oauth/mobile-redirect");
+    }
+
+    #[cfg(feature = "oauth-native")]
+    #[tokio::test]
+    async fn m2m_preset_creates_on_native() {
+        use crate::backend::OAuthBackend as _;
+        let cfg = crate::config::AppConfig::test_fixture();
+        let db = crate::db::test_pool().await;
+        let oauth =
+            crate::backend::build_oauth(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
+        let mut form = seed_form_from_preset(Preset::M2M);
+        form.name = "Billing worker".to_string();
+        let created = oauth
+            .create_client(form.to_oauth2_client(None))
+            .await
+            .unwrap();
+        assert_eq!(
+            created.grant_types,
+            Some(vec!["client_credentials".to_string()])
+        );
+        assert!(created.client_secret.is_some_and(|s| !s.is_empty()));
     }
 }

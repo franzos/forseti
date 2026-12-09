@@ -67,19 +67,23 @@ pub(super) fn config_for(key: &MacKey, identity_id: &str, codes: &[String]) -> L
     }
 }
 
-/// Index of the unused code `input` matches; every stored MAC is compared in constant time.
+/// Index of the unused code `input` matches under any key; every stored MAC is compared against
+/// every key's candidate in constant time.
 pub(super) fn match_unused(
     key: &MacKey,
     identity_id: &str,
     input: &str,
     config: &LookupConfig,
 ) -> Option<usize> {
-    let candidate = mac(key, identity_id, input);
+    let candidates = key.all_hex(&[identity_id, &normalize(input)]);
     let mut matched = Choice::from(0);
     let mut index = 0u64;
     for (i, code) in config.codes.iter().enumerate() {
-        let hit = code.mac.as_bytes().ct_eq(candidate.as_bytes())
-            & Choice::from(u8::from(code.used_at.is_none()));
+        let mut equal = Choice::from(0);
+        for candidate in &candidates {
+            equal |= code.mac.as_bytes().ct_eq(candidate.as_bytes());
+        }
+        let hit = equal & Choice::from(u8::from(code.used_at.is_none()));
         index.conditional_assign(&(i as u64), hit);
         matched |= hit;
     }
@@ -131,6 +135,46 @@ mod tests {
         config.codes[0].used_at = Some("2026-11-13T00:00:00Z".into());
         assert_eq!(match_unused(&k, "id-1", "abcd-efgh-ijkl", &config), None);
         assert_eq!(match_unused(&k, "id-1", "mnop-qrst-uvwx", &config), Some(1));
+    }
+
+    #[test]
+    fn codes_verify_under_a_listed_secret_and_fail_after_removal() {
+        use crate::secrets::Secrets;
+        let label = b"forseti::identity::lookup-mac::v1";
+        let (old, new) = ([0x41; 32], [0x42; 32]);
+        let codes = vec!["abcd-efgh-ijkl".to_string(), "mnop-qrst-uvwx".to_string()];
+        let config = config_for(
+            &MacKey::from_secrets(&Secrets::single(&old), label),
+            "id-1",
+            &codes,
+        );
+        let rotated = MacKey::from_secrets(&Secrets::new(vec![new.into(), old.into()]), label);
+        assert_eq!(
+            match_unused(&rotated, "id-1", "mnop-qrst-uvwx", &config),
+            Some(1)
+        );
+        assert_eq!(
+            match_unused(&rotated, "id-1", "abcd-efgh-ijkl", &config),
+            Some(0)
+        );
+        assert_eq!(
+            match_unused(&rotated, "id-2", "abcd-efgh-ijkl", &config),
+            None
+        );
+        let dropped = MacKey::from_secrets(&Secrets::single(&new), label);
+        assert_eq!(
+            match_unused(&dropped, "id-1", "abcd-efgh-ijkl", &config),
+            None
+        );
+        assert_eq!(
+            match_unused(&dropped, "id-1", "mnop-qrst-uvwx", &config),
+            None
+        );
+        let fresh = config_for(&rotated, "id-1", &codes);
+        assert_eq!(
+            match_unused(&dropped, "id-1", "abcd-efgh-ijkl", &fresh),
+            Some(0)
+        );
     }
 
     #[test]

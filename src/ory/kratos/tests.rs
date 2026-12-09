@@ -911,10 +911,6 @@ async fn list_identity_sessions_all_follows_absolute_next_links() {
         ),
         ..ok(IDENTITY_SESSIONS)
     };
-    let relative = Reply {
-        link: Some(IDENTITY_SESSIONS_LINK),
-        ..ok(IDENTITY_SESSIONS)
-    };
     let empty_with_next = Reply {
         link: Some("<http://kratos.test/x?page_token=p3>; rel=\"next\""),
         ..ok("[]")
@@ -922,15 +918,12 @@ async fn list_identity_sessions_all_follows_absolute_next_links() {
     let stub = Stub::new(vec![
         next,
         ok(IDENTITY_SESSIONS),
-        relative,
         empty_with_next,
         reply(500, "boom"),
     ])
     .await;
     let c = &stub.clients;
     assert_eq!(list_identity_sessions_all(c, "i/1").await.unwrap().len(), 8);
-    // Kratos sends relative `Link` URLs, which end the walk after one page.
-    assert_eq!(list_identity_sessions_all(c, "i").await.unwrap().len(), 4);
     assert!(list_identity_sessions_all(c, "i").await.unwrap().is_empty());
     let err = list_identity_sessions_all(c, "i").await.unwrap_err();
     assert_eq!(
@@ -948,7 +941,92 @@ async fn list_identity_sessions_all_follows_absolute_next_links() {
         "/adm/admin/identities/i%2F1/sessions",
         Some("page_size=250&page_token=p%2F2"),
     );
-    assert_eq!(seen.len(), 5);
+    assert_eq!(seen.len(), 4);
+}
+
+#[tokio::test]
+async fn list_identity_sessions_all_follows_relative_next_links() {
+    let relative = || Reply {
+        link: Some(IDENTITY_SESSIONS_LINK),
+        ..ok(IDENTITY_SESSIONS)
+    };
+    let stub = Stub::new(vec![relative(), relative(), ok(IDENTITY_SESSIONS)]).await;
+    let all = list_identity_sessions_all(&stub.clients, "i")
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 12);
+    let seen = stub.seen();
+    assert_eq!(seen.len(), 3);
+    seen[0].assert(
+        "GET",
+        "/adm/admin/identities/i/sessions",
+        Some("page_size=250"),
+    );
+    for later in &seen[1..] {
+        later.assert(
+            "GET",
+            "/adm/admin/identities/i/sessions",
+            Some("page_size=250&page_token=eyJvZmZzZXQiOiIxIiwidiI6Mn0"),
+        );
+    }
+}
+
+#[tokio::test]
+async fn revoking_identity_sessions_walks_active_pages_and_spares_one() {
+    let keep = "9f32043a-c310-42e2-83de-6cc7ba9485e8";
+    let first = Reply {
+        link: Some(IDENTITY_SESSIONS_LINK),
+        ..ok(IDENTITY_SESSIONS)
+    };
+    let mut replies = vec![first, ok("[]")];
+    replies.extend([no_content(), reply(404, ERROR_NOT_FOUND), no_content()]);
+    let stub = Stub::new(replies).await;
+    assert_eq!(
+        admin_revoke_identity_sessions_except(&stub.clients, "i/1", keep)
+            .await
+            .unwrap(),
+        2,
+        "a session already gone is not counted"
+    );
+    let seen = stub.seen();
+    seen[0].assert(
+        "GET",
+        "/adm/admin/identities/i%2F1/sessions",
+        Some("page_size=250&active=true"),
+    );
+    seen[1].assert(
+        "GET",
+        "/adm/admin/identities/i%2F1/sessions",
+        Some("page_size=250&active=true&page_token=eyJvZmZzZXQiOiIxIiwidiI6Mn0"),
+    );
+    let deleted: Vec<&str> = seen[2..].iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(
+        deleted,
+        [
+            "/adm/admin/sessions/682ef623-7845-4e74-a777-5e971b6d1cf1",
+            "/adm/admin/sessions/126ccd9f-0822-4572-8d08-ed40c487954c",
+            "/adm/admin/sessions/bfc45c96-ce3c-4180-bd75-e5b6544f4622",
+        ]
+    );
+    assert!(seen[2..].iter().all(|s| s.method == "DELETE"));
+
+    let failing = Stub::new(vec![
+        ok(IDENTITY_SESSIONS),
+        reply(500, "boom"),
+        no_content(),
+        no_content(),
+    ])
+    .await;
+    assert!(
+        admin_revoke_identity_sessions_except(&failing.clients, "i", keep)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        failing.seen().len(),
+        4,
+        "one failed revoke does not stop the rest"
+    );
 }
 
 #[tokio::test]

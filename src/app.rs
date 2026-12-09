@@ -19,13 +19,14 @@ use tower_http::trace::TraceLayer;
 use crate::audit;
 use crate::backend::OAuthBackend;
 use crate::commercial::{self, LicenseHandle};
-use crate::config::{AppConfig, DatabaseBackend, DatabaseConfig};
+use crate::config::{AppConfig, CookieSecrets, DatabaseBackend, DatabaseConfig};
 use crate::db::DbPool;
 use crate::discovery;
 use crate::handoff;
 use crate::identity;
 use crate::orgs;
 use crate::profiles;
+use crate::secrets::Secrets;
 use crate::state::AppState;
 use crate::static_assets;
 use crate::webhook;
@@ -159,11 +160,8 @@ pub(crate) async fn run() -> anyhow::Result<()> {
     let shutdown = CancellationToken::new();
 
     #[cfg(not(any(feature = "identity-native", feature = "oauth-native")))]
-    let cookie_secret =
-        resolve_cookie_secret(cfg.security.cookie_secret.as_deref(), &cfg.self_.url);
-    let identity = crate::backend::build_identity(&cfg, &db, &cookie_secret);
-
-    let oauth = crate::backend::build_oauth(&cfg, &db, &cookie_secret);
+    let cookie_secret = resolve_cookie_secret(cfg.security.cookie_secret.as_ref(), &cfg.self_.url);
+    let (identity, oauth) = crate::backend::build_backends(&cfg, &db, &cookie_secret);
     #[cfg(feature = "oauth-native")]
     oauth.init().await?;
 
@@ -262,7 +260,7 @@ pub(crate) async fn run() -> anyhow::Result<()> {
         metrics_handle.clone(),
         shutdown.clone(),
     ));
-    let ip_salt: Arc<str> = crate::audit::ip_salt(&cfg, &cookie_secret).into();
+    let ip_salt: Arc<str> = crate::audit::ip_salt(&cfg, cookie_secret.first()).into();
 
     let state = AppState {
         cfg: Arc::new(cfg),
@@ -654,9 +652,11 @@ pub(crate) fn check_native_identity(cfg: &AppConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// `[self].url` is the issuer, so it must be a bare origin; `[posix].hydra_issuer` only warns.
+/// `[self].url` is the issuer, so it must be a bare origin; the token lifetimes must fit together;
+/// `[posix].hydra_issuer` only warns.
 #[cfg(feature = "oauth-native")]
 pub(crate) fn check_native_oauth(cfg: &AppConfig) -> Result<(), String> {
+    use crate::oauth_native::{lifetimes::Lifetimes, maintenance};
     let self_url = &cfg.self_.url;
     let bare_origin = url::Url::parse(self_url).is_ok_and(|u| {
         matches!(u.scheme(), "http" | "https")
@@ -673,6 +673,7 @@ pub(crate) fn check_native_oauth(cfg: &AppConfig) -> Result<(), String> {
              the built-in OAuth server uses it as the issuer. Got {self_url:?}."
         ));
     }
+    Lifetimes::from_config(&cfg.oauth).check(maintenance::INTERVAL)?;
     if cfg.posix.hydra_issuer.is_some() {
         tracing::warn!(
             "[posix].hydra_issuer is set; it has no meaning on this build, where the issuer is \
@@ -684,12 +685,12 @@ pub(crate) fn check_native_oauth(cfg: &AppConfig) -> Result<(), String> {
 
 /// The secret seals stored keys and secrets and keys code MACs, so an ephemeral fallback is refused.
 #[cfg(any(feature = "identity-native", feature = "oauth-native"))]
-pub(crate) fn native_cookie_secret(cfg: &AppConfig) -> Arc<[u8]> {
+pub(crate) fn native_cookie_secret(cfg: &AppConfig) -> Arc<Secrets> {
     if cfg
         .security
         .cookie_secret
-        .as_deref()
-        .is_none_or(|s| s.trim().is_empty())
+        .as_ref()
+        .is_none_or(CookieSecrets::is_unset)
     {
         eprintln!(
             "config error: [security].cookie_secret must be set; the native backends \
@@ -698,7 +699,7 @@ pub(crate) fn native_cookie_secret(cfg: &AppConfig) -> Arc<[u8]> {
         );
         std::process::exit(1);
     }
-    resolve_cookie_secret(cfg.security.cookie_secret.as_deref(), &cfg.self_.url)
+    resolve_cookie_secret(cfg.security.cookie_secret.as_ref(), &cfg.self_.url)
 }
 
 /// Whether `key` is the commented example `cookie_secret` in config.example.toml.
@@ -706,56 +707,24 @@ fn is_example_cookie_secret(key: &[u8]) -> bool {
     hex::encode(key) == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 }
 
-/// Materialise the master cookie-signing secret. Hex string preferred (`openssl rand -hex 32`);
-/// a 64-char value that isn't valid hex hard-fails boot (typo guard), other lengths fall back
-/// to raw UTF-8 bytes; under 32 bytes hard-fails boot. Missing config falls back to 32
-/// per-process random bytes with a warning (cookies won't survive restart) on dev URLs, but
-/// hard-fails on a production-shaped URL: a per-process key silently rejects peers' cookies
-/// across an HA fleet.
-pub(crate) fn resolve_cookie_secret(configured: Option<&str>, self_url: &str) -> Arc<[u8]> {
-    if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
-        let key: Box<[u8]> = match hex::decode(raw) {
-            Ok(bytes) => bytes.into_boxed_slice(),
-            // 64 chars is the `openssl rand -hex 32` shape; a silent raw-bytes
-            // fallback would yield a different key than intended (HA cookie mismatch).
-            Err(_) if raw.len() == 64 => {
-                eprintln!(
-                    "config error: [security].cookie_secret is 64 characters but is not valid \
-                     hex. A 64-char secret is always treated as hex (`openssl rand -hex 32`); \
-                     fix the typo (only 0-9a-f allowed), or use a different length to opt into \
-                     raw-byte interpretation, and restart."
-                );
+/// Materialise the cookie secrets, one per configured entry, first entry first. Hex string
+/// preferred (`openssl rand -hex 32`); a 64-char value that isn't valid hex hard-fails boot (typo
+/// guard), other lengths fall back to raw UTF-8 bytes; under 32 bytes hard-fails boot, and so
+/// does an empty or duplicate entry. Missing config falls back to 32 per-process random bytes
+/// with a warning (cookies won't survive restart) on dev URLs, but hard-fails on a
+/// production-shaped URL: a per-process key silently rejects peers' cookies across an HA fleet.
+pub(crate) fn resolve_cookie_secret(
+    configured: Option<&CookieSecrets>,
+    self_url: &str,
+) -> Arc<Secrets> {
+    if let Some(configured) = configured.filter(|c| !c.is_unset()) {
+        return match cookie_secrets(configured.entries()) {
+            Ok(secrets) => Arc::new(secrets),
+            Err(msg) => {
+                eprintln!("config error: {msg}");
                 std::process::exit(1);
             }
-            Err(_) => {
-                static RAW_BYTES_WARN: std::sync::Once = std::sync::Once::new();
-                RAW_BYTES_WARN.call_once(|| {
-                    tracing::warn!(
-                        "[security].cookie_secret is not hex; interpreting it as raw UTF-8 \
-                         bytes. Prefer a hex secret from `openssl rand -hex 32`."
-                    );
-                });
-                raw.as_bytes().to_vec().into_boxed_slice()
-            }
         };
-        if key.len() < 32 {
-            eprintln!(
-                "config error: [security].cookie_secret decodes to {} bytes; a minimum of 32 \
-                 bytes is required for a strong HMAC key. Generate one with `openssl rand -hex \
-                 32` (or via FORSETI_SECURITY__COOKIE_SECRET) and restart.",
-                key.len()
-            );
-            std::process::exit(1);
-        }
-        if is_example_cookie_secret(&key) {
-            eprintln!(
-                "config error: [security].cookie_secret is the example value from \
-                 config.example.toml, which anyone can read. Generate one with `openssl rand \
-                 -hex 32` (or via FORSETI_SECURITY__COOKIE_SECRET) and restart."
-            );
-            std::process::exit(1);
-        }
-        return Arc::from(key);
     }
     if DatabaseConfig::looks_like_production(self_url) {
         eprintln!(
@@ -774,7 +743,67 @@ pub(crate) fn resolve_cookie_secret(configured: Option<&str>, self_url: &str) ->
          Flash, active-org, app-referrer and resource-claim link cookies will not survive restart. \
          Set [security].cookie_secret in production (e.g. `openssl rand -hex 32`)."
     );
-    Arc::from(bytes.to_vec().into_boxed_slice())
+    Arc::new(Secrets::single(&bytes))
+}
+
+/// Every entry decoded by [`cookie_secret_entry`]; an empty or duplicate entry is refused.
+fn cookie_secrets(entries: &[String]) -> Result<Secrets, String> {
+    let mut keys: Vec<Box<[u8]>> = Vec::with_capacity(entries.len());
+    for raw in entries {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err("[security].cookie_secret contains an empty entry".to_string());
+        }
+        let key = cookie_secret_entry(raw)?;
+        if keys.contains(&key) {
+            return Err("[security].cookie_secret contains a duplicate entry".to_string());
+        }
+        keys.push(key);
+    }
+    Ok(Secrets::new(keys))
+}
+
+/// One trimmed, non-empty entry as key bytes. Error text never echoes the value.
+fn cookie_secret_entry(raw: &str) -> Result<Box<[u8]>, String> {
+    let key: Box<[u8]> = match hex::decode(raw) {
+        Ok(bytes) => bytes.into_boxed_slice(),
+        // 64 chars is the `openssl rand -hex 32` shape; a silent raw-bytes
+        // fallback would yield a different key than intended (HA cookie mismatch).
+        Err(_) if raw.len() == 64 => {
+            return Err(
+                "[security].cookie_secret is 64 characters but is not valid \
+                 hex. A 64-char secret is always treated as hex (`openssl rand -hex 32`); \
+                 fix the typo (only 0-9a-f allowed), or use a different length to opt into \
+                 raw-byte interpretation, and restart."
+                    .to_string(),
+            );
+        }
+        Err(_) => {
+            static RAW_BYTES_WARN: std::sync::Once = std::sync::Once::new();
+            RAW_BYTES_WARN.call_once(|| {
+                tracing::warn!(
+                    "[security].cookie_secret is not hex; interpreting it as raw UTF-8 \
+                     bytes. Prefer a hex secret from `openssl rand -hex 32`."
+                );
+            });
+            raw.as_bytes().to_vec().into_boxed_slice()
+        }
+    };
+    if key.len() < 32 {
+        return Err(format!(
+            "[security].cookie_secret decodes to {} bytes; a minimum of 32 \
+             bytes is required for a strong HMAC key. Generate one with `openssl rand -hex \
+             32` (or via FORSETI_SECURITY__COOKIE_SECRET) and restart.",
+            key.len()
+        ));
+    }
+    if is_example_cookie_secret(&key) {
+        return Err("[security].cookie_secret is the example value from \
+             config.example.toml, which anyone can read. Generate one with `openssl rand \
+             -hex 32` (or via FORSETI_SECURITY__COOKIE_SECRET) and restart."
+            .to_string());
+    }
+    Ok(key)
 }
 
 async fn shutdown_signal() {
@@ -956,8 +985,8 @@ pub(crate) async fn strict_frame_for_sensitive(
 #[cfg(test)]
 mod tests {
     use super::{
-        ExtraFormAction, MAX_EXTRA_FORM_ACTION, allow_form_action_to, build_csp, csp_form_action,
-        csp_origin_source, is_example_cookie_secret, resolve_cookie_secret,
+        ExtraFormAction, MAX_EXTRA_FORM_ACTION, allow_form_action_to, build_csp, cookie_secrets,
+        csp_form_action, csp_origin_source, is_example_cookie_secret, resolve_cookie_secret,
         worker_stale_threshold_secs,
     };
 
@@ -1027,6 +1056,59 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "oauth-native")]
+    #[test]
+    fn lifetime_boot_checks() {
+        use super::check_native_oauth;
+        use crate::config::AppConfig;
+        // access, id, refresh, max age; the key the error names, or `None` when accepted.
+        for (ttls, refused) in [
+            ((None, None, None, None), None),
+            ((Some(60), Some(120), Some(3720), Some(3720)), None),
+            (
+                (Some(86_400), Some(86_400), Some(90_000), Some(90_000)),
+                None,
+            ),
+            ((Some(59), None, None, None), Some("access_token_ttl_secs")),
+            (
+                (None, None, None, Some(59)),
+                Some("refresh_token_max_age_secs"),
+            ),
+            (
+                (Some(3601), None, None, None),
+                Some("access_token_ttl_secs"),
+            ),
+            (
+                (None, Some(86_401), Some(100_000), Some(100_000)),
+                Some("id_token_ttl_secs"),
+            ),
+            ((Some(60), Some(119), None, None), Some("id_token_ttl_secs")),
+            (
+                (None, None, Some(8_000_000), None),
+                Some("refresh_token_ttl_secs"),
+            ),
+            (
+                (None, None, Some(7199), None),
+                Some("refresh_token_ttl_secs"),
+            ),
+        ] {
+            let mut cfg = AppConfig::test_fixture();
+            (
+                cfg.oauth.access_token_ttl_secs,
+                cfg.oauth.id_token_ttl_secs,
+                cfg.oauth.refresh_token_ttl_secs,
+                cfg.oauth.refresh_token_max_age_secs,
+            ) = ttls;
+            match (check_native_oauth(&cfg), refused) {
+                (Ok(()), None) => {}
+                (Err(e), Some(key)) => {
+                    assert!(e.starts_with(&format!("[oauth].{key} ")), "{ttls:?}: {e}");
+                }
+                (got, _) => panic!("{ttls:?}: {got:?}"),
+            }
+        }
+    }
+
     #[test]
     fn worker_stale_threshold_scales_with_tick_and_floors_at_20() {
         assert_eq!(worker_stale_threshold_secs(1), 20);
@@ -1039,16 +1121,45 @@ mod tests {
     #[test]
     fn cookie_secret_64_char_hex_decodes_to_32_bytes() {
         let hex64 = "ab".repeat(32);
-        let key = resolve_cookie_secret(Some(&hex64), "http://localhost:3000");
-        assert_eq!(key.len(), 32);
-        assert!(key.iter().all(|b| *b == 0xab));
+        let key = resolve_cookie_secret(Some(&hex64.as_str().into()), "http://localhost:3000");
+        assert_eq!(key.all().len(), 1);
+        assert_eq!(key.first().len(), 32);
+        assert!(key.first().iter().all(|b| *b == 0xab));
     }
 
     #[test]
     fn cookie_secret_non_hex_other_length_uses_raw_bytes() {
         let raw = "x".repeat(40);
-        let key = resolve_cookie_secret(Some(&raw), "http://localhost:3000");
-        assert_eq!(&*key, raw.as_bytes());
+        let key = resolve_cookie_secret(Some(&raw.as_str().into()), "http://localhost:3000");
+        assert_eq!(key.first(), raw.as_bytes());
+    }
+
+    #[test]
+    fn a_list_resolves_every_entry_in_order() {
+        let list = crate::config::CookieSecrets::Many(vec!["ab".repeat(32), "x".repeat(40)]);
+        let key = resolve_cookie_secret(Some(&list), "https://forseti.example.com");
+        let entries: Vec<&[u8]> = key.all().collect();
+        assert_eq!(entries, [[0xab; 32].as_slice(), "x".repeat(40).as_bytes()]);
+    }
+
+    #[test]
+    fn duplicate_or_empty_entry_is_refused() {
+        let (a, b) = ("ab".repeat(32), "cd".repeat(32));
+        assert!(cookie_secrets(&[a.clone(), b.clone()]).is_ok());
+        let empty = cookie_secrets(&[a.clone(), "  ".into()]).unwrap_err();
+        assert!(empty.contains("empty entry"), "{empty}");
+        let duplicate = cookie_secrets(&[a.clone(), b, a.clone()]).unwrap_err();
+        assert!(duplicate.contains("duplicate entry"), "{duplicate}");
+        // The same key spelled in upper-case hex is still the same key.
+        let respelled = cookie_secrets(&[a.clone(), a.to_uppercase()]).unwrap_err();
+        assert!(respelled.contains("duplicate entry"), "{respelled}");
+        let short = cookie_secrets(&[a.clone(), "ab".repeat(8)]).unwrap_err();
+        assert!(short.contains("decodes to 8 bytes"), "{short}");
+        let example = cookie_secrets(&[a, "0123456789abcdef".repeat(4)]).unwrap_err();
+        assert!(example.contains("example value"), "{example}");
+        for msg in [empty, duplicate, respelled, short, example] {
+            assert!(!msg.contains("abab") && !msg.contains("cdcd"), "{msg}");
+        }
     }
 
     #[test]
@@ -1066,7 +1177,8 @@ mod tests {
     #[test]
     fn cookie_secret_unset_on_dev_url_is_ephemeral_32_bytes() {
         let key = resolve_cookie_secret(None, "http://localhost:3000");
-        assert_eq!(key.len(), 32);
+        assert_eq!(key.all().len(), 1);
+        assert_eq!(key.first().len(), 32);
     }
 
     #[test]
@@ -1190,7 +1302,8 @@ mod tests {
             cfg.hydra.issuer = hydra_issuer.map(str::to_string);
             cfg.posix.hydra_issuer = posix_issuer.map(str::to_string);
 
-            let oauth = crate::backend::build_oauth(&cfg, &db, &[]);
+            let oauth =
+                crate::backend::build_oauth(&cfg, &db, &crate::secrets::Secrets::single(&[]));
             assert_eq!(
                 csp_form_action("http://localhost:4433", &oauth.form_action_origins(), &[]),
                 format!("'self' http://localhost:4433 {expected}"),

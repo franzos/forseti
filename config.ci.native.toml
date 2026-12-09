@@ -49,6 +49,8 @@ registration_global_rate_per_minute  = 1000
 registration_global_rate_per_hour    = 10000
 
 [identity]
+# Tests never call HaveIBeenPwned.
+password_breach_check         = false
 login_ip_rate_per_minute      = 1000
 login_ip_rate_per_hour        = 10000
 login_identifier_rate_per_15m = 1000

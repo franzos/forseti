@@ -6,10 +6,9 @@ use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
 use crate::backend::IdentityBackend;
-#[cfg(feature = "oauth-native")]
 use crate::backend::OAuthBackend;
 use crate::backend::identity::{WhoamiOutcome, address_is_verified};
-use crate::backend::oauth::LoginRequest;
+use crate::backend::oauth::{LoginAccept, LoginRequest};
 use crate::db::DbPool;
 use crate::extractors::OptionalSession;
 use crate::signed_cookie::unix_seconds_now;
@@ -42,7 +41,6 @@ pub(crate) async fn oauth_login(
     let req = match state.oauth.get_login_request(&challenge).await {
         Ok(r) => r,
         Err(e) => {
-            #[cfg(feature = "oauth-ory")]
             if let Some(gone) = e.downcast_ref::<crate::backend::oauth::ChallengeGone>() {
                 return Redirect::to(&gone.redirect_to).into_response();
             }
@@ -441,11 +439,14 @@ pub(crate) async fn oauth_login(
         .oauth
         .accept_login_request(
             &challenge,
-            &subject,
-            true,
-            remember_for,
-            amr,
-            Some(session_aal),
+            LoginAccept {
+                subject: subject.clone(),
+                remember: true,
+                remember_for,
+                amr,
+                acr: Some(session_aal),
+                auth_time: auth_time.unwrap_or_else(chrono::Utc::now),
+            },
         )
         .await
     {

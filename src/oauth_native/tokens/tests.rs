@@ -4,6 +4,8 @@ use super::*;
 use crate::backend::OAuthBackend;
 use crate::backend::oauth::OAuthClient;
 use crate::oauth_native::NativeOAuth;
+use crate::oauth_native::challenge::Resumed;
+use crate::oauth_native::lifetimes::GrantKind;
 use crate::oauth_native::test_support::*;
 
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -51,12 +53,18 @@ async fn offline_backend() -> Arc<NativeOAuth> {
     o
 }
 
+/// The `[oauth]` lifetimes, which a client without lifespan fields gets.
+fn defaults(o: &NativeOAuth) -> TokenTtls {
+    o.lifetimes
+        .for_client(&OAuthClient::default(), GrantKind::AuthorizationCode)
+}
+
 async fn redeem(o: &NativeOAuth, x: &CodeExchange<'_>) -> Result<Issued> {
-    redeem_code(&o.db, x, Utc::now()).await
+    redeem_code(&o.db, x, &defaults(o), Utc::now()).await
 }
 
 async fn rotate_now(o: &NativeOAuth, x: &RefreshExchange<'_>) -> Result<Issued> {
-    refresh(&o.db, x, Utc::now()).await
+    refresh(&o.db, x, &defaults(o), Utc::now()).await
 }
 
 /// A redeemed offline code: the grant id, the code and the refresh token.
@@ -185,9 +193,14 @@ async fn a_replayed_code_deletes_its_family() {
 
 /// An access token minted for `issued`, as the token endpoint would.
 async fn access_token(o: &NativeOAuth, client_id: &str, issued: &Issued) -> String {
-    let body = crate::oauth_native::token_endpoint::mint(o, client_id, issued, Utc::now())
+    let client = crate::oauth_native::clients::get(&o.db, client_id)
         .await
+        .unwrap()
         .unwrap();
+    let body =
+        crate::oauth_native::token_endpoint::mint(o, &client, issued, &defaults(o), Utc::now())
+            .await
+            .unwrap();
     body["access_token"].as_str().unwrap().to_string()
 }
 
@@ -246,7 +259,7 @@ async fn a_second_redeem_read_before_the_first_ends_the_winners_access_token() {
     assert!(in_force(&o, &access).await);
 
     assert_eq!(
-        refused(consume(&o.db, stale, hash, &[], true, Utc::now()).await),
+        refused(consume(&o.db, stale, hash, &[], true, &defaults(&o), Utc::now()).await),
         Invalid::Grant
     );
     assert!(!in_force(&o, &access).await);
@@ -275,7 +288,7 @@ async fn a_replayed_device_code_keeps_the_access_tokens_of_its_grant() {
 
     // A poll read before the redemption reaches the replay check inside the transaction.
     assert_eq!(
-        refused(consume(&o.db, stale, hash, &[], true, Utc::now()).await),
+        refused(consume(&o.db, stale, hash, &[], true, &defaults(&o), Utc::now()).await),
         Invalid::Grant
     );
     assert!(tokens_revoked_at(&o.db, &issued.grant.id).await.is_none());
@@ -283,24 +296,106 @@ async fn a_replayed_device_code_keeps_the_access_tokens_of_its_grant() {
 }
 
 #[tokio::test]
-async fn a_replayed_refresh_token_keeps_the_access_tokens_of_its_grant() {
+async fn refresh_replay_revokes_the_family_and_the_grant() {
     let o = offline_backend().await;
     o.init().await.unwrap();
     let (grant_id, code) = code_with(&o, "app", "alice", OFFLINE, &[API], "").await;
+    let (_, other) = code_with(&o, "app", "alice", OFFLINE, &[API], "").await;
     let issued = redeem(&o, &exchange("app", &code)).await.unwrap();
     let first = issued.refresh_token.clone().unwrap();
     let from_code = access_token(&o, "app", &issued).await;
     let rotated = rotate_now(&o, &rotate("app", &first)).await.unwrap();
     let from_refresh = access_token(&o, "app", &rotated).await;
+    let untouched = redeem(&o, &exchange("app", &other)).await.unwrap();
+    let untouched_access = access_token(&o, "app", &untouched).await;
 
     assert_eq!(
         refused(rotate_now(&o, &rotate("app", &first)).await),
         Invalid::Grant
     );
-    assert!(refresh_rows(&o.db).await.is_empty());
-    assert!(tokens_revoked_at(&o.db, &grant_id).await.is_none());
-    assert!(in_force(&o, &from_code).await);
-    assert!(in_force(&o, &from_refresh).await);
+    assert_eq!(refresh_rows(&o.db).await.len(), 1);
+    assert!(tokens_revoked_at(&o.db, &grant_id).await.is_some());
+    assert!(!in_force(&o, &from_code).await);
+    assert!(!in_force(&o, &from_refresh).await);
+    assert!(in_force(&o, &untouched_access).await);
+
+    // A rotation read before an earlier one committed reaches the replay check in the transaction.
+    let (grant_id, code) = code_with(&o, "app", "alice", OFFLINE, &[API], "").await;
+    let token = redeem(&o, &exchange("app", &code))
+        .await
+        .unwrap()
+        .refresh_token
+        .unwrap();
+    let stale = find_refresh(&o.db, &token).await.unwrap().unwrap();
+    rotate_now(&o, &rotate("app", &token)).await.unwrap();
+    assert_eq!(
+        refused(
+            rotate_row(
+                &o.db,
+                stale,
+                &rotate("app", &token),
+                &defaults(&o),
+                Utc::now()
+            )
+            .await
+        ),
+        Invalid::Grant
+    );
+    assert!(tokens_revoked_at(&o.db, &grant_id).await.is_some());
+    assert_eq!(refresh_rows(&o.db).await.len(), 1);
+}
+
+async fn set_handled_at(db: &DbPool, grant_id: &str, at: DateTime<Utc>) {
+    let (id, at) = (grant_id.to_string(), rfc3339(at));
+    let r: Result<usize> = async {
+        Ok(db_interact!(db, |c| {
+            diesel::update(oauth_consent_grants::table.find(id))
+                .set(oauth_consent_grants::handled_at.eq(at))
+                .execute(c)
+        })?)
+    }
+    .await;
+    assert_eq!(r.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn refresh_stops_at_the_absolute_lifetime() {
+    let max_age = chrono::Duration::days(90);
+    let o = offline_backend().await;
+
+    // A code exchanged near the end of the grant's lifetime gets a refresh token that ends with it.
+    let (grant_id, code) = code_with(&o, "app", "alice", OFFLINE, &[API], "").await;
+    let handled = Utc::now() - max_age + chrono::Duration::hours(1);
+    set_handled_at(&o.db, &grant_id, handled).await;
+    let first = redeem(&o, &exchange("app", &code))
+        .await
+        .unwrap()
+        .refresh_token
+        .unwrap();
+    let row = find_refresh(&o.db, &first).await.unwrap().unwrap();
+    assert_eq!(row.expires_at, rfc3339(handled + max_age));
+
+    let second = rotate_now(&o, &rotate("app", &first))
+        .await
+        .unwrap()
+        .refresh_token
+        .unwrap();
+    let row = find_refresh(&o.db, &second).await.unwrap().unwrap();
+    assert_eq!(row.expires_at, rfc3339(handled + max_age));
+
+    // Past the cap the refresh is refused and the token stays unused.
+    set_handled_at(
+        &o.db,
+        &grant_id,
+        Utc::now() - max_age - chrono::Duration::seconds(1),
+    )
+    .await;
+    assert_eq!(
+        refused(rotate_now(&o, &rotate("app", &second)).await),
+        Invalid::Grant
+    );
+    let row = find_refresh(&o.db, &second).await.unwrap().unwrap();
+    assert!(row.used_at.is_none());
 }
 
 #[tokio::test]
@@ -425,6 +520,36 @@ async fn the_redirect_uri_must_match_byte_for_byte() {
 }
 
 #[tokio::test]
+async fn code_without_redirect_uri_requires_it_absent() {
+    let o = offline_backend().await;
+    let raw = "client_id=app&response_type=code&scope=email+offline_access&state=xyz";
+    let s = start_raw(&o, raw, None).await;
+    let consent = to_consent(&o, &s, "alice", true).await;
+    let r = accept_consent(&o, &consent, &["email", "offline_access"], &[], true)
+        .await
+        .unwrap();
+    let code = match resume(&o, &s, &r).await.unwrap() {
+        Resumed::Code { delivery, code, .. } => {
+            assert_eq!(delivery.redirect_uri, REDIRECT);
+            code
+        }
+        other => panic!("expected a code, got {other:?}"),
+    };
+    for uri in [Some(REDIRECT), Some("https://app.example/other")] {
+        let x = CodeExchange {
+            redirect_uri: uri,
+            ..exchange("app", &code)
+        };
+        assert_eq!(refused(redeem(&o, &x).await), Invalid::Grant, "{uri:?}");
+    }
+    let x = CodeExchange {
+        redirect_uri: None,
+        ..exchange("app", &code)
+    };
+    assert!(redeem(&o, &x).await.is_ok());
+}
+
+#[tokio::test]
 async fn refresh_rotates_along_a_chain() {
     let o = offline_backend().await;
     let (grant_id, _, first) = offline_tokens(&o).await;
@@ -446,7 +571,7 @@ async fn refresh_rotates_along_a_chain() {
     let newest = rows.iter().find(|r| r.used_at.is_none()).unwrap();
     assert_eq!(newest.token_hash, token_hash(&current));
     let ttl = parse_time(&newest.expires_at).unwrap() - parse_time(&newest.created_at).unwrap();
-    assert_eq!(ttl.num_seconds(), REFRESH_TOKEN_TTL_SECS);
+    assert_eq!(ttl.num_seconds(), defaults(&o).refresh);
     assert_eq!(newest.auth_time, rows[0].auth_time);
     assert!(rows.iter().all(|r| r.token_hash.len() == 64));
 }
@@ -774,7 +899,16 @@ async fn approved_device_code(o: &NativeOAuth) -> String {
 }
 
 async fn redeem_device(o: &NativeOAuth, client_id: &str, secret: &str) -> Result<Issued> {
-    redeem_device_code(&o.db, client_id, &token_hash(secret), &[], true, Utc::now()).await
+    redeem_device_code(
+        &o.db,
+        client_id,
+        &token_hash(secret),
+        &[],
+        true,
+        &defaults(o),
+        Utc::now(),
+    )
+    .await
 }
 
 #[tokio::test]

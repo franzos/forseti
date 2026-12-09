@@ -4,11 +4,12 @@
 //! Every consume is a conditional `UPDATE ... WHERE used_at IS NULL AND expires_at > now`; its
 //! row count decides the outcome, so of two concurrent redeems exactly one wins on either backend.
 //! Used rows are kept so a replay can be told from an unknown value: a replayed code or refresh
-//! token deletes the refresh tokens of its family, and a replayed authorization code also sets the
-//! grant's `tokens_revoked_at`, which ends its access tokens. Access tokens issued before a device
-//! code or refresh token replay are JWTs and run out within [`super::ACCESS_TOKEN_TTL_SECS`]. Every
-//! transaction that inserts or deletes refresh tokens locks the grant first, so a family delete
-//! sees the successor of any rotation before it.
+//! token deletes the refresh tokens of its family, and a replayed authorization code or refresh
+//! token also sets the grant's `tokens_revoked_at`, which ends its access tokens. Access tokens
+//! issued before a device code replay are JWTs and run out at their `exp`. A refresh token never
+//! outlives the grant's absolute refresh lifetime. Every transaction that inserts or deletes
+//! refresh tokens locks the grant first, so a family delete sees the successor of any rotation
+//! before it.
 
 use anyhow::Result;
 use base64::Engine as _;
@@ -20,13 +21,14 @@ use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 
 use super::grants::GrantRow;
-use super::{REFRESH_TOKEN_TTL_SECS, from_json, parse_time, random_token, token_hash};
+use super::lifetimes::TokenTtls;
+use super::{from_json, parse_time, random_token, token_hash};
 use crate::db::{DbPool, rfc3339};
 use crate::schema::{oauth_authorization_codes, oauth_consent_grants, oauth_refresh_tokens};
 use crate::{db_interact, serialized_txn};
 
 /// Scopes that ask for a refresh token.
-const OFFLINE_SCOPES: [&str; 2] = ["offline", "offline_access"];
+pub(super) const OFFLINE_SCOPES: [&str; 2] = ["offline", "offline_access"];
 
 /// Why a code or refresh token request was refused, as the RFC 6749 section 5.2 error code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +80,7 @@ struct CodeRow {
     amr: String,
     family_id: String,
     used_at: Option<String>,
+    redirect_uri_sent: i32,
 }
 
 #[derive(Queryable, Selectable, Insertable, Debug, Clone)]
@@ -189,7 +192,10 @@ impl LockGrant for diesel::pg::PgConnection {
 
 /// `requested` when every entry is in `granted`, else `invalid_scope`; nothing requested keeps
 /// `granted`.
-fn narrowed_scope(granted: &[String], requested: &[String]) -> Result<Vec<String>, Invalid> {
+pub(super) fn narrowed_scope(
+    granted: &[String],
+    requested: &[String],
+) -> Result<Vec<String>, Invalid> {
     if requested.is_empty() {
         return Ok(granted.to_vec());
     }
@@ -208,7 +214,10 @@ fn narrowed_scope(granted: &[String], requested: &[String]) -> Result<Vec<String
 /// Each requested resource as the grant holds it: verbatim, else by the canonical form consent
 /// grants under. One that matches neither way is `invalid_target`; nothing requested keeps the
 /// whole audience.
-fn narrowed_audience(granted: &[String], requested: &[String]) -> Result<Vec<String>, Invalid> {
+pub(super) fn narrowed_audience(
+    granted: &[String],
+    requested: &[String],
+) -> Result<Vec<String>, Invalid> {
     use crate::oauth::canonical_resource;
     if requested.is_empty() {
         return Ok(granted.to_vec());
@@ -313,8 +322,23 @@ struct Successor<'a> {
     amr: &'a str,
 }
 
+/// [`TokenTtls::refresh_expiry`] under `grant`.
+fn refresh_expiry(
+    grant: &GrantRow,
+    ttls: &TokenTtls,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, DieselError> {
+    let handled_at =
+        parse_time(&grant.handled_at).map_err(|e| DieselError::DeserializationError(e.into()))?;
+    Ok(ttls.refresh_expiry(handled_at, now))
+}
+
 /// A fresh refresh token and the row that stores its hash.
-fn new_refresh(s: &Successor<'_>, now: DateTime<Utc>) -> (String, RefreshRow) {
+fn new_refresh(
+    s: &Successor<'_>,
+    now: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+) -> (String, RefreshRow) {
     let token = random_token();
     let row = RefreshRow {
         id: uuid::Uuid::new_v4().to_string(),
@@ -330,7 +354,7 @@ fn new_refresh(s: &Successor<'_>, now: DateTime<Utc>) -> (String, RefreshRow) {
         acr: s.acr.map(str::to_string),
         amr: s.amr.to_string(),
         created_at: rfc3339(now),
-        expires_at: rfc3339(now + chrono::Duration::seconds(REFRESH_TOKEN_TTL_SECS)),
+        expires_at: rfc3339(expires_at),
         used_at: None,
     };
     (token, row)
@@ -348,23 +372,26 @@ async fn find_code(db: &DbPool, hash: &str) -> Result<Option<CodeRow>> {
 }
 
 /// Redeems a code once. Checks run in order: the code exists and belongs to the client, it was
-/// issued to a redirect URI (a device code has none) that matches byte for byte, PKCE holds; a
-/// failure there changes nothing. Then [`consume`].
+/// issued to a redirect URI (a device code has none) that matches byte for byte, or is absent when
+/// the authorization request omitted it, PKCE holds; a failure there changes nothing. Then
+/// [`consume`].
 pub(super) async fn redeem_code(
     db: &DbPool,
     x: &CodeExchange<'_>,
+    ttls: &TokenTtls,
     now: DateTime<Utc>,
 ) -> Result<Issued> {
     let hash = token_hash(x.code);
     let row = find_code(db, &hash).await?.ok_or(Invalid::Grant)?;
+    let expected = (row.redirect_uri_sent != 0).then_some(row.redirect_uri.as_str());
     if row.client_id != x.client_id
         || row.redirect_uri.is_empty()
-        || x.redirect_uri != Some(row.redirect_uri.as_str())
+        || x.redirect_uri != expected
         || !pkce_holds(row.code_challenge.as_deref(), x.code_verifier)
     {
         return Err(Invalid::Grant.into());
     }
-    consume(db, row, hash, x.resource, x.refresh_allowed, now).await
+    consume(db, row, hash, x.resource, x.refresh_allowed, ttls, now).await
 }
 
 /// Redeems the code an approved device authorization stored under `device_code_hash`, once. It
@@ -375,6 +402,7 @@ pub(super) async fn redeem_device_code(
     device_code_hash: &str,
     resource: &[String],
     refresh_allowed: bool,
+    ttls: &TokenTtls,
     now: DateTime<Utc>,
 ) -> Result<Issued> {
     let row = find_code(db, device_code_hash)
@@ -384,18 +412,20 @@ pub(super) async fn redeem_device_code(
         return Err(Invalid::Grant.into());
     }
     let hash = device_code_hash.to_string();
-    consume(db, row, hash, resource, refresh_allowed, now).await
+    consume(db, row, hash, resource, refresh_allowed, ttls, now).await
 }
 
 /// A used authorization code revokes its family as [`revoke_refresh`] does and a used device code
 /// deletes its family's refresh tokens; an unused, unexpired one is consumed and yields the grant,
-/// with a refresh token when allowed and an offline scope was granted.
+/// with a refresh token when allowed, an offline scope was granted and the grant's absolute refresh
+/// lifetime has not passed.
 async fn consume(
     db: &DbPool,
     row: CodeRow,
     hash: String,
     resource: &[String],
     refresh_allowed: bool,
+    ttls: &TokenTtls,
     now: DateTime<Utc>,
 ) -> Result<Issued> {
     // A device code has no redirect URI; its duplicate polls land here and must not revoke.
@@ -414,6 +444,7 @@ async fn consume(
     let auth_time = parse_time(&row.auth_time)?;
     let wants_refresh = refresh_allowed && offline_granted(&scope);
 
+    let ttls = *ttls;
     let now_s = rfc3339(now);
     let (outcome, refresh_token) = {
         let row = CodeRowParts::from(&row);
@@ -456,7 +487,12 @@ async fn consume(
             else {
                 return Err(DieselError::RollbackTransaction);
             };
-            let refresh = if wants_refresh {
+            let expiry = if wants_refresh {
+                refresh_expiry(&grant, &ttls, now)?
+            } else {
+                None
+            };
+            let refresh = if let Some(expires_at) = expiry {
                 let (token, new_row) = new_refresh(
                     &Successor {
                         family_id: &row.family_id,
@@ -469,6 +505,7 @@ async fn consume(
                         amr: &row.amr,
                     },
                     now,
+                    expires_at,
                 );
                 diesel::insert_into(oauth_refresh_tokens::table)
                     .values(&new_row)
@@ -524,7 +561,8 @@ impl From<&CodeRow> for CodeRowParts {
     }
 }
 
-/// A grant revoked between the read and the consume rolls the transaction back.
+/// A grant revoked between the read and the consume, or past its absolute refresh lifetime, rolls
+/// the transaction back.
 fn rollback_as_refused<T: Default>(e: DieselError) -> Result<(Consumed, T), DieselError> {
     match e {
         DieselError::RollbackTransaction => Ok((Consumed::Refused, T::default())),
@@ -533,20 +571,33 @@ fn rollback_as_refused<T: Default>(e: DieselError) -> Result<(Consumed, T), Dies
 }
 
 /// Rotates a refresh token. Checks run in order: the token exists and belongs to the client
-/// (else nothing changes), a used token deletes its whole family, an expired one is refused, a
-/// narrower scope or resource must be within the grant. Then the token is consumed and its
-/// successor, carrying the full grant, inserted in the same transaction.
+/// (else nothing changes), a used token revokes its family as [`revoke_refresh`] does, an expired
+/// one is refused, a narrower scope or resource must be within the grant. Then the token is
+/// consumed and its successor, carrying the full grant, inserted in the same transaction; a grant
+/// past its absolute refresh lifetime is refused and the token left unused.
 pub(super) async fn refresh(
     db: &DbPool,
     x: &RefreshExchange<'_>,
+    ttls: &TokenTtls,
     now: DateTime<Utc>,
 ) -> Result<Issued> {
     let row = find_refresh(db, x.refresh_token)
         .await?
         .filter(|r| r.client_id == x.client_id)
         .ok_or(Invalid::Grant)?;
+    rotate_row(db, row, x, ttls, now).await
+}
+
+/// [`refresh`] once the token's row is read.
+async fn rotate_row(
+    db: &DbPool,
+    row: RefreshRow,
+    x: &RefreshExchange<'_>,
+    ttls: &TokenTtls,
+    now: DateTime<Utc>,
+) -> Result<Issued> {
     if row.used_at.is_some() {
-        delete_family(db, &row.grant_id, &row.family_id).await?;
+        revoke_family(db, &row.grant_id, &row.family_id, now).await?;
         return Err(Invalid::Grant.into());
     }
     let now_s = rfc3339(now);
@@ -559,6 +610,7 @@ pub(super) async fn refresh(
     let amr: Vec<String> = from_json(&row.amr)?;
     let auth_time = parse_time(&row.auth_time)?;
 
+    let ttls = *ttls;
     let (outcome, refresh_token) = {
         let row = row.clone();
         serialized_txn!(db, (Consumed, Option<String>), DieselError, |c| {
@@ -583,6 +635,9 @@ pub(super) async fn refresh(
                             .filter(oauth_refresh_tokens::family_id.eq(&row.family_id)),
                     )
                     .execute(c)?;
+                    diesel::update(oauth_consent_grants::table.find(&row.grant_id))
+                        .set(oauth_consent_grants::tokens_revoked_at.eq(Some(&now_s)))
+                        .execute(c)?;
                     return Ok((Consumed::Replayed, None));
                 }
                 return Ok((Consumed::Refused, None));
@@ -593,6 +648,9 @@ pub(super) async fn refresh(
                 .first(c)
                 .optional()?
             else {
+                return Err(DieselError::RollbackTransaction);
+            };
+            let Some(expires_at) = refresh_expiry(&grant, &ttls, now)? else {
                 return Err(DieselError::RollbackTransaction);
             };
             let (token, successor) = new_refresh(
@@ -607,6 +665,7 @@ pub(super) async fn refresh(
                     amr: &row.amr,
                 },
                 now,
+                expires_at,
             );
             diesel::insert_into(oauth_refresh_tokens::table)
                 .values(&successor)

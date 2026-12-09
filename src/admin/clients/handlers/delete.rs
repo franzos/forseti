@@ -8,7 +8,6 @@ use axum::{
 use crate::admin::with_org;
 use crate::admin::{AdminSection, ConfirmForm, ConfirmTemplate, render_admin_error};
 use crate::audit::{self, AuditCtx, action, target_kind};
-#[cfg(feature = "oauth-native")]
 use crate::backend::OAuthBackend;
 use crate::csrf::CsrfForm;
 use crate::extractors::Csrf;
@@ -27,7 +26,7 @@ pub async fn delete_confirm(client_in_scope: RequireClientInScope, csrf: Csrf) -
         body: "This permanently removes the OAuth2 client. Existing tokens issued by Hydra remain valid until their expiry — Hydra does not invalidate them on client deletion.".to_string(),
         action_url: format!("/admin/clients/{}/delete", crate::web::urlencode(&id)),
         cancel_url: format!("/admin/clients/{}", crate::web::urlencode(&id)),
-        submit_label: "Delete client",
+        submit_label: "Delete client".to_string(),
     })
 }
 

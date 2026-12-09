@@ -1690,7 +1690,8 @@ mod tests {
         use crate::backend::OAuthBackend;
         let db = temp_pool().await;
         let cfg = crate::config::AppConfig::test_fixture();
-        let oauth = crate::backend::build_oauth(&cfg, &db, &[0x42; 32]);
+        let oauth =
+            crate::backend::build_oauth(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
         let pam = crate::oauth::device::pam_client_model("forseti-linux-pam", "pam-secret");
         oauth.create_client(pam).await.unwrap();
         let other = crate::oauth::device::pam_client_model("other", "other-secret");

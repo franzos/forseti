@@ -1294,7 +1294,7 @@ mod native_callback_tests {
             sp_entity_id: None,
         });
         let db = crate::db::test_pool().await;
-        let backend = NativeBackend::new(&cfg, &db, SECRET);
+        let backend = NativeBackend::new(&cfg, &db, &crate::secrets::Secrets::single(SECRET));
         let identity = backend
             .admin_create_identity_verified("default", EMAIL, "Sam", "So")
             .await
@@ -1333,8 +1333,11 @@ mod native_callback_tests {
             o: "o1".to_string(),
         })
         .unwrap();
-        let state_value =
-            crate::saml::state_cookie(false).encode(SECRET, &payload, unix_seconds_now());
+        let state_value = crate::saml::state_cookie(false).encode(
+            &crate::secrets::Secrets::single(SECRET),
+            &payload,
+            unix_seconds_now(),
+        );
         let req = Request::get("/sso/callback?code=c0de&state=nonce-1")
             .header(header::COOKIE, format!("forseti_saml_state={state_value}"))
             .header(header::USER_AGENT, "Mozilla/5.0 sso")

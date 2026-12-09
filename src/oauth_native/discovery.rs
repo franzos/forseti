@@ -4,12 +4,21 @@ use forseti_common::{SUPPORTED_CLAIMS, SUPPORTED_SCOPES};
 use serde_json::{Value, json};
 
 use super::authorize::AUTHORIZE_PATH;
+use super::clients::JWT_BEARER;
 use super::device::{DEVICE_AUTHORIZATION_PATH, DEVICE_CODE_GRANT};
-use super::keys::ALG;
+use super::keys::Alg;
 use super::logout::LOGOUT_PATH;
 
 /// Scopes the token endpoint understands on its own, ahead of the ones the ID token builder adds.
 const BASE_SCOPES: [&str; 3] = ["offline_access", "offline", "openid"];
+
+/// Revocation authenticates clients as the token endpoint does.
+const CLIENT_AUTH_METHODS: [&str; 4] = [
+    "none",
+    "client_secret_basic",
+    "client_secret_post",
+    "private_key_jwt",
+];
 
 /// The document for `issuer` (no trailing slash). Lists only what this build serves.
 pub(crate) fn document(issuer: &str, idp_provider_ids: &[String]) -> Value {
@@ -31,13 +40,25 @@ pub(crate) fn document(issuer: &str, idp_provider_ids: &[String]) -> Value {
         "claims_supported": SUPPORTED_CLAIMS,
         "response_types_supported": ["code"],
         "response_modes_supported": ["query", "form_post"],
-        "grant_types_supported": ["authorization_code", "refresh_token", DEVICE_CODE_GRANT],
+        "grant_types_supported": [
+            "authorization_code",
+            "refresh_token",
+            DEVICE_CODE_GRANT,
+            "client_credentials",
+            JWT_BEARER,
+        ],
         "subject_types_supported": ["public"],
-        "id_token_signing_alg_values_supported": [ALG],
-        "token_endpoint_auth_methods_supported": ["none", "client_secret_basic", "client_secret_post"],
+        "id_token_signing_alg_values_supported": Alg::ALL.map(Alg::name),
+        "token_endpoint_auth_methods_supported": CLIENT_AUTH_METHODS,
+        // RFC 8414 section 2: required once private_key_jwt is listed.
+        "token_endpoint_auth_signing_alg_values_supported": Alg::ALL.map(Alg::name),
+        "revocation_endpoint_auth_methods_supported": CLIENT_AUTH_METHODS,
+        "revocation_endpoint_auth_signing_alg_values_supported": Alg::ALL.map(Alg::name),
         "code_challenge_methods_supported": ["S256"],
-        "request_parameter_supported": false,
-        "request_uri_parameter_supported": false,
+        "request_parameter_supported": true,
+        "request_uri_parameter_supported": true,
+        "require_request_uri_registration": true,
+        "request_object_signing_alg_values_supported": Alg::ALL.map(Alg::name),
         "backchannel_logout_supported": true,
         "backchannel_logout_session_supported": true,
         "prompt_values_supported": ["none", "login", "consent", "create"],
@@ -89,16 +110,24 @@ mod tests {
                 "response_modes_supported": ["query", "form_post"],
                 "grant_types_supported": [
                     "authorization_code", "refresh_token",
-                    "urn:ietf:params:oauth:grant-type:device_code"
+                    "urn:ietf:params:oauth:grant-type:device_code", "client_credentials",
+                    "urn:ietf:params:oauth:grant-type:jwt-bearer"
                 ],
                 "subject_types_supported": ["public"],
-                "id_token_signing_alg_values_supported": ["RS256"],
+                "id_token_signing_alg_values_supported": ["RS256", "ES256"],
                 "token_endpoint_auth_methods_supported": [
-                    "none", "client_secret_basic", "client_secret_post"
+                    "none", "client_secret_basic", "client_secret_post", "private_key_jwt"
                 ],
+                "token_endpoint_auth_signing_alg_values_supported": ["RS256", "ES256"],
+                "revocation_endpoint_auth_methods_supported": [
+                    "none", "client_secret_basic", "client_secret_post", "private_key_jwt"
+                ],
+                "revocation_endpoint_auth_signing_alg_values_supported": ["RS256", "ES256"],
                 "code_challenge_methods_supported": ["S256"],
-                "request_parameter_supported": false,
-                "request_uri_parameter_supported": false,
+                "request_parameter_supported": true,
+                "request_uri_parameter_supported": true,
+                "require_request_uri_registration": true,
+                "request_object_signing_alg_values_supported": ["RS256", "ES256"],
                 "backchannel_logout_supported": true,
                 "backchannel_logout_session_supported": true,
                 "prompt_values_supported": ["none", "login", "consent", "create"],
@@ -150,6 +179,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn request_flags_are_true() {
+        let doc = document(ISSUER, &[]);
+        for flag in [
+            "request_parameter_supported",
+            "request_uri_parameter_supported",
+            "require_request_uri_registration",
+        ] {
+            assert_eq!(doc[flag], true, "{flag}");
+        }
+        assert_eq!(
+            doc["request_object_signing_alg_values_supported"],
+            json!(["RS256", "ES256"])
+        );
+    }
+
+    #[tokio::test]
+    async fn id_token_algs_include_rs256() {
+        let doc = document(ISSUER, &[]);
+        let algs = &doc["id_token_signing_alg_values_supported"];
+        // OIDC Discovery 1.0 section 3: "The algorithm RS256 MUST be included."
+        assert_eq!(algs, &json!(["RS256", "ES256"]));
+        let keys = crate::oauth_native::keys::load_or_bootstrap(
+            &crate::db::test_pool().await,
+            &crate::seal::SealKey::new(&[1; 32]),
+        )
+        .await
+        .unwrap();
+        for name in algs.as_array().unwrap() {
+            let alg = Alg::from_name(name.as_str().unwrap()).unwrap();
+            let kid = &keys.signing_for(alg).kid;
+            assert_eq!(keys.verifying(kid).unwrap().0, alg);
+        }
+    }
+
     #[tokio::test]
     async fn trailing_slash_in_self_url_yields_the_same_document() {
         let db = crate::db::test_pool().await;
@@ -157,10 +221,11 @@ mod tests {
         for url in [ISSUER, "https://id.example.com/"] {
             let mut cfg = AppConfig::test_fixture();
             cfg.self_.url = url.to_string();
-            let (_, raw) = NativeOAuth::new(&cfg, &db, &[0x42; 32])
-                .fetch_discovery()
-                .await
-                .unwrap();
+            let (_, raw) =
+                NativeOAuth::new(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]))
+                    .fetch_discovery()
+                    .await
+                    .unwrap();
             docs.push(raw);
         }
         assert_eq!(docs[0], docs[1]);

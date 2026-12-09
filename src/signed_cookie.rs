@@ -11,6 +11,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 use crate::cookies::read_cookie;
+use crate::secrets::Secrets;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -53,9 +54,10 @@ impl<'a> SignedCookie<'a> {
         format!("{}|{}|{now_secs}.{payload_hex}", self.name, self.path)
     }
 
-    /// Build the `<ts>.<hex_payload>.<hex_mac>` value (no cookie attributes; see [`Self::set_header`]).
-    pub fn encode(&self, secret: &[u8], payload: &[u8], now_secs: u64) -> String {
-        let key = self.derive_key(secret);
+    /// Build the `<ts>.<hex_payload>.<hex_mac>` value under the first secret (no cookie
+    /// attributes; see [`Self::set_header`]).
+    pub fn encode(&self, secrets: &Secrets, payload: &[u8], now_secs: u64) -> String {
+        let key = self.derive_key(secrets.first());
         let payload_hex = hex::encode(payload);
         let mut mac = HmacSha256::new_from_slice(&key).expect("HMAC-SHA256 accepts any key length");
         mac.update(self.mac_input(now_secs, &payload_hex).as_bytes());
@@ -64,8 +66,8 @@ impl<'a> SignedCookie<'a> {
     }
 
     /// Read + verify the cookie off `headers`; payload bytes on success, `None` on any failure.
-    pub fn decode(&self, secret: &[u8], headers: &HeaderMap, now_secs: u64) -> Option<Vec<u8>> {
-        self.decode_with_issued_at(secret, headers, now_secs)
+    pub fn decode(&self, secrets: &Secrets, headers: &HeaderMap, now_secs: u64) -> Option<Vec<u8>> {
+        self.decode_with_issued_at(secrets, headers, now_secs)
             .map(|(_, payload)| payload)
     }
 
@@ -73,15 +75,21 @@ impl<'a> SignedCookie<'a> {
     /// enforce a shorter window than the cookie's own TTL on some payloads.
     pub fn decode_with_issued_at(
         &self,
-        secret: &[u8],
+        secrets: &Secrets,
         headers: &HeaderMap,
         now_secs: u64,
     ) -> Option<(u64, Vec<u8>)> {
-        self.verify(secret, &read_cookie(headers, self.name)?, now_secs)
+        self.verify(secrets, &read_cookie(headers, self.name)?, now_secs)
     }
 
     /// [`Self::decode_with_issued_at`] over one raw value presented under this cookie's name.
-    pub(crate) fn verify(&self, secret: &[u8], raw: &str, now_secs: u64) -> Option<(u64, Vec<u8>)> {
+    /// A value signed under any of `secrets` verifies.
+    pub(crate) fn verify(
+        &self,
+        secrets: &Secrets,
+        raw: &str,
+        now_secs: u64,
+    ) -> Option<(u64, Vec<u8>)> {
         let parts: Vec<&str> = raw.splitn(3, '.').collect();
         if parts.len() != 3 {
             return None;
@@ -95,11 +103,17 @@ impl<'a> SignedCookie<'a> {
         {
             return None;
         }
-        let key = self.derive_key(secret);
-        let mut mac = HmacSha256::new_from_slice(&key).expect("HMAC-SHA256 accepts any key length");
-        mac.update(self.mac_input(ts, parts[1]).as_bytes());
-        mac.verify_slice(&tag).ok()?;
-        Some((ts, payload))
+        let input = self.mac_input(ts, parts[1]);
+        // Every entry is checked, so the time taken does not say which one matched.
+        let mut valid = false;
+        for secret in secrets.all() {
+            let key = self.derive_key(secret);
+            let mut mac =
+                HmacSha256::new_from_slice(&key).expect("HMAC-SHA256 accepts any key length");
+            mac.update(input.as_bytes());
+            valid |= mac.verify_slice(&tag).is_ok();
+        }
+        valid.then_some((ts, payload))
     }
 
     /// Full `Set-Cookie` value carrying `encoded` (typically from [`Self::encode`]).
@@ -159,7 +173,7 @@ mod tests {
     #[test]
     fn round_trip_returns_payload() {
         let codec = sc();
-        let secret = b"operator-secret-32-bytes-of-key!";
+        let secret = &Secrets::single(b"operator-secret-32-bytes-of-key!");
         let now = 1_700_000_000;
         let encoded = codec.encode(secret, b"hello", now);
         let headers = headers_with("test_cookie", &encoded);
@@ -172,7 +186,7 @@ mod tests {
     #[test]
     fn a_future_timestamp_beyond_skew_is_refused() {
         let codec = sc();
-        let secret = b"operator-secret-32-bytes-of-key!";
+        let secret = &Secrets::single(b"operator-secret-32-bytes-of-key!");
         let now = 1_700_000_000;
         let near = codec.encode(secret, b"x", now + MAX_FUTURE_SKEW_SECS);
         let far = codec.encode(secret, b"x", now + MAX_FUTURE_SKEW_SECS + 1);
@@ -191,7 +205,7 @@ mod tests {
     #[test]
     fn tampered_mac_returns_none() {
         let codec = sc();
-        let secret = b"operator-secret";
+        let secret = &Secrets::single(b"operator-secret");
         let now = 1_700_000_000;
         let encoded = codec.encode(secret, b"hello", now);
         let mut b = encoded.into_bytes();
@@ -205,7 +219,7 @@ mod tests {
     #[test]
     fn stale_returns_none() {
         let codec = sc();
-        let secret = b"operator-secret";
+        let secret = &Secrets::single(b"operator-secret");
         let encoded = codec.encode(secret, b"hello", 1_700_000_000);
         let headers = headers_with("test_cookie", &encoded);
         assert!(codec.decode(secret, &headers, 1_700_000_000 + 61).is_none());
@@ -214,14 +228,39 @@ mod tests {
     #[test]
     fn wrong_secret_returns_none() {
         let codec = sc();
-        let encoded = codec.encode(b"secret-a", b"hello", 1_700_000_000);
+        let encoded = codec.encode(&Secrets::single(b"secret-a"), b"hello", 1_700_000_000);
         let headers = headers_with("test_cookie", &encoded);
-        assert!(codec.decode(b"secret-b", &headers, 1_700_000_000).is_none());
+        assert!(
+            codec
+                .decode(&Secrets::single(b"secret-b"), &headers, 1_700_000_000)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn decode_accepts_a_value_signed_under_any_entry() {
+        let codec = sc();
+        let now = 1_700_000_000;
+        let (old, new) = (b"secret-old".as_slice(), b"secret-new".as_slice());
+        let list = Secrets::new(vec![new.into(), old.into()]);
+        let under_old = codec.encode(&Secrets::single(old), b"a", now);
+        let under_new = codec.encode(&Secrets::single(new), b"b", now);
+        assert_eq!(codec.encode(&list, b"b", now), under_new);
+        for (encoded, payload) in [(under_old, b"a"), (under_new, b"b")] {
+            let headers = headers_with("test_cookie", &encoded);
+            assert_eq!(
+                codec.decode(&list, &headers, now).as_deref(),
+                Some(payload.as_slice())
+            );
+        }
+        let foreign = codec.encode(&Secrets::single(b"secret-gone"), b"c", now);
+        let headers = headers_with("test_cookie", &foreign);
+        assert!(codec.decode(&list, &headers, now).is_none());
     }
 
     #[test]
     fn a_value_does_not_verify_under_a_different_cookie_name() {
-        let secret = b"operator-secret-32-bytes-of-key!";
+        let secret = &Secrets::single(b"operator-secret-32-bytes-of-key!");
         let now = 1_700_000_000;
         let a = SignedCookie {
             name: "flash_a",
@@ -248,7 +287,7 @@ mod tests {
 
     #[test]
     fn a_value_does_not_verify_under_a_different_path() {
-        let secret = b"operator-secret-32-bytes-of-key!";
+        let secret = &Secrets::single(b"operator-secret-32-bytes-of-key!");
         let now = 1_700_000_000;
         let root = SignedCookie {
             name: "flash",
@@ -303,21 +342,21 @@ mod tests {
     fn missing_cookie_returns_none() {
         let codec = sc();
         let headers = HeaderMap::new();
-        assert!(codec.decode(b"k", &headers, 0).is_none());
+        assert!(codec.decode(&Secrets::single(b"k"), &headers, 0).is_none());
     }
 
     #[test]
     fn wrong_part_count_returns_none() {
         let codec = sc();
         let headers = headers_with("test_cookie", "only.two");
-        assert!(codec.decode(b"k", &headers, 0).is_none());
+        assert!(codec.decode(&Secrets::single(b"k"), &headers, 0).is_none());
     }
 
     #[test]
     fn mangled_hex_returns_none() {
         let codec = sc();
         let headers = headers_with("test_cookie", "1.nothex.deadbeef");
-        assert!(codec.decode(b"k", &headers, 0).is_none());
+        assert!(codec.decode(&Secrets::single(b"k"), &headers, 0).is_none());
     }
 
     #[test]

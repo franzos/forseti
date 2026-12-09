@@ -153,7 +153,12 @@ async fn poll_at(
     now: DateTime<Utc>,
 ) -> Polled {
     let client = registered(o, client_id).await;
-    poll(&o.db, &client, device_code, &[], now).await.unwrap()
+    let ttls = o
+        .lifetimes
+        .for_client(&client, GrantKind::DeviceAuthorization);
+    poll(&o.db, &client, device_code, &[], &ttls, now)
+        .await
+        .unwrap()
 }
 
 fn refusal(r: Result<DeviceAuthorization>) -> Refused {
@@ -272,14 +277,7 @@ async fn to_device_consent(app: &axum::Router, o: &NativeOAuth) -> (String, Stri
     assert!(!req.skip);
     let sid = req.session_id.unwrap();
     let resume = o
-        .accept_login_request(
-            &challenge,
-            "alice",
-            true,
-            86_400,
-            strings(&["pwd"]),
-            Some("aal1".to_string()),
-        )
+        .accept_login_request(&challenge, login_accept("alice", true))
         .await
         .unwrap()
         .redirect_to;
@@ -318,7 +316,7 @@ async fn a_device_authorization_approved_in_the_browser_redeems_at_the_token_end
             &consent,
             strings(&["openid", "offline_access"]),
             vec![],
-            false,
+            crate::backend::oauth::GrantPath::Interactive { remember: false },
             json!({"email": "alice@example.com"}),
             serde_json::Map::new(),
         )
@@ -795,7 +793,13 @@ fn id_token_with(o: &NativeOAuth, claims: &[(&str, Value)]) -> String {
     for (k, v) in claims {
         all[*k] = v.clone();
     }
-    jwt::sign(&o.keys().unwrap(), Typ::IdToken, &all).unwrap()
+    jwt::sign(
+        &o.keys().unwrap(),
+        crate::oauth_native::Alg::Rs256,
+        Typ::IdToken,
+        &all,
+    )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -845,7 +849,13 @@ async fn verify_id_token_checks_issuer_audience_and_iat() {
         );
     }
     let all = json!({"iss": ISSUER, "sub": "alice", "aud": [DEV], "iat": now, "exp": now + 600});
-    let access_typed = jwt::sign(&o.keys().unwrap(), Typ::AccessToken, &all).unwrap();
+    let access_typed = jwt::sign(
+        &o.keys().unwrap(),
+        crate::oauth_native::Alg::Rs256,
+        Typ::AccessToken,
+        &all,
+    )
+    .unwrap();
     assert!(
         verify_id_token(o, &access_typed, ISSUER, DEV, 60)
             .await
@@ -923,7 +933,7 @@ async fn the_trait_methods_run_the_same_rules_in_process() {
     let DeviceTokenOutcome::Token(tokens) = poll(a.device_code.clone()).await else {
         panic!("expected tokens");
     };
-    assert_eq!(tokens.expires_in, ACCESS_TOKEN_TTL_SECS);
+    assert_eq!(tokens.expires_in, 300);
     let id_token = tokens.id_token.as_deref().unwrap();
     let claims = o
         .verify_id_token(id_token, o.issuer(), pam_id, 60)
@@ -994,9 +1004,12 @@ async fn concurrent_polls_of_an_approved_device_code_redeem_once_on_postgres() {
             .unwrap();
         approve_device(&o, &issued.device_code, &subject, OFFLINE).await;
         let now = Utc::now();
+        let ttls = o
+            .lifetimes
+            .for_client(&client, GrantKind::DeviceAuthorization);
         let (ra, rb) = tokio::join!(
-            poll(&a.db, &client, &issued.device_code, &[], now),
-            poll(&b.db, &client, &issued.device_code, &[], now)
+            poll(&a.db, &client, &issued.device_code, &[], &ttls, now),
+            poll(&b.db, &client, &issued.device_code, &[], &ttls, now)
         );
         let won = [ra, rb]
             .into_iter()

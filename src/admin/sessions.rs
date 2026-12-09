@@ -180,7 +180,7 @@ pub async fn revoke_confirm(Path(id): Path<String>, admin: RequireAdmin, csrf: C
         body: "The session will be terminated immediately. If this is your own session you'll be signed out.".to_string(),
         action_url,
         cancel_url,
-        submit_label: "Revoke session",
+        submit_label: "Revoke session".to_string(),
     })
 }
 

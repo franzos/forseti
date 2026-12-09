@@ -678,21 +678,67 @@ pub(super) async fn revoke_by_token(db: &DbPool, token: &str) -> Result<bool> {
     Ok(revoked > 0)
 }
 
+#[diesel::dsl::auto_type]
+fn revoke_live_except(identity_id: String, keep: String, now: String, at: String) -> _ {
+    diesel::dsl::update(
+        identity_sessions::table
+            .filter(identity_sessions::identity_id.eq(identity_id))
+            .filter(identity_sessions::revoked_at.is_null())
+            .filter(identity_sessions::expires_at.gt(now))
+            .filter(identity_sessions::id.ne(keep)),
+    )
+    .set(identity_sessions::revoked_at.eq(at))
+}
+
+#[diesel::dsl::auto_type]
+fn revoke_live_below_aal2(identity_id: String, now: String, at: String) -> _ {
+    diesel::dsl::update(
+        identity_sessions::table
+            .filter(identity_sessions::identity_id.eq(identity_id))
+            .filter(identity_sessions::revoked_at.is_null())
+            .filter(identity_sessions::expires_at.gt(now))
+            .filter(identity_sessions::aal.ne("aal2")),
+    )
+    .set(identity_sessions::revoked_at.eq(at))
+}
+
+/// [`revoke_all`] on the caller's connection, inside its transaction.
+pub(super) fn revoke_live_in<C>(
+    conn: &mut C,
+    identity_id: &str,
+    keep: Option<&str>,
+    now: &str,
+) -> QueryResult<usize>
+where
+    C: Connection,
+    revoke_live_except: diesel::query_dsl::methods::ExecuteDsl<C>,
+{
+    // Session ids are never empty, so no `keep` spares nothing.
+    revoke_live_except(
+        identity_id.to_string(),
+        keep.unwrap_or("").to_string(),
+        now.to_string(),
+        now.to_string(),
+    )
+    .execute(conn)
+}
+
+/// Revoke the identity's live sessions below AAL2 on the caller's connection, inside its
+/// transaction; returns how many.
+pub(super) fn revoke_below_aal2<C>(conn: &mut C, identity_id: &str, now: &str) -> QueryResult<usize>
+where
+    C: Connection,
+    revoke_live_below_aal2: diesel::query_dsl::methods::ExecuteDsl<C>,
+{
+    revoke_live_below_aal2(identity_id.to_string(), now.to_string(), now.to_string()).execute(conn)
+}
+
 /// Revoke every live session of an identity except `keep`; returns how many were revoked.
 pub(super) async fn revoke_all(db: &DbPool, identity_id: &str, keep: Option<&str>) -> Result<u64> {
-    // Session ids are never empty, so no `keep` spares nothing.
-    let (identity_id, keep) = (identity_id.to_string(), keep.unwrap_or("").to_string());
+    let (identity_id, keep) = (identity_id.to_string(), keep.map(str::to_string));
     let now = crate::db::now_rfc3339();
     let revoked = db_interact!(db, |c| {
-        diesel::update(
-            identity_sessions::table
-                .filter(identity_sessions::identity_id.eq(&identity_id))
-                .filter(identity_sessions::revoked_at.is_null())
-                .filter(identity_sessions::expires_at.gt(&now))
-                .filter(identity_sessions::id.ne(&keep)),
-        )
-        .set(identity_sessions::revoked_at.eq(&now))
-        .execute(c)
+        revoke_live_in(c, &identity_id, keep.as_deref(), &now)
     })?;
     Ok(u64::try_from(revoked).unwrap_or(0))
 }
@@ -996,7 +1042,7 @@ mod tests {
 
         let mut cfg = crate::config::AppConfig::test_fixture();
         cfg.self_.url = "https://id.example.test".into();
-        let https = NativeBackend::new(&cfg, &db, &[0x42; 32]);
+        let https = NativeBackend::new(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
         assert!(matches!(
             https.whoami(Some(&host_prefixed)).await.unwrap(),
             WhoamiOutcome::Ok(_)

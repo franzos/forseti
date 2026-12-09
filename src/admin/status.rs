@@ -8,7 +8,6 @@ use axum::{extract::State, response::Response};
 
 use crate::admin::{AdminSection, FORSETI_VERSION};
 use crate::backend::IdentityBackend;
-#[cfg(feature = "oauth-native")]
 use crate::backend::OAuthBackend;
 use crate::backend::identity::CourierStatus;
 use crate::config::{DatabaseBackend, DatabaseConfig};

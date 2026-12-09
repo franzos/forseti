@@ -2,19 +2,20 @@
 //! uses, and client authentication for the token endpoint.
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use anyhow::{Context as _, Result, anyhow};
-use argon2::password_hash::rand_core::OsRng;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::{Algorithm, Argon2, Params, Version};
+use anyhow::{Context as _, Result};
 use diesel::prelude::*;
 use diesel::result::{DatabaseErrorKind, Error as DieselError};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
+use sha2::{Digest as _, Sha256};
+use subtle::ConstantTimeEq as _;
 use tokio::sync::Semaphore;
 
+use super::assertion;
+use super::keys::{Alg, CLIENT_ALG_FIELD};
+use crate::argon2_pool::{self, HashError};
 use crate::backend::oauth::OAuthClient;
 use crate::db::{DbPool, now_rfc3339};
 use crate::db_interact;
@@ -24,8 +25,17 @@ use crate::schema::oauth_clients;
 pub(crate) const AUTH_NONE: &str = "none";
 pub(crate) const AUTH_BASIC: &str = "client_secret_basic";
 pub(crate) const AUTH_POST: &str = "client_secret_post";
+pub(crate) const AUTH_PRIVATE_KEY_JWT: &str = "private_key_jwt";
 
 const MAX_PAGE_SIZE: i64 = 500;
+
+/// The client's registered request object URIs (OIDC Registration section 2).
+pub(super) const REQUEST_URIS_FIELD: &str = "request_uris";
+/// The algorithm the client's request objects must use, when set.
+pub(super) const REQUEST_OBJECT_ALG_FIELD: &str = "request_object_signing_alg";
+const MAX_REQUEST_URIS: usize = 20;
+/// RFC 9101 section 5.2: a request URI "SHOULD NOT exceed 512 ASCII characters".
+const MAX_REQUEST_URI_BYTES: usize = 512;
 
 /// Lowercase, as `Url::scheme` returns them.
 pub(crate) const REFUSED_SCHEMES: &[&str] = &["javascript", "data", "vbscript", "file", "blob"];
@@ -33,16 +43,8 @@ pub(crate) const REFUSED_SCHEMES: &[&str] = &["javascript", "data", "vbscript", 
 /// Longer presented secrets are a mismatch; generated ones are 40 bytes.
 const MAX_SECRET_BYTES: usize = 512;
 
-// The identity password parameters: OWASP Password Storage Cheat Sheet, first Argon2id configuration.
-const ARGON2_M_KIB: u32 = 19_456;
-const ARGON2_T: u32 = 2;
-const ARGON2_P: u32 = 1;
-
-/// Verified when there is no registered hash to check, so a refusal costs one Argon2 run.
-const DUMMY_PHC: &str = "$argon2id$v=19$m=19456,t=2,p=1$c1NSVVc4ODVMSk9RdGZJOGgxdmduZw$7NbJXi95HFEt7hF767fIYjodMRP3AW8Zzccp8Ropi7c";
-
-/// Longest wait for a hashing permit.
-const PERMIT_WAIT: Duration = Duration::from_secs(3);
+/// Marks a stored generated secret: the prefix, then its SHA-256 in 64 lowercase hex digits.
+const SHA256_PREFIX: &str = "sha256$";
 
 /// Client fields that have a column, or that the store sets itself; never kept in `extra`.
 const NOT_EXTRA: &[&str] = &[
@@ -89,23 +91,6 @@ impl std::fmt::Display for ClientError {
 
 impl std::error::Error for ClientError {}
 
-#[derive(Debug)]
-enum HashError {
-    Busy,
-    Failed(anyhow::Error),
-}
-
-impl std::fmt::Display for HashError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Busy => f.write_str("client secret hashing is at capacity"),
-            Self::Failed(e) => write!(f, "{e:#}"),
-        }
-    }
-}
-
-impl std::error::Error for HashError {}
-
 /// Why client authentication did not produce a client.
 #[derive(Debug)]
 pub(crate) enum ClientAuthError {
@@ -151,67 +136,59 @@ pub(crate) enum ClientCredentials<'a> {
     },
 }
 
-fn argon2() -> Argon2<'static> {
-    let params = Params::new(ARGON2_M_KIB, ARGON2_T, ARGON2_P, None)
-        .expect("static Argon2 params are valid");
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-}
-
 /// Argon2id PHC string of a client secret, on the calling thread.
 pub fn hash_secret(secret: &str) -> Result<String> {
-    let salt = SaltString::generate(&mut OsRng);
-    argon2()
-        .hash_password(secret.as_bytes(), &salt)
-        .map(|h| h.to_string())
-        .map_err(|e| anyhow!("argon2 hash: {e}"))
+    argon2_pool::hash_blocking(secret.as_bytes())
 }
 
-/// Whether `secret` matches `phc`. Without a usable `phc`, or for a secret over
-/// [`MAX_SECRET_BYTES`], the dummy hash is verified instead, over at most that many bytes.
-fn verify_secret(secret: &str, phc: Option<&str>) -> bool {
-    let presented = secret.as_bytes();
-    let dummy = || {
-        let parsed = PasswordHash::new(DUMMY_PHC).expect("DUMMY_PHC is a valid PHC string");
-        let bounded = &presented[..presented.len().min(MAX_SECRET_BYTES)];
-        let _ = argon2().verify_password(bounded, &parsed);
-        false
-    };
-    if presented.len() > MAX_SECRET_BYTES {
-        return dummy();
-    }
-    let Some(phc) = phc else {
-        return dummy();
-    };
-    match PasswordHash::new(phc) {
-        Ok(parsed) => argon2().verify_password(secret.as_bytes(), &parsed).is_ok(),
+async fn hash_argon2(permits: &Arc<Semaphore>, secret: &str) -> Result<String> {
+    Ok(argon2_pool::hash(permits, secret.to_string()).await?)
+}
+
+/// Stored form of a generated secret. Its 40 random characters need no work factor, and a plain
+/// digest, unlike an HMAC, outlives a `cookie_secret` rotation.
+fn sha256_hash(secret: &str) -> String {
+    format!(
+        "{SHA256_PREFIX}{}",
+        crate::seal::sha256_hex(secret.as_bytes())
+    )
+}
+
+/// Whether `secret` has the digest `stored_hex`, compared in constant time. Without a readable
+/// `stored_hex` the digest is compared against zeroes and the answer is `false`.
+fn sha256_matches(secret: &str, stored_hex: Option<&str>) -> bool {
+    let presented = Sha256::digest(secret.as_bytes());
+    let mut expected = [0u8; 32];
+    let readable = stored_hex.is_some_and(|h| match hex::decode_to_slice(h, &mut expected) {
+        Ok(()) => true,
         Err(e) => {
-            tracing::error!(error = %e, "stored client secret hash is not a PHC string");
-            dummy()
+            tracing::error!(error = %e, "stored client secret digest is not 64 hex digits");
+            false
         }
-    }
+    });
+    bool::from(presented.as_slice().ct_eq(&expected[..])) && readable
 }
 
-/// Runs `f` on the blocking pool once a permit is free.
-async fn off_runtime<T: Send + 'static>(
+/// Whether `secret` matches the stored value: by digest without a permit for a `sha256$` one, by
+/// Argon2 for any other, by a digest compare that fails for none. An over-long `secret` is a
+/// mismatch without either.
+async fn secret_matches(
     permits: &Arc<Semaphore>,
-    f: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, HashError> {
-    let permit = match tokio::time::timeout(PERMIT_WAIT, permits.clone().acquire_owned()).await {
-        Ok(Ok(permit)) => permit,
-        Ok(Err(_)) => return Err(HashError::Failed(anyhow!("hash semaphore closed"))),
-        Err(_) => return Err(HashError::Busy),
-    };
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        f()
-    })
-    .await
-    .map_err(|e| HashError::Failed(anyhow!("argon2 task: {e}")))
-}
-
-async fn hash_off_runtime(permits: &Arc<Semaphore>, secret: &str) -> Result<String> {
-    let secret = secret.to_string();
-    off_runtime(permits, move || hash_secret(&secret)).await?
+    secret: &str,
+    stored: Option<&str>,
+) -> Result<bool, HashError> {
+    if secret.len() > MAX_SECRET_BYTES {
+        return Ok(false);
+    }
+    match stored {
+        Some(phc) if !phc.starts_with(SHA256_PREFIX) => {
+            argon2_pool::verify(permits, secret.to_string(), Some(phc.to_string())).await
+        }
+        _ => Ok(sha256_matches(
+            secret,
+            stored.and_then(|s| s.strip_prefix(SHA256_PREFIX)),
+        )),
+    }
 }
 
 #[derive(Queryable, Selectable)]
@@ -278,9 +255,10 @@ struct NewRow {
 fn auth_method(c: &OAuthClient) -> Result<String, ClientError> {
     match c.token_endpoint_auth_method.as_deref().unwrap_or_default() {
         "" => Ok(AUTH_BASIC.to_string()),
-        m @ (AUTH_NONE | AUTH_BASIC | AUTH_POST) => Ok(m.to_string()),
+        m @ (AUTH_NONE | AUTH_BASIC | AUTH_POST | AUTH_PRIVATE_KEY_JWT) => Ok(m.to_string()),
         _ => Err(ClientError::Invalid(
-            "token_endpoint_auth_method must be none, client_secret_basic or client_secret_post",
+            "token_endpoint_auth_method must be none, client_secret_basic, client_secret_post or \
+             private_key_jwt",
         )),
     }
 }
@@ -318,7 +296,26 @@ pub(crate) fn acceptable_web_uri(raw: &str) -> bool {
         && url::Url::parse(raw).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
 }
 
-fn check_uris(c: &OAuthClient) -> Result<(), ClientError> {
+fn check_uris(c: &OAuthClient, method: &str) -> Result<(), ClientError> {
+    if c.frontchannel_logout_uri
+        .as_ref()
+        .is_some_and(|u| !u.is_empty())
+    {
+        return Err(ClientError::Invalid(
+            "frontchannel_logout_uri is not supported",
+        ));
+    }
+    // Back-Channel Logout 1.0 section 2.2: http only for confidential clients.
+    let http_backchannel = c
+        .backchannel_logout_uri
+        .as_deref()
+        .and_then(|u| url::Url::parse(u).ok())
+        .is_some_and(|u| u.scheme() == "http");
+    if http_backchannel && method == AUTH_NONE {
+        return Err(ClientError::Invalid(
+            "an http backchannel_logout_uri needs a confidential client",
+        ));
+    }
     let uris = c.redirect_uris.iter().chain(&c.post_logout_redirect_uris);
     if !uris.flatten().all(|uri| acceptable_uri(uri)) {
         return Err(ClientError::Invalid(
@@ -327,12 +324,7 @@ fn check_uris(c: &OAuthClient) -> Result<(), ClientError> {
         ));
     }
     // Hydra reports an unset one as an empty string.
-    let web_uris = [
-        &c.backchannel_logout_uri,
-        &c.frontchannel_logout_uri,
-        &c.client_uri,
-        &c.logo_uri,
-    ];
+    let web_uris = [&c.backchannel_logout_uri, &c.client_uri, &c.logo_uri];
     let web_ok = web_uris
         .into_iter()
         .flatten()
@@ -342,29 +334,46 @@ fn check_uris(c: &OAuthClient) -> Result<(), ClientError> {
         Ok(())
     } else {
         Err(ClientError::Invalid(
-            "client_uri, logo_uri and the logout URIs must be absolute http or https URIs, \
-             without whitespace, fragment or userinfo",
+            "client_uri, logo_uri and backchannel_logout_uri must be absolute http or https \
+             URIs, without whitespace, fragment or userinfo",
         ))
     }
 }
 
+const CLIENT_CREDENTIALS: &str = "client_credentials";
+pub(crate) const JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 const GRANT_TYPES: &[&str] = &[
     "authorization_code",
     "refresh_token",
     "urn:ietf:params:oauth:grant-type:device_code",
+    CLIENT_CREDENTIALS,
+    JWT_BEARER,
 ];
+/// Grants only a confidential client may hold.
+const CONFIDENTIAL_GRANTS: &[&str] = &[CLIENT_CREDENTIALS, JWT_BEARER];
 /// `id_token` because the PAM client registers it; authorize still requires `code`.
 const RESPONSE_TYPES: &[&str] = &["code", "id_token"];
 
 /// An empty or missing list keeps its default.
-fn check_types(c: &OAuthClient) -> Result<(), ClientError> {
+fn check_types(c: &OAuthClient, method: &str) -> Result<(), ClientError> {
     let within = |list: &Option<Vec<String>>, allowed: &[&str]| {
         list.iter().flatten().all(|v| allowed.contains(&v.as_str()))
     };
     if !within(&c.grant_types, GRANT_TYPES) {
         return Err(ClientError::Invalid(
-            "grant_types must be within authorization_code, refresh_token and \
-             urn:ietf:params:oauth:grant-type:device_code",
+            "grant_types must be within authorization_code, refresh_token, client_credentials, \
+             urn:ietf:params:oauth:grant-type:device_code and \
+             urn:ietf:params:oauth:grant-type:jwt-bearer",
+        ));
+    }
+    let confidential_only = c
+        .grant_types
+        .iter()
+        .flatten()
+        .any(|g| CONFIDENTIAL_GRANTS.contains(&g.as_str()));
+    if confidential_only && method == AUTH_NONE {
+        return Err(ClientError::Invalid(
+            "the client_credentials and jwt-bearer grants need a confidential client",
         ));
     }
     if !within(&c.response_types, RESPONSE_TYPES) {
@@ -373,6 +382,56 @@ fn check_types(c: &OAuthClient) -> Result<(), ClientError> {
         ));
     }
     Ok(())
+}
+
+/// Unset, `null` or empty is RS256, as in Hydra.
+fn check_signing_alg(c: &OAuthClient) -> Result<(), ClientError> {
+    match c.extra.get(CLIENT_ALG_FIELD) {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(alg)) if alg.is_empty() || Alg::from_name(alg).is_some() => Ok(()),
+        Some(_) => Err(ClientError::Invalid(
+            "id_token_signed_response_alg must be RS256 or ES256",
+        )),
+    }
+}
+
+fn check_keys(c: &OAuthClient, method: &str, allow_private: bool) -> Result<(), ClientError> {
+    assertion::check_registration(&c.extra, method, allow_private).map_err(ClientError::Invalid)
+}
+
+/// `request_uris`: unset, `null`, or at most [`MAX_REQUEST_URIS`] distinct URIs under the
+/// `jwks_uri` rule. `request_object_signing_alg`: RS256, ES256 or unset.
+fn check_request_objects(c: &OAuthClient, allow_private: bool) -> Result<(), ClientError> {
+    const SHAPE: &str = "request_uris must be a list of at most 20 distinct absolute https URIs of \
+                         at most 512 bytes, without whitespace or fragment, and not on a loopback \
+                         or private address";
+    match c.extra.get(REQUEST_OBJECT_ALG_FIELD) {
+        None | Some(Value::Null) => {}
+        Some(Value::String(alg)) if alg.is_empty() || Alg::from_name(alg).is_some() => {}
+        Some(_) => {
+            return Err(ClientError::Invalid(
+                "request_object_signing_alg must be RS256 or ES256",
+            ));
+        }
+    }
+    let uris = match c.extra.get(REQUEST_URIS_FIELD) {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Array(uris)) if uris.len() <= MAX_REQUEST_URIS => uris,
+        Some(_) => return Err(ClientError::Invalid(SHAPE)),
+    };
+    let mut seen = std::collections::HashSet::new();
+    let valid = uris.iter().all(|uri| {
+        uri.as_str().is_some_and(|uri| {
+            uri.len() <= MAX_REQUEST_URI_BYTES
+                && assertion::is_fetchable_uri(uri, allow_private)
+                && seen.insert(uri)
+        })
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(ClientError::Invalid(SHAPE))
+    }
 }
 
 fn to_json<T: Serialize>(v: Option<&T>) -> Result<Option<String>> {
@@ -467,31 +526,48 @@ async fn get_written(db: &DbPool, id: &str, secret: Option<String>) -> Result<OA
     Ok(client)
 }
 
-/// Stores a new client. The id is generated unless given; a client other than `none` gets the
-/// given secret or a generated one, returned in plaintext here only.
+/// Whether clients of `method` authenticate with a secret; `none` and `private_key_jwt` hold none.
+fn uses_secret(method: &str) -> bool {
+    method == AUTH_BASIC || method == AUTH_POST
+}
+
+/// Every registration rule; `allow_private` is `[oauth.cimd].allow_private_targets`.
+fn check(c: &OAuthClient, method: &str, allow_private: bool) -> Result<(), ClientError> {
+    check_uris(c, method)?;
+    check_types(c, method)?;
+    check_signing_alg(c)?;
+    check_keys(c, method, allow_private)?;
+    check_request_objects(c, allow_private)
+}
+
+/// Stores a new client. The id is generated unless given; a client with a secret method gets the
+/// given secret, stored as Argon2id, or a generated one, stored as SHA-256. The secret is
+/// returned in plaintext here only.
 pub(crate) async fn create(
     db: &DbPool,
     permits: &Arc<Semaphore>,
     client: OAuthClient,
+    allow_private: bool,
 ) -> Result<OAuthClient> {
     let method = auth_method(&client)?;
-    check_uris(&client)?;
-    check_types(&client)?;
+    check(&client, &method, allow_private)?;
     let client_id = client
         .client_id
         .clone()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let secret = (method != AUTH_NONE).then(|| {
-        client
-            .client_secret
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(generate_secret)
-    });
-    let secret_hash = match &secret {
-        Some(s) => Some(hash_off_runtime(permits, s).await?),
-        None => None,
+    let given = client.client_secret.clone().filter(|s| !s.is_empty());
+    let (secret, secret_hash) = match given {
+        _ if !uses_secret(&method) => (None, None),
+        Some(s) => {
+            let hash = hash_argon2(permits, &s).await?;
+            (Some(s), Some(hash))
+        }
+        None => {
+            let s = generate_secret();
+            let hash = sha256_hash(&s);
+            (Some(s), Some(hash))
+        }
     };
     let now = now_rfc3339();
     let row = NewRow {
@@ -516,23 +592,24 @@ pub(crate) async fn create(
 }
 
 /// Replaces every field of client `id` but its id and `created_at`. A given secret replaces the
-/// stored one; switching to `none` removes it; otherwise it stays.
+/// stored one, as Argon2id; switching to `none` or `private_key_jwt` removes it; otherwise it
+/// stays.
 pub(crate) async fn update(
     db: &DbPool,
     permits: &Arc<Semaphore>,
     id: &str,
     client: OAuthClient,
+    allow_private: bool,
 ) -> Result<OAuthClient> {
     let method = auth_method(&client)?;
-    check_uris(&client)?;
-    check_types(&client)?;
-    let secret = (method != AUTH_NONE)
+    check(&client, &method, allow_private)?;
+    let secret = uses_secret(&method)
         .then(|| client.client_secret.clone().filter(|s| !s.is_empty()))
         .flatten();
     // `None` leaves the stored hash alone.
     let new_hash = match &secret {
-        Some(s) => Some(Some(hash_off_runtime(permits, s).await?)),
-        None if method == AUTH_NONE => Some(None),
+        Some(s) => Some(Some(hash_argon2(permits, s).await?)),
+        None if !uses_secret(&method) => Some(None),
         None => None,
     };
     let fields = to_fields(client, method, now_rfc3339())?;
@@ -565,15 +642,12 @@ pub(crate) async fn delete(db: &DbPool, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Replaces the secret with a generated one, returned in plaintext here only. Like Hydra, this
-/// also stores one on a `none` client, which still authenticates without it.
-pub(crate) async fn rotate_secret(
-    db: &DbPool,
-    permits: &Arc<Semaphore>,
-    id: &str,
-) -> Result<OAuthClient> {
+/// Replaces the secret with a generated one, stored as SHA-256 and returned in plaintext here
+/// only. Like Hydra, this also stores one on a `none` or `private_key_jwt` client, which never
+/// authenticates with it.
+pub(crate) async fn rotate_secret(db: &DbPool, id: &str) -> Result<OAuthClient> {
     let secret = generate_secret();
-    let hash = hash_off_runtime(permits, &secret).await?;
+    let hash = sha256_hash(&secret);
     let target = id.to_string();
     let changed = db_interact!(db, |c| {
         diesel::update(oauth_clients::table.find(target))
@@ -620,7 +694,8 @@ pub(crate) async fn list(
 }
 
 /// The client the credentials authenticate, by exactly its registered method. A presented secret
-/// always costs one Argon2 verify, against the dummy hash when there is nothing to check.
+/// is checked as [`secret_matches`] says; an unknown client or one without a secret costs one
+/// digest compare.
 pub(crate) async fn authenticate(
     db: &DbPool,
     permits: &Arc<Semaphore>,
@@ -644,9 +719,8 @@ pub(crate) async fn authenticate(
     let matched = match secret {
         None => registered.is_some(),
         Some(secret) => {
-            let secret = secret.to_string();
-            let phc = registered.as_ref().and_then(|r| r.secret_hash.clone());
-            off_runtime(permits, move || verify_secret(&secret, phc.as_deref())).await?
+            let stored = registered.as_ref().and_then(|r| r.secret_hash.as_deref());
+            secret_matches(permits, secret, stored).await?
         }
     };
     match registered {
@@ -657,12 +731,27 @@ pub(crate) async fn authenticate(
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_json::json;
 
     use super::*;
     use crate::db::test_pool;
 
     const FIXTURE: &str = include_str!("../ory/fixtures/hydra/client.json");
+
+    async fn create(db: &DbPool, p: &Arc<Semaphore>, c: OAuthClient) -> Result<OAuthClient> {
+        super::create(db, p, c, false).await
+    }
+
+    async fn update(
+        db: &DbPool,
+        p: &Arc<Semaphore>,
+        id: &str,
+        c: OAuthClient,
+    ) -> Result<OAuthClient> {
+        super::update(db, p, id, c, false).await
+    }
     const FIXTURE_ID: &str = "forseti-fixture-client";
 
     fn permits() -> Arc<Semaphore> {
@@ -764,11 +853,7 @@ mod tests {
         let conf = create(&db, &p, client("conf", AUTH_POST)).await.unwrap();
         let secret = conf.client_secret.clone().unwrap();
         assert_eq!(secret.len(), 40);
-        let hash = stored_hash(&db, "conf").await.unwrap();
-        assert!(
-            hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
-            "{hash}"
-        );
+        assert!(stored_hash(&db, "conf").await.is_some());
         assert_eq!(get(&db, "conf").await.unwrap().unwrap().client_secret, None);
         let listed = list(&db, 10, None, None).await.unwrap();
         assert_eq!(listed.len(), 3);
@@ -871,10 +956,16 @@ mod tests {
             assert!(!acceptable_uri(uri), "{uri:?}");
             let mut c = client("x", AUTH_NONE);
             c.redirect_uris = Some(vec![uri.to_string()]);
-            assert!(matches!(check_uris(&c), Err(ClientError::Invalid(_))));
+            assert!(matches!(
+                check_uris(&c, AUTH_NONE),
+                Err(ClientError::Invalid(_))
+            ));
             let mut c = client("x", AUTH_NONE);
             c.post_logout_redirect_uris = Some(vec![uri.to_string()]);
-            assert!(matches!(check_uris(&c), Err(ClientError::Invalid(_))));
+            assert!(matches!(
+                check_uris(&c, AUTH_NONE),
+                Err(ClientError::Invalid(_))
+            ));
         }
     }
 
@@ -928,7 +1019,8 @@ mod tests {
         // The M2M preset in `admin/clients/presets.rs`.
         let m2m = OAuthClient {
             grant_types: strings(&["client_credentials"]),
-            response_types: strings(&["token"]),
+            response_types: Some(vec![]),
+            redirect_uris: Some(vec![]),
             ..client("m2m", AUTH_POST)
         };
         let typed = |grants: Option<Vec<String>>, responses: Option<Vec<String>>| OAuthClient {
@@ -941,12 +1033,19 @@ mod tests {
             ("pam", pam),
             ("cimd", cimd),
             ("fixture", fixture()),
+            ("m2m", m2m),
             ("unset", typed(None, None)),
             ("empty", typed(Some(vec![]), Some(vec![]))),
             (
                 "all",
                 typed(
-                    strings(&["authorization_code", "refresh_token", device]),
+                    strings(&[
+                        "authorization_code",
+                        "refresh_token",
+                        device,
+                        "client_credentials",
+                        JWT_BEARER,
+                    ]),
                     strings(&["code", "id_token"]),
                 ),
             ),
@@ -955,10 +1054,19 @@ mod tests {
             assert!(store_accepts(&db, c).await, "{name}");
         }
         let refused = [
-            ("m2m", m2m),
             (
-                "client_credentials",
-                typed(strings(&["client_credentials"]), None),
+                "public client_credentials",
+                OAuthClient {
+                    grant_types: strings(&["authorization_code", "client_credentials"]),
+                    ..client("typed", AUTH_NONE)
+                },
+            ),
+            (
+                "public jwt-bearer",
+                OAuthClient {
+                    grant_types: strings(&[JWT_BEARER]),
+                    ..client("typed", AUTH_NONE)
+                },
             ),
             (
                 "implicit",
@@ -977,17 +1085,371 @@ mod tests {
         for (name, c) in refused {
             assert!(!store_accepts(&db, c).await, "{name}");
         }
+
+        // A confidential client holding client_credentials cannot switch to `none`.
+        let p = permits();
+        let held = OAuthClient {
+            grant_types: strings(&["client_credentials"]),
+            ..client("m2m-held", AUTH_BASIC)
+        };
+        create(&db, &p, held).await.unwrap();
+        let mut edit = get(&db, "m2m-held").await.unwrap().unwrap();
+        edit.token_endpoint_auth_method = Some(AUTH_NONE.to_string());
+        let err = update(&db, &p, "m2m-held", edit).await.unwrap_err();
+        assert!(matches!(client_error(&err), Some(ClientError::Invalid(_))));
+    }
+
+    #[tokio::test]
+    async fn registration_needs_exactly_one_of_jwks_and_jwks_uri() {
+        let db = test_pool().await;
+        let p = permits();
+        let keys = super::super::keys::load_or_bootstrap(
+            &test_pool().await,
+            &crate::seal::SealKey::new(&[7; 32]),
+        )
+        .await
+        .unwrap();
+        let public = keys.public_jwks();
+        let set = json!({ "keys": public });
+        let rsa = public.iter().find(|k| k["kty"] == "RSA").unwrap().clone();
+        let ec = public.iter().find(|k| k["kty"] == "EC").unwrap().clone();
+        let uri = "https://rp.example/jwks.json";
+        let keyed = |method: &str, fields: Value| OAuthClient {
+            extra: fields.as_object().unwrap().clone(),
+            grant_types: strings(&["client_credentials"]),
+            ..client("keyed", method)
+        };
+        let pkjwt = |fields: Value| keyed(AUTH_PRIVATE_KEY_JWT, fields);
+        let with_key = |key: Value| pkjwt(json!({ "jwks": { "keys": [key] } }));
+        let member = |name: &str, v: Value| {
+            let mut k = rsa.clone();
+            k[name] = v;
+            k
+        };
+        let small_rsa = member("n", json!(URL_SAFE_NO_PAD.encode([0xff_u8; 128])));
+        let enc = member("use", json!("enc"));
+        let wrong_alg = member("alg", json!("ES256"));
+        let private_rsa = member("d", json!("AQAB"));
+
+        for (name, c) in [
+            ("inline", pkjwt(json!({ "jwks": set }))),
+            ("one EC key", with_key(ec.clone())),
+            ("uri", pkjwt(json!({ "jwks_uri": uri }))),
+            (
+                "uri, Hydra's unset jwks",
+                pkjwt(json!({ "jwks_uri": uri, "jwks": {} })),
+            ),
+            (
+                "basic without keys",
+                keyed(AUTH_BASIC, json!({ "jwks": {}, "jwks_uri": "" })),
+            ),
+            (
+                "basic with a set",
+                keyed(AUTH_BASIC, json!({ "jwks": set })),
+            ),
+        ] {
+            assert!(store_accepts(&db, c).await, "{name}");
+        }
+        for (name, c) in [
+            ("neither", pkjwt(json!({}))),
+            ("unset values", pkjwt(json!({ "jwks": {}, "jwks_uri": "" }))),
+            ("both", pkjwt(json!({ "jwks": set, "jwks_uri": uri }))),
+            (
+                "basic with both",
+                keyed(AUTH_BASIC, json!({ "jwks": set, "jwks_uri": uri })),
+            ),
+            ("empty set", pkjwt(json!({ "jwks": { "keys": [] } }))),
+            ("not a set", pkjwt(json!({ "jwks": [rsa.clone()] }))),
+            ("RSA under 2048 bits", with_key(small_rsa)),
+            ("encryption key", with_key(enc)),
+            ("alg of another type", with_key(wrong_alg)),
+            ("private RSA member", with_key(private_rsa)),
+            (
+                "symmetric key",
+                with_key(json!({ "kty": "oct", "k": "c2VjcmV0" })),
+            ),
+            (
+                "P-384",
+                with_key(json!({ "kty": "EC", "crv": "P-384", "x": "AA", "y": "AA" })),
+            ),
+            (
+                "OKP",
+                with_key(json!({ "kty": "OKP", "crv": "Ed25519", "x": "AA" })),
+            ),
+            (
+                "http uri",
+                pkjwt(json!({ "jwks_uri": "http://rp.example/jwks.json" })),
+            ),
+            (
+                "loopback uri",
+                pkjwt(json!({ "jwks_uri": "https://127.0.0.1/jwks" })),
+            ),
+            (
+                "uri fragment",
+                pkjwt(json!({ "jwks_uri": "https://rp.example/jwks#k" })),
+            ),
+            (
+                "uri userinfo",
+                pkjwt(json!({ "jwks_uri": "https://u@rp.example/jwks" })),
+            ),
+            ("uri not a string", pkjwt(json!({ "jwks_uri": 7 }))),
+            (
+                "basic, private key",
+                keyed(
+                    AUTH_BASIC,
+                    json!({ "jwks": { "keys": [member("p", json!("AQAB"))] } }),
+                ),
+            ),
+        ] {
+            assert!(!store_accepts(&db, c).await, "{name}");
+        }
+        let err = create(&db, &p, with_key(member("d", json!("AQAB"))))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("private"), "{err:#}");
+        assert!(get(&db, "keyed").await.unwrap().is_none());
+
+        // Loopback http only through the private-target hatch.
+        let local = pkjwt(json!({ "jwks_uri": "http://127.0.0.1:9999/jwks" }));
+        assert!(create(&db, &p, local.clone()).await.is_err());
+        super::create(&db, &p, local, true).await.unwrap();
+        delete(&db, "keyed").await.unwrap();
+
+        // No secret: none is minted or kept, and a rotated one is never accepted.
+        let mut given = pkjwt(json!({ "jwks": set }));
+        given.client_secret = Some("ignored".to_string());
+        let created = create(&db, &p, given).await.unwrap();
+        assert_eq!(created.client_secret, None);
+        assert_eq!(stored_hash(&db, "keyed").await, None);
+        let rotated = rotate_secret(&db, "keyed")
+            .await
+            .unwrap()
+            .client_secret
+            .unwrap();
+        assert!(matches!(
+            basic(&db, "keyed", &rotated).await,
+            Err(ClientAuthError::InvalidClient)
+        ));
+        let mut conf = keyed(AUTH_BASIC, json!({}));
+        conf.client_id = Some("switch".to_string());
+        create(&db, &p, conf).await.unwrap();
+        let mut edit = get(&db, "switch").await.unwrap().unwrap();
+        edit.token_endpoint_auth_method = Some(AUTH_PRIVATE_KEY_JWT.to_string());
+        edit.extra.insert("jwks".to_string(), set.clone());
+        update(&db, &p, "switch", edit).await.unwrap();
+        assert_eq!(stored_hash(&db, "switch").await, None);
+        let stored = get(&db, "switch").await.unwrap().unwrap();
+        assert_eq!(stored.extra["jwks"], set);
+    }
+
+    #[tokio::test]
+    async fn request_uris_follow_the_jwks_uri_rule() {
+        let db = test_pool().await;
+        let with = |fields: Value| OAuthClient {
+            extra: fields.as_object().unwrap().clone(),
+            ..client("objects", AUTH_BASIC)
+        };
+        let long = format!("https://rp.example/{}", "r".repeat(500));
+        let many: Vec<String> = (0..21)
+            .map(|i| format!("https://rp.example/r{i}"))
+            .collect();
+        for (name, fields) in [
+            ("unset", json!({})),
+            ("null", json!({ "request_uris": null })),
+            ("empty", json!({ "request_uris": [] })),
+            (
+                "two",
+                json!({ "request_uris": ["https://rp.example/a", "https://rp.example/b"] }),
+            ),
+            (
+                "signing alg",
+                json!({ "request_object_signing_alg": "ES256" }),
+            ),
+            (
+                "unset signing alg",
+                json!({ "request_object_signing_alg": "" }),
+            ),
+        ] {
+            assert!(store_accepts(&db, with(fields)).await, "{name}");
+        }
+        for (name, fields) in [
+            (
+                "not a list",
+                json!({ "request_uris": "https://rp.example/a" }),
+            ),
+            ("not a string", json!({ "request_uris": [7] })),
+            ("http", json!({ "request_uris": ["http://rp.example/a"] })),
+            (
+                "loopback",
+                json!({ "request_uris": ["https://127.0.0.1/a"] }),
+            ),
+            ("private", json!({ "request_uris": ["https://10.0.0.1/a"] })),
+            (
+                "fragment",
+                json!({ "request_uris": ["https://rp.example/a#h"] }),
+            ),
+            (
+                "userinfo",
+                json!({ "request_uris": ["https://u@rp.example/a"] }),
+            ),
+            (
+                "duplicate",
+                json!({ "request_uris": ["https://rp.example/a", "https://rp.example/a"] }),
+            ),
+            ("over 512 bytes", json!({ "request_uris": [long] })),
+            ("over 20", json!({ "request_uris": many })),
+            ("none alg", json!({ "request_object_signing_alg": "none" })),
+            ("HS256", json!({ "request_object_signing_alg": "HS256" })),
+        ] {
+            assert!(!store_accepts(&db, with(fields)).await, "{name}");
+        }
+        let local = with(json!({ "request_uris": ["http://127.0.0.1:9999/r"] }));
+        assert!(create(&db, &permits(), local.clone()).await.is_err());
+        super::create(&db, &permits(), local, true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_kids_are_refused_at_registration() {
+        let db = test_pool().await;
+        let one = super::super::keys::load_or_bootstrap(
+            &test_pool().await,
+            &crate::seal::SealKey::new(&[7; 32]),
+        )
+        .await
+        .unwrap();
+        let two = super::super::keys::load_or_bootstrap(
+            &test_pool().await,
+            &crate::seal::SealKey::new(&[8; 32]),
+        )
+        .await
+        .unwrap();
+        let of = |keys: &super::super::keys::KeySet, kty: &str| {
+            keys.public_jwks()
+                .into_iter()
+                .find(|k| k["kty"] == kty)
+                .unwrap()
+        };
+        let renamed = |mut k: Value, kid: Option<&str>| {
+            match kid {
+                Some(kid) => k["kid"] = json!(kid),
+                None => {
+                    k.as_object_mut().unwrap().remove("kid");
+                }
+            }
+            k
+        };
+        let registered = |keys: Vec<Value>| OAuthClient {
+            extra: json!({ "jwks": { "keys": keys } })
+                .as_object()
+                .unwrap()
+                .clone(),
+            grant_types: strings(&["client_credentials"]),
+            ..client("keyed", AUTH_PRIVATE_KEY_JWT)
+        };
+        let (rsa1, rsa2, ec1) = (of(&one, "RSA"), of(&two, "RSA"), of(&one, "EC"));
+        for (name, keys) in [
+            (
+                "distinct kids",
+                vec![rsa1.clone(), rsa2.clone(), ec1.clone()],
+            ),
+            (
+                "one kid on two types",
+                vec![
+                    renamed(rsa1.clone(), Some("k")),
+                    renamed(ec1.clone(), Some("k")),
+                ],
+            ),
+            (
+                "one kid-less key per type",
+                vec![renamed(rsa1.clone(), None), renamed(ec1.clone(), None)],
+            ),
+        ] {
+            assert!(store_accepts(&db, registered(keys)).await, "{name}");
+        }
+        for (name, keys) in [
+            (
+                "two RSA keys, one kid",
+                vec![
+                    renamed(rsa1.clone(), Some("k")),
+                    renamed(rsa2.clone(), Some("k")),
+                ],
+            ),
+            ("the same key twice", vec![rsa1.clone(), rsa1.clone()]),
+            (
+                "two kid-less RSA keys",
+                vec![renamed(rsa1.clone(), None), renamed(rsa2.clone(), None)],
+            ),
+        ] {
+            assert!(!store_accepts(&db, registered(keys)).await, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn http_backchannel_refused_for_public_clients() {
+        let db = test_pool().await;
+        let p = permits();
+        for uri in [
+            "http://rp.example/bcl",
+            "http://127.0.0.1:9999/bcl",
+            "HTTP://rp.example/bcl",
+        ] {
+            let mut c = client("pub", AUTH_NONE);
+            c.backchannel_logout_uri = Some(uri.to_string());
+            assert!(!store_accepts(&db, c).await, "{uri}");
+        }
+        let mut c = client("pub", AUTH_NONE);
+        c.backchannel_logout_uri = Some("https://rp.example/bcl".to_string());
+        assert!(store_accepts(&db, c).await);
+
+        // A confidential client holding an http URI cannot switch to `none`.
+        let mut conf = client("conf", AUTH_BASIC);
+        conf.backchannel_logout_uri = Some("http://rp.example/bcl".to_string());
+        create(&db, &p, conf).await.unwrap();
+        let mut edit = get(&db, "conf").await.unwrap().unwrap();
+        edit.token_endpoint_auth_method = Some(AUTH_NONE.to_string());
+        let err = update(&db, &p, "conf", edit).await.unwrap_err();
+        assert!(matches!(client_error(&err), Some(ClientError::Invalid(_))));
+    }
+
+    #[tokio::test]
+    async fn http_backchannel_allowed_for_confidential_clients() {
+        let db = test_pool().await;
+        for method in [AUTH_BASIC, AUTH_POST] {
+            for uri in ["http://rp.example/bcl", "http://127.0.0.1:9999/bcl"] {
+                let mut c = client("conf", method);
+                c.backchannel_logout_uri = Some(uri.to_string());
+                assert!(store_accepts(&db, c).await, "{method} {uri}");
+            }
+        }
+        let mut c = client("default-method", "");
+        c.backchannel_logout_uri = Some("http://rp.example/bcl".to_string());
+        assert!(store_accepts(&db, c).await);
+    }
+
+    #[tokio::test]
+    async fn frontchannel_uri_refused() {
+        let db = test_pool().await;
+        for method in [AUTH_NONE, AUTH_BASIC] {
+            for uri in ["https://rp.example/fcl", "http://127.0.0.1:9999/fcl"] {
+                let mut c = client("fcl", method);
+                c.frontchannel_logout_uri = Some(uri.to_string());
+                assert!(!store_accepts(&db, c).await, "{method} {uri}");
+            }
+            for unset in [None, Some(String::new())] {
+                let mut c = client("fcl", method);
+                c.frontchannel_logout_uri = unset;
+                c.frontchannel_logout_session_required = Some(false);
+                assert!(store_accepts(&db, c).await, "{method}");
+            }
+        }
     }
 
     #[tokio::test]
     async fn client_and_logout_uris_must_be_absolute_http() {
         let db = test_pool().await;
         type Field = fn(&mut OAuthClient) -> &mut Option<String>;
-        let fields: [(&str, Field); 4] = [
+        let fields: [(&str, Field); 3] = [
             ("backchannel_logout_uri", |c| &mut c.backchannel_logout_uri),
-            ("frontchannel_logout_uri", |c| {
-                &mut c.frontchannel_logout_uri
-            }),
             ("client_uri", |c| &mut c.client_uri),
             ("logo_uri", |c| &mut c.logo_uri),
         ];
@@ -1036,7 +1498,7 @@ mod tests {
             .unwrap()
             .client_secret
             .unwrap();
-        let rotated = rotate_secret(&db, &p, "conf").await.unwrap();
+        let rotated = rotate_secret(&db, "conf").await.unwrap();
         let new = rotated.client_secret.clone().unwrap();
         assert_ne!(new, old);
         assert_eq!(new.len(), 40);
@@ -1047,7 +1509,7 @@ mod tests {
         assert!(basic(&db, "conf", &new).await.is_ok());
         assert_eq!(get(&db, "conf").await.unwrap().unwrap().client_secret, None);
 
-        let err = rotate_secret(&db, &p, "missing").await.unwrap_err();
+        let err = rotate_secret(&db, "missing").await.unwrap_err();
         assert!(is_not_found(&err));
     }
 
@@ -1056,7 +1518,7 @@ mod tests {
         let db = test_pool().await;
         let p = permits();
         create(&db, &p, client("pub", AUTH_NONE)).await.unwrap();
-        let rotated = rotate_secret(&db, &p, "pub").await.unwrap();
+        let rotated = rotate_secret(&db, "pub").await.unwrap();
         let secret = rotated.client_secret.unwrap();
         assert_eq!(
             rotated.token_endpoint_auth_method.as_deref(),
@@ -1213,16 +1675,142 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn every_presented_secret_reaches_argon2() {
-        let db = test_pool().await;
-        create(&db, &permits(), client("pub", AUTH_NONE))
-            .await
-            .unwrap();
+    fn closed() -> Arc<Semaphore> {
         let closed = Arc::new(Semaphore::new(1));
         closed.close();
+        closed
+    }
+
+    async fn set_stored_hash(db: &DbPool, id: &str, hash: Option<String>) -> Result<()> {
+        let id = id.to_string();
+        db_interact!(db, |c| {
+            diesel::update(oauth_clients::table.find(id))
+                .set(oauth_clients::secret_hash.eq(hash))
+                .execute(c)
+        })?;
+        Ok(())
+    }
+
+    fn is_sha256_form(stored: &str) -> bool {
+        stored.strip_prefix("sha256$").is_some_and(|hex| {
+            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    }
+
+    fn is_argon2id(stored: &str) -> bool {
+        stored.starts_with("$argon2id$v=19$m=19456,t=2,p=1$")
+    }
+
+    #[tokio::test]
+    async fn generated_secret_is_stored_as_sha256_and_verifies() {
+        let db = test_pool().await;
+        let p = permits();
+        let created = create(&db, &p, client("gen", AUTH_BASIC))
+            .await
+            .unwrap()
+            .client_secret
+            .unwrap();
+        let stored = stored_hash(&db, "gen").await.unwrap();
+        assert!(is_sha256_form(&stored), "{stored}");
+        assert!(basic(&db, "gen", &created).await.is_ok());
+
+        let rotated = rotate_secret(&db, "gen")
+            .await
+            .unwrap()
+            .client_secret
+            .unwrap();
+        assert_eq!(rotated.len(), 40);
+        let stored = stored_hash(&db, "gen").await.unwrap();
+        assert!(is_sha256_form(&stored), "{stored}");
+
+        let closed = closed();
+        for (secret, ok) in [
+            (rotated.as_str(), true),
+            (&created, false),
+            ("wrong", false),
+        ] {
+            let credentials = ClientCredentials::Basic {
+                client_id: "gen",
+                client_secret: secret,
+            };
+            let got = authenticate(&db, &closed, credentials).await;
+            assert_eq!(got.is_ok(), ok, "{secret}: {got:?}");
+            if !ok {
+                assert!(matches!(got, Err(ClientAuthError::InvalidClient)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn operator_secret_stays_argon2() {
+        let db = test_pool().await;
+        let p = permits();
+        let mut given = client("op", AUTH_BASIC);
+        given.client_secret = Some("operator-secret".to_string());
+        create(&db, &p, given).await.unwrap();
+        let stored = stored_hash(&db, "op").await.unwrap();
+        assert!(is_argon2id(&stored), "{stored}");
+
+        let mut edit = get(&db, "op").await.unwrap().unwrap();
+        edit.client_secret = Some("replaced-secret".to_string());
+        update(&db, &p, "op", edit).await.unwrap();
+        let stored = stored_hash(&db, "op").await.unwrap();
+        assert!(is_argon2id(&stored), "{stored}");
+        assert!(basic(&db, "op", "replaced-secret").await.is_ok());
+
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        let oauth = crate::backend::build_oauth(&cfg, &db, &crate::secrets::Secrets::single(&[]));
+        for (id, configured) in [("pam-configured", Some("pam-secret")), ("pam-minted", None)] {
+            cfg.posix.pam_client_id = id.to_string();
+            cfg.posix.pam_client_secret = configured.map(Into::into);
+            crate::oauth::device::ensure_pam_client(&oauth, &cfg.posix)
+                .await
+                .unwrap();
+            let stored = stored_hash(&db, id).await.unwrap();
+            assert!(is_argon2id(&stored), "{id}: {stored}");
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_argon2_hash_still_verifies() {
+        let db = test_pool().await;
+        let p = permits();
+        create(&db, &p, client("legacy", AUTH_BASIC)).await.unwrap();
+        let secret = generate_secret();
+        set_stored_hash(&db, "legacy", Some(hash_secret(&secret).unwrap()))
+            .await
+            .unwrap();
+        let before = argon2_pool::argon2_runs::count(&p);
+        for (presented, ok) in [(secret.as_str(), true), ("wrong", false)] {
+            let credentials = ClientCredentials::Basic {
+                client_id: "legacy",
+                client_secret: presented,
+            };
+            assert_eq!(authenticate(&db, &p, credentials).await.is_ok(), ok);
+        }
+        assert_eq!(argon2_pool::argon2_runs::count(&p) - before, 2);
+    }
+
+    #[tokio::test]
+    async fn unknown_client_costs_no_argon2() {
+        let db = test_pool().await;
+        let p = permits();
+        create(&db, &p, client("pub", AUTH_NONE)).await.unwrap();
+        create(&db, &p, client("no-hash", AUTH_BASIC))
+            .await
+            .unwrap();
+        set_stored_hash(&db, "no-hash", None).await.unwrap();
+        let mut op = client("op", AUTH_BASIC);
+        op.client_secret = Some("operator-secret".to_string());
+        create(&db, &p, op).await.unwrap();
+
+        let before = argon2_pool::argon2_runs::count(&p);
         for credentials in [
             ClientCredentials::Basic {
+                client_id: "unknown",
+                client_secret: "s",
+            },
+            ClientCredentials::Post {
                 client_id: "unknown",
                 client_secret: "s",
             },
@@ -1230,59 +1818,57 @@ mod tests {
                 client_id: "pub",
                 client_secret: "s",
             },
-        ] {
-            let err = authenticate(&db, &closed, credentials).await.unwrap_err();
-            assert!(matches!(err, ClientAuthError::Failed(_)), "{err:?}");
-        }
-        let err = authenticate(
-            &db,
-            &closed,
-            ClientCredentials::None {
-                client_id: "unknown",
+            ClientCredentials::Basic {
+                client_id: "no-hash",
+                client_secret: "s",
             },
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, ClientAuthError::InvalidClient));
-    }
-
-    #[test]
-    fn dummy_hash_has_the_secret_parameters() {
-        let parsed = PasswordHash::new(DUMMY_PHC).unwrap();
-        assert_eq!(
-            Params::try_from(&parsed).unwrap(),
-            Params::try_from(&PasswordHash::new(&hash_secret("x").unwrap()).unwrap()).unwrap()
-        );
-        assert!(!verify_secret("x", None));
-        assert!(!verify_secret("x", Some("not a phc")));
-        assert!(verify_secret("x", Some(&hash_secret("x").unwrap())));
-        let long = "x".repeat(MAX_SECRET_BYTES + 1);
-        assert!(!verify_secret(&long, Some(&hash_secret(&long).unwrap())));
-        let edge = "x".repeat(MAX_SECRET_BYTES);
-        assert!(verify_secret(&edge, Some(&hash_secret(&edge).unwrap())));
+            ClientCredentials::Post {
+                client_id: "op",
+                client_secret: "operator-secret",
+            },
+        ] {
+            let err = authenticate(&db, &p, credentials).await.unwrap_err();
+            assert!(matches!(err, ClientAuthError::InvalidClient), "{err:?}");
+        }
+        assert_eq!(argon2_pool::argon2_runs::count(&p), before);
     }
 
     #[tokio::test]
-    async fn an_oversized_secret_is_refused_after_one_argon2_run() {
+    async fn oversized_secret_is_a_mismatch() {
         let db = test_pool().await;
         let p = permits();
-        let secret = create(&db, &p, client("conf", AUTH_BASIC))
+        let generated = create(&db, &p, client("gen", AUTH_BASIC))
             .await
             .unwrap()
             .client_secret
             .unwrap();
-        let oversized = format!("{secret}{}", "x".repeat(MAX_SECRET_BYTES));
-        let err = basic(&db, "conf", &oversized).await.unwrap_err();
-        assert!(matches!(err, ClientAuthError::InvalidClient), "{err:?}");
+        let mut op = client("op", AUTH_BASIC);
+        op.client_secret = Some("operator-secret".to_string());
+        create(&db, &p, op).await.unwrap();
 
-        let closed = Arc::new(Semaphore::new(1));
-        closed.close();
-        let credentials = ClientCredentials::Basic {
-            client_id: "conf",
-            client_secret: &oversized,
-        };
-        let err = authenticate(&db, &closed, credentials).await.unwrap_err();
-        assert!(matches!(err, ClientAuthError::Failed(_)), "{err:?}");
+        let closed = closed();
+        let before = argon2_pool::argon2_runs::count(&p);
+        for (id, secret) in [("gen", generated.as_str()), ("op", "operator-secret")] {
+            let oversized = format!("{secret}{}", "x".repeat(MAX_SECRET_BYTES));
+            for permits in [&p, &closed] {
+                let credentials = ClientCredentials::Basic {
+                    client_id: id,
+                    client_secret: &oversized,
+                };
+                let err = authenticate(&db, permits, credentials).await.unwrap_err();
+                assert!(
+                    matches!(err, ClientAuthError::InvalidClient),
+                    "{id}: {err:?}"
+                );
+            }
+        }
+        assert_eq!(argon2_pool::argon2_runs::count(&p), before);
+
+        let edge = "x".repeat(MAX_SECRET_BYTES);
+        set_stored_hash(&db, "op", Some(hash_secret(&edge).unwrap()))
+            .await
+            .unwrap();
+        assert!(basic(&db, "op", &edge).await.is_ok());
     }
 
     #[tokio::test]
@@ -1324,7 +1910,7 @@ mod tests {
         let mut conf = client(&conf_id, AUTH_BASIC);
         conf.client_name = Some(run.clone());
         let old = create(&db, &p, conf).await.unwrap().client_secret.unwrap();
-        let new = rotate_secret(&db, &p, &conf_id)
+        let new = rotate_secret(&db, &conf_id)
             .await
             .unwrap()
             .client_secret

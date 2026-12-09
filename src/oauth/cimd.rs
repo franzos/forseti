@@ -956,6 +956,13 @@ mod tests {
     }
 
     #[test]
+    fn private_key_jwt_doc_rejected() {
+        let mut d = base_doc();
+        d.token_endpoint_auth_method = "private_key_jwt".to_string();
+        assert!(validate_doc(&d, DOC_URL).is_err());
+    }
+
+    #[test]
     fn foreign_grant_type_rejected() {
         let mut d = base_doc();
         d.grant_types = vec!["client_credentials".to_string()];
@@ -967,6 +974,7 @@ mod tests {
         let mut d = base_doc();
         d.grant_types
             .push("urn:ietf:params:oauth:grant-type:jwt-bearer".to_string());
+        d.grant_types.push("client_credentials".to_string());
         assert!(validate_doc(&d, DOC_URL).is_ok());
         assert_eq!(
             supported_grant_types(&d.grant_types),

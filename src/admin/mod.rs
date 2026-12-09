@@ -40,6 +40,8 @@ pub mod resources;
 pub mod saml;
 pub mod sessions;
 pub mod status;
+#[cfg(feature = "oauth-native")]
+pub mod trusted_issuers;
 pub mod webhooks;
 
 /// Build the admin sub-router. Routes are path-prefixed `/admin/...` directly
@@ -151,6 +153,29 @@ pub fn router() -> Router<AppState> {
         .merge(client_logo_router())
         .merge(saml_router())
         .merge(second_factor_reset_router())
+        .merge(trusted_issuers_router())
+}
+
+/// Whether the admin nav links the trusted-issuer page.
+pub(crate) const TRUSTED_ISSUERS: bool = cfg!(feature = "oauth-native");
+
+/// JWT bearer grant trusted issuers; Hydra keeps its own on the Ory build.
+#[cfg(feature = "oauth-native")]
+fn trusted_issuers_router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/admin/trusted-issuers",
+            get(trusted_issuers::list).post(trusted_issuers::add),
+        )
+        .route(
+            "/admin/trusted-issuers/{id}/delete",
+            get(trusted_issuers::delete_confirm).post(trusted_issuers::delete),
+        )
+}
+
+#[cfg(feature = "oauth-ory")]
+fn trusted_issuers_router() -> Router<AppState> {
+    Router::new()
 }
 
 #[cfg(feature = "identity-native")]
@@ -497,6 +522,8 @@ pub(crate) enum AdminSection {
     Webhooks,
     Saml,
     License,
+    #[cfg(feature = "oauth-native")]
+    TrustedIssuers,
 }
 
 impl AdminSection {
@@ -514,6 +541,8 @@ impl AdminSection {
             AdminSection::Webhooks => "webhooks",
             AdminSection::Saml => "saml",
             AdminSection::License => "license",
+            #[cfg(feature = "oauth-native")]
+            AdminSection::TrustedIssuers => "trusted-issuers",
         }
     }
 }
@@ -529,7 +558,7 @@ pub(crate) struct ConfirmTemplate {
     pub(crate) body: String,
     pub(crate) action_url: String,
     pub(crate) cancel_url: String,
-    pub(crate) submit_label: &'static str,
+    pub(crate) submit_label: String,
 }
 
 /// Render a generic admin error page for an irrecoverable upstream failure.
@@ -566,4 +595,41 @@ pub(crate) fn with_org(url: &str, scope: &crate::orgs::AdminScope) -> String {
     };
     let sep = if url.contains('?') { '&' } else { '?' };
     format!("{url}{sep}org={}", crate::web::urlencode(slug))
+}
+
+#[cfg(all(test, feature = "oauth-ory"))]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt as _;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn the_trusted_issuer_routes_are_absent_on_the_ory_build() {
+        let cfg = crate::config::AppConfig::test_fixture();
+        let secret = [0x42; 32];
+        let db = crate::db::test_pool().await;
+        let identity =
+            crate::backend::build_identity(&cfg, &db, &crate::secrets::Secrets::single(&secret));
+        let state = AppState::for_test(cfg, db, identity, &secret);
+        for (method, path) in [
+            ("GET", "/admin/trusted-issuers"),
+            ("POST", "/admin/trusted-issuers"),
+            ("GET", "/admin/trusted-issuers/x/delete"),
+            ("POST", "/admin/trusted-issuers/x/delete"),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let resp = router()
+                .with_state(state.clone())
+                .oneshot(req)
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        }
+    }
 }

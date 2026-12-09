@@ -31,6 +31,10 @@
        class="flex items-center gap-3 px-4 py-2 rounded-xl font-label-md text-label-md {% if active == "clients" %}bg-secondary-container text-on-secondary-container font-bold{% else %}text-on-surface-variant hover:bg-surface-container-high{% endif %} transition-all">{{ chrome.t("admin-nav-clients") }}</a>
     <a href="/admin/resources"
        class="flex items-center gap-3 px-4 py-2 rounded-xl font-label-md text-label-md {% if active == "resources" %}bg-secondary-container text-on-secondary-container font-bold{% else %}text-on-surface-variant hover:bg-surface-container-high{% endif %} transition-all">{{ chrome.t("admin-nav-resources") }}</a>
+    {% if crate::admin::TRUSTED_ISSUERS %}
+    <a href="/admin/trusted-issuers"
+       class="flex items-center gap-3 px-4 py-2 rounded-xl font-label-md text-label-md {% if active == "trusted-issuers" %}bg-secondary-container text-on-secondary-container font-bold{% else %}text-on-surface-variant hover:bg-surface-container-high{% endif %} transition-all">{{ chrome.t("admin-nav-trusted-issuers") }}</a>
+    {% endif %}
     <a href="/admin/saml"
        class="flex items-center gap-3 px-4 py-2 rounded-xl font-label-md text-label-md {% if active == "saml" %}bg-secondary-container text-on-secondary-container font-bold{% else %}text-on-surface-variant hover:bg-surface-container-high{% endif %} transition-all">{{ chrome.t("admin-nav-saml") }}</a>
 

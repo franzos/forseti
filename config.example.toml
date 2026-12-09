@@ -71,8 +71,12 @@ url = "http://localhost:3000"
 # With `oauth-native` it is required as well: the token signing key is stored
 # sealed under it, and a key that doesn't open under the current secret stops
 # the boot.
+# The key takes one secret or a list. With a list, the first entry seals, signs
+# and MACs; every entry opens and verifies. An empty or duplicate entry is a
+# hard startup error.
 # [security]
 # cookie_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+# cookie_secret = ["<new secret>", "<old secret>"]
 #
 # CSP `frame-ancestors` on every public_app response (default "'self'"). Set to
 # a specific origin (or space-separated list) if Forseti is legitimately
@@ -148,6 +152,16 @@ support_email = "support@example.com"
 # `oauth-native`. Defaults are 300/min and 3000/hour. Set to 0 to disable
 # that bucket.
 #
+# `access_token_ttl_secs`, `id_token_ttl_secs` and `refresh_token_ttl_secs`
+# are the built-in OAuth server's token lifetimes in seconds; a refresh token's
+# counts from each rotation. `refresh_token_max_age_secs` ends every refresh
+# token of a grant that long after consent. Read only with `oauth-native`.
+# Defaults are 300, 3600, 2592000 (30 days) and 7776000 (90 days). The boot
+# refuses a value under 60, an access lifetime over the ID lifetime, an ID
+# lifetime under 120 or over 86400, and a refresh lifetime under the ID
+# lifetime plus 3600 or over `refresh_token_max_age_secs`. Retired signing keys
+# are kept for `refresh_token_max_age_secs` plus a day.
+#
 # Rate-limit values are clamped at config-load time to sanity ceilings
 # (per-minute: 1_000, per-hour: 10_000) so an operator typo can't
 # silently disable protection. A clamped value emits a `tracing::warn!`
@@ -164,6 +178,10 @@ support_email = "support@example.com"
 # device_verify_ip_rate_per_hour   = 120
 # token_rate_per_minute            = 300
 # token_rate_per_hour              = 3000
+# access_token_ttl_secs            = 300
+# id_token_ttl_secs                = 3600
+# refresh_token_ttl_secs           = 2592000
+# refresh_token_max_age_secs       = 7776000
 # allowed_resource_audiences = ["https://stackpit.gofranz.com/mcp"]
 
 # CIMD authorization shim (`GET /oauth2/authorize` with a URL-shaped
@@ -301,10 +319,12 @@ support_email = "support@example.com"
 # Native build only, with their defaults below:
 # `session_lifespan_hours` (1 to 8760): a session ends this long after sign-in,
 # however active it is.
-# `password_min_length` (8 to 256): shortest accepted password.
+# `password_min_length` (8 to 256): shortest accepted password, counted in
+# characters after NFC normalisation.
 # `password_breach_check`: sends the first five hex characters of the
 # password's SHA-1 to the HaveIBeenPwned range API and lets the password
-# through when the lookup fails.
+# through when the lookup fails. Set false where Forseti must not reach
+# api.pwnedpasswords.com.
 # `login_ip_rate_per_minute`, `login_ip_rate_per_hour`: sign-in form submits
 # per client IP (a plain 429 past either bucket).
 # `login_identifier_rate_per_15m`: password attempts per email address per 15
@@ -317,7 +337,7 @@ support_email = "support@example.com"
 # privileged_session_minutes = 15
 # session_lifespan_hours = 24
 # password_min_length = 8
-# password_breach_check = false
+# password_breach_check = true
 # login_ip_rate_per_minute = 20
 # login_ip_rate_per_hour = 200
 # login_identifier_rate_per_15m = 10

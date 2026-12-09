@@ -484,7 +484,11 @@ mod tests {
     async fn prune_of_a_sole_owner_with_other_members_counts_as_failed() {
         let db = crate::db::test_pool().await;
         let backend = IdentityImpl::for_test(&db);
-        let oauth = crate::backend::build_oauth(&AppConfig::test_fixture(), &db, &[0x42; 32]);
+        let oauth = crate::backend::build_oauth(
+            &AppConfig::test_fixture(),
+            &db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        );
         let owner = plant_native(&db, 1, "2025-01-01T00:00:00Z", false)
             .await
             .unwrap()
@@ -622,7 +626,7 @@ mod tests {
         let mut cfg = AppConfig::test_fixture();
         cfg.hydra.admin_url = "http://127.0.0.1:9".to_string();
         cfg.hydra.public_url = "http://127.0.0.1:9".to_string();
-        let oauth = crate::backend::build_oauth(&cfg, &db, &[]);
+        let oauth = crate::backend::build_oauth(&cfg, &db, &crate::secrets::Secrets::single(&[]));
         let key_path =
             std::env::temp_dir().join(format!("forseti-prune-{}.pem", uuid::Uuid::new_v4()));
         let signing_key = crate::webhook::SigningKey::load_or_generate(
@@ -759,7 +763,11 @@ mod tests {
     async fn delete_aborts_before_the_identity_when_op_sessions_fail() {
         let db = crate::db::test_pool().await;
         let backend = IdentityImpl::for_test(&db);
-        let oauth = crate::backend::build_oauth(&AppConfig::test_fixture(), &db, &[0x42; 32]);
+        let oauth = crate::backend::build_oauth(
+            &AppConfig::test_fixture(),
+            &db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        );
         let id = identity_with_notified_app(&db, &oauth).await;
         exec_sql(
             &db,
@@ -834,7 +842,11 @@ mod tests {
     async fn delete_proceeds_past_a_failed_closing_consent_revoke() {
         let db = crate::db::test_pool().await;
         let backend = IdentityImpl::for_test(&db);
-        let oauth = crate::backend::build_oauth(&AppConfig::test_fixture(), &db, &[0x42; 32]);
+        let oauth = crate::backend::build_oauth(
+            &AppConfig::test_fixture(),
+            &db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        );
         let id = identity_with_notified_app(&db, &oauth).await;
         exec_sql(
             &db,
@@ -866,7 +878,11 @@ mod tests {
     async fn forced_cli_delete_proceeds_past_a_failed_op_session_end() {
         let db = crate::db::test_pool().await;
         let backend = IdentityImpl::for_test(&db);
-        let oauth = crate::backend::build_oauth(&AppConfig::test_fixture(), &db, &[0x42; 32]);
+        let oauth = crate::backend::build_oauth(
+            &AppConfig::test_fixture(),
+            &db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        );
         let id = identity_with_notified_app(&db, &oauth).await;
         exec_sql(
             &db,

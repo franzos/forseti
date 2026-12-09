@@ -7,7 +7,6 @@ use diesel::prelude::*;
 
 use serde::Serialize;
 
-#[cfg(feature = "oauth-native")]
 use crate::backend::OAuthBackend;
 use crate::backend::{IdentityBackend, IdentityImpl, OAuthImpl};
 use crate::db::DbPool;
@@ -834,7 +833,7 @@ mod tests {
         let mut cfg = crate::config::AppConfig::test_fixture();
         cfg.hydra.admin_url = "http://127.0.0.1:9".to_string();
         cfg.hydra.public_url = "http://127.0.0.1:9".to_string();
-        let oauth = crate::backend::build_oauth(&cfg, &db, &[]);
+        let oauth = crate::backend::build_oauth(&cfg, &db, &crate::secrets::Secrets::single(&[]));
         record(&db, "sid-1", "user-a", "ks-1", 86400).await.unwrap();
 
         // The listing error, not the login-session revoke's: the listing fails before the revoke.
@@ -901,7 +900,7 @@ mod tests {
         let oauth = crate::backend::build_oauth(
             &crate::config::AppConfig::test_fixture(),
             &db,
-            &[0x42; 32],
+            &crate::secrets::Secrets::single(&[0x42; 32]),
         );
         record(&db, "sid-1", "user-a", "ks-1", 86400).await.unwrap();
         let now = crate::db::now_rfc3339();

@@ -19,6 +19,7 @@ use crate::orgs::parse_access_mode;
 use crate::page_chrome::{Chrome, PageChrome};
 use crate::rate_limit;
 use crate::render::render;
+use crate::secrets::Secrets;
 use crate::state::AppState;
 use crate::theming::{brand_hint::set_brand_hint, theme_chrome_for_org};
 
@@ -119,7 +120,7 @@ fn register_href(
 async fn resolve(
     db: &DbPool,
     brand: &BrandConfig,
-    cookie_secret: &[u8],
+    cookie_secret: &Secrets,
     secure: bool,
     slug: &str,
     chrome: PageChrome,
@@ -176,7 +177,9 @@ mod tests {
     use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 
     const TEST_MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations/sqlite");
-    const SECRET: &[u8] = b"public-landing-test-secret";
+    fn secret() -> crate::secrets::Secrets {
+        crate::secrets::Secrets::single(b"public-landing-test-secret")
+    }
 
     #[cfg(feature = "identity-ory")]
     async fn identity() -> std::sync::Arc<IdentityImpl> {
@@ -235,7 +238,7 @@ mod tests {
         let db = test_pool().await;
         let default_css = chrome().theme_css_root;
         let (chrome, org_name, cookie, _) =
-            resolve(&db, &brand(), SECRET, false, "nope", chrome()).await;
+            resolve(&db, &brand(), &secret(), false, "nope", chrome()).await;
         assert_eq!(chrome.theme_css_root, default_css);
         assert!(org_name.is_none());
         assert!(cookie.is_none());
@@ -251,8 +254,8 @@ mod tests {
             .await
             .expect("update_theme");
 
-        let unknown = resolve(&db, &brand(), SECRET, false, "nope", chrome()).await;
-        let disabled = resolve(&db, &brand(), SECRET, false, "acme", chrome()).await;
+        let unknown = resolve(&db, &brand(), &secret(), false, "nope", chrome()).await;
+        let disabled = resolve(&db, &brand(), &secret(), false, "acme", chrome()).await;
 
         assert_eq!(unknown.0.theme_css_root, disabled.0.theme_css_root);
         assert_eq!(unknown.0.theme_css_dark, disabled.0.theme_css_dark);
@@ -273,7 +276,7 @@ mod tests {
             .expect("update_theme");
 
         let (chrome, org_name, cookie, _) =
-            resolve(&db, &brand(), SECRET, false, "acme", chrome()).await;
+            resolve(&db, &brand(), &secret(), false, "acme", chrome()).await;
 
         assert!(chrome.theme_css_root.contains("#123456"));
         assert_eq!(org_name.as_deref(), Some("Acme Corp"));
@@ -296,7 +299,7 @@ mod tests {
             .await
             .expect("upsert logo");
 
-        let (chrome, _, _, _) = resolve(&db, &brand(), SECRET, false, "acme", chrome()).await;
+        let (chrome, _, _, _) = resolve(&db, &brand(), &secret(), false, "acme", chrome()).await;
 
         assert_eq!(chrome.logo_slug.as_deref(), Some("acme"));
     }
@@ -314,7 +317,7 @@ mod tests {
             .await
             .unwrap();
         let (_, _, _, is_signup_org) =
-            resolve(&db, &brand(), SECRET, false, "acme", chrome()).await;
+            resolve(&db, &brand(), &secret(), false, "acme", chrome()).await;
         assert!(is_signup_org);
         let href = register_href(
             "http://localhost:3000",
@@ -338,7 +341,7 @@ mod tests {
             .await
             .unwrap();
         let (_, _, _, is_signup_org) =
-            resolve(&db, &brand(), SECRET, false, "acme", chrome()).await;
+            resolve(&db, &brand(), &secret(), false, "acme", chrome()).await;
         assert!(!is_signup_org);
         assert_eq!(
             register_href(
@@ -368,7 +371,7 @@ mod tests {
             .await
             .expect("update_theme");
 
-        let (chrome, _, _, _) = resolve(&db, &brand(), SECRET, false, "acme", chrome()).await;
+        let (chrome, _, _, _) = resolve(&db, &brand(), &secret(), false, "acme", chrome()).await;
 
         assert!(chrome.logo_slug.is_none());
     }

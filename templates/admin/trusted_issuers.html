@@ -1,0 +1,166 @@
+{% extends "admin/admin_shell.html" %}
+
+{% block admin_title %}{{ chrome.t("admin-trusted-issuers-page-title") }}{% endblock %}
+
+{% block admin_content %}
+  <div class="flex items-center justify-between mt-2 mb-stack-lg">
+    <div>
+      <h1 class="font-headline-lg-mobile md:font-headline-lg text-headline-lg-mobile md:text-headline-lg text-on-surface">
+        {{ chrome.t("admin-trusted-issuers-page-title") }}
+      </h1>
+      <p class="font-body-md text-body-md text-on-surface-variant mt-1">{{ chrome.t("admin-trusted-issuers-subtitle") }}</p>
+    </div>
+    <a href="#add"
+       class="bg-primary text-on-primary font-label-md text-label-md font-bold px-4 py-2 rounded-lg hover:opacity-90 transition-opacity whitespace-nowrap">{{ chrome.t("admin-trusted-issuers-action-add") }}</a>
+  </div>
+
+  <div class="bg-error-container border border-error rounded-xl p-4 mb-stack-lg">
+    <p class="font-body-sm text-body-sm text-on-error-container">{{ chrome.t("admin-trusted-issuers-warning") }}</p>
+  </div>
+
+<div class="bg-surface-container-lowest border border-outline-variant rounded-xl overflow-x-auto">
+  <table class="w-full text-start">
+    <thead class="bg-surface-container-low">
+      <tr>
+        <th class="px-4 py-3 font-label-sm text-label-sm text-on-surface-variant uppercase tracking-widest">{{ chrome.t("admin-trusted-issuers-col-issuer") }}</th>
+        <th class="px-4 py-3 font-label-sm text-label-sm text-on-surface-variant uppercase tracking-widest">{{ chrome.t("admin-trusted-issuers-col-subject") }}</th>
+        <th class="px-4 py-3 font-label-sm text-label-sm text-on-surface-variant uppercase tracking-widest">{{ chrome.t("admin-trusted-issuers-col-kid") }}</th>
+        <th class="px-4 py-3 font-label-sm text-label-sm text-on-surface-variant uppercase tracking-widest">{{ chrome.t("admin-trusted-issuers-col-scope") }}</th>
+        <th class="px-4 py-3 font-label-sm text-label-sm text-on-surface-variant uppercase tracking-widest">{{ chrome.t("admin-trusted-issuers-col-expires") }}</th>
+        <th class="px-4 py-3 font-label-sm text-label-sm text-on-surface-variant uppercase tracking-widest">{{ chrome.t("admin-trusted-issuers-col-added") }}</th>
+        <th class="px-4 py-3"></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% if rows.is_empty() %}
+        <tr>
+          <td colspan="7"
+              class="px-4 py-6 text-center font-body-md text-body-md text-on-surface-variant">
+            {{ chrome.t("admin-trusted-issuers-empty") }}
+          </td>
+        </tr>
+      {% else %}
+        {% for r in rows %}
+          <tr class="border-t border-outline-variant">
+            <td class="px-4 py-3 font-mono text-sm text-on-surface break-all"
+                title="{{ r.id }}"><bdi>{{ r.issuer }}</bdi></td>
+            <td class="px-4 py-3 font-body-sm text-body-sm">
+              {% if r.any_subject %}
+                <span class="font-label-sm text-label-sm bg-error-container text-on-error-container px-2 py-0.5 rounded-full font-semibold">{{ chrome.t("admin-trusted-issuers-any-subject") }}</span>
+              {% else %}
+                <span class="font-mono text-sm text-on-surface break-all"><bdi>{{ r.subject }}</bdi></span>
+              {% endif %}
+            </td>
+            <td class="px-4 py-3 font-mono text-sm text-on-surface-variant break-all"><bdi>{{ r.kid }}</bdi></td>
+            <td class="px-4 py-3 font-mono text-sm text-on-surface-variant"><bdi>{{ r.scope }}</bdi></td>
+            <td class="px-4 py-3 font-body-sm text-body-sm text-on-surface-variant"
+                title="{{ r.expires_at }}">
+              {% if r.expired %}
+                <span class="font-label-sm text-label-sm bg-surface-container-high text-on-surface-variant px-2 py-0.5 rounded-full font-semibold">{{ chrome.t("admin-trusted-issuers-expired") }}</span>
+              {% else %}
+                {{ r.expires_pretty }}
+              {% endif %}
+            </td>
+            <td class="px-4 py-3 font-body-sm text-body-sm text-on-surface-variant"
+                title="{{ r.created_at }}">{{ r.created_pretty }}</td>
+            <td class="px-4 py-3 text-end whitespace-nowrap">
+              <a href="/admin/trusted-issuers/{{ r.id }}/delete"
+                 class="font-label-sm text-label-sm text-error border border-error rounded-lg px-3 py-1 hover:bg-error-container hover:text-on-error-container transition-colors">{{ chrome.t("admin-trusted-issuers-action-delete") }}</a>
+            </td>
+          </tr>
+        {% endfor %}
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+
+<div id="add" class="max-w-2xl mt-stack-lg">
+    <h2 class="font-headline-md text-headline-md text-on-surface mb-stack-md">{{ chrome.t("admin-trusted-issuers-new-heading") }}</h2>
+
+    {% if !error_message.is_empty() %}
+      <div class="bg-error-container border border-error rounded-lg p-3 mb-stack-md">
+        <p class="font-body-sm text-body-sm text-on-error-container">{{ error_message }}</p>
+      </div>
+    {% endif %}
+
+    <form method="POST"
+          action="/admin/trusted-issuers"
+          class="flex flex-col gap-stack-md">
+      <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
+
+      <label class="flex flex-col gap-stack-xs">
+        <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-trusted-issuers-field-issuer") }}</span>
+        <input type="text"
+               name="issuer"
+               value="{{ form.issuer }}"
+               placeholder="https://idp.example.com"
+               required
+               dir="ltr"
+               class="font-mono text-sm bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">
+        <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-trusted-issuers-issuer-hint") }}</span>
+      </label>
+
+      <label class="flex flex-col gap-stack-xs">
+        <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-trusted-issuers-field-subject") }}</span>
+        <input type="text"
+               name="subject"
+               value="{{ form.subject }}"
+               dir="ltr"
+               class="font-mono text-sm bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">
+        <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-trusted-issuers-subject-hint") }}</span>
+      </label>
+
+      <label class="flex flex-col gap-stack-xs">
+        <span class="flex items-center gap-stack-sm">
+          <input type="checkbox"
+                 name="any_subject"
+                 value="1"
+                 {% if form.any_subject() %}checked{% endif %}
+                 class="rounded border-outline-variant">
+          <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-trusted-issuers-field-any-subject") }}</span>
+        </span>
+        <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-trusted-issuers-any-subject-hint") }}</span>
+      </label>
+
+      <label class="flex flex-col gap-stack-xs">
+        <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-trusted-issuers-field-jwk") }}</span>
+        <textarea name="jwk"
+                  rows="8"
+                  required
+                  dir="ltr"
+                  spellcheck="false"
+                  class="font-mono text-sm bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">{{ form.jwk }}</textarea>
+        <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-trusted-issuers-jwk-hint") }}</span>
+      </label>
+
+      <label class="flex flex-col gap-stack-xs">
+        <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-trusted-issuers-field-scope") }}</span>
+        <input type="text"
+               name="scope"
+               value="{{ form.scope }}"
+               dir="ltr"
+               class="font-mono text-sm bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">
+        <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-trusted-issuers-scope-hint") }}</span>
+      </label>
+
+      <label class="flex flex-col gap-stack-xs">
+        <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-trusted-issuers-field-days") }}</span>
+        <input type="number"
+               name="days"
+               value="{{ form.days }}"
+               min="1"
+               max="365"
+               required
+               class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2 w-32">
+        <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-trusted-issuers-days-hint") }}</span>
+      </label>
+
+      <div class="mt-stack-sm">
+        <button type="submit"
+                class="bg-primary text-on-primary font-label-md text-label-md font-bold px-4 py-2 rounded-lg hover:opacity-90 transition-opacity">
+          {{ chrome.t("admin-trusted-issuers-action-add") }}
+        </button>
+      </div>
+    </form>
+</div>
+{% endblock %}

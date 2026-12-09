@@ -803,20 +803,14 @@ async fn admin_client_secret_rotation() {
         "rotate-test-{}",
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
     );
-    // Native serves no `client_credentials`; a junk refresh token tells invalid_client from invalid_grant.
-    let (probe_grant, response_type) = if is_native_oauth() {
-        ("refresh_token", "code")
-    } else {
-        ("client_credentials", "token")
-    };
     let res = admin
         .post(format!("{PORTAL}/admin/clients"))
         .form(&[
             ("_csrf", csrf.as_str()),
             ("name", client_name.as_str()),
-            ("grant_types", probe_grant),
-            ("response_types", response_type),
-            ("scope", "openid"),
+            ("grant_types", "client_credentials"),
+            ("response_types", ""),
+            ("scope", "read"),
             ("redirect_uris", ""),
             ("post_logout_redirect_uris", ""),
             ("token_endpoint_auth_method", "client_secret_post"),
@@ -869,17 +863,12 @@ async fn admin_client_secret_rotation() {
     // is the cheapest probe — issue + check `error=invalid_client`.
     let token_client = browser_client();
     let probe = |secret: &str| {
-        let mut form = vec![
-            ("grant_type", probe_grant.to_string()),
+        vec![
+            ("grant_type", "client_credentials".to_string()),
             ("client_id", client_id.clone()),
             ("client_secret", secret.to_string()),
-        ];
-        if is_native_oauth() {
-            form.push(("refresh_token", "not-a-refresh-token".to_string()));
-        } else {
-            form.push(("scope", "openid".to_string()));
-        }
-        form
+            ("scope", "read".to_string()),
+        ]
     };
     let res = token_client
         .post(format!("{}/oauth2/token", oauth_public()))
@@ -913,26 +902,12 @@ async fn admin_client_secret_rotation() {
         .send()
         .await
         .expect("token POST with new secret");
-    if is_native_oauth() {
-        assert_eq!(
-            res.status(),
-            reqwest::StatusCode::BAD_REQUEST,
-            "new secret status"
-        );
-        let err: Value = res.json().await.unwrap_or(Value::Null);
-        assert_eq!(
-            err["error"].as_str(),
-            Some("invalid_grant"),
-            "new secret must authenticate the client; got {err}"
-        );
-    } else {
-        assert!(
-            res.status().is_success(),
-            "new secret must work; status {} body {}",
-            res.status(),
-            res.text().await.unwrap_or_default()
-        );
-    }
+    assert!(
+        res.status().is_success(),
+        "new secret must work; status {} body {}",
+        res.status(),
+        res.text().await.unwrap_or_default()
+    );
 
     // Audit row landed.
     assert!(

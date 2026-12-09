@@ -104,6 +104,10 @@ async fn answer(state: &AppState, token: &str) -> Response {
     let Ok(claims) = oauth.verify_jwt(token, Typ::AccessToken, None).await else {
         return invalid_token();
     };
+    // A token without a grant has no user.
+    if claims.get("gid").is_none() {
+        return invalid_token();
+    }
     let has_openid = claims["scope"]
         .as_str()
         .is_some_and(|s| s.split(' ').any(|v| v == "openid"));

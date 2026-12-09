@@ -254,6 +254,51 @@ fn missing_redirect_uri_and_unknown_client_stay_on_the_error_page() {
 }
 
 #[test]
+fn missing_redirect_uri_with_one_registered_uri_and_no_openid() {
+    let r = ok(&[("redirect_uri", ""), ("scope", "email")]);
+    assert_eq!(r.delivery.redirect_uri, REDIRECT);
+    assert!(!r.redirect_uri_sent);
+    let sent = ok(&[("scope", "email")]);
+    assert_eq!(sent.delivery.redirect_uri, REDIRECT);
+    assert!(sent.redirect_uri_sent);
+    // Errors after the default go to the registered URI.
+    let e = redirected(
+        &client(),
+        &raw(&[("redirect_uri", ""), ("scope", "email"), ("max_age", "x")]),
+    );
+    assert_eq!(e.delivery.redirect_uri, REDIRECT);
+    assert_eq!(e.error, ErrorCode::InvalidRequest);
+}
+
+#[test]
+fn missing_redirect_uri_with_openid_is_a_page_error() {
+    for scope in ["openid", "email openid"] {
+        assert_eq!(
+            page(&client(), &raw(&[("redirect_uri", ""), ("scope", scope)])),
+            PageError::MissingRedirectUri,
+            "{scope}"
+        );
+    }
+}
+
+#[test]
+fn missing_redirect_uri_with_two_registered_uris_is_a_page_error() {
+    let two = client_with_redirects(&[REDIRECT, "https://app.example/other"]);
+    let none = OAuthClient {
+        redirect_uris: None,
+        ..client()
+    };
+    for c in [&two, &client_with_redirects(&[]), &none] {
+        assert_eq!(
+            page(c, &raw(&[("redirect_uri", ""), ("scope", "email")])),
+            PageError::MissingRedirectUri,
+            "{:?}",
+            c.redirect_uris
+        );
+    }
+}
+
+#[test]
 fn pkce() {
     let public = public_client();
     let with = |changes: &[(&str, &str)]| raw(changes);
@@ -369,6 +414,17 @@ fn the_client_must_be_registered_for_the_code_flow() {
 }
 
 #[test]
+fn a_client_credentials_client_without_redirect_uris_gets_a_page_error() {
+    let m2m = OAuthClient {
+        grant_types: Some(vec!["client_credentials".to_string()]),
+        redirect_uris: None,
+        ..client()
+    };
+    page(&m2m, &raw(&[]));
+    page(&m2m, &raw(&[("redirect_uri", ""), ("scope", "email")]));
+}
+
+#[test]
 fn scope() {
     assert_eq!(ok(&[("scope", "openid email")]).scope, ["openid", "email"]);
     assert_eq!(
@@ -389,14 +445,40 @@ fn scope() {
 }
 
 #[test]
-fn request_objects_are_refused() {
+fn only_known_object_claims_become_parameters() {
+    let query = AuthorizeQuery::parse(&raw(&[
+        ("request", "x"),
+        ("max_age", "10"),
+        ("audience", "a"),
+        ("audience", "b"),
+        ("custom", "from-query"),
+    ]));
+    let claims = serde_json::json!({
+        "client_id": "app", "response_type": "code", "iat": 1, "jti": "j", "custom": "c",
+        "claims": { "userinfo": {} }, "max_age": 300, "audience": ["stackpit-web"],
+    });
+    let merged = merge(&query, &claims, "https://id.example.com", 0).unwrap();
+    let mut names: Vec<&str> = merged.pairs().iter().map(|(k, _)| k.as_str()).collect();
+    names.sort_unstable();
     assert_eq!(
-        code(&[("request", "eyJ.e30.x")]),
-        ErrorCode::RequestNotSupported
+        names,
+        [
+            "audience",
+            "client_id",
+            "custom",
+            "max_age",
+            "redirect_uri",
+            "response_type",
+            "scope",
+            "state"
+        ]
     );
+    assert_eq!(merged.get("max_age"), Some("300"));
+    assert_eq!(merged.get("custom"), Some("from-query"));
+    assert_eq!(merged.get("audience"), Some("stackpit-web"));
     assert_eq!(
-        code(&[("request_uri", "urn:ietf:params:oauth:request_uri:x")]),
-        ErrorCode::RequestUriNotSupported
+        validate(&merged, Some(&client())).unwrap().audience,
+        ["stackpit-web"]
     );
 }
 

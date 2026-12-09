@@ -76,7 +76,7 @@ impl Sink {
 async fn backend_with(db: &DbPool, hatch: bool) -> Arc<NativeOAuth> {
     let mut cfg = AppConfig::test_fixture();
     cfg.oauth.cimd.allow_private_targets = hatch;
-    let o = NativeOAuth::new(&cfg, db, &[0x42; 32]);
+    let o = NativeOAuth::new(&cfg, db, &crate::secrets::Secrets::single(&[0x42; 32]));
     o.init().await.unwrap();
     o
 }
@@ -112,16 +112,6 @@ async fn signed_in(o: &NativeOAuth, subject: &str, client_ids: &[&str]) -> Strin
         ));
     }
     sid
-}
-
-/// An ID token for `client_id` as this server signs them, expiring `exp_in` seconds from now.
-fn id_token(o: &NativeOAuth, client_id: &str, subject: &str, sid: &str, exp_in: i64) -> String {
-    let now = Utc::now().timestamp();
-    let claims = json!({
-        "iss": o.issuer, "sub": subject, "aud": [client_id], "iat": now, "exp": now + exp_in,
-        "sid": sid, "auth_time": now,
-    });
-    jwt::sign(&o.keys().unwrap(), Typ::IdToken, &claims).unwrap()
 }
 
 fn with_hint(hint: &str) -> Params {
@@ -229,17 +219,24 @@ async fn only_id_tokens_this_server_issued_are_hints() {
         c.as_object_mut().unwrap().remove(k);
         c
     };
-    let valid = jwt::sign(&keys, Typ::IdToken, &base).unwrap();
+    let valid = jwt::sign(&keys, crate::oauth_native::Alg::Rs256, Typ::IdToken, &base).unwrap();
     let (signed, _) = valid.rsplit_once('.').unwrap();
     let cases = [
         (
             "unknown key",
-            jwt::sign(&foreign, Typ::IdToken, &base).unwrap(),
+            jwt::sign(
+                &foreign,
+                crate::oauth_native::Alg::Rs256,
+                Typ::IdToken,
+                &base,
+            )
+            .unwrap(),
         ),
         (
             "other issuer",
             jwt::sign(
                 &keys,
+                keys::Alg::Rs256,
                 Typ::IdToken,
                 &with("iss", json!("https://other.example")),
             )
@@ -247,25 +244,49 @@ async fn only_id_tokens_this_server_issued_are_hints() {
         ),
         (
             "access token",
-            jwt::sign(&keys, Typ::AccessToken, &base).unwrap(),
+            jwt::sign(
+                &keys,
+                crate::oauth_native::Alg::Rs256,
+                Typ::AccessToken,
+                &base,
+            )
+            .unwrap(),
         ),
         (
             "logout token",
-            jwt::sign(&keys, Typ::Logout, &base).unwrap(),
+            jwt::sign(&keys, crate::oauth_native::Alg::Rs256, Typ::Logout, &base).unwrap(),
         ),
         ("tampered", format!("{signed}.AAAA")),
         ("garbage", "not-a-jwt".to_string()),
         (
             "no sid",
-            jwt::sign(&keys, Typ::IdToken, &without("sid")).unwrap(),
+            jwt::sign(
+                &keys,
+                crate::oauth_native::Alg::Rs256,
+                Typ::IdToken,
+                &without("sid"),
+            )
+            .unwrap(),
         ),
         (
             "no sub",
-            jwt::sign(&keys, Typ::IdToken, &without("sub")).unwrap(),
+            jwt::sign(
+                &keys,
+                crate::oauth_native::Alg::Rs256,
+                Typ::IdToken,
+                &without("sub"),
+            )
+            .unwrap(),
         ),
         (
             "two audiences",
-            jwt::sign(&keys, Typ::IdToken, &with("aud", json!(["app", "other"]))).unwrap(),
+            jwt::sign(
+                &keys,
+                crate::oauth_native::Alg::Rs256,
+                Typ::IdToken,
+                &with("aud", json!(["app", "other"])),
+            )
+            .unwrap(),
         ),
     ];
     for (what, hint) in cases {
@@ -276,7 +297,13 @@ async fn only_id_tokens_this_server_issued_are_hints() {
         );
     }
     opened(&o, &with_hint(&valid), None).await;
-    let single = jwt::sign(&keys, Typ::IdToken, &with("aud", json!("app"))).unwrap();
+    let single = jwt::sign(
+        &keys,
+        crate::oauth_native::Alg::Rs256,
+        Typ::IdToken,
+        &with("aud", json!("app")),
+    )
+    .unwrap();
     opened(&o, &with_hint(&single), None).await;
 }
 
@@ -665,7 +692,10 @@ async fn a_hint_signed_by_a_retired_or_a_freshly_rotated_key_verifies() {
     let before = id_token(&o, "app", "alice", &sid, 3600);
 
     let elsewhere = backend_with(&db, true).await;
-    let rotated = elsewhere.rotate_key().await.unwrap();
+    let rotated = elsewhere
+        .rotate_key(crate::oauth_native::Alg::Rs256)
+        .await
+        .unwrap();
     elsewhere.reload_keys().await.unwrap();
     let after = id_token(&elsewhere, "app", "alice", &sid, 3600);
     let kid = |t: &str| jsonwebtoken::decode_header(t).unwrap().kid.unwrap();
@@ -773,7 +803,6 @@ async fn the_endpoint_answers_the_confirmation_page_or_the_error_page() {
         format!("{LOGOUT_PATH}?{unregistered}"),
         format!("{LOGOUT_PATH}?id_token_hint=junk"),
         format!("{LOGOUT_PATH}?state=a&state=b"),
-        LOGOUT_PATH.to_string(),
     ] {
         let resp = send(
             Request::get(uri.as_str())
@@ -792,10 +821,74 @@ async fn the_endpoint_answers_the_confirmation_page_or_the_error_page() {
             .body(axum::body::Body::empty())
             .unwrap()
     };
-    assert_eq!(location(&send(with_cookie(&sid)).await), "/error", "ended");
     let live = signed_in(o, "alice", &["basic"]).await;
     let resp = send(with_cookie(&live)).await;
     assert!(location(&resp).starts_with(&page), "{}", location(&resp));
+}
+
+#[tokio::test]
+async fn no_hint_and_no_session_redirects_to_signed_out() {
+    let (app, state) = token_app().await;
+    let o = &state.oauth;
+    o.update_client(
+        "basic",
+        OAuthClient {
+            post_logout_redirect_uris: Some(vec![POST_LOGOUT.to_string()]),
+            ..offline_client("basic")
+        },
+    )
+    .await
+    .unwrap();
+    let sid = signed_in(o, "alice", &["basic"]).await;
+    o.revoke_login_session_by_sid(&sid).await.unwrap();
+    let send = |req: Request<axum::body::Body>| {
+        let app = app.clone();
+        async move {
+            let resp = app.oneshot(with_peer(req)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            resp.headers()[header::LOCATION]
+                .to_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    let get = |query: &str, cookie: Option<&str>| {
+        let mut req = Request::get(format!("{LOGOUT_PATH}?{query}"));
+        if let Some(sid) = cookie {
+            let cookie = sessions::set_op_cookie(&o.cookie_secret, sid, 3600, false);
+            req = req.header(
+                header::COOKIE,
+                cookie.split(';').next().unwrap().to_string(),
+            );
+        }
+        req.body(axum::body::Body::empty()).unwrap()
+    };
+    let signed_out = format!("{ISSUER}/signed-out");
+    for (query, cookie) in [
+        ("", None),
+        ("client_id=basic&state=xyz", None),
+        ("", Some(sid.as_str())),
+    ] {
+        assert_eq!(
+            send(get(query, cookie)).await,
+            signed_out,
+            "{query} {cookie:?}"
+        );
+    }
+    let post = Request::post(LOGOUT_PATH)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(send(post).await, signed_out);
+
+    // Without a hint there is no client to check a redirect URI against.
+    let unverified = format!(
+        "post_logout_redirect_uri={}",
+        crate::web::urlencode(POST_LOGOUT)
+    );
+    assert_eq!(send(get(&unverified, None)).await, "/error");
+    assert_eq!(send(get("id_token_hint=junk", None)).await, "/error");
+    assert_eq!(logout_rows(&o.db).await, 0);
 }
 
 #[tokio::test]
@@ -918,7 +1011,7 @@ async fn a_skipped_grant_older_than_a_day_still_names_its_client_while_the_sessi
     };
     age.await.unwrap();
 
-    crate::oauth_native::maintenance::prune(&o.db, Utc::now())
+    crate::oauth_native::maintenance::prune(&o.db, Utc::now(), o.lifetimes.retired_key_grace())
         .await
         .unwrap();
     assert_eq!(grant_count(&o.db, "alice").await, 1);
@@ -930,9 +1023,10 @@ async fn a_skipped_grant_older_than_a_day_still_names_its_client_while_the_sessi
         sid.as_str()
     );
 
-    let pruned = crate::oauth_native::maintenance::prune(&o.db, Utc::now())
-        .await
-        .unwrap();
+    let pruned =
+        crate::oauth_native::maintenance::prune(&o.db, Utc::now(), o.lifetimes.retired_key_grace())
+            .await
+            .unwrap();
     assert_eq!(pruned.grants, 1);
     assert_eq!(grant_count(&o.db, "alice").await, 0);
 }
@@ -1002,6 +1096,106 @@ async fn ending_a_session_posts_one_logout_token_per_client_with_a_back_channel_
     assert!(sessions::find(&o.db, &other).await.unwrap().is_some());
 }
 
+/// The access and ID token a code of `client_id` is exchanged for, then the logout token `sink`
+/// receives when that login session ends.
+async fn issued_and_logout_tokens(o: &NativeOAuth, client_id: &str, sink: &Sink) -> [String; 3] {
+    use crate::oauth_native::lifetimes::GrantKind;
+    use crate::oauth_native::{clients, token_endpoint, tokens};
+    let (flow, code) = finish(o, client_id, "alice", true).await;
+    let sid = sid_of(&o.db, &flow).await;
+    let client = clients::get(&o.db, client_id).await.unwrap().unwrap();
+    let ttls = o
+        .lifetimes
+        .for_client(&client, GrantKind::AuthorizationCode);
+    let now = Utc::now();
+    let exchange = tokens::CodeExchange {
+        client_id,
+        code: &code,
+        redirect_uri: Some(REDIRECT),
+        code_verifier: None,
+        resource: &[],
+        refresh_allowed: false,
+    };
+    let issued = tokens::redeem_code(&o.db, &exchange, &ttls, now)
+        .await
+        .unwrap();
+    let body = token_endpoint::mint(o, &client, &issued, &ttls, now)
+        .await
+        .unwrap();
+    o.revoke_login_session_by_sid(&sid).await.unwrap();
+    assert!(o.drain_deliveries(DELIVERY_DRAIN).await);
+    let [logout] = sink.tokens().try_into().unwrap();
+    [
+        body["access_token"].as_str().unwrap().to_string(),
+        body["id_token"].as_str().unwrap().to_string(),
+        logout,
+    ]
+}
+
+/// Every token is signed by the active key of `alg` and verifies as its `typ`.
+async fn assert_signed_with(o: &NativeOAuth, tokens: &[String; 3], alg: keys::Alg) {
+    let kid = o.keys().unwrap().signing_for(alg).kid.clone();
+    for (token, typ) in tokens
+        .iter()
+        .zip([Typ::AccessToken, Typ::IdToken, Typ::Logout])
+    {
+        let header = jsonwebtoken::decode_header(token).unwrap();
+        assert_eq!(header.alg, alg.jwt(), "{typ:?}");
+        assert_eq!(header.kid.as_deref(), Some(kid.as_str()), "{typ:?}");
+        assert!(o.verify_jwt(token, typ, None).await.is_ok(), "{typ:?}");
+    }
+}
+
+#[tokio::test]
+async fn client_with_es256_gets_es256_access_id_and_logout_tokens() {
+    let o = hatched().await;
+    let sink = Sink::start(Answer::Status(200)).await;
+    let mut extra = serde_json::Map::new();
+    extra.insert("id_token_signed_response_alg".into(), json!("ES256"));
+    o.create_client(OAuthClient {
+        backchannel_logout_uri: Some(sink.url.clone()),
+        extra,
+        ..client("es")
+    })
+    .await
+    .unwrap();
+    let tokens = issued_and_logout_tokens(&o, "es", &sink).await;
+    assert_signed_with(&o, &tokens, keys::Alg::Es256).await;
+}
+
+#[tokio::test]
+async fn default_client_stays_rs256() {
+    let o = hatched().await;
+    let sink = Sink::start(Answer::Status(200)).await;
+    register_with(&o, "rs", Some(&sink.url)).await;
+    let tokens = issued_and_logout_tokens(&o, "rs", &sink).await;
+    assert_signed_with(&o, &tokens, keys::Alg::Rs256).await;
+
+    for (alg, accepted) in [
+        (json!("RS256"), true),
+        (json!("ES256"), true),
+        (json!(""), true),
+        (Value::Null, true),
+        (json!("ES384"), false),
+        (json!("HS256"), false),
+        (json!("none"), false),
+        (json!(256), false),
+    ] {
+        let mut extra = serde_json::Map::new();
+        extra.insert("id_token_signed_response_alg".into(), alg.clone());
+        let created = o
+            .create_client(OAuthClient {
+                extra,
+                ..client("other")
+            })
+            .await;
+        assert_eq!(created.is_ok(), accepted, "{alg}");
+        if accepted {
+            o.delete_client("other").await.unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_logout_token_is_neither_an_id_token_nor_an_access_token_and_the_reverse() {
     let o = hatched().await;
@@ -1015,7 +1209,7 @@ async fn a_logout_token_is_neither_an_id_token_nor_an_access_token_and_the_rever
         (Typ::IdToken, Typ::Logout),
         (Typ::AccessToken, Typ::Logout),
     ] {
-        let token = jwt::sign(&keys, signed_as, &claims).unwrap();
+        let token = jwt::sign(&keys, keys::Alg::Rs256, signed_as, &claims).unwrap();
         assert!(
             jwt::verify(&keys, &o.issuer, &token, refused_as, None).is_err(),
             "{signed_as:?} as {refused_as:?}"
@@ -1287,7 +1481,11 @@ async fn postgres_backends() -> (Arc<NativeOAuth>, Arc<NativeOAuth>, Arc<NativeO
     cfg.oauth.cimd.allow_private_targets = true;
     let mut out = Vec::new();
     for _ in 0..3 {
-        let o = NativeOAuth::new(&cfg, &crate::db::test_postgres_pool().await, &[0x42; 32]);
+        let o = NativeOAuth::new(
+            &cfg,
+            &crate::db::test_postgres_pool().await,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        );
         o.keys.store(Some(keys.clone()));
         out.push(o);
     }

@@ -386,7 +386,7 @@ All admin pages require AAL2 + Forseti-admin allowlist or org ownership.
 - [ ] Delete identity → cascaded out of Hydra grants + webhook outbox row(s); same row cleanup as the self-delete in §4.7; sole owner of an organization → refused with an error page, not deleted
 - [ ] Confirm pages render and reject without `confirm=yes`
 - [ ] Native build: disabling an identity revokes its sessions (`/admin/sessions` no longer lists them as active), and enabling it again brings none back
-- [ ] Native build: "Reset 2FA" shows only for an identity with TOTP or a security key → confirm → TOTP, security keys and backup codes are gone, passkeys and sessions stay, the user signs in with the password alone; audit row `admin.identity.second_factors_reset` (critical)
+- [ ] Native build: "Reset 2FA" shows only for an identity with TOTP or a security key → confirm → TOTP, security keys and backup codes are gone, passkeys and AAL2 sessions stay, a session waiting at the step-up is signed out, the user signs in with the password alone; audit row `admin.identity.second_factors_reset` (critical)
 - [ ] Audit rows: `identity.recovered`, `.disabled`, `.enabled`, `.deleted`
 
 ### 7.5 Sessions (`/admin/sessions`)

@@ -9,7 +9,10 @@ use diesel::result::{DatabaseErrorKind, Error as DieselError};
 use serde_json::{Map, Value, json};
 
 use super::codes::MailedCode;
+use super::failures::{self, Factor};
 use super::flows::FlowRow;
+use super::session;
+use super::totp::TotpConfig;
 use crate::backend::identity::{
     Credential, FlowKind, Identity, IdentityState, RecoveryAddress, VerifiableAddress,
 };
@@ -18,6 +21,7 @@ use crate::schema::{
     identities, identity_codes, identity_credentials, identity_flows, identity_mail_outbox,
     identity_oidc_links, identity_sessions, identity_webauthn_keys, offline_secrets, oidc_links,
 };
+use crate::seal::{SealKey, Tally};
 use crate::{db_interact, serialized_txn};
 
 pub(super) mod keys;
@@ -666,6 +670,43 @@ pub(super) async fn swap_credential_config(
     Ok(updated > 0)
 }
 
+/// Reseal every TOTP credential secret under the first entry of `key`.
+pub(super) async fn reseal_totp(db: &DbPool, key: &SealKey) -> Result<Tally> {
+    let rows: Vec<(String, String, String)> = db_interact!(db, |c| {
+        identity_credentials::table
+            .filter(identity_credentials::kind.eq("totp"))
+            .select((
+                identity_credentials::id,
+                identity_credentials::identity_id,
+                identity_credentials::config,
+            ))
+            .load(c)
+    })?;
+    let mut tally = Tally::default();
+    for (id, identity_id, old) in rows {
+        let Some(new) = tally.needs_write(TotpConfig::reseal(&old, key, &identity_id)) else {
+            continue;
+        };
+        let now = crate::db::now_rfc3339();
+        let updated = db_interact!(db, |c| {
+            diesel::update(
+                identity_credentials::table
+                    .find(&id)
+                    .filter(identity_credentials::config.eq(&old)),
+            )
+            .set((
+                identity_credentials::config.eq(&new),
+                // A TOTP login swapping on the version it read must retry on the resealed config.
+                identity_credentials::version.eq(identity_credentials::version + 1),
+                identity_credentials::updated_at.eq(&now),
+            ))
+            .execute(c)
+        })?;
+        tally.written(updated > 0);
+    }
+    Ok(tally)
+}
+
 /// The submitting browser of a settings write: its session, which must still be live when the
 /// write runs, and whether the write needs an identity whose address was verified once.
 #[derive(Debug, Clone, Copy)]
@@ -684,7 +725,7 @@ pub(super) enum Refused {
 }
 
 #[diesel::dsl::auto_type]
-fn identity_lock(identity_id: String) -> _ {
+pub(super) fn identity_lock(identity_id: String) -> _ {
     diesel::dsl::update(identities::table.filter(identities::id.eq(identity_id)))
         .set(identities::updated_at.eq(identities::updated_at))
 }
@@ -758,6 +799,7 @@ impl From<Writer<'_>> for OwnedWriter {
 /// Store `config` as the writer's identity's credential of `kind`. `replace` overwrites one it
 /// has, bumping its version; without it an existing one is kept and the answer is `Ok(false)`.
 /// Lookup codes are refused the same way while the identity has no TOTP and no security key.
+/// A stored password revokes every other live session of the identity in the same transaction.
 pub(super) async fn write_credential(
     db: &DbPool,
     writer: Writer<'_>,
@@ -791,39 +833,57 @@ pub(super) async fn write_credential(
                         identity_credentials::updated_at.eq(&now),
                     ))
                     .execute(c)?;
-                return Ok(Ok(true));
+            } else {
+                diesel::insert_into(identity_credentials::table)
+                    .values((
+                        identity_credentials::id.eq(uuid::Uuid::new_v4().to_string()),
+                        identity_credentials::identity_id.eq(&writer.identity_id),
+                        identity_credentials::kind.eq(&kind),
+                        identity_credentials::config.eq(&config),
+                        identity_credentials::version.eq(0),
+                        identity_credentials::created_at.eq(&now),
+                        identity_credentials::updated_at.eq(&now),
+                    ))
+                    .execute(c)?;
             }
-            diesel::insert_into(identity_credentials::table)
-                .values((
-                    identity_credentials::id.eq(uuid::Uuid::new_v4().to_string()),
-                    identity_credentials::identity_id.eq(&writer.identity_id),
-                    identity_credentials::kind.eq(&kind),
-                    identity_credentials::config.eq(&config),
-                    identity_credentials::version.eq(0),
-                    identity_credentials::created_at.eq(&now),
-                    identity_credentials::updated_at.eq(&now),
-                ))
-                .execute(c)?;
+            if let Some(factor) = Factor::of_credential(&kind) {
+                failures::clear_in(c, &writer.identity_id, &[factor])?;
+            }
+            if kind == "password" {
+                session::revoke_live_in(
+                    c,
+                    &writer.identity_id,
+                    Some(&writer.session_id),
+                    &now,
+                )?;
+            }
             Ok(Ok(true))
         })?,
     )
 }
 
-/// Delete the identity's credentials of `kinds` in one statement; returns how many went.
+/// Delete the identity's credentials of `kinds` and their failure counts; returns how many
+/// credentials went.
 pub(super) async fn delete_credentials(
     db: &DbPool,
     identity_id: &str,
     kinds: &[&str],
 ) -> Result<usize> {
     let identity_id = identity_id.to_string();
+    let factors: Vec<Factor> = kinds
+        .iter()
+        .filter_map(|k| Factor::of_credential(k))
+        .collect();
     let kinds: Vec<String> = kinds.iter().map(|k| (*k).to_string()).collect();
-    Ok(db_interact!(db, |conn| {
-        diesel::delete(
+    Ok(serialized_txn!(db, usize, DieselError, |c| {
+        let deleted = diesel::delete(
             identity_credentials::table
                 .filter(identity_credentials::identity_id.eq(&identity_id))
                 .filter(identity_credentials::kind.eq_any(&kinds)),
         )
-        .execute(conn)
+        .execute(c)?;
+        failures::clear_in(c, &identity_id, &factors)?;
+        Ok(deleted)
     })?)
 }
 
@@ -914,8 +974,11 @@ pub(super) async fn update_profile(
 /// How [`apply_address_change`] ended.
 #[derive(Debug)]
 pub(super) enum AddressApplied {
-    /// The identity holds the new address, verified; its row afterwards.
-    Applied(Box<IdentityRow>),
+    /// The identity holds the new address, verified; its row before and after.
+    Applied {
+        before: Box<IdentityRow>,
+        after: Box<IdentityRow>,
+    },
     /// Another identity holds the address; nothing was written.
     Taken,
     /// The identity is gone or inactive; nothing was written.
@@ -963,9 +1026,10 @@ pub(super) async fn apply_address_change(
             .execute(c)?;
         diesel::delete(identity_codes::table.filter(identity_codes::identity_id.eq(id)))
             .execute(c)?;
-        Ok(AddressApplied::Applied(Box::new(
-            target.select(IdentityRow::as_select()).first(c)?,
-        )))
+        Ok(AddressApplied::Applied {
+            before: Box::new(row),
+            after: Box::new(target.select(IdentityRow::as_select()).first(c)?),
+        })
     });
     match outcome {
         Ok(applied) => Ok(applied),
@@ -1112,14 +1176,7 @@ pub(super) async fn set_state(db: &DbPool, id: &str, state: IdentityState) -> Re
         ))
         .execute(c)?;
         if changed > 0 {
-            diesel::update(
-                identity_sessions::table
-                    .filter(identity_sessions::identity_id.eq(&id))
-                    .filter(identity_sessions::revoked_at.is_null())
-                    .filter(identity_sessions::expires_at.gt(&now)),
-            )
-            .set(identity_sessions::revoked_at.eq(&now))
-            .execute(c)?;
+            session::revoke_live_in(c, &id, None, &now)?;
         }
         Ok(())
     })?;
@@ -1497,15 +1554,17 @@ pub(super) struct Reset {
     pub(super) offline_secrets: usize,
 }
 
-/// [`mark_verified`] for an address proven by a mailed recovery or verification code. An identity whose address
-/// was never verified before first loses its live sessions, every credential and WebAuthn key,
-/// every provider link, its offline passphrase, its outstanding codes and its pending address
-/// changes, in the same transaction. The row afterwards and the reset, if one happened; `None`
+/// [`mark_verified`] for an address proven by a mailed recovery or verification code. An identity
+/// whose address was never verified before loses its live sessions, every credential and
+/// WebAuthn key, every provider link, its offline passphrase, its outstanding codes and its
+/// pending address changes, in the same transaction; `end_sessions`, set by a completed recovery,
+/// revokes the live sessions of any identity and clears its failure counts. The row afterwards and the reset, if one happened; `None`
 /// when the identity is gone or holds another address now.
 pub(super) async fn verify_recovered(
     db: &DbPool,
     id: &str,
     email: &str,
+    end_sessions: bool,
 ) -> Result<Option<(IdentityRow, Option<Reset>)>> {
     let (id, norm) = (id.to_string(), email_norm(email));
     let now = crate::db::now_rfc3339();
@@ -1525,15 +1584,15 @@ pub(super) async fn verify_recovered(
                 return Ok(None);
             }
             let first: Option<String> = target.select(identities::first_verified_at).first(c)?;
+            if end_sessions {
+                failures::clear_in(c, &id, &Factor::ALL)?;
+            }
+            let sessions = if end_sessions || first.is_none() {
+                session::revoke_live_in(c, &id, None, &now)?
+            } else {
+                0
+            };
             let reset = if first.is_none() {
-                let sessions = diesel::update(
-                    identity_sessions::table
-                        .filter(identity_sessions::identity_id.eq(&id))
-                        .filter(identity_sessions::revoked_at.is_null())
-                        .filter(identity_sessions::expires_at.gt(&now)),
-                )
-                .set(identity_sessions::revoked_at.eq(&now))
-                .execute(c)?;
                 let stored = diesel::delete(
                     identity_credentials::table.filter(identity_credentials::identity_id.eq(&id)),
                 )
@@ -2385,19 +2444,192 @@ mod tests {
             keys::plant(&db, id, keys::KeyKind::Webauthn).await;
         }
 
-        let (_, reset) = verify_recovered(&db, &squatted, "sq@x.test")
+        let (_, reset) = verify_recovered(&db, &squatted, "sq@x.test", true)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(reset.map(|r| r.credentials), Some(3));
         assert!(keys::of_identity(&db, &squatted).await.unwrap().is_empty());
 
-        let (_, reset) = verify_recovered(&db, &owned, "own@x.test")
+        let (_, reset) = verify_recovered(&db, &owned, "own@x.test", true)
             .await
             .unwrap()
             .unwrap();
         assert!(reset.is_none());
         assert_eq!(keys::of_identity(&db, &owned).await.unwrap().len(), 2);
+    }
+
+    async fn open_session(db: &DbPool, identity_id: &str) -> String {
+        super::super::session::create(
+            db,
+            identity_id,
+            "password",
+            None,
+            crate::backend::identity::Aal::Aal1,
+            chrono::Duration::hours(1),
+            super::super::session::Device::default(),
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
+    async fn is_live(db: &DbPool, session_id: &str) -> bool {
+        super::super::session::find_live(db, session_id)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    async fn verified(db: &DbPool, email: &str) -> String {
+        let id = seed(db, email, "2026-01-01T00:00:00.000000+00:00").await;
+        mark_verified(db, &id, email).await.unwrap();
+        id
+    }
+
+    fn writer<'a>(identity_id: &'a str, session_id: &'a str) -> Writer<'a> {
+        Writer {
+            identity_id,
+            session_id,
+            verified_only: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn password_change_revokes_other_sessions_in_the_txn() {
+        let db = test_pool().await;
+        let id = verified(&db, "p@x.test").await;
+        let stranger = verified(&db, "s@x.test").await;
+        let acting = open_session(&db, &id).await;
+        let others = [open_session(&db, &id).await, open_session(&db, &id).await];
+        let theirs = open_session(&db, &stranger).await;
+
+        let totp = write_credential(&db, writer(&id, &acting), "totp", "{}", true);
+        assert_eq!(totp.await.unwrap(), Ok(true));
+        for other in &others {
+            assert!(is_live(&db, other).await, "only a password write revokes");
+        }
+
+        let ended = open_session(&db, &id).await;
+        super::super::session::revoke(&db, &ended, None)
+            .await
+            .unwrap();
+        let refused = write_credential(&db, writer(&id, &ended), "password", "{}", true);
+        assert_eq!(refused.await.unwrap(), Err(Refused::SignedOut));
+        for other in &others {
+            assert!(is_live(&db, other).await, "a refused write revokes nothing");
+        }
+
+        let written = write_credential(&db, writer(&id, &acting), "password", "{}", true);
+        assert_eq!(written.await.unwrap(), Ok(true));
+        for other in &others {
+            assert!(!is_live(&db, other).await);
+        }
+        assert!(is_live(&db, &theirs).await);
+    }
+
+    async fn counted(db: &DbPool, id: &str, factor: Factor) -> i32 {
+        failures::count_of(db, id, factor).await
+    }
+
+    #[tokio::test]
+    async fn a_new_password_clears_its_counter() {
+        let db = test_pool().await;
+        let id = verified(&db, "np@x.test").await;
+        let acting = open_session(&db, &id).await;
+        failures::plant(&db, &id, Factor::Password, 100).await;
+        failures::plant(&db, &id, Factor::Totp, 3).await;
+        let written = write_credential(&db, writer(&id, &acting), "password", "{}", true);
+        assert_eq!(written.await.unwrap(), Ok(true));
+        assert_eq!(counted(&db, &id, Factor::Password).await, 0);
+        assert_eq!(counted(&db, &id, Factor::Totp).await, 3);
+    }
+
+    #[tokio::test]
+    async fn reenrolling_totp_clears_its_counter() {
+        let db = test_pool().await;
+        let id = verified(&db, "rt@x.test").await;
+        add_credential(&db, &id, "totp").await;
+        failures::plant(&db, &id, Factor::Totp, 100).await;
+        assert_eq!(keys::remove_totp(&db, &id).await.unwrap(), 1);
+        assert_eq!(counted(&db, &id, Factor::Totp).await, 0);
+        failures::plant(&db, &id, Factor::Totp, 100).await;
+        let acting = open_session(&db, &id).await;
+        let written = write_credential(&db, writer(&id, &acting), "totp", "{}", false);
+        assert_eq!(written.await.unwrap(), Ok(true));
+        assert_eq!(counted(&db, &id, Factor::Totp).await, 0);
+    }
+
+    #[tokio::test]
+    async fn regenerating_lookup_codes_clears_their_counter() {
+        let db = test_pool().await;
+        let id = verified(&db, "lc@x.test").await;
+        let acting = open_session(&db, &id).await;
+        add_credential(&db, &id, "totp").await;
+        failures::plant(&db, &id, Factor::Lookup, 100).await;
+        let written = write_credential(&db, writer(&id, &acting), "lookup_secret", "{}", true);
+        assert_eq!(written.await.unwrap(), Ok(true));
+        assert_eq!(counted(&db, &id, Factor::Lookup).await, 0);
+        failures::plant(&db, &id, Factor::Lookup, 100).await;
+        assert_eq!(
+            delete_credentials(&db, &id, &["lookup_secret"])
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(counted(&db, &id, Factor::Lookup).await, 0);
+    }
+
+    #[tokio::test]
+    async fn password_change_keeps_the_acting_session() {
+        let db = test_pool().await;
+        let id = verified(&db, "k@x.test").await;
+        let acting = open_session(&db, &id).await;
+        add_credential(&db, &id, "password").await;
+
+        let written = write_credential(&db, writer(&id, &acting), "password", "{}", true);
+        assert_eq!(written.await.unwrap(), Ok(true));
+        assert!(is_live(&db, &acting).await);
+        let again = write_credential(&db, writer(&id, &acting), "password", "{}", true);
+        assert_eq!(again.await.unwrap(), Ok(true));
+        assert!(is_live(&db, &acting).await);
+    }
+
+    #[tokio::test]
+    async fn recovery_revokes_all_prior_sessions() {
+        let db = test_pool().await;
+        let id = verified(&db, "r@x.test").await;
+        let stranger = verified(&db, "o@x.test").await;
+        let prior = [open_session(&db, &id).await, open_session(&db, &id).await];
+        let theirs = open_session(&db, &stranger).await;
+
+        verify_recovered(&db, &id, "r@x.test", false)
+            .await
+            .unwrap()
+            .unwrap();
+        for session in &prior {
+            assert!(
+                is_live(&db, session).await,
+                "a verification revokes nothing"
+            );
+        }
+
+        let (_, reset) = verify_recovered(&db, &id, "r@x.test", true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reset.is_none(), "a verified identity is not reset");
+        for session in &prior {
+            assert!(!is_live(&db, session).await);
+        }
+        assert!(is_live(&db, &theirs).await);
+
+        let later = open_session(&db, &id).await;
+        verify_recovered(&db, &id, "r@x.test", true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!is_live(&db, &later).await, "every recovery revokes");
     }
 
     #[tokio::test]

@@ -6,7 +6,6 @@ use crate::admin::with_org;
 use crate::admin::{AdminSection, ConfirmForm, ConfirmTemplate, render_admin_error};
 use crate::audit::{self, AuditCtx, AuditEvent, action, target_kind};
 use crate::audit_metadata;
-#[cfg(feature = "oauth-native")]
 use crate::backend::OAuthBackend;
 use crate::csrf::CsrfForm;
 use crate::extractors::Csrf;
@@ -51,7 +50,7 @@ pub async fn unverify_confirm(client_in_scope: RequireClientInScope, csrf: Csrf)
         body: "End-users will see a caution banner on the consent screen for this client until it is verified again.".to_string(),
         action_url: format!("/admin/clients/{}/unverify", crate::web::urlencode(&id)),
         cancel_url: format!("/admin/clients/{}", crate::web::urlencode(&id)),
-        submit_label: "Revoke verification",
+        submit_label: "Revoke verification".to_string(),
     })
 }
 

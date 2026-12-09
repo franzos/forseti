@@ -21,10 +21,11 @@ pub(crate) struct Pkce {
     pub challenge: String,
 }
 
-/// The HMAC key for [`derive_pkce`] and [`derive_nonce`], from
+/// The HMAC key for [`derive_pkce`] and [`derive_nonce`], from the first entry of
 /// `state.cookie_secret`.
-pub(crate) fn link_key(cookie_secret: &[u8]) -> [u8; 32] {
-    crate::signed_cookie::derive_subkey(cookie_secret, KEY_LABEL)
+// Derived, never verified against a stored value, so older entries have no use here.
+pub(crate) fn link_key(cookie_secret: &crate::secrets::Secrets) -> [u8; 32] {
+    crate::signed_cookie::derive_subkey(cookie_secret.first(), KEY_LABEL)
 }
 
 fn derive(key: &[u8; 32], purpose: &[u8], state: &str) -> String {
@@ -166,7 +167,10 @@ mod tests {
         assert_ne!(derive_nonce(&KEY, "state-a"), derive_nonce(&KEY, "state-b"));
         assert_ne!(a.verifier, derive_nonce(&KEY, "state-a"));
         assert_ne!(a.verifier, derive_pkce(&[8; 32], "state-a").verifier);
-        assert_ne!(link_key(b"secret-one"), link_key(b"secret-two"));
+        assert_ne!(
+            link_key(&crate::secrets::Secrets::single(b"secret-one")),
+            link_key(&crate::secrets::Secrets::single(b"secret-two"))
+        );
     }
 
     #[test]

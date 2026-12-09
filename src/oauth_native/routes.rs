@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Query, RawQuery, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use chrono::Utc;
 use serde::Deserialize;
+use tower_http::cors::{Any, CorsLayer};
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use super::authorize::{self, AUTHORIZE_PATH, AuthorizeError, AuthorizeQuery, LoginStep};
@@ -99,6 +100,14 @@ fn no_cache() -> SetResponseHeaderLayer<HeaderValue> {
     SetResponseHeaderLayer::overriding(header::PRAGMA, HeaderValue::from_static("no-cache"))
 }
 
+/// `*` without credentials, as discovery and the JWKS send it; none of these routes reads a cookie.
+fn cors() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+}
+
 pub(crate) fn router(cfg: &AppConfig) -> Router<AppState> {
     // RFC 6749 section 5.1.
     let token = Router::new()
@@ -135,6 +144,13 @@ pub(crate) fn router(cfg: &AppConfig) -> Router<AppState> {
     let end_session = Router::new()
         .route(LOGOUT_PATH, get(logout::get).post(logout::post))
         .route_layer(no_store());
+    // Outside the limiters, so a preflight is answered without spending a token.
+    let cross_origin = Router::new()
+        .merge(rate_limited(token))
+        .merge(rate_limited(device_authorization))
+        .merge(rate_limited(revoke))
+        .merge(rate_limited(userinfo))
+        .layer(cors());
     Router::new()
         .route("/.well-known/openid-configuration", get(discovery))
         .route("/.well-known/oauth-authorization-server", get(discovery))
@@ -152,10 +168,7 @@ pub(crate) fn router(cfg: &AppConfig) -> Router<AppState> {
             AUTHORIZE_RATE_PER_HOUR,
             rate_limit::plain_text_error("logout"),
         ))
-        .merge(rate_limited(token))
-        .merge(rate_limited(device_authorization))
-        .merge(rate_limited(revoke))
-        .merge(rate_limited(userinfo))
+        .merge(cross_origin)
         .merge(rate_limited(key_set))
 }
 
@@ -202,7 +215,7 @@ async fn authorize_get(
     if let Err(resp) = resolve_cimd(&state, &actx, &query, &cimd_limit, ip).await {
         return resp;
     }
-    authorize_request(&state, raw, &query, &headers, &locale).await
+    authorize_request(&state, raw, &query, &headers, ip, &locale).await
 }
 
 /// Registers or refreshes a URL-shaped `client_id` from its metadata document; `Err` is the
@@ -235,6 +248,7 @@ async fn authorize_request(
     raw_query: &str,
     query: &AuthorizeQuery,
     headers: &HeaderMap,
+    ip: Option<IpAddr>,
     locale: &LanguageIdentifier,
 ) -> Response {
     let oauth = &state.oauth;
@@ -249,23 +263,32 @@ async fn authorize_request(
         },
         None => None,
     };
+    let expanded = match authorize::expand(oauth, query, client.as_ref(), ip).await {
+        Ok(expanded) => expanded,
+        Err(e) => return refused(e, issuer, locale),
+    };
+    let query = expanded.as_ref().unwrap_or(query);
     let req = match authorize::validate(query, client.as_ref()) {
         Ok(req) => req,
-        Err(AuthorizeError::Page(reason)) => {
-            tracing::info!(?reason, "authorization request refused");
-            return error_page();
-        }
-        Err(AuthorizeError::Redirect(e)) => {
+        Err(e) => return refused(e, issuer, locale),
+    };
+    // OIDC Core 3.1.2.1: an ID token this server issued to this client; `exp` is not checked.
+    if let Some(hint) = &req.id_token_hint {
+        let usable = oauth.verify_hint(hint).await.is_ok_and(|claims| {
+            super::logout::hint_audience(&claims) == Some(req.client_id.as_str())
+                && claims["sub"].as_str().is_some_and(|s| !s.is_empty())
+        });
+        if !usable {
             return response::error(
-                &e.delivery,
+                &req.delivery,
                 issuer,
-                e.error.as_str(),
-                e.description,
+                authorize::ErrorCode::InvalidRequest.as_str(),
+                "id_token_hint is not an ID token this server issued to the client",
                 Navigation::Redirect,
                 locale,
             );
         }
-    };
+    }
 
     let secure = state.cfg.self_.is_https();
     let now = Utc::now();
@@ -302,7 +325,10 @@ async fn authorize_request(
         LoginStep::ShowLogin => (None, "/oauth/login"),
         LoginStep::Register => (None, "/oauth/register"),
     };
-    let request_url = authorize::request_url(issuer, raw_query);
+    let request_url = match &expanded {
+        Some(merged) => authorize::request_url(issuer, &merged.encode()),
+        None => authorize::request_url(issuer, raw_query),
+    };
     let (flow_id, login_challenge) =
         match challenge::create(&oauth.db, &req, request_url, skip).await {
             Ok(created) => created,
@@ -320,6 +346,23 @@ async fn authorize_request(
     crate::web::append_set_cookie(&mut resp, Some(binding));
     crate::web::append_set_cookie(&mut resp, clear_op);
     resp
+}
+
+fn refused(e: AuthorizeError, issuer: &str, locale: &LanguageIdentifier) -> Response {
+    match e {
+        AuthorizeError::Page(reason) => {
+            tracing::info!(?reason, "authorization request refused");
+            error_page()
+        }
+        AuthorizeError::Redirect(e) => response::error(
+            &e.delivery,
+            issuer,
+            e.error.as_str(),
+            e.description,
+            Navigation::Redirect,
+            locale,
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -457,7 +500,11 @@ mod tests {
             cfg.kratos.public_url = "http://127.0.0.1:1".to_string();
         }
         let db = crate::db::test_pool().await;
-        let identity = crate::backend::build_identity(&cfg, &db, &[0x42; 32]);
+        let identity = crate::backend::build_identity(
+            &cfg,
+            &db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        );
         let state = AppState::for_test(cfg, db, identity, &[0x42; 32]);
         state.oauth.init().await.unwrap();
         let app = axum::Router::new()
@@ -535,20 +582,37 @@ mod tests {
         assert_eq!(oidc, raw);
 
         let (_, jwks) = get(&app, "/.well-known/jwks.json").await;
-        let keys = jwks["keys"].as_array().unwrap();
-        assert_eq!(keys.len(), 1);
-        let mut members: Vec<_> = keys[0].as_object().unwrap().keys().cloned().collect();
-        members.sort();
-        assert_eq!(members, ["alg", "e", "kid", "kty", "n", "use"]);
-        let signing = state.oauth.keys().unwrap().signing().kid.clone();
-        assert_eq!(keys[0]["kid"], signing.as_str());
+        let mut kids: Vec<&str> = jwks["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["kid"].as_str().unwrap())
+            .collect();
+        kids.sort_unstable();
+        let loaded = state.oauth.keys().unwrap();
+        let mut want = vec![
+            loaded.signing().kid.as_str(),
+            loaded
+                .signing_for(crate::oauth_native::Alg::Es256)
+                .kid
+                .as_str(),
+        ];
+        want.sort_unstable();
+        assert_eq!(kids, want);
     }
 
     #[tokio::test]
     async fn the_jwks_route_serves_a_key_rotated_by_another_instance() {
         let (app, state) = app().await;
-        let elsewhere = crate::oauth_native::NativeOAuth::new(&state.cfg, &state.db, &[0x42; 32]);
-        let rotated = elsewhere.rotate_key().await.unwrap();
+        let elsewhere = crate::oauth_native::NativeOAuth::new(
+            &state.cfg,
+            &state.db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        );
+        let rotated = elsewhere
+            .rotate_key(crate::oauth_native::Alg::Es256)
+            .await
+            .unwrap();
         let (_, jwks) = get(&app, "/.well-known/jwks.json").await;
         let mut kids: Vec<&str> = jwks["keys"]
             .as_array()
@@ -557,7 +621,12 @@ mod tests {
             .map(|k| k["kid"].as_str().unwrap())
             .collect();
         kids.sort_unstable();
-        let mut want = vec![rotated.active.as_str(), rotated.retired.as_str()];
+        let rsa = state.oauth.keys().unwrap().signing().kid.clone();
+        let mut want = vec![
+            rotated.active.as_str(),
+            rotated.retired.as_str(),
+            rsa.as_str(),
+        ];
         want.sort_unstable();
         assert_eq!(kids, want);
     }
@@ -588,6 +657,91 @@ mod tests {
         let (sent, resp) = refused.expect("the limiter refuses within twice its burst");
         assert!(sent >= super::TOKEN_RATE_PER_MINUTE);
         assert!(resp.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    #[tokio::test]
+    async fn token_userinfo_revoke_device_send_acao_and_answer_preflight() {
+        let (app, state) = app_with(|cfg| cfg.oauth.token_rate_per_minute = Some(1)).await;
+        let send = |req: Request<Body>| {
+            let app = app.clone();
+            async move {
+                app.oneshot(crate::oauth_native::test_support::with_peer(req))
+                    .await
+                    .unwrap()
+            }
+        };
+        let preflight = |path: &str| {
+            Request::options(path)
+                .header(header::ORIGIN, "https://spa.example")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .header(
+                    header::ACCESS_CONTROL_REQUEST_HEADERS,
+                    "authorization, content-type",
+                )
+                .body(Body::empty())
+                .unwrap()
+        };
+        let actual = |path: &str| {
+            Request::post(path)
+                .header(header::ORIGIN, "https://spa.example")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let paths = [
+            super::TOKEN_PATH,
+            super::USERINFO_PATH,
+            super::REVOKE_PATH,
+            super::DEVICE_AUTHORIZATION_PATH,
+        ];
+        for path in paths {
+            // The minute bucket holds one request: the first spends it, the second is refused.
+            for want in [None, Some(StatusCode::TOO_MANY_REQUESTS)] {
+                let resp = send(actual(path)).await;
+                assert!(resp.status().is_client_error(), "{path}: {}", resp.status());
+                if let Some(want) = want {
+                    assert_eq!(resp.status(), want, "{path}");
+                }
+                assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+                assert!(
+                    !resp
+                        .headers()
+                        .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                );
+            }
+            for _ in 0..3 {
+                let resp = send(preflight(path)).await;
+                assert_eq!(resp.status(), StatusCode::OK, "{path}");
+                let h = resp.headers();
+                assert_eq!(h[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*", "{path}");
+                let methods = h[header::ACCESS_CONTROL_ALLOW_METHODS].to_str().unwrap();
+                assert!(
+                    methods.contains("GET") && methods.contains("POST"),
+                    "{methods}"
+                );
+                let allowed = h[header::ACCESS_CONTROL_ALLOW_HEADERS].to_str().unwrap();
+                assert!(
+                    allowed.contains("authorization") && allowed.contains("content-type"),
+                    "{allowed}"
+                );
+                assert!(!h.contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS));
+            }
+        }
+
+        let internal = axum::Router::new()
+            .merge(super::internal_router(&state.cfg))
+            .with_state(state.clone());
+        let resp = internal
+            .oneshot(crate::oauth_native::test_support::with_peer(preflight(
+                super::INTROSPECT_PATH,
+            )))
+            .await
+            .unwrap();
+        assert!(
+            !resp
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
     }
 
     const REDIRECT: &str = "https://app.example/cb";
@@ -748,7 +902,10 @@ mod tests {
     async fn accept_login(state: &AppState, challenge: &str) -> String {
         state
             .oauth
-            .accept_login_request(challenge, "alice", true, 86_400, vec![], None)
+            .accept_login_request(
+                challenge,
+                crate::oauth_native::test_support::login_accept("alice", true),
+            )
             .await
             .unwrap()
             .redirect_to
@@ -889,7 +1046,7 @@ mod tests {
                 &consent,
                 vec!["openid".to_string()],
                 vec![],
-                true,
+                crate::backend::oauth::GrantPath::Interactive { remember: true },
                 serde_json::json!({}),
                 serde_json::Map::new(),
             )
@@ -990,6 +1147,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unverifiable_id_token_hint_is_invalid_request() {
+        let (app, state) = flow_app().await;
+        let signed =
+            crate::oauth_native::test_support::id_token(&state.oauth, "app", "alice", "s", 60);
+        let (head, _) = signed.rsplit_once('.').unwrap();
+        for hint in ["junk", &format!("{head}.AAAA")] {
+            let resp = Browser::default()
+                .get(
+                    &app,
+                    &authorize_query(&format!("&id_token_hint={}", crate::web::urlencode(hint))),
+                )
+                .await;
+            let to = location(&resp);
+            assert!(to.starts_with(REDIRECT), "{to}");
+            assert_eq!(param(&to, "error").as_deref(), Some("invalid_request"));
+            assert_eq!(param(&to, "state").as_deref(), Some("xyz"));
+            assert_eq!(param(&to, "iss").as_deref(), Some("https://id.example.com"));
+            assert!(binding_set(&resp).is_none());
+        }
+        let mut browser = Browser::default();
+        authorize(
+            &app,
+            &mut browser,
+            &format!("&id_token_hint={}", crate::web::urlencode(&signed)),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn hint_issued_to_another_client_is_invalid_request() {
+        let (app, state) = flow_app().await;
+        let other =
+            crate::oauth_native::test_support::id_token(&state.oauth, "other", "alice", "s", 60);
+        let resp = Browser::default()
+            .get(
+                &app,
+                &authorize_query(&format!(
+                    "&prompt=none&id_token_hint={}",
+                    crate::web::urlencode(&other)
+                )),
+            )
+            .await;
+        let to = location(&resp);
+        assert!(to.starts_with(REDIRECT), "{to}");
+        assert_eq!(param(&to, "error").as_deref(), Some("invalid_request"));
+        assert_eq!(param(&to, "state").as_deref(), Some("xyz"));
+        assert!(binding_set(&resp).is_none());
+    }
+
+    #[tokio::test]
     async fn prompt_none_without_a_session_answers_login_required() {
         let (app, _) = flow_app().await;
         let resp = Browser::default()
@@ -1077,7 +1284,7 @@ mod tests {
                 consent,
                 vec!["openid".to_string()],
                 vec![],
-                false,
+                crate::backend::oauth::GrantPath::Interactive { remember: false },
                 serde_json::json!({}),
                 serde_json::Map::new(),
             )
@@ -1295,21 +1502,29 @@ mod tests {
         serve_cimd_doc_with_logo("https://cimd.example/logo.png").await
     }
 
-    /// Serves a CIMD document on a loopback port; its URL is the client_id.
     async fn serve_cimd_doc_with_logo(logo_uri: &str) -> String {
+        serve_cimd_doc_with(serde_json::json!({ "logo_uri": logo_uri })).await
+    }
+
+    /// Serves a CIMD document, `fields` over a valid one, on a loopback port; its URL is the
+    /// client_id.
+    async fn serve_cimd_doc_with(fields: serde_json::Value) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/doc", listener.local_addr().unwrap());
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "client_id": url,
             "client_name": "cimd-fixture",
             "client_uri": "https://cimd.example/",
-            "logo_uri": logo_uri,
+            "logo_uri": "https://cimd.example/logo.png",
             "redirect_uris": ["http://127.0.0.1/callback"],
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
             "token_endpoint_auth_method": "none",
-        })
-        .to_string();
+        });
+        for (k, v) in fields.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let body = body.to_string();
         let doc = axum::Router::new().route(
             "/doc",
             axum::routing::get(move || {
@@ -1393,6 +1608,23 @@ mod tests {
             registered.client_uri.as_deref(),
             Some("https://cimd.example/")
         );
+    }
+
+    #[tokio::test]
+    async fn a_cimd_documents_logout_uris_are_not_read() {
+        let (app, state) = cimd_app(None).await;
+        let url = serve_cimd_doc_with(serde_json::json!({
+            "backchannel_logout_uri": "http://127.0.0.1/bcl",
+            "frontchannel_logout_uri": "https://cimd.example/fcl",
+        }))
+        .await;
+        let resp = Browser::default()
+            .get(&app, &cimd_query(&url, "http://127.0.0.1/callback", ""))
+            .await;
+        assert!(is_login_page(&resp), "{:?}", resp.headers());
+        let registered = state.oauth.get_client(&url).await.unwrap();
+        assert_eq!(registered.backchannel_logout_uri, None);
+        assert_eq!(registered.frontchannel_logout_uri, None);
     }
 
     #[tokio::test]
@@ -1515,5 +1747,959 @@ mod tests {
         let row = state.oauth.get_client(&url).await.unwrap();
         assert_eq!(row.client_name.as_deref(), Some("warm-canary"));
         assert_eq!(row.redirect_uris.unwrap(), ["http://127.0.0.1/callback"]);
+    }
+
+    // --- Request objects ------------------------------------------------------
+
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use serde_json::{Value, json};
+
+    use crate::backend::oauth::LoginRequest;
+    use crate::oauth_native::Alg;
+    use crate::oauth_native::keys::KeySet;
+
+    /// A loopback server: `GET /{name}` answers the body stored under `name` and counts the
+    /// request; `/redirect` answers 302 to `/obj`.
+    #[derive(Clone, Default)]
+    struct ObjectStub {
+        base: String,
+        bodies: Arc<Mutex<HashMap<String, String>>>,
+        hits: Arc<Mutex<HashMap<String, usize>>>,
+    }
+
+    impl ObjectStub {
+        async fn start() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stub = Self {
+                base: format!("http://{}", listener.local_addr().unwrap()),
+                ..Self::default()
+            };
+            let app = axum::Router::new()
+                .route("/{name}", axum::routing::get(serve_object))
+                .with_state(stub.clone());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            stub
+        }
+
+        fn serve(&self, name: &str, body: String) {
+            self.bodies.lock().unwrap().insert(name.to_string(), body);
+        }
+
+        fn url(&self, name: &str) -> String {
+            format!("{}/{name}", self.base)
+        }
+
+        fn hits(&self, name: &str) -> usize {
+            self.hits.lock().unwrap().get(name).copied().unwrap_or(0)
+        }
+    }
+
+    async fn serve_object(
+        axum::extract::State(stub): axum::extract::State<ObjectStub>,
+        axum::extract::Path(name): axum::extract::Path<String>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        *stub.hits.lock().unwrap().entry(name.clone()).or_default() += 1;
+        if name == "redirect" {
+            return (StatusCode::FOUND, [(header::LOCATION, "/obj")]).into_response();
+        }
+        match stub.bodies.lock().unwrap().get(&name) {
+            Some(body) => body.clone().into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    async fn client_key_pairs() -> KeySet {
+        crate::oauth_native::keys::load_or_bootstrap(
+            &crate::db::test_pool().await,
+            &crate::seal::SealKey::new(&[7; 32]),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The claims of a valid object for `app`, `overrides` applied; a `null` removes a claim.
+    fn object_claims(overrides: Value) -> Value {
+        let now = chrono::Utc::now().timestamp();
+        let mut claims = json!({
+            "iss": "app",
+            "aud": "https://id.example.com",
+            "exp": now + 300,
+            "client_id": "app",
+            "response_type": "code",
+        });
+        for (k, v) in overrides.as_object().unwrap() {
+            if v.is_null() {
+                claims.as_object_mut().unwrap().remove(k);
+            } else {
+                claims[k] = v.clone();
+            }
+        }
+        claims
+    }
+
+    fn sign_object(keys: &KeySet, alg: Alg, claims: &Value) -> String {
+        let mut header = jsonwebtoken::Header::new(alg.jwt());
+        header.kid = Some(keys.signing_for(alg).kid.clone());
+        header.typ = Some("oauth-authz-req+jwt".to_string());
+        jsonwebtoken::encode(&header, claims, &keys.signing_for(alg).key).unwrap()
+    }
+
+    fn b64(v: &Value) -> String {
+        URL_SAFE_NO_PAD.encode(v.to_string())
+    }
+
+    /// The routes with `app` registered with `keys` and `extra`; `allow_private` opens the
+    /// private-target hatch.
+    async fn object_app(
+        keys: Option<&KeySet>,
+        extra: Value,
+        allow_private: bool,
+    ) -> (axum::Router, AppState) {
+        let (app, state) =
+            app_with(|cfg| cfg.oauth.cimd.allow_private_targets = allow_private).await;
+        let mut fields = extra.as_object().unwrap().clone();
+        if let Some(keys) = keys {
+            fields.insert("jwks".to_string(), json!({ "keys": keys.public_jwks() }));
+        }
+        state
+            .oauth
+            .create_client(crate::backend::oauth::OAuthClient {
+                extra: fields,
+                ..client("app")
+            })
+            .await
+            .unwrap();
+        (app, state)
+    }
+
+    /// The error a response sends to [`REDIRECT`], and its `state`.
+    fn client_error(resp: &axum::response::Response) -> (String, Option<String>) {
+        let to = location(resp);
+        assert!(to.starts_with(REDIRECT), "{to}");
+        assert_eq!(param(&to, "iss").as_deref(), Some("https://id.example.com"));
+        assert!(binding_set(resp).is_none());
+        (param(&to, "error").unwrap(), param(&to, "state"))
+    }
+
+    fn with_request(object: &str) -> String {
+        authorize_query(&format!("&request={}", crate::web::urlencode(object)))
+    }
+
+    fn with_request_uri(uri: &str) -> String {
+        authorize_query(&format!("&request_uri={}", crate::web::urlencode(uri)))
+    }
+
+    async fn login_of(state: &AppState, resp: &axum::response::Response) -> LoginRequest {
+        assert!(is_login_page(resp), "{:?}", resp.headers());
+        let challenge = param(&location(resp), "login_challenge").unwrap();
+        state.oauth.get_login_request(&challenge).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn signed_request_object_overrides_the_query() {
+        let keys = client_key_pairs().await;
+        let (app, state) = object_app(Some(&keys), json!({}), false).await;
+        let claims = object_claims(json!({
+            "state": "from-object",
+            "scope": "openid email",
+            "nonce": "n-1",
+            "login_hint": "bob@example.com",
+        }));
+        for (alg, path) in [
+            (Alg::Rs256, "/oauth2/authorize"),
+            (Alg::Es256, "/oauth2/auth"),
+        ] {
+            let uri = with_request(&sign_object(&keys, alg, &claims))
+                .replace("/oauth2/authorize", path)
+                + "&nonce=from-query";
+            let resp = Browser::default().get(&app, &uri).await;
+            let login = login_of(&state, &resp).await;
+            assert_eq!(
+                param(&login.request_url, "state").as_deref(),
+                Some("from-object")
+            );
+            assert_eq!(param(&login.request_url, "nonce").as_deref(), Some("n-1"));
+            assert_eq!(
+                login.requested_scope.unwrap(),
+                ["openid".to_string(), "email".to_string()]
+            );
+            assert_eq!(
+                login.oidc_context.unwrap().login_hint.as_deref(),
+                Some("bob@example.com")
+            );
+        }
+
+        // A POST is answered as the same GET, and the code reaches the client with the object's
+        // state.
+        let object = sign_object(&keys, Alg::Rs256, &claims);
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("client_id", "app"),
+                ("response_type", "code"),
+                ("scope", "openid"),
+                ("state", "xyz"),
+                ("redirect_uri", REDIRECT),
+                ("request", object.as_str()),
+            ])
+            .finish();
+        let mut browser = Browser::default();
+        let resp = browser
+            .send(
+                &app,
+                Request::post("/oauth2/authorize")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await;
+        let resp = browser.get(&app, &local(&location(&resp))).await;
+        let challenge = param(&location(&resp), "login_challenge").unwrap();
+        let consent = to_consent(&app, &state, &mut browser, &challenge).await;
+        let resp = to_code(&app, &state, &mut browser, &consent).await;
+        code_of(&resp);
+        assert_eq!(
+            param(&location(&resp), "state").as_deref(),
+            Some("from-object")
+        );
+    }
+
+    #[tokio::test]
+    async fn alg_none_is_invalid_request_object() {
+        let keys = client_key_pairs().await;
+        let (app, _) = object_app(Some(&keys), json!({}), false).await;
+        let claims = object_claims(json!({}));
+        let unsigned = format!("{}.{}.", b64(&json!({ "alg": "none" })), b64(&claims));
+        let hmac = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(b"0123456789abcdef0123456789abcdef"),
+        )
+        .unwrap();
+        let jwe = format!(
+            "{}.a.b.c.d",
+            b64(&json!({ "alg": "RSA-OAEP", "enc": "A256GCM" }))
+        );
+        let signed = sign_object(&keys, Alg::Rs256, &claims);
+        let (_, rest) = signed.split_once('.').unwrap();
+        let with_enc = format!(
+            "{}.{rest}",
+            b64(&json!({ "alg": "RS256", "enc": "A256GCM", "kid": keys.signing().kid }))
+        );
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.typ = Some("at+jwt".to_string());
+        let wrong_typ =
+            jsonwebtoken::encode(&header, &claims, &keys.signing_for(Alg::Rs256).key).unwrap();
+        let other_key = crate::oauth_native::keys::load_or_bootstrap(
+            &crate::db::test_pool().await,
+            &crate::seal::SealKey::new(&[8; 32]),
+        )
+        .await
+        .unwrap();
+        let foreign = sign_object(&other_key, Alg::Rs256, &claims);
+        let padded = sign_object(
+            &keys,
+            Alg::Rs256,
+            &object_claims(json!({ "nonce": "x".repeat(8 * 1024) })),
+        );
+        for (name, object) in [
+            ("none", unsigned.as_str()),
+            ("HS256", &hmac),
+            ("JWE", &jwe),
+            ("enc header", &with_enc),
+            ("typ", &wrong_typ),
+            ("unknown key", &foreign),
+            ("over 8 KiB", &padded),
+            ("garbage", "not-a-jwt"),
+        ] {
+            let resp = Browser::default().get(&app, &with_request(object)).await;
+            let (error, state) = client_error(&resp);
+            assert_eq!(error, "invalid_request_object", "{name}");
+            assert_eq!(state.as_deref(), Some("xyz"), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn client_id_or_response_type_mismatch_is_refused() {
+        let keys = client_key_pairs().await;
+        let (app, _) = object_app(Some(&keys), json!({}), false).await;
+        for overrides in [
+            json!({ "client_id": "other" }),
+            json!({ "client_id": null }),
+            json!({ "client_id": 7 }),
+            json!({ "response_type": "token" }),
+            json!({ "response_type": null }),
+        ] {
+            let object = sign_object(&keys, Alg::Es256, &object_claims(overrides.clone()));
+            let resp = Browser::default().get(&app, &with_request(&object)).await;
+            let (error, state) = client_error(&resp);
+            assert_eq!(error, "invalid_request_object", "{overrides}");
+            assert_eq!(state.as_deref(), Some("xyz"));
+        }
+        // The query must carry response_type itself.
+        let object = sign_object(&keys, Alg::Es256, &object_claims(json!({})));
+        let resp = Browser::default()
+            .get(
+                &app,
+                &with_request(&object).replace("&response_type=code", ""),
+            )
+            .await;
+        assert_eq!(client_error(&resp).0, "invalid_request_object");
+    }
+
+    #[tokio::test]
+    async fn object_claims_and_parameters_are_checked() {
+        let keys = client_key_pairs().await;
+        let (app, state) = object_app(Some(&keys), json!({}), false).await;
+        let now = chrono::Utc::now().timestamp();
+        for (overrides, want) in [
+            (json!({ "iss": "other" }), "invalid_request_object"),
+            (
+                json!({ "aud": "https://elsewhere.example" }),
+                "invalid_request_object",
+            ),
+            (
+                json!({ "aud": ["https://elsewhere.example"] }),
+                "invalid_request_object",
+            ),
+            (json!({ "exp": now - 3600 }), "invalid_request_object"),
+            (json!({ "exp": "soon" }), "invalid_request_object"),
+            (json!({ "nbf": now + 3600 }), "invalid_request_object"),
+            (json!({ "request": "x" }), "invalid_request_object"),
+            (
+                json!({ "request_uri": "https://app.example/r" }),
+                "invalid_request_object",
+            ),
+            (json!({ "max_age": -1 }), "invalid_request_object"),
+            (json!({ "max_age": 1.5 }), "invalid_request_object"),
+            (json!({ "prompt": ["login"] }), "invalid_request_object"),
+            (json!({ "state": 7 }), "invalid_request_object"),
+            (json!({ "resource": [7] }), "invalid_request_object"),
+            (json!({ "scope": "email" }), "invalid_request"),
+        ] {
+            let object = sign_object(&keys, Alg::Rs256, &object_claims(overrides.clone()));
+            let resp = Browser::default().get(&app, &with_request(&object)).await;
+            let (error, state) = client_error(&resp);
+            assert_eq!(error, want, "{overrides}");
+            assert_eq!(state.as_deref(), Some("xyz"), "{overrides}");
+        }
+
+        // Object values pass the rules query values do; the error goes out with its state.
+        let object = sign_object(
+            &keys,
+            Alg::Rs256,
+            &object_claims(json!({ "scope": "openid admin", "state": "s-obj" })),
+        );
+        let resp = Browser::default().get(&app, &with_request(&object)).await;
+        assert_eq!(
+            client_error(&resp),
+            ("invalid_scope".to_string(), Some("s-obj".to_string()))
+        );
+        let object = sign_object(
+            &keys,
+            Alg::Rs256,
+            &object_claims(json!({ "redirect_uri": "https://evil.example/cb" })),
+        );
+        let resp = Browser::default().get(&app, &with_request(&object)).await;
+        assert_eq!(location(&resp), "/error");
+
+        // Without iss, aud and exp, and with aud as an array and repeatable values as arrays.
+        let object = sign_object(
+            &keys,
+            Alg::Rs256,
+            &object_claims(json!({
+                "iss": null, "exp": null, "aud": ["https://id.example.com", "x"],
+                "resource": ["https://api.example/a", "https://api.example/b"],
+            })),
+        );
+        let resp = Browser::default().get(&app, &with_request(&object)).await;
+        let login = login_of(&state, &resp).await;
+        let url = url::Url::parse(&login.request_url).unwrap();
+        let resources: Vec<String> = url
+            .query_pairs()
+            .filter(|(k, _)| k == "resource")
+            .map(|(_, v)| v.into_owned())
+            .collect();
+        assert_eq!(
+            resources,
+            ["https://api.example/a", "https://api.example/b"]
+        );
+    }
+
+    #[tokio::test]
+    async fn request_uri_must_be_pre_registered() {
+        let stub = ObjectStub::start().await;
+        let keys = client_key_pairs().await;
+        let registered = stub.url("obj");
+        let (app, state) =
+            object_app(Some(&keys), json!({ "request_uris": [registered] }), true).await;
+        let object = sign_object(&keys, Alg::Rs256, &object_claims(json!({ "state": "s" })));
+        stub.serve("obj", object.clone());
+        stub.serve("other", object.clone());
+
+        for uri in [
+            stub.url("other"),
+            format!("{registered}#frag"),
+            format!("{registered}/"),
+            format!("{registered}?x=1"),
+        ] {
+            let resp = Browser::default().get(&app, &with_request_uri(&uri)).await;
+            let (error, state) = client_error(&resp);
+            assert_eq!(error, "invalid_request_uri", "{uri}");
+            assert_eq!(state.as_deref(), Some("xyz"));
+        }
+        assert_eq!((stub.hits("obj"), stub.hits("other")), (0, 0));
+
+        let both =
+            with_request_uri(&registered) + &format!("&request={}", crate::web::urlencode(&object));
+        let resp = Browser::default().get(&app, &both).await;
+        assert_eq!(client_error(&resp).0, "invalid_request");
+
+        let resp = Browser::default()
+            .get(
+                &app,
+                &with_request_uri(&registered).replace("client_id=app", "client_id=ghost"),
+            )
+            .await;
+        assert_eq!(location(&resp), "/error");
+        assert_eq!(stub.hits("obj"), 0);
+
+        let resp = Browser::default()
+            .get(&app, &with_request_uri(&registered))
+            .await;
+        let login = login_of(&state, &resp).await;
+        assert_eq!(param(&login.request_url, "state").as_deref(), Some("s"));
+        assert_eq!(stub.hits("obj"), 1);
+    }
+
+    #[tokio::test]
+    async fn request_uri_is_fetched_through_outbound() {
+        let stub = ObjectStub::start().await;
+        let keys = client_key_pairs().await;
+        let names = ["obj", "redirect", "big", "over-8-kib", "missing"];
+        let uris: Vec<String> = names.iter().map(|n| stub.url(n)).collect();
+        let (app, state) = object_app(Some(&keys), json!({ "request_uris": uris }), true).await;
+        let object = sign_object(&keys, Alg::Rs256, &object_claims(json!({})));
+        stub.serve("obj", format!("{object}\n"));
+        stub.serve("big", format!("{object}{}", " ".repeat(16 * 1024)));
+        let padded = object_claims(json!({ "nonce": "x".repeat(7 * 1024) }));
+        stub.serve("over-8-kib", sign_object(&keys, Alg::Rs256, &padded));
+
+        let resp = Browser::default()
+            .get(&app, &with_request_uri(&stub.url("obj")))
+            .await;
+        login_of(&state, &resp).await;
+        for name in ["redirect", "big", "over-8-kib", "missing"] {
+            let resp = Browser::default()
+                .get(&app, &with_request_uri(&stub.url(name)))
+                .await;
+            assert_eq!(client_error(&resp).0, "invalid_request_uri", "{name}");
+        }
+        assert_eq!(
+            names.map(|n| stub.hits(n)),
+            [1, 1, 1, 1, 1],
+            "one fetch each, no redirect followed"
+        );
+
+        // Every fetch counts towards the client's ceiling; past it, nothing is fetched.
+        while state.oauth.request_uri_fetches.per_client.admit("app") {}
+        let resp = Browser::default()
+            .get(&app, &with_request_uri(&stub.url("obj")))
+            .await;
+        assert_eq!(client_error(&resp).0, "invalid_request_uri");
+        assert_eq!(stub.hits("obj"), 1);
+    }
+
+    /// GET `uri` from `ip`, without cookies.
+    async fn get_from(app: &axum::Router, uri: &str, ip: &str) -> axum::response::Response {
+        let mut req = Request::get(uri).body(Body::empty()).unwrap();
+        let addr = std::net::SocketAddr::new(ip.parse().unwrap(), 443);
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(addr));
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn one_ip_cannot_drain_another_ips_request_uri_budget() {
+        let stub = ObjectStub::start().await;
+        let keys = client_key_pairs().await;
+        let (app, state) = object_app(
+            Some(&keys),
+            json!({ "request_uris": [stub.url("obj")] }),
+            true,
+        )
+        .await;
+        stub.serve(
+            "obj",
+            sign_object(&keys, Alg::Rs256, &object_claims(json!({}))),
+        );
+        let uri = with_request_uri(&stub.url("obj"));
+        let mut admitted = 0;
+        loop {
+            let resp = get_from(&app, &uri, "198.51.100.1").await;
+            if !is_login_page(&resp) {
+                assert_eq!(client_error(&resp).0, "invalid_request_uri");
+                break;
+            }
+            admitted += 1;
+            assert!(admitted <= 100, "never limited");
+        }
+        assert_eq!(
+            admitted,
+            super::super::authorize::REQUEST_URI_FETCHES_PER_IP
+        );
+        assert_eq!(stub.hits("obj"), admitted);
+
+        // Another /64 of the same IPv6 network shares nothing with the first address.
+        let resp = get_from(&app, &uri, "203.0.113.9").await;
+        login_of(&state, &resp).await;
+        let resp = get_from(&app, &uri, "2001:db8:1:2::1").await;
+        login_of(&state, &resp).await;
+        for _ in 1..super::super::authorize::REQUEST_URI_FETCHES_PER_IP {
+            assert!(is_login_page(
+                &get_from(&app, &uri, "2001:db8:1:2::ffff").await
+            ));
+        }
+        let resp = get_from(&app, &uri, "2001:db8:1:2:abcd::1").await;
+        assert_eq!(client_error(&resp).0, "invalid_request_uri", "same /64");
+        assert!(is_login_page(
+            &get_from(&app, &uri, "2001:db8:1:3::1").await
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_undeliverable_request_fetches_nothing() {
+        let stub = ObjectStub::start().await;
+        let keys = client_key_pairs().await;
+        let (app, state) = object_app(
+            Some(&keys),
+            json!({ "request_uris": [stub.url("obj")] }),
+            true,
+        )
+        .await;
+        stub.serve(
+            "obj",
+            sign_object(&keys, Alg::Rs256, &object_claims(json!({}))),
+        );
+        let uri = with_request_uri(&stub.url("obj"));
+        for bad in [
+            uri.replace(
+                &crate::web::urlencode(REDIRECT),
+                &crate::web::urlencode("https://evil.example/cb"),
+            ),
+            uri.clone() + "&redirect_uri=https%3A%2F%2Fapp.example%2Fcb",
+        ] {
+            let resp = Browser::default().get(&app, &bad).await;
+            assert_eq!(location(&resp), "/error", "{bad}");
+        }
+
+        // A client without the code grant gets no fetch either.
+        state
+            .oauth
+            .create_client(crate::backend::oauth::OAuthClient {
+                grant_types: Some(vec!["client_credentials".to_string()]),
+                extra: json!({
+                    "jwks": { "keys": keys.public_jwks() },
+                    "request_uris": [stub.url("obj")],
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                ..client("m2m")
+            })
+            .await
+            .unwrap();
+        let resp = Browser::default()
+            .get(&app, &uri.replace("client_id=app", "client_id=m2m"))
+            .await;
+        assert_eq!(client_error(&resp).0, "unauthorized_client");
+        assert_eq!(stub.hits("obj"), 0);
+    }
+
+    #[tokio::test]
+    async fn the_pinned_request_object_alg_is_enforced() {
+        let keys = client_key_pairs().await;
+        let (app, state) = object_app(
+            Some(&keys),
+            json!({ "request_object_signing_alg": "ES256" }),
+            false,
+        )
+        .await;
+        let claims = object_claims(json!({}));
+        let resp = Browser::default()
+            .get(
+                &app,
+                &with_request(&sign_object(&keys, Alg::Rs256, &claims)),
+            )
+            .await;
+        assert_eq!(client_error(&resp).0, "invalid_request_object");
+        let resp = Browser::default()
+            .get(
+                &app,
+                &with_request(&sign_object(&keys, Alg::Es256, &claims)),
+            )
+            .await;
+        login_of(&state, &resp).await;
+    }
+
+    #[tokio::test]
+    async fn a_request_with_a_repeated_query_parameter_is_refused() {
+        let keys = client_key_pairs().await;
+        let (app, _) = object_app(Some(&keys), json!({}), false).await;
+        let object = sign_object(&keys, Alg::Rs256, &object_claims(json!({})));
+        let resp = Browser::default()
+            .get(&app, &(with_request(&object) + "&nonce=a&nonce=b"))
+            .await;
+        assert_eq!(client_error(&resp).0, "invalid_request");
+        let resp = Browser::default()
+            .get(
+                &app,
+                &(with_request(&object) + &format!("&request={}", crate::web::urlencode(&object))),
+            )
+            .await;
+        assert_eq!(client_error(&resp).0, "invalid_request");
+    }
+
+    #[tokio::test]
+    async fn the_header_kid_selects_the_key() {
+        let keys = client_key_pairs().await;
+        let other = crate::oauth_native::keys::load_or_bootstrap(
+            &crate::db::test_pool().await,
+            &crate::seal::SealKey::new(&[8; 32]),
+        )
+        .await
+        .unwrap();
+        let claims = object_claims(json!({}));
+        let without_kid = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
+            &claims,
+            &keys.signing_for(Alg::Rs256).key,
+        )
+        .unwrap();
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some("nope".to_string());
+        let unknown_kid =
+            jsonwebtoken::encode(&header, &claims, &keys.signing_for(Alg::Rs256).key).unwrap();
+
+        let (app, state) = object_app(Some(&keys), json!({}), false).await;
+        login_of(
+            &state,
+            &Browser::default()
+                .get(&app, &with_request(&without_kid))
+                .await,
+        )
+        .await;
+        let resp = Browser::default()
+            .get(&app, &with_request(&unknown_kid))
+            .await;
+        assert_eq!(client_error(&resp).0, "invalid_request_object");
+
+        // Two RSA keys: a header without kid names neither.
+        let mut both = keys.public_jwks();
+        both.extend(other.public_jwks());
+        let mut row = state.oauth.get_client("app").await.unwrap();
+        row.extra
+            .insert("jwks".to_string(), json!({ "keys": both }));
+        state.oauth.update_client("app", row).await.unwrap();
+        let resp = Browser::default()
+            .get(&app, &with_request(&without_kid))
+            .await;
+        assert_eq!(client_error(&resp).0, "invalid_request_object");
+        login_of(
+            &state,
+            &Browser::default()
+                .get(
+                    &app,
+                    &with_request(&sign_object(&keys, Alg::Rs256, &claims)),
+                )
+                .await,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_id_token_hint_in_the_object_is_verified_and_rechecked() {
+        let keys = client_key_pairs().await;
+        let (app, state) = object_app(Some(&keys), json!({}), false).await;
+        let bad = sign_object(
+            &keys,
+            Alg::Rs256,
+            &object_claims(json!({ "id_token_hint": "junk" })),
+        );
+        let resp = Browser::default().get(&app, &with_request(&bad)).await;
+        assert_eq!(client_error(&resp).0, "invalid_request");
+
+        let bobs = crate::oauth_native::test_support::id_token(&state.oauth, "app", "bob", "s", 60);
+        let object = sign_object(
+            &keys,
+            Alg::Rs256,
+            &object_claims(json!({ "id_token_hint": bobs })),
+        );
+        let mut browser = Browser::default();
+        let resp = browser.get(&app, &with_request(&object)).await;
+        let challenge = param(&location(&resp), "login_challenge").unwrap();
+        let resume = accept_login(&state, &challenge).await;
+        let resp = browser.get(&app, &local(&resume)).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "a login rejection is a document"
+        );
+        assert!(body_text(resp).await.contains("login_required"));
+    }
+
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+
+    #[tokio::test]
+    async fn redirect_uri_and_pkce_from_the_object_bind_the_code() {
+        let keys = client_key_pairs().await;
+        let (app, state) = app().await;
+        state
+            .oauth
+            .create_client(crate::backend::oauth::OAuthClient {
+                token_endpoint_auth_method: Some("none".to_string()),
+                extra: json!({ "jwks": { "keys": keys.public_jwks() } })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ..client("app")
+            })
+            .await
+            .unwrap();
+        let object = sign_object(
+            &keys,
+            Alg::Rs256,
+            &object_claims(json!({
+                "redirect_uri": REDIRECT,
+                "code_challenge": CHALLENGE,
+                "code_challenge_method": "S256",
+            })),
+        );
+        let query = format!(
+            "/oauth2/authorize?client_id=app&response_type=code&scope=openid&state=xyz&request={}",
+            crate::web::urlencode(&object)
+        );
+        let code = || async {
+            let mut browser = Browser::default();
+            let resp = browser.get(&app, &query).await;
+            let challenge = param(&location(&resp), "login_challenge").unwrap();
+            let consent = to_consent(&app, &state, &mut browser, &challenge).await;
+            code_of(&to_code(&app, &state, &mut browser, &consent).await)
+        };
+        let exchange = |code: String, extra: Vec<(&'static str, &'static str)>| {
+            let app = app.clone();
+            async move {
+                let mut pairs = vec![
+                    ("grant_type", "authorization_code"),
+                    ("client_id", "app"),
+                    ("code", code.as_str()),
+                ];
+                pairs.extend(extra);
+                let body = url::form_urlencoded::Serializer::new(String::new())
+                    .extend_pairs(pairs)
+                    .finish();
+                app.oneshot(crate::oauth_native::test_support::with_peer(
+                    Request::post(super::TOKEN_PATH)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(body))
+                        .unwrap(),
+                ))
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        let missing_redirect = exchange(code().await, vec![("code_verifier", VERIFIER)]).await;
+        assert_eq!(missing_redirect, StatusCode::BAD_REQUEST);
+        let missing_verifier = exchange(code().await, vec![("redirect_uri", REDIRECT)]).await;
+        assert_eq!(missing_verifier, StatusCode::BAD_REQUEST);
+        let ok = exchange(
+            code().await,
+            vec![("redirect_uri", REDIRECT), ("code_verifier", VERIFIER)],
+        )
+        .await;
+        assert_eq!(ok, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_post_with_request_uri_is_answered_as_the_get() {
+        let stub = ObjectStub::start().await;
+        let keys = client_key_pairs().await;
+        let (app, state) = object_app(
+            Some(&keys),
+            json!({ "request_uris": [stub.url("obj")] }),
+            true,
+        )
+        .await;
+        stub.serve(
+            "obj",
+            sign_object(&keys, Alg::Rs256, &object_claims(json!({ "state": "s" }))),
+        );
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("client_id", "app"),
+                ("response_type", "code"),
+                ("scope", "openid"),
+                ("redirect_uri", REDIRECT),
+                ("request_uri", stub.url("obj").as_str()),
+            ])
+            .finish();
+        let mut browser = Browser::default();
+        let resp = browser
+            .send(
+                &app,
+                Request::post("/oauth2/auth")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let resp = browser.get(&app, &local(&location(&resp))).await;
+        let login = login_of(&state, &resp).await;
+        assert_eq!(param(&login.request_url, "state").as_deref(), Some("s"));
+        assert_eq!(stub.hits("obj"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_private_request_uri_is_not_fetched_once_the_hatch_is_closed() {
+        let stub = ObjectStub::start().await;
+        let keys = client_key_pairs().await;
+        let (app, state) = object_app(Some(&keys), json!({}), false).await;
+        let mut row = state.oauth.get_client("app").await.unwrap();
+        row.extra
+            .insert("request_uris".to_string(), json!([stub.url("obj")]));
+        assert!(state.oauth.update_client("app", row.clone()).await.is_err());
+        super::super::clients::update(&state.oauth.db, &state.oauth.hash_permits, "app", row, true)
+            .await
+            .unwrap();
+        stub.serve(
+            "obj",
+            sign_object(&keys, Alg::Rs256, &object_claims(json!({}))),
+        );
+        let resp = Browser::default()
+            .get(&app, &with_request_uri(&stub.url("obj")))
+            .await;
+        assert_eq!(client_error(&resp).0, "invalid_request_uri");
+        assert_eq!(stub.hits("obj"), 0);
+    }
+
+    #[tokio::test]
+    async fn client_without_keys_is_invalid_request_object() {
+        let keys = client_key_pairs().await;
+        let (app, _) = object_app(None, json!({ "jwks": {} }), false).await;
+        let object = sign_object(&keys, Alg::Rs256, &object_claims(json!({})));
+        let resp = Browser::default().get(&app, &with_request(&object)).await;
+        assert_eq!(
+            client_error(&resp),
+            (
+                "invalid_request_object".to_string(),
+                Some("xyz".to_string())
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cimd_client_gets_no_request_objects() {
+        let (app, _) = cimd_app(None).await;
+        let url = serve_cimd_doc_with(json!({
+            "jwks": { "keys": client_key_pairs().await.public_jwks() },
+            "request_uris": ["http://127.0.0.1:1/obj"],
+        }))
+        .await;
+        let keys = client_key_pairs().await;
+        let object = sign_object(
+            &keys,
+            Alg::Rs256,
+            &object_claims(json!({ "client_id": url, "iss": url })),
+        );
+        let callback = "http://127.0.0.1/callback";
+        for (extra, want) in [
+            (
+                format!("&request={}", crate::web::urlencode(&object)),
+                "invalid_request_object",
+            ),
+            (
+                format!(
+                    "&request_uri={}",
+                    crate::web::urlencode("http://127.0.0.1:1/obj")
+                ),
+                "invalid_request_uri",
+            ),
+        ] {
+            let resp = Browser::default()
+                .get(&app, &cimd_query(&url, callback, &extra))
+                .await;
+            let to = location(&resp);
+            assert!(to.starts_with(callback), "{to}");
+            assert_eq!(param(&to, "error").as_deref(), Some(want));
+        }
+    }
+
+    #[tokio::test]
+    async fn request_url_holds_the_merged_query() {
+        let keys = client_key_pairs().await;
+        let (app, state) = object_app(Some(&keys), json!({}), false).await;
+        let object = sign_object(
+            &keys,
+            Alg::Rs256,
+            &object_claims(json!({ "state": "s-obj", "ui_locales": "de" })),
+        );
+        let mut browser = Browser::default();
+        let resp = browser
+            .get(&app, &(with_request(&object) + "&display=page"))
+            .await;
+        let challenge = param(&location(&resp), "login_challenge").unwrap();
+        let login = state.oauth.get_login_request(&challenge).await.unwrap();
+        let url = url::Url::parse(&login.request_url).unwrap();
+        assert_eq!(url.path(), "/oauth2/authorize");
+        let mut names: Vec<String> = url.query_pairs().map(|(k, _)| k.into_owned()).collect();
+        let total = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), total, "each parameter once: {url}");
+        assert!(!names.iter().any(|n| n == "request" || n == "request_uri"));
+        for (name, want) in [
+            ("client_id", "app"),
+            ("redirect_uri", REDIRECT),
+            ("state", "s-obj"),
+            ("ui_locales", "de"),
+            ("display", "page"),
+        ] {
+            assert_eq!(param(url.as_str(), name).as_deref(), Some(want), "{name}");
+        }
+
+        // A reload of a handled request replays the stored URL, which needs no object.
+        let resp = browser.get(&app, &local(url.as_str())).await;
+        assert!(is_login_page(&resp), "{:?}", resp.headers());
+    }
+
+    #[tokio::test]
+    async fn prompt_and_max_age_from_the_object_reach_reauth() {
+        let keys = client_key_pairs().await;
+        let (app, state) = object_app(Some(&keys), json!({}), false).await;
+        let object = sign_object(
+            &keys,
+            Alg::Rs256,
+            &object_claims(json!({ "prompt": "login", "max_age": 300 })),
+        );
+        let resp = Browser::default()
+            .get(
+                &app,
+                &(with_request(&object) + "&max_age=10&prompt=consent"),
+            )
+            .await;
+        let login = login_of(&state, &resp).await;
+        let ask = crate::oauth::reauth::parse_reauth_ask(&login.request_url);
+        assert!(ask.prompt_login);
+        assert_eq!(ask.max_age, Some(300));
+        assert_eq!(
+            crate::oauth::reauth::parse_prompt(&login.request_url),
+            ["login"]
+        );
     }
 }

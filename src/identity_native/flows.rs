@@ -1118,7 +1118,7 @@ impl NativeBackend {
         if matches!(kind, FlowKind::Settings) && !person.totp {
             let secret = self.pending_totp_secret(rec).await?;
             let b32 = totp::encode_secret(&secret);
-            let qr = totp::qr_data_uri(&totp::key_uri(&self.totp_issuer, &person.email, &b32))?;
+            let qr = totp::qr_data_uri(&totp::key_uri(&self.site_name, &person.email, &b32))?;
             pending = Some((qr, b32));
         }
         let key_rows = match (&self.webauthn, &rec.row.identity_id) {

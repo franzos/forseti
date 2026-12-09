@@ -1,7 +1,7 @@
 //! Native OAuth2/OIDC authorization server: client registrations, signing keys, discovery, the
 //! JWKS, the authorization endpoint with its login and consent challenges, OP login sessions,
 //! consent grants, the token endpoint, revocation, introspection, userinfo and the device
-//! authorization grant, RP-initiated logout and back-channel logout.
+//! authorization grant, the JWT bearer grant, RP-initiated logout and back-channel logout.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,18 +16,21 @@ use tokio::task::JoinSet;
 
 use crate::config::AppConfig;
 use crate::db::DbPool;
-use crate::seal::SealKey;
-use crate::signed_cookie::derive_subkey;
+use crate::seal::{SealKey, Tally};
+use crate::secrets::Secrets;
 
+mod assertion;
 mod authorize;
 mod backend;
 mod challenge;
 pub(crate) mod clients;
 mod device;
 mod discovery;
+mod grantless;
 mod grants;
 mod jwt;
 mod keys;
+pub(crate) mod lifetimes;
 mod logout;
 pub(crate) mod maintenance;
 mod response;
@@ -38,20 +41,17 @@ mod sessions;
 mod test_support;
 mod token_endpoint;
 mod tokens;
+pub(crate) mod trusted_issuers;
 mod userinfo;
 
 pub(crate) use device::normalize_user_code;
+pub(crate) use keys::Alg;
 
 /// HKDF label of the key that seals private signing keys at rest.
 const SEAL_LABEL: &[u8] = b"forseti::oauth::seal::v1";
 
 /// Lifetime of an authorization code.
 pub(crate) const CODE_TTL_SECS: i64 = 600;
-/// Token lifetimes, as `infra/hydra/hydra.yml` sets them for the Ory build.
-pub(crate) const ACCESS_TOKEN_TTL_SECS: i64 = 300;
-pub(crate) const ID_TOKEN_TTL_SECS: i64 = 3600;
-/// Counted from each rotation.
-pub(crate) const REFRESH_TOKEN_TTL_SECS: i64 = 720 * 60 * 60;
 /// Time an authorization request has from authorize to the code.
 pub(crate) const FLOW_TTL_SECS: i64 = 30 * 60;
 /// Longest remembered login; `remember_for = 0` asks for it.
@@ -62,47 +62,75 @@ const KEY_RELOAD_INTERVAL: Duration = Duration::from_secs(2);
 /// one delivery's timeout plus slack.
 pub(crate) const DELIVERY_DRAIN: Duration = Duration::from_secs(5);
 
+/// Reseal every stored private signing key under the first entry of `secrets`.
+pub(crate) async fn reseal_keys(db: &DbPool, secrets: &Secrets) -> anyhow::Result<Tally> {
+    keys::reseal(db, &SealKey::from_secrets(secrets, SEAL_LABEL)).await
+}
+
 pub struct NativeOAuth {
     db: DbPool,
-    /// Operator cookie secret; signing and sealing keys derive from it.
-    cookie_secret: Box<[u8]>,
+    /// Operator cookie secrets; signing and sealing keys derive from them.
+    cookie_secret: Secrets,
     /// `[self].url` without a trailing slash.
     issuer: String,
+    lifetimes: lifetimes::Lifetimes,
     seal: Arc<SealKey>,
     keys: Arc<ArcSwapOption<keys::KeySet>>,
     /// When the last reload finished; held for the whole reload.
     last_reload: Arc<Mutex<Option<Instant>>>,
     #[cfg(test)]
     key_loads: Arc<std::sync::atomic::AtomicUsize>,
-    /// Bounds concurrent Argon2 runs on client secrets.
+    /// Bounds concurrent Argon2 runs on operator-supplied client secrets.
     hash_permits: Arc<Semaphore>,
-    /// `[oauth.cimd].allow_private_targets`, which back-channel logout delivery shares.
+    /// `[oauth.cimd].allow_private_targets`, which back-channel logout delivery and `jwks_uri`
+    /// fetches share.
     allow_private_targets: bool,
+    /// Key sets fetched from client `jwks_uri`s.
+    assertion_keys: assertion::KeyCache,
+    /// `request_uri` fetch attempts per client id.
+    request_uri_fetches: authorize::RequestUriLimit,
     /// Back-channel logout deliveries in flight; finished ones are reaped on the next spawn.
     deliveries: std::sync::Mutex<JoinSet<()>>,
 }
 
 impl NativeOAuth {
-    pub fn new(cfg: &AppConfig, db: &DbPool, cookie_secret: &[u8]) -> Arc<Self> {
+    /// A backend with Argon2 permits of its own.
+    pub fn new(cfg: &AppConfig, db: &DbPool, cookie_secret: &Secrets) -> Arc<Self> {
+        Self::with_permits(cfg, db, cookie_secret, crate::argon2_pool::permits())
+    }
+
+    /// `hash_permits` bounds Argon2 runs; the server shares one with the identity backend.
+    pub fn with_permits(
+        cfg: &AppConfig,
+        db: &DbPool,
+        cookie_secret: &Secrets,
+        hash_permits: Arc<Semaphore>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             db: db.clone(),
-            cookie_secret: cookie_secret.into(),
+            cookie_secret: cookie_secret.clone(),
             issuer: cfg.self_.url.trim_end_matches('/').to_string(),
-            seal: Arc::new(SealKey::new(&derive_subkey(cookie_secret, SEAL_LABEL))),
+            lifetimes: lifetimes::Lifetimes::from_config(&cfg.oauth),
+            seal: Arc::new(SealKey::from_secrets(cookie_secret, SEAL_LABEL)),
             keys: Arc::new(ArcSwapOption::empty()),
             last_reload: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             key_loads: Arc::default(),
-            hash_permits: Arc::new(Semaphore::new(
-                std::thread::available_parallelism().map_or(1, usize::from),
-            )),
+            hash_permits,
             allow_private_targets: cfg.oauth.cimd.allow_private_targets,
+            assertion_keys: assertion::KeyCache::new(),
+            request_uri_fetches: authorize::RequestUriLimit::new(),
             deliveries: std::sync::Mutex::new(JoinSet::new()),
         })
     }
 
-    /// Loads the signing keys, generating the first on an empty table. Fails when a stored key
-    /// does not open under the cookie secret.
+    #[cfg(all(test, feature = "identity-native"))]
+    pub(crate) fn hash_permits(&self) -> &Arc<Semaphore> {
+        &self.hash_permits
+    }
+
+    /// Loads the signing keys, generating one for each algorithm without an active key. Fails when
+    /// a stored key does not open under the cookie secret.
     pub async fn init(&self) -> anyhow::Result<()> {
         let keys = keys::load_or_bootstrap(&self.db, &self.seal).await?;
         self.keys.store(Some(Arc::new(keys)));
@@ -224,33 +252,10 @@ impl NativeOAuth {
         self.keys()
     }
 
-    /// Accepts a consent challenge the way the consent handler reached it; an automatic accept
-    /// is never a basis for consent skip.
-    pub(crate) async fn accept_consent_on(
-        &self,
-        path: crate::oauth::consent::GrantPath,
-        challenge: &str,
-        grant_scope: Vec<String>,
-        grant_audience: Vec<String>,
-        id_token_session: Value,
-        access_token_session: serde_json::Map<String, Value>,
-    ) -> anyhow::Result<crate::backend::oauth::RedirectTo> {
-        challenge::accept_consent(
-            self,
-            challenge,
-            grant_scope,
-            grant_audience,
-            path,
-            id_token_session,
-            access_token_session,
-        )
-        .await
-    }
-
-    /// Retires the active signing key and stores a new one. Running instances sign with the new
-    /// key after their next reload.
-    pub(crate) async fn rotate_key(&self) -> anyhow::Result<keys::Rotated> {
-        keys::rotate(&self.db, &self.seal).await
+    /// Retires the active signing key of `alg` and stores a new one. Running instances sign with
+    /// the new key after their next reload.
+    pub(crate) async fn rotate_key(&self, alg: Alg) -> anyhow::Result<keys::Rotated> {
+        keys::rotate(&self.db, &self.seal, alg).await
     }
 }
 

@@ -1,6 +1,7 @@
 //! Hourly cleanup of authorization requests, login sessions, codes, refresh tokens, grants,
-//! revoked access tokens, device authorizations, logout requests and retired signing keys, and a
-//! reload of the signing keys. The active signing key is never deleted here.
+//! revoked access tokens, device authorizations, logout requests, retired signing keys and
+//! consumed assertion `jti`s, and a reload of the signing keys. The active signing key is never
+//! deleted here.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,18 +11,18 @@ use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use tokio_util::sync::CancellationToken;
 
-use super::jwt::LOGOUT_TOKEN_TTL_SECS;
-use super::{ACCESS_TOKEN_TTL_SECS, ID_TOKEN_TTL_SECS, NativeOAuth, REFRESH_TOKEN_TTL_SECS, keys};
+use super::{NativeOAuth, keys};
 use crate::db::{DbPool, rfc3339};
 use crate::db_interact;
 use crate::schema::{
-    oauth_authorization_codes, oauth_authorize_requests, oauth_consent_grants, oauth_device_codes,
-    oauth_login_sessions, oauth_logout_requests, oauth_refresh_tokens, oauth_revoked_tokens,
-    oauth_signing_keys,
+    oauth_assertion_jtis, oauth_authorization_codes, oauth_authorize_requests,
+    oauth_consent_grants, oauth_device_codes, oauth_login_sessions, oauth_logout_requests,
+    oauth_refresh_tokens, oauth_revoked_tokens, oauth_signing_keys,
 };
 
 const FIRST_RUN_DELAY: Duration = Duration::from_secs(60);
-const INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How often maintenance runs; each run reloads the signing keys.
+pub(crate) const INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Authorization requests, login sessions, device authorizations, logout requests and one-off
 /// grants stay this long past expiry or handling.
@@ -32,14 +33,6 @@ const CODE_GRACE: chrono::Duration = chrono::Duration::hours(1);
 const USED_REFRESH_GRACE: chrono::Duration = chrono::Duration::days(7);
 /// Denylisted access tokens stay this long past the expiry stored with them.
 const REVOKED_TOKEN_GRACE: chrono::Duration = chrono::Duration::hours(1);
-/// Retired signing keys stay as long as a refresh-token session, so its ID token still works as `id_token_hint`.
-const RETIRED_KEY_GRACE: chrono::Duration = chrono::Duration::seconds(REFRESH_TOKEN_TTL_SECS);
-const _: () = assert!(
-    REFRESH_TOKEN_TTL_SECS >= ID_TOKEN_TTL_SECS + INTERVAL.as_secs().cast_signed()
-        && ID_TOKEN_TTL_SECS >= ACCESS_TOKEN_TTL_SECS
-        && ID_TOKEN_TTL_SECS >= LOGOUT_TOKEN_TTL_SECS,
-    "RETIRED_KEY_GRACE must outlast every JWT signed before an instance reloads its keys"
-);
 
 /// Rows deleted by one [`prune`], per table.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -53,6 +46,7 @@ pub(crate) struct Pruned {
     pub device_codes: usize,
     pub logout_requests: usize,
     pub signing_keys: usize,
+    pub assertion_jtis: usize,
 }
 
 /// Run [`prune`] and reload the signing keys a minute after boot, then hourly, until `shutdown`.
@@ -68,7 +62,8 @@ pub(crate) fn spawn(
             tokio::select! {
                 () = shutdown.cancelled() => break,
                 _ = ticker.tick() => {
-                    match prune(&oauth.db, Utc::now()).await {
+                    let retired_key_grace = oauth.lifetimes.retired_key_grace();
+                    match prune(&oauth.db, Utc::now(), retired_key_grace).await {
                         Ok(p) => tracing::debug!(
                             flows = p.flows,
                             sessions = p.sessions,
@@ -79,6 +74,7 @@ pub(crate) fn spawn(
                             device_codes = p.device_codes,
                             logout_requests = p.logout_requests,
                             signing_keys = p.signing_keys,
+                            assertion_jtis = p.assertion_jtis,
                             "oauth maintenance: rows deleted"
                         ),
                         Err(e) => tracing::warn!(error = %e, "oauth maintenance: prune failed"),
@@ -95,14 +91,20 @@ pub(crate) fn spawn(
 
 /// Deletes what the retention rules no longer need as of `now`. A one-off or skipped grant stays
 /// while a refresh token or its login session row exists. Grants go last so one whose refresh
-/// tokens or login session were pruned in this pass goes in the same pass.
-pub(crate) async fn prune(db: &DbPool, now: DateTime<Utc>) -> Result<Pruned> {
+/// tokens or login session were pruned in this pass goes in the same pass. Retired signing keys
+/// stay `retired_key_grace` after their retirement. A consumed `jti` goes once its `expires_at`,
+/// which already covers the assertion's skew, has passed.
+pub(crate) async fn prune(
+    db: &DbPool,
+    now: DateTime<Utc>,
+    retired_key_grace: chrono::Duration,
+) -> Result<Pruned> {
     let now_s = rfc3339(now);
     let grace = rfc3339(now - GRACE);
     let code_grace = rfc3339(now - CODE_GRACE);
     let used_refresh_grace = rfc3339(now - USED_REFRESH_GRACE);
     let revoked_grace = rfc3339(now - REVOKED_TOKEN_GRACE);
-    let retired_key_grace = rfc3339(now - RETIRED_KEY_GRACE);
+    let retired_key_grace = rfc3339(now - retired_key_grace);
     Ok(db_interact!(db, |c| {
         let flows = diesel::delete(
             oauth_authorize_requests::table.filter(oauth_authorize_requests::expires_at.lt(&grace)),
@@ -163,6 +165,10 @@ pub(crate) async fn prune(db: &DbPool, now: DateTime<Utc>) -> Result<Pruned> {
                 .filter(oauth_signing_keys::retired_at.lt(&retired_key_grace)),
         )
         .execute(c)?;
+        let assertion_jtis = diesel::delete(
+            oauth_assertion_jtis::table.filter(oauth_assertion_jtis::expires_at.lt(&now_s)),
+        )
+        .execute(c)?;
         Ok::<_, diesel::result::Error>(Pruned {
             flows,
             sessions,
@@ -173,6 +179,7 @@ pub(crate) async fn prune(db: &DbPool, now: DateTime<Utc>) -> Result<Pruned> {
             device_codes,
             logout_requests,
             signing_keys,
+            assertion_jtis,
         })
     })?)
 }
@@ -477,7 +484,6 @@ mod tests {
             Some(&t(-days(400))),
         )
         .await;
-        assert_eq!(RETIRED_KEY_GRACE, days(30));
         for (kid, retired_at) in [
             ("k-retired-30d-ago-plus-1m", t(-days(30) - mins(1))),
             ("k-retired-30d-ago-minus-1m", t(-days(30) + mins(1))),
@@ -486,7 +492,7 @@ mod tests {
         }
 
         assert_eq!(
-            prune(&db, now).await.unwrap(),
+            prune(&db, now, days(30)).await.unwrap(),
             Pruned {
                 flows: 1,
                 sessions: 1,
@@ -497,6 +503,7 @@ mod tests {
                 device_codes: 1,
                 logout_requests: 2,
                 signing_keys: 2,
+                assertion_jtis: 0,
             }
         );
         assert_eq!(
@@ -556,6 +563,68 @@ mod tests {
             ["k-active", "k-retired-30d-ago-minus-1m"]
         );
 
-        assert_eq!(prune(&db, now).await.unwrap(), Pruned::default());
+        assert_eq!(prune(&db, now, days(30)).await.unwrap(), Pruned::default());
+    }
+
+    #[tokio::test]
+    async fn prunes_expired_jtis() {
+        let db = crate::db::test_pool().await;
+        let now = Utc::now();
+        for (jti, expires_at) in [
+            ("j-expired-1m", at(now, -mins(1))),
+            ("j-expired-2d", at(now, -days(2))),
+            ("j-live", at(now, mins(1))),
+            ("j-now", at(now, chrono::Duration::zero())),
+        ] {
+            exec(
+                &db,
+                format!(
+                    "INSERT INTO oauth_assertion_jtis (issuer, jti, expires_at) \
+                     VALUES ('c', '{jti}', '{expires_at}')"
+                ),
+            )
+            .await;
+        }
+        let pruned = prune(&db, now, days(30)).await.unwrap();
+        assert_eq!(pruned.assertion_jtis, 2);
+        assert_eq!(
+            ids(&db, "oauth_assertion_jtis", "jti").await,
+            ["j-live", "j-now"]
+        );
+    }
+
+    #[tokio::test]
+    async fn retired_key_grace_follows_the_refresh_max_age() {
+        use crate::config::OAuthConfig;
+        use crate::oauth_native::lifetimes::Lifetimes;
+
+        let defaults = Lifetimes::from_config(&OAuthConfig::default());
+        assert_eq!(defaults.retired_key_grace(), days(91));
+        let ten_days = Lifetimes::from_config(&OAuthConfig {
+            refresh_token_ttl_secs: Some(7200),
+            refresh_token_max_age_secs: Some(10 * 24 * 60 * 60),
+            ..OAuthConfig::default()
+        });
+        assert_eq!(ten_days.retired_key_grace(), days(11));
+
+        let db = crate::db::test_pool().await;
+        let now = Utc::now();
+        signing_key(&db, "k-active", "active", &at(now, -days(400)), None).await;
+        for (kid, retired) in [
+            ("k-past-11d", -days(11) - mins(1)),
+            ("k-within-11d", -days(11) + mins(1)),
+            ("k-within-91d", -days(91) + mins(1)),
+        ] {
+            let retired_at = at(now, retired);
+            signing_key(&db, kid, "retired", &at(now, -days(200)), Some(&retired_at)).await;
+        }
+        let pruned = prune(&db, now, defaults.retired_key_grace()).await.unwrap();
+        assert_eq!(pruned.signing_keys, 0);
+        let pruned = prune(&db, now, ten_days.retired_key_grace()).await.unwrap();
+        assert_eq!(pruned.signing_keys, 2);
+        assert_eq!(
+            ids(&db, "oauth_signing_keys", "kid").await,
+            ["k-active", "k-within-11d"]
+        );
     }
 }

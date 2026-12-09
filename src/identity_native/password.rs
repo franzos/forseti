@@ -1,31 +1,21 @@
-//! Password policy, Argon2id hashing off the async runtime, and the optional HaveIBeenPwned range check.
+//! Password policy, NFC normalisation before Argon2id, and the optional HaveIBeenPwned range check.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use argon2::password_hash::rand_core::OsRng;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::{Algorithm, Argon2, Params, Version};
 use aws_lc_rs::digest;
 use serde_json::{Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
+
+use crate::argon2_pool::{self, HashError};
 
 /// Lowest accepted `[identity].password_min_length`.
 pub(crate) const MIN_LENGTH_FLOOR: usize = 8;
 /// Longest accepted password, in characters.
 pub(crate) const MAX_LENGTH: usize = 256;
-
-// OWASP Password Storage Cheat Sheet, first Argon2id configuration.
-const ARGON2_M_KIB: u32 = 19_456;
-const ARGON2_T: u32 = 2;
-const ARGON2_P: u32 = 1;
-
-/// Verified when the account does not exist, so the response takes as long as a real verify.
-const DUMMY_PHC: &str = "$argon2id$v=19$m=19456,t=2,p=1$c1NSVVc4ODVMSk9RdGZJOGgxdmduZw$7NbJXi95HFEt7hF767fIYjodMRP3AW8Zzccp8Ropi7c";
-
-/// Longest wait for a hashing permit before the request is answered as busy.
-const PERMIT_WAIT: Duration = Duration::from_secs(3);
 
 const HIBP_BASE_URL: &str = "https://api.pwnedpasswords.com";
 const HIBP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -85,10 +75,13 @@ impl PolicyError {
     }
 }
 
-fn hasher() -> Argon2<'static> {
-    let params = Params::new(ARGON2_M_KIB, ARGON2_T, ARGON2_P, None)
-        .expect("static Argon2 params are valid");
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+/// NFC form of `password` (NIST SP 800-63B-4 3.1.1.2), borrowed when it already is.
+pub(super) fn normalise(password: &str) -> Cow<'_, str> {
+    if is_nfc_quick(password.chars()) == IsNormalized::Yes {
+        Cow::Borrowed(password)
+    } else {
+        Cow::Owned(password.nfc().collect())
+    }
 }
 
 /// Length and identifier-similarity rules; the breach check is [`BreachCheck::is_breached`].
@@ -97,6 +90,8 @@ pub(super) fn check_policy(
     email: &str,
     min_length: usize,
 ) -> Result<(), PolicyError> {
+    let password = normalise(password);
+    let password = password.as_ref();
     let actual_length = password.chars().count();
     if actual_length < min_length {
         return Err(PolicyError::TooShort {
@@ -154,154 +149,33 @@ fn longest_common_substring(a: &[char], b: &[char]) -> usize {
     best
 }
 
-/// Why a hash or verify did not produce an answer.
-#[derive(Debug)]
-pub(super) enum HashError {
-    /// No permit freed up within [`PERMIT_WAIT`]; the caller answers "busy, try again".
-    Busy,
-    Failed(anyhow::Error),
-}
-
-impl std::fmt::Display for HashError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Busy => f.write_str("password hashing is at capacity"),
-            Self::Failed(e) => write!(f, "{e:#}"),
-        }
-    }
-}
-
-impl std::error::Error for HashError {}
-
-/// A permit for one Argon2 run, waiting at most [`PERMIT_WAIT`]. Owned so it travels into the
-/// blocking task and is released only when the hash finishes, not when the request is dropped.
-async fn permit(permits: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, HashError> {
-    match tokio::time::timeout(PERMIT_WAIT, permits.clone().acquire_owned()).await {
-        Ok(Ok(permit)) => Ok(permit),
-        Ok(Err(_)) => Err(HashError::Failed(anyhow::anyhow!("hash semaphore closed"))),
-        Err(_) => Err(HashError::Busy),
-    }
-}
-
 fn over_length(password: &str) -> bool {
     password.chars().count() > MAX_LENGTH
 }
 
-/// Argon2id PHC string for `password`, hashed on the blocking pool once a permit is free.
+/// Argon2id PHC string for the NFC form of `password`.
 pub(super) async fn hash(permits: &Arc<Semaphore>, password: String) -> Result<String, HashError> {
+    let password = normalise(&password).into_owned();
     if over_length(&password) {
         return Err(HashError::Failed(anyhow::anyhow!(
             "password is longer than {MAX_LENGTH} characters"
         )));
     }
-    let permit = permit(permits).await?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        hash_blocking(&password).map_err(HashError::Failed)
-    })
-    .await
-    .map_err(|e| HashError::Failed(anyhow::anyhow!("argon2 hash task: {e}")))?
+    argon2_pool::hash(permits, password).await
 }
 
-/// Argon2id PHC string for `password` on the calling thread.
-pub(super) fn hash_blocking(password: &str) -> anyhow::Result<String> {
-    let salt = SaltString::generate(&mut OsRng);
-    hasher()
-        .hash_password(password.as_bytes(), &salt)
-        .map(|h| h.to_string())
-        .map_err(|e| anyhow::anyhow!("argon2 hash: {e}"))
-}
-
-/// An Argon2 PHC string with salt, hash and usable parameters; anything else fails
-/// `verify_password` before any hashing work.
-fn verifiable(phc: &PasswordHash<'_>) -> bool {
-    Algorithm::try_from(phc.algorithm).is_ok()
-        && phc.salt.is_some()
-        && phc.hash.is_some()
-        && Params::try_from(phc).is_ok()
-}
-
-/// Whether `password` matches `phc`. A missing, unreadable, incomplete or non-Argon2 `phc` and an
-/// over-length password all cost one Argon2 verify of a fixed hash and answer `false`.
+/// Whether the NFC form of `password` matches `phc`. An over-length password costs one dummy
+/// verify and answers `false`, as [`argon2_pool::verify`] does for an unusable `phc`.
 pub(super) async fn verify(
     permits: &Arc<Semaphore>,
     password: String,
     phc: Option<String>,
 ) -> Result<bool, HashError> {
-    let permit = permit(permits).await?;
-    #[cfg(test)]
-    let counted = Arc::clone(permits);
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let matched = verify_blocking(&password, phc);
-        #[cfg(test)]
-        argon2_runs::record(&counted);
-        matched
-    })
-    .await
-    .map_err(|e| HashError::Failed(anyhow::anyhow!("argon2 verify task: {e}")))
-}
-
-fn verify_blocking(password: &str, phc: Option<String>) -> bool {
-    let dummy = || {
-        let parsed = PasswordHash::new(DUMMY_PHC).expect("DUMMY_PHC is a valid PHC string");
-        let _ = hasher().verify_password(b"", &parsed);
-        false
-    };
-    if over_length(password) {
-        return dummy();
+    let password = normalise(&password).into_owned();
+    if over_length(&password) {
+        return argon2_pool::verify(permits, String::new(), None).await;
     }
-    let Some(phc) = phc else {
-        return dummy();
-    };
-    let parsed = match PasswordHash::new(&phc) {
-        Ok(p) if verifiable(&p) => p,
-        Ok(p) => {
-            tracing::error!(
-                algorithm = %p.algorithm,
-                "stored password hash is not a complete Argon2 hash"
-            );
-            return dummy();
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "stored password hash is not a PHC string");
-            return dummy();
-        }
-    };
-    hasher()
-        .verify_password(password.as_bytes(), &parsed)
-        .is_ok()
-}
-
-/// Argon2 verifies finished per hashing semaphore, so a test can see that a path did the work.
-#[cfg(test)]
-pub(super) mod argon2_runs {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
-
-    use tokio::sync::Semaphore;
-
-    static RUNS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
-
-    fn key(permits: &Arc<Semaphore>) -> usize {
-        Arc::as_ptr(permits) as usize
-    }
-
-    pub(in crate::identity_native) fn record(permits: &Arc<Semaphore>) {
-        let mut runs = RUNS.lock().unwrap();
-        *runs
-            .get_or_insert_with(HashMap::new)
-            .entry(key(permits))
-            .or_default() += 1;
-    }
-
-    pub(in crate::identity_native) fn count(permits: &Arc<Semaphore>) -> usize {
-        RUNS.lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|m| m.get(&key(permits)).copied())
-            .unwrap_or(0)
-    }
+    argon2_pool::verify(permits, password, phc).await
 }
 
 /// HaveIBeenPwned range API (k-anonymity): only the first five hex characters of the SHA-1 leave the process.
@@ -331,7 +205,7 @@ impl BreachCheck {
     pub(super) async fn is_breached(&self, password: &str) -> bool {
         let sha1 = hex::encode_upper(digest::digest(
             &digest::SHA1_FOR_LEGACY_USE_ONLY,
-            password.as_bytes(),
+            normalise(password).as_bytes(),
         ));
         let (prefix, suffix) = sha1.split_at(5);
         match self.range(prefix).await {
@@ -410,6 +284,22 @@ mod tests {
     }
 
     #[test]
+    fn policy_length_counts_nfc_characters() {
+        let decomposed = "e\u{301}".repeat(8);
+        assert_eq!(decomposed.chars().count(), 16);
+        assert!(check_policy(&decomposed, "ann@example.com", 8).is_ok());
+        assert_eq!(
+            check_policy(&decomposed, "ann@example.com", 9),
+            Err(PolicyError::TooShort {
+                min_length: 9,
+                actual_length: 8
+            })
+        );
+        let long = "e\u{301}".repeat(MAX_LENGTH);
+        assert!(check_policy(&long, "ann@example.com", 8).is_ok());
+    }
+
+    #[test]
     fn similarity_to_email() {
         let email = "Ann.Smith@example.com";
         for similar in [
@@ -479,20 +369,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn phc_carries_owasp_parameters() {
+    async fn nfc_composed_and_decomposed_hash_and_verify_alike() {
         let permits = permits(1);
-        let phc = hash(&permits, "correct horse".into()).await.unwrap();
-        assert!(phc.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"), "{phc}");
-        assert!(
-            verify(&permits, "correct horse".into(), Some(phc.clone()))
-                .await
-                .unwrap()
-        );
-        assert!(
-            !verify(&permits, "wrong horse".into(), Some(phc))
-                .await
-                .unwrap()
-        );
+        let composed = "caf\u{e9} cr\u{e8}me br\u{fb}l\u{e9}e";
+        let decomposed = "cafe\u{301} cre\u{300}me bru\u{302}le\u{301}e";
+        assert_ne!(composed, decomposed);
+        for (stored, typed) in [(composed, decomposed), (decomposed, composed)] {
+            let phc = hash(&permits, stored.into()).await.unwrap();
+            assert!(
+                verify(&permits, typed.into(), Some(phc.clone()))
+                    .await
+                    .unwrap()
+            );
+            assert!(verify(&permits, stored.into(), Some(phc)).await.unwrap());
+        }
+        let over = "e\u{301}".repeat(MAX_LENGTH);
+        let phc = hash(&permits, over.clone()).await.unwrap();
+        assert!(verify(&permits, over, Some(phc)).await.unwrap());
     }
 
     #[tokio::test]
@@ -510,115 +403,8 @@ mod tests {
             hash(&permits, long.clone()).await,
             Err(HashError::Failed(_))
         ));
-        let salt = SaltString::generate(&mut OsRng);
-        let long_phc = hasher()
-            .hash_password(long.as_bytes(), &salt)
-            .unwrap()
-            .to_string();
+        let long_phc = argon2_pool::hash_blocking(long.as_bytes()).unwrap();
         assert!(!verify(&permits, long, Some(long_phc)).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn incomplete_argon2_hashes_cost_a_dummy_verify_and_never_match() {
-        let permits = permits(1);
-        let incomplete = [
-            "$argon2id$v=19$m=19456,t=2,p=1",
-            "$argon2id$v=19$m=19456,t=2,p=1$c1NSVVc4ODVMSk9RdGZJOGgxdmduZw",
-            "$argon2id$v=19$m=1,t=2,p=1$c1NSVVc4ODVMSk9RdGZJOGgxdmduZw$7NbJXi95HFEt7hF767fIYjodMRP3AW8Zzccp8Ropi7c",
-        ];
-        for stored in incomplete {
-            let parsed = PasswordHash::new(stored).expect("parses as PHC");
-            assert!(!verifiable(&parsed), "{stored}");
-            let started = std::time::Instant::now();
-            assert!(
-                !verify(&permits, "x".into(), Some(stored.into()))
-                    .await
-                    .unwrap(),
-                "{stored}"
-            );
-            assert!(
-                started.elapsed() >= Duration::from_millis(5),
-                "{stored} answered without Argon2 work"
-            );
-        }
-        assert!(verifiable(&PasswordHash::new(DUMMY_PHC).unwrap()));
-    }
-
-    #[tokio::test]
-    async fn waiting_for_a_permit_is_bounded() {
-        let permits = permits(0);
-        let started = std::time::Instant::now();
-        assert!(matches!(
-            hash(&permits, "correct horse".into()).await,
-            Err(HashError::Busy)
-        ));
-        assert!(matches!(
-            verify(&permits, "correct horse".into(), None).await,
-            Err(HashError::Busy)
-        ));
-        assert!(started.elapsed() >= PERMIT_WAIT * 2);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_abandoned_request_keeps_its_permit_until_the_hash_ends() {
-        let permits = permits(1);
-        let task = tokio::spawn({
-            let permits = permits.clone();
-            async move { hash(&permits, "correct horse".into()).await }
-        });
-        while permits.available_permits() > 0 {
-            tokio::task::yield_now().await;
-        }
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-        assert_eq!(permits.available_permits(), 0, "hash still running");
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while permits.available_permits() == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the permit comes back once the hash finishes");
-    }
-
-    #[test]
-    fn dummy_hash_has_live_parameters_and_never_matches() {
-        assert!(DUMMY_PHC.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
-        let parsed = PasswordHash::new(DUMMY_PHC).unwrap();
-        let (dummy, live) = (
-            Params::try_from(&parsed).unwrap(),
-            hasher().params().clone(),
-        );
-        assert_eq!(
-            (dummy.m_cost(), dummy.t_cost(), dummy.p_cost()),
-            (live.m_cost(), live.t_cost(), live.p_cost())
-        );
-        assert_eq!(parsed.hash.unwrap().len(), Params::DEFAULT_OUTPUT_LEN);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let permits = permits(1);
-        assert!(!rt.block_on(verify(&permits, String::new(), None)).unwrap());
-        assert!(
-            !rt.block_on(verify(&permits, "anything".into(), None))
-                .unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn unusable_stored_hashes_never_verify() {
-        let permits = permits(1);
-        let md5 = "$md5$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA";
-        assert!(PasswordHash::new(md5).is_ok(), "parses, but is not Argon2");
-        for stored in ["not a phc", "", md5] {
-            assert!(
-                !verify(&permits, "x".into(), Some(stored.into()))
-                    .await
-                    .unwrap(),
-                "{stored:?}"
-            );
-        }
     }
 
     #[test]
@@ -681,6 +467,15 @@ mod tests {
         assert!(!check.is_breached("correct horse battery staple").await);
         let seen = seen.lock().unwrap();
         assert_eq!(seen[0], ("5BAA6".to_string(), Some("true".to_string())));
+    }
+
+    #[tokio::test]
+    async fn breach_check_hashes_the_nfc_form() {
+        let (check, seen) = stub("", 200, Duration::ZERO).await;
+        check.is_breached("caf\u{e9}").await;
+        check.is_breached("cafe\u{301}").await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].0, seen[1].0);
     }
 
     #[tokio::test]

@@ -10,6 +10,7 @@ use crate::audit::{AuditEvent, action, target_kind};
 use crate::backend::identity::FlowKind;
 use crate::identity_native::NativeBackend;
 use crate::identity_native::codes::Purpose;
+use crate::identity_native::mail::Notice;
 use crate::identity_native::session::SessionRow;
 use crate::identity_native::store;
 use crate::identity_native::ui::Message;
@@ -137,7 +138,7 @@ async fn check_code(
     let verified = if session.is_some_and(|s| s.identity_id == identity_id) {
         store::mark_verified(&backend.db, &identity_id, &used.address).await?
     } else {
-        match recovery::recovered_identity(backend, &flow, &used).await? {
+        match recovery::recovered_identity(backend, &flow, &used, false).await? {
             Some((row, Some(reset))) => return reset_to_recovery(backend, flow, &row, reset).await,
             Some((row, None)) => Some(row),
             None => None,
@@ -250,7 +251,10 @@ async fn address_change_submit(
         verified_only: false,
     };
     let row = match store::apply_address_change(&backend.db, writer, &pending).await? {
-        store::AddressApplied::Applied(row) => row,
+        store::AddressApplied::Applied { before, after } => {
+            backend.queue_notice(&before, Notice::AddressChanged).await;
+            after
+        }
         store::AddressApplied::Taken => {
             flow.add_message(Message::error(ACCOUNT_EXISTS.0, ACCOUNT_EXISTS.1));
             return page(backend, flow).await;

@@ -12,6 +12,7 @@ use url::Url;
 
 use super::store;
 use crate::config::{OidcProviderConfig, OidcProviderKind, Redacted};
+use crate::oauth::is_scope_token;
 use crate::oidc_rp::discovery::{self, ClientAuth, Jwks, Provider};
 use crate::oidc_rp::{self, AuthorizeRequest, id_token};
 use crate::outbound::{self, FetchError};
@@ -635,13 +636,6 @@ fn resolve_secret(
             )),
         },
     }
-}
-
-/// RFC 6749 3.3 `scope-token`: one or more of `%x21 / %x23-5B / %x5D-7E`.
-fn is_scope_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b == 0x21 || (0x23..=0x5B).contains(&b) || (0x5D..=0x7E).contains(&b))
 }
 
 fn mailable(email: &str) -> bool {

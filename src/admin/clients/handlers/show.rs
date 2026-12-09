@@ -11,7 +11,6 @@ use crate::admin::with_org;
 use crate::admin::{AdminSection, render_admin_error};
 use crate::audit::{self, AuditCtx, action, target_kind};
 use crate::audit_metadata;
-#[cfg(feature = "oauth-native")]
 use crate::backend::OAuthBackend;
 use crate::csrf::CsrfForm;
 use crate::extractors::Csrf;
@@ -21,7 +20,7 @@ use crate::page_chrome::PageChrome;
 use crate::render::render;
 use crate::state::AppState;
 
-use crate::admin::clients::form::ClientForm;
+use crate::admin::clients::form::{ClientForm, ID_TOKEN_ALG, JWKS, JWKS_URI, REQUEST_URIS};
 use crate::admin::clients::projection::{
     ClientRow, project_row, read_client_type, read_require_pkce,
 };
@@ -77,7 +76,16 @@ struct ClientShowTemplate {
     backchannel_logout_session_required: bool,
     frontchannel_logout_uri: String,
     frontchannel_logout_session_required: bool,
+    /// Hides the front-channel fields, which the native store refuses.
+    native_oauth: bool,
     token_endpoint_auth_method: String,
+    /// Native OAuth only; empty selects RS256.
+    id_token_signed_response_alg: String,
+    /// Native OAuth only: the client's public JWK Set, pretty-printed, and its URL.
+    jwks: String,
+    jwks_uri: String,
+    /// Native OAuth only: the registered `request_uris`, one per line.
+    request_uris: String,
     skip_consent: bool,
     /// Selected grant types (for the embedded edit form's checkbox state).
     grant_types_selected: Vec<String>,
@@ -251,6 +259,39 @@ fn build_show_view(
         .token_endpoint_auth_method
         .clone()
         .unwrap_or_default();
+    let id_token_signed_response_alg = client
+        .extra
+        .get(ID_TOKEN_ALG)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    // Hydra reports an unset set as `{}`.
+    let jwks = client
+        .extra
+        .get(JWKS)
+        .filter(|v| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty()))
+        .map(|v| match v {
+            serde_json::Value::String(s) => s.clone(),
+            v => serde_json::to_string_pretty(v).unwrap_or_default(),
+        })
+        .unwrap_or_default();
+    let jwks_uri = client
+        .extra
+        .get(JWKS_URI)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let request_uris = client
+        .extra
+        .get(REQUEST_URIS)
+        .and_then(serde_json::Value::as_array)
+        .map(|uris| {
+            uris.iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
     let skip_consent = client.skip_consent.unwrap_or(false);
     let grant_types_selected = client.grant_types.clone().unwrap_or_default();
     // One URI per line, matching the textarea format the edit form posts.
@@ -310,7 +351,12 @@ fn build_show_view(
         backchannel_logout_session_required,
         frontchannel_logout_uri,
         frontchannel_logout_session_required,
+        native_oauth: cfg!(feature = "oauth-native"),
         token_endpoint_auth_method,
+        id_token_signed_response_alg,
+        jwks,
+        jwks_uri,
+        request_uris,
         skip_consent,
         grant_types_selected,
         audience,

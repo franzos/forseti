@@ -1,13 +1,14 @@
 //! Null the pointers other people's data keeps to a deleted identity. The
-//! rows stay; only the reference to the person goes.
+//! rows stay; only the reference to the person goes. A NOT NULL reference
+//! becomes the empty string.
 
 use diesel::prelude::*;
 
 use crate::db::{DbPool, lower};
 use crate::db_interact;
 use crate::schema::{
-    host_enrollments, oauth_client_metadata, org_allowed_domains, org_teams, organization_invites,
-    organization_members, organizations, resource_registry, saml_connections,
+    host_enrollments, oauth_client_metadata, oauth_trusted_issuers, org_allowed_domains, org_teams,
+    organization_invites, organization_members, organizations, resource_registry, saml_connections,
 };
 
 /// Set every reference to `identity_id` to NULL in one transaction. Columns
@@ -90,6 +91,11 @@ pub async fn null_references(
             )
             .set(oauth_client_metadata::verification_revoked_by.eq::<Option<String>>(None))
             .execute(c)?;
+            n += diesel::update(
+                oauth_trusted_issuers::table.filter(oauth_trusted_issuers::created_by.eq(&id)),
+            )
+            .set(oauth_trusted_issuers::created_by.eq(""))
+            .execute(c)?;
             Ok(n)
         })
     })?;
@@ -121,6 +127,7 @@ mod tests {
         resource: Option<String>,
         verified_by: Option<String>,
         revoked_by: Option<String>,
+        trusted_issuer: Option<String>,
     }
 
     async fn seed(db: &DbPool, who: &str, email: &str) {
@@ -199,6 +206,19 @@ mod tests {
                         saml_connections::created_at.eq(&now),
                         saml_connections::updated_at.eq(&now),
                     ))
+                    .execute(conn)?;
+                diesel::insert_into(oauth_trusted_issuers::table)
+                    .values((
+                        oauth_trusted_issuers::id.eq(format!("ti-{who}")),
+                        oauth_trusted_issuers::issuer.eq("https://idp.example"),
+                        oauth_trusted_issuers::subject.eq(&who),
+                        oauth_trusted_issuers::kid.eq("k"),
+                        oauth_trusted_issuers::jwk.eq("{}"),
+                        oauth_trusted_issuers::scope.eq(""),
+                        oauth_trusted_issuers::expires_at.eq(&now),
+                        oauth_trusted_issuers::created_at.eq(&now),
+                        oauth_trusted_issuers::created_by.eq(&who),
+                    ))
                     .execute(conn)
             })?;
             Ok(())
@@ -254,6 +274,10 @@ mod tests {
                         oauth_client_metadata::verification_revoked_by,
                     ))
                     .first::<(Option<String>, Option<String>)>(conn)?;
+                let trusted_issuer = oauth_trusted_issuers::table
+                    .find(format!("ti-{who}"))
+                    .select(oauth_trusted_issuers::created_by)
+                    .first::<String>(conn)?;
                 Ok::<_, diesel::result::Error>(Refs {
                     org: org_,
                     team,
@@ -266,6 +290,7 @@ mod tests {
                     resource,
                     verified_by,
                     revoked_by,
+                    trusted_issuer: Some(trusted_issuer).filter(|s| !s.is_empty()),
                 })
             })?)
         }
@@ -283,11 +308,12 @@ mod tests {
             domain: id.clone(),
             invited_by: id.clone(),
             accepted_by: id.clone(),
-            saml: id,
+            saml: id.clone(),
             host: email.clone(),
             resource: email.clone(),
             verified_by: email.clone(),
             revoked_by: email,
+            trusted_issuer: id,
         }
     }
 
@@ -304,6 +330,7 @@ mod tests {
             resource: None,
             verified_by: None,
             revoked_by: None,
+            trusted_issuer: None,
         }
     }
 
@@ -317,7 +344,7 @@ mod tests {
         let n = null_references(&db, GONE, &[GONE_EMAIL.to_lowercase()])
             .await
             .unwrap();
-        assert_eq!(n, 11);
+        assert_eq!(n, 12);
         assert_eq!(refs(&db, GONE).await, none());
         assert_eq!(refs(&db, KEPT).await, all(KEPT, KEPT_EMAIL));
 
@@ -334,10 +361,11 @@ mod tests {
         let db = test_pool().await;
         seed(&db, GONE, GONE_EMAIL).await;
         let n = null_references(&db, GONE, &[]).await.unwrap();
-        assert_eq!(n, 7);
+        assert_eq!(n, 8);
         let left = refs(&db, GONE).await;
         assert_eq!(left.org, None);
         assert_eq!(left.saml, None);
+        assert_eq!(left.trusted_issuer, None);
         assert_eq!(left.host.as_deref(), Some(GONE_EMAIL));
         assert_eq!(left.resource.as_deref(), Some(GONE_EMAIL));
         assert_eq!(left.verified_by.as_deref(), Some(GONE_EMAIL));

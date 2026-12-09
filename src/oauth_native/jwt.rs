@@ -1,16 +1,15 @@
-//! Compact RS256 JWTs: signed with the active key, verified against every stored key by `kid`;
-//! and the claim sets of the ID and access tokens.
+//! Compact RS256 and ES256 JWTs: signed with the active key of an algorithm, verified against
+//! every stored key by `kid`; and the claim sets of the ID and access tokens.
 
 use anyhow::{Result, anyhow};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use jsonwebtoken::{Algorithm, Header, Validation};
+use jsonwebtoken::{DecodingKey, Header, Validation};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
-use super::keys::KeySet;
-use super::{ACCESS_TOKEN_TTL_SECS, ID_TOKEN_TTL_SECS};
+use super::keys::{Alg, KeySet};
 use crate::resource_registry::RESERVED_CLAIMS;
 
 /// Claims the ID token sets itself; a snapshot key with one of these names is dropped.
@@ -47,6 +46,7 @@ pub(crate) struct IdTokenFor<'a> {
     pub(crate) snapshot: &'a Map<String, Value>,
     /// Unix seconds.
     pub(crate) now: i64,
+    pub(crate) ttl_secs: i64,
 }
 
 /// What an access token says besides the consent snapshot.
@@ -57,13 +57,15 @@ pub(crate) struct AccessTokenFor<'a> {
     pub(crate) audience: &'a [String],
     pub(crate) scope: &'a [String],
     pub(crate) acr: Option<&'a str>,
-    pub(crate) grant_id: &'a str,
+    /// `None` for a token that belongs to no consent grant; it then carries no `gid`.
+    pub(crate) grant_id: Option<&'a str>,
     /// The consent handler's `access_token_session`, carried under `ext`.
     pub(crate) snapshot: &'a Map<String, Value>,
     /// Registry claim names; the snapshot keys among them are copied to the top level too.
     pub(crate) promoted: &'a [String],
     /// Unix seconds.
     pub(crate) now: i64,
+    pub(crate) ttl_secs: i64,
 }
 
 /// OIDC Core section 3.1.3.6: base64url of the left half of SHA-256 over the access token.
@@ -79,7 +81,7 @@ pub(crate) fn id_token_claims(t: &IdTokenFor<'_>) -> Map<String, Value> {
     claims.insert("sub".into(), json!(t.subject));
     claims.insert("aud".into(), json!([t.client_id]));
     claims.insert("iat".into(), json!(t.now));
-    claims.insert("exp".into(), json!(t.now + ID_TOKEN_TTL_SECS));
+    claims.insert("exp".into(), json!(t.now + t.ttl_secs));
     claims.insert("jti".into(), json!(uuid::Uuid::new_v4().to_string()));
     claims.insert("auth_time".into(), json!(t.auth_time));
     claims.insert("sid".into(), json!(t.sid));
@@ -107,16 +109,24 @@ pub(crate) fn access_token_claims(t: &AccessTokenFor<'_>) -> Map<String, Value> 
         .collect();
     claims.insert("iss".into(), json!(t.issuer));
     claims.insert("sub".into(), json!(t.subject));
-    claims.insert("aud".into(), json!(t.audience));
+    // RFC 9068 section 3 requires `aud`; without a granted audience it names the issuer.
+    let audience = if t.audience.is_empty() {
+        json!([t.issuer])
+    } else {
+        json!(t.audience)
+    };
+    claims.insert("aud".into(), audience);
     claims.insert("client_id".into(), json!(t.client_id));
     claims.insert("iat".into(), json!(t.now));
     claims.insert("nbf".into(), json!(t.now));
-    claims.insert("exp".into(), json!(t.now + ACCESS_TOKEN_TTL_SECS));
+    claims.insert("exp".into(), json!(t.now + t.ttl_secs));
     claims.insert("jti".into(), json!(uuid::Uuid::new_v4().to_string()));
     claims.insert("scope".into(), json!(t.scope.join(" ")));
     claims.insert("scp".into(), json!(t.scope));
     claims.insert("ext".into(), Value::Object(t.snapshot.clone()));
-    claims.insert("gid".into(), json!(t.grant_id));
+    if let Some(gid) = t.grant_id {
+        claims.insert("gid".into(), json!(gid));
+    }
     if let Some(acr) = t.acr {
         claims.insert("acr".into(), json!(acr));
     }
@@ -169,17 +179,34 @@ impl Typ {
     }
 }
 
-pub(crate) fn sign<T: Serialize>(keys: &KeySet, typ: Typ, claims: &T) -> Result<String> {
-    let signing = keys.signing();
-    let mut header = Header::new(Algorithm::RS256);
+/// `claims` signed by the active key of `alg`.
+pub(crate) fn sign<T: Serialize>(keys: &KeySet, alg: Alg, typ: Typ, claims: &T) -> Result<String> {
+    let signing = keys.signing_for(alg);
+    let mut header = Header::new(alg.jwt());
     header.kid = Some(signing.kid.clone());
     header.typ = Some(typ.as_str().to_string());
     jsonwebtoken::encode(&header, claims, &signing.key).map_err(|_| anyhow!("JWT signing failed"))
 }
 
-/// Claims of `token` once it carries `expected_typ`, an RS256 signature under the stored key its
-/// `kid` names, `iss` equal to `issuer` and an unexpired `exp`. `audience`, when given, must be
-/// in `aud`; `None` leaves `aud` unchecked.
+/// The stored key `token`'s `kid` names, once the header carries `typ` and that key's algorithm.
+/// The algorithm comes from the stored key, never from the header alone.
+fn header_key<'k>(keys: &'k KeySet, token: &str, typ: Typ) -> Result<(Alg, &'k DecodingKey)> {
+    let failed = || anyhow!("JWT verification failed");
+    let header = jsonwebtoken::decode_header(token).map_err(|_| anyhow!("malformed JWT header"))?;
+    if header.typ.as_deref() != Some(typ.as_str()) {
+        return Err(failed());
+    }
+    header
+        .kid
+        .as_deref()
+        .and_then(|kid| keys.verifying(kid))
+        .filter(|(alg, _)| alg.jwt() == header.alg)
+        .ok_or_else(failed)
+}
+
+/// Claims of `token` once it carries `expected_typ`, a signature under the stored key its `kid`
+/// names in that key's algorithm, `iss` equal to `issuer` and an unexpired `exp`. `audience`, when
+/// given, must be in `aud`; `None` leaves `aud` unchecked.
 pub(crate) fn verify(
     keys: &KeySet,
     issuer: &str,
@@ -188,16 +215,8 @@ pub(crate) fn verify(
     audience: Option<&str>,
 ) -> Result<Value> {
     let failed = || anyhow!("JWT verification failed");
-    let header = jsonwebtoken::decode_header(token).map_err(|_| anyhow!("malformed JWT header"))?;
-    if header.alg != Algorithm::RS256 || header.typ.as_deref() != Some(expected_typ.as_str()) {
-        return Err(failed());
-    }
-    let key = header
-        .kid
-        .as_deref()
-        .and_then(|kid| keys.verifying(kid))
-        .ok_or_else(failed)?;
-    let mut validation = Validation::new(Algorithm::RS256);
+    let (alg, key) = header_key(keys, token, expected_typ)?;
+    let mut validation = Validation::new(alg.jwt());
     validation.set_issuer(&[issuer]);
     validation.validate_nbf = true;
     match audience {
@@ -215,21 +234,13 @@ pub(crate) fn verify(
         .map_err(|_| failed())
 }
 
-/// Claims of an ID token used as an `id_token_hint`: `typ` `JWT`, an RS256 signature under the
-/// stored key its `kid` names and `iss` equal to `issuer`. `exp` is not checked: RP-Initiated
-/// Logout 1.0 section 2 has the OP accept a hint "even when the exp time has passed".
+/// Claims of an ID token used as an `id_token_hint`: `typ` `JWT`, a signature under the stored
+/// key its `kid` names in that key's algorithm and `iss` equal to `issuer`. `exp` is not checked:
+/// RP-Initiated Logout 1.0 section 2 has the OP accept a hint "even when the exp time has passed".
 pub(crate) fn verify_hint(keys: &KeySet, issuer: &str, token: &str) -> Result<Value> {
     let failed = || anyhow!("JWT verification failed");
-    let header = jsonwebtoken::decode_header(token).map_err(|_| anyhow!("malformed JWT header"))?;
-    if header.alg != Algorithm::RS256 || header.typ.as_deref() != Some(Typ::IdToken.as_str()) {
-        return Err(failed());
-    }
-    let key = header
-        .kid
-        .as_deref()
-        .and_then(|kid| keys.verifying(kid))
-        .ok_or_else(failed)?;
-    let mut validation = Validation::new(Algorithm::RS256);
+    let (alg, key) = header_key(keys, token, Typ::IdToken)?;
+    let mut validation = Validation::new(alg.jwt());
     validation.set_issuer(&[issuer]);
     validation.validate_exp = false;
     validation.validate_aud = false;
@@ -249,7 +260,7 @@ pub(crate) fn has_unknown_kid(keys: &KeySet, token: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use jsonwebtoken::EncodingKey;
+    use jsonwebtoken::{Algorithm, EncodingKey};
     use serde_json::json;
 
     use super::*;
@@ -292,9 +303,9 @@ mod tests {
     #[tokio::test]
     async fn sign_then_verify() {
         let keys = key_set().await;
-        let token = sign(&keys, Typ::IdToken, &claims()).unwrap();
+        let token = sign(&keys, Alg::Rs256, Typ::IdToken, &claims()).unwrap();
         assert_eq!(id_token_verify(&keys, &token).unwrap(), claims());
-        let token = sign(&keys, Typ::AccessToken, &claims()).unwrap();
+        let token = sign(&keys, Alg::Rs256, Typ::AccessToken, &claims()).unwrap();
         assert_eq!(
             verify(&keys, ISSUER, &token, Typ::AccessToken, None).unwrap(),
             claims()
@@ -308,7 +319,7 @@ mod tests {
     async fn typ_is_the_one_asked_for() {
         let keys = key_set().await;
         for (typ, header_typ) in [(Typ::IdToken, "JWT"), (Typ::AccessToken, "at+jwt")] {
-            let token = sign(&keys, typ, &claims()).unwrap();
+            let token = sign(&keys, Alg::Rs256, typ, &claims()).unwrap();
             let header = jsonwebtoken::decode_header(&token).unwrap();
             assert_eq!(header.typ.as_deref(), Some(header_typ));
         }
@@ -317,9 +328,9 @@ mod tests {
     #[tokio::test]
     async fn one_typ_is_not_accepted_as_the_other() {
         let keys = key_set().await;
-        let id_token = sign(&keys, Typ::IdToken, &claims()).unwrap();
+        let id_token = sign(&keys, Alg::Rs256, Typ::IdToken, &claims()).unwrap();
         assert_refused(verify(&keys, ISSUER, &id_token, Typ::AccessToken, None));
-        let access_token = sign(&keys, Typ::AccessToken, &claims()).unwrap();
+        let access_token = sign(&keys, Alg::Rs256, Typ::AccessToken, &claims()).unwrap();
         assert_refused(verify(&keys, ISSUER, &access_token, Typ::IdToken, None));
         let mut header = rs256_header(&keys);
         header.typ = None;
@@ -332,7 +343,7 @@ mod tests {
     #[tokio::test]
     async fn issuer_is_required_and_pinned() {
         let keys = key_set().await;
-        let token = sign(&keys, Typ::IdToken, &claims()).unwrap();
+        let token = sign(&keys, Alg::Rs256, Typ::IdToken, &claims()).unwrap();
         assert_refused(verify(
             &keys,
             "https://other.test",
@@ -342,7 +353,7 @@ mod tests {
         ));
         let mut no_iss = claims();
         no_iss.as_object_mut().unwrap().remove("iss");
-        let token = sign(&keys, Typ::IdToken, &no_iss).unwrap();
+        let token = sign(&keys, Alg::Rs256, Typ::IdToken, &no_iss).unwrap();
         assert_refused(id_token_verify(&keys, &token));
     }
 
@@ -351,18 +362,18 @@ mod tests {
         let keys = key_set().await;
         let mut no_exp = claims();
         no_exp.as_object_mut().unwrap().remove("exp");
-        let token = sign(&keys, Typ::IdToken, &no_exp).unwrap();
+        let token = sign(&keys, Alg::Rs256, Typ::IdToken, &no_exp).unwrap();
         assert_refused(id_token_verify(&keys, &token));
         let mut expired = claims();
         expired["exp"] = json!(jsonwebtoken::get_current_timestamp() - 3600);
-        let token = sign(&keys, Typ::IdToken, &expired).unwrap();
+        let token = sign(&keys, Alg::Rs256, Typ::IdToken, &expired).unwrap();
         assert_refused(id_token_verify(&keys, &token));
     }
 
     #[tokio::test]
     async fn audience_is_checked_when_given() {
         let keys = key_set().await;
-        let token = sign(&keys, Typ::IdToken, &claims()).unwrap();
+        let token = sign(&keys, Alg::Rs256, Typ::IdToken, &claims()).unwrap();
         assert_refused(verify(
             &keys,
             ISSUER,
@@ -372,7 +383,7 @@ mod tests {
         ));
         let mut no_aud = claims();
         no_aud.as_object_mut().unwrap().remove("aud");
-        let token = sign(&keys, Typ::IdToken, &no_aud).unwrap();
+        let token = sign(&keys, Alg::Rs256, Typ::IdToken, &no_aud).unwrap();
         assert_refused(id_token_verify(&keys, &token));
         assert!(verify(&keys, ISSUER, &token, Typ::IdToken, None).is_ok());
     }
@@ -380,7 +391,7 @@ mod tests {
     #[tokio::test]
     async fn tampered_signature_fails() {
         let keys = key_set().await;
-        let token = sign(&keys, Typ::IdToken, &claims()).unwrap();
+        let token = sign(&keys, Alg::Rs256, Typ::IdToken, &claims()).unwrap();
         let (signed, signature) = token.rsplit_once('.').unwrap();
         let mut signature = signature.as_bytes().to_vec();
         let mid = signature.len() / 2;
@@ -392,7 +403,7 @@ mod tests {
     #[tokio::test]
     async fn tampered_claims_fail() {
         let keys = key_set().await;
-        let token = sign(&keys, Typ::IdToken, &claims()).unwrap();
+        let token = sign(&keys, Alg::Rs256, Typ::IdToken, &claims()).unwrap();
         let mut parts: Vec<&str> = token.split('.').collect();
         let mut forged = claims();
         forged["sub"] = json!("admin");
@@ -409,10 +420,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn algs_other_than_rs256_fail() {
+    async fn algs_other_than_the_rsa_keys_fail() {
         let keys = key_set().await;
         let kid = keys.signing().kid.clone();
-        let jwk = keys.public_jwks().remove(0);
+        let jwk = keys
+            .public_jwks()
+            .into_iter()
+            .find(|k| k["kid"] == kid.as_str())
+            .unwrap();
 
         let header =
             URL_SAFE_NO_PAD.encode(json!({ "alg": "none", "typ": "JWT", "kid": kid }).to_string());
@@ -436,7 +451,61 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn es256_sign_verify_round_trip() {
+        let keys = key_set().await;
+        for typ in [Typ::IdToken, Typ::AccessToken, Typ::Logout] {
+            let token = sign(&keys, Alg::Es256, typ, &claims()).unwrap();
+            let header = jsonwebtoken::decode_header(&token).unwrap();
+            assert_eq!(header.alg, Algorithm::ES256);
+            assert_eq!(
+                header.kid.as_deref(),
+                Some(keys.signing_for(Alg::Es256).kid.as_str())
+            );
+            assert_eq!(
+                verify(&keys, ISSUER, &token, typ, Some("client-1")).unwrap(),
+                claims()
+            );
+        }
+        let hint = sign(&keys, Alg::Es256, Typ::IdToken, &claims()).unwrap();
+        assert_eq!(verify_hint(&keys, ISSUER, &hint).unwrap(), claims());
+    }
+
+    #[tokio::test]
+    async fn header_alg_must_match_the_stored_key_alg() {
+        let keys = key_set().await;
+        let (rs, es) = (keys.signing_for(Alg::Rs256), keys.signing_for(Alg::Es256));
+        let mut header = Header::new(Algorithm::RS256);
+        header.typ = Some("JWT".into());
+        header.kid = Some(es.kid.clone());
+        let rs256_under_ec_kid = jsonwebtoken::encode(&header, &claims(), &rs.key).unwrap();
+        header.alg = Algorithm::ES256;
+        header.kid = Some(rs.kid.clone());
+        let es256_under_rsa_kid = jsonwebtoken::encode(&header, &claims(), &es.key).unwrap();
+        for token in [rs256_under_ec_kid, es256_under_rsa_kid] {
+            assert_refused(id_token_verify(&keys, &token));
+            assert_refused(verify_hint(&keys, ISSUER, &token));
+        }
+        let mut hs = Header::new(Algorithm::HS256);
+        hs.typ = Some("JWT".into());
+        hs.kid = Some(es.kid.clone());
+        let jwk = keys
+            .public_jwks()
+            .into_iter()
+            .find(|k| k["kid"] == es.kid.as_str())
+            .unwrap();
+        for secret in [jwk.to_string(), jwk["x"].as_str().unwrap().to_string()] {
+            let token =
+                jsonwebtoken::encode(&hs, &claims(), &EncodingKey::from_secret(secret.as_bytes()))
+                    .unwrap();
+            assert_refused(id_token_verify(&keys, &token));
+            assert_refused(verify_hint(&keys, ISSUER, &token));
+        }
+    }
+
     const NOW: i64 = 1_800_000_000;
+    const ID_TTL: i64 = 3600;
+    const ACCESS_TTL: i64 = 300;
 
     fn snapshot(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
@@ -455,6 +524,7 @@ mod tests {
             access_token: "an-access-token",
             snapshot: snap,
             now: NOW,
+            ttl_secs: ID_TTL,
         }
     }
 
@@ -471,10 +541,11 @@ mod tests {
             audience,
             scope,
             acr: Some("aal1"),
-            grant_id: "grant-1",
+            grant_id: Some("grant-1"),
             snapshot: snap,
             promoted,
             now: NOW,
+            ttl_secs: ACCESS_TTL,
         }
     }
 
@@ -513,7 +584,7 @@ mod tests {
                 "sub": "alice",
                 "aud": ["app"],
                 "iat": NOW,
-                "exp": NOW + ID_TOKEN_TTL_SECS,
+                "exp": NOW + ID_TTL,
                 "auth_time": NOW - 60,
                 "sid": "sid-1",
                 "acr": "aal1",
@@ -584,7 +655,7 @@ mod tests {
                 "client_id": "app",
                 "iat": NOW,
                 "nbf": NOW,
-                "exp": NOW + ACCESS_TOKEN_TTL_SECS,
+                "exp": NOW + ACCESS_TTL,
                 "scope": "openid email",
                 "scp": ["openid", "email"],
                 "acr": "aal1",
@@ -596,10 +667,18 @@ mod tests {
     }
 
     #[test]
-    fn access_token_audience_is_an_array_even_when_empty() {
+    fn no_grant_id_omits_gid() {
+        let snap = Map::new();
+        let mut input = access_input(&snap, &[], &[], &[]);
+        input.grant_id = None;
+        assert!(!access_token_claims(&input).contains_key("gid"));
+    }
+
+    #[test]
+    fn empty_audience_becomes_the_issuer() {
         let snap = Map::new();
         let claims = access_token_claims(&access_input(&snap, &[], &[], &[]));
-        assert_eq!(claims["aud"], json!([]));
+        assert_eq!(claims["aud"], json!([ISSUER]));
         assert_eq!(claims["scope"], "");
         assert_eq!(claims["ext"], json!({}));
     }
@@ -651,8 +730,8 @@ mod tests {
         let now = i64::try_from(jsonwebtoken::get_current_timestamp()).unwrap();
         access.insert("iat".into(), json!(now));
         access.insert("nbf".into(), json!(now));
-        access.insert("exp".into(), json!(now + ACCESS_TOKEN_TTL_SECS));
-        let token = sign(&keys, Typ::AccessToken, &access).unwrap();
+        access.insert("exp".into(), json!(now + ACCESS_TTL));
+        let token = sign(&keys, Alg::Rs256, Typ::AccessToken, &access).unwrap();
         assert_eq!(
             jsonwebtoken::decode_header(&token).unwrap().typ.as_deref(),
             Some("at+jwt")
@@ -670,11 +749,11 @@ mod tests {
         let other = key_set().await;
         assert!(!has_unknown_kid(
             &keys,
-            &sign(&keys, Typ::IdToken, &claims()).unwrap()
+            &sign(&keys, Alg::Rs256, Typ::IdToken, &claims()).unwrap()
         ));
         assert!(has_unknown_kid(
             &keys,
-            &sign(&other, Typ::IdToken, &claims()).unwrap()
+            &sign(&other, Alg::Rs256, Typ::IdToken, &claims()).unwrap()
         ));
         let mut header = rs256_header(&keys);
         header.kid = None;
@@ -689,7 +768,7 @@ mod tests {
     async fn unknown_kid_fails() {
         let keys = key_set().await;
         let other = key_set().await;
-        let token = sign(&other, Typ::IdToken, &claims()).unwrap();
+        let token = sign(&other, Alg::Rs256, Typ::IdToken, &claims()).unwrap();
         assert_refused(id_token_verify(&keys, &token));
 
         let mut header = rs256_header(&keys);

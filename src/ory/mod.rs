@@ -1,5 +1,5 @@
 //! Ory backends: [`KratosBackend`] implements `IdentityBackend` over the private wrappers in `kratos`;
-//! [`HydraBackend`] implements `OAuthBackend` in `hydra_backend` over its inherent methods in `hydra` and `discovery`. Both are called over
+//! [`HydraBackend`] implements `OAuthBackend` in `hydra`. Both are called over
 //! plain HTTP with the workspace `reqwest`: Hydra responses deserialize straight into `crate::backend` types,
 //! Kratos bodies into the private structs in `kratos_wire`, converted by `convert_identity`. Forseti talks to
 //! Kratos via its public API (forwarding the user's `Cookie`) and its admin API, and to Hydra via its admin
@@ -17,11 +17,7 @@ use serde::de::DeserializeOwned;
 #[cfg(feature = "identity-ory")]
 mod convert_identity;
 #[cfg(feature = "oauth-ory")]
-mod discovery;
-#[cfg(feature = "oauth-ory")]
 mod hydra;
-#[cfg(feature = "oauth-ory")]
-mod hydra_backend;
 #[cfg(feature = "identity-ory")]
 mod kratos;
 #[cfg(feature = "identity-ory")]
@@ -137,9 +133,12 @@ async fn send_json<T: DeserializeOwned>(req: reqwest::RequestBuilder) -> Result<
 }
 
 /// Parse `Link: <…?page_token=XYZ&…>; rel="next"` and return the
-/// `page_token` value. Hydra emits the standard RFC 5988 shape; we
-/// only care about the `next` relation.
-pub(crate) fn next_link(headers: &reqwest::header::HeaderMap) -> Option<String> {
+/// `page_token` value. Hydra sends absolute URLs, Kratos relative ones,
+/// which are resolved against `request_url` (RFC 8288 §3.2).
+pub(crate) fn next_link(
+    request_url: &reqwest::Url,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<String> {
     let raw = headers.get("link").and_then(|v| v.to_str().ok())?;
     for part in raw.split(',') {
         let part = part.trim();
@@ -154,7 +153,7 @@ pub(crate) fn next_link(headers: &reqwest::header::HeaderMap) -> Option<String> 
             .trim()
             .trim_start_matches('<')
             .trim_end_matches('>');
-        let url = url::Url::parse(url_str).ok()?;
+        let url = request_url.join(url_str).ok()?;
         return url
             .query_pairs()
             .find(|(k, _)| k == "page_token")
@@ -303,6 +302,22 @@ mod tests {
 
     use super::next_link;
 
+    fn request() -> reqwest::Url {
+        reqwest::Url::parse("http://kratos:4434/admin/identities/i/sessions?page_size=250").unwrap()
+    }
+
+    #[test]
+    fn next_link_resolves_a_relative_url() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            "link",
+            HeaderValue::from_static(
+                "</admin/identities/i/sessions?page_size=250&page_token=rel%2F1>; rel=\"next\"",
+            ),
+        );
+        assert_eq!(next_link(&request(), &h).as_deref(), Some("rel/1"));
+    }
+
     #[test]
     fn next_link_extracts_page_token() {
         let mut h = HeaderMap::new();
@@ -312,7 +327,7 @@ mod tests {
                 "<https://hydra/admin/oauth2/auth/sessions/consent?page_token=abc123&page_size=250>; rel=\"next\"",
             ),
         );
-        assert_eq!(next_link(&h).as_deref(), Some("abc123"));
+        assert_eq!(next_link(&request(), &h).as_deref(), Some("abc123"));
     }
 
     #[test]
@@ -324,7 +339,7 @@ mod tests {
                 "<https://hydra/prev?page_token=xyz>; rel=\"prev\", <https://hydra/next?page_token=def>; rel=\"next\"",
             ),
         );
-        assert_eq!(next_link(&h).as_deref(), Some("def"));
+        assert_eq!(next_link(&request(), &h).as_deref(), Some("def"));
     }
 
     #[test]
@@ -336,7 +351,7 @@ mod tests {
                 "<https://hydra/first?page_token=xyz>, <https://hydra/next?page_token=def>; rel=\"next\"",
             ),
         );
-        assert_eq!(next_link(&h).as_deref(), Some("def"));
+        assert_eq!(next_link(&request(), &h).as_deref(), Some("def"));
     }
 
     #[test]
@@ -346,13 +361,13 @@ mod tests {
             "link",
             HeaderValue::from_static("<https://hydra/prev?page_token=xyz>; rel=\"prev\""),
         );
-        assert_eq!(next_link(&h), None);
+        assert_eq!(next_link(&request(), &h), None);
     }
 
     #[test]
     fn next_link_missing_header() {
         let h = HeaderMap::new();
-        assert_eq!(next_link(&h), None);
+        assert_eq!(next_link(&request(), &h), None);
     }
 
     #[test]

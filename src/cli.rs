@@ -32,9 +32,16 @@ pub enum Cmd {
     PosixReconcile,
     /// Create the Hydra OAuth2 client the POSIX/PAM device flow logs in with
     PosixInitClient,
-    /// Retire the active OAuth signing key and generate a new one; retired keys stay published for 30 days
+    /// Retire the active OAuth signing key of one algorithm and generate a new one; retired keys stay published for [oauth].refresh_token_max_age_secs plus a day
     #[cfg(feature = "oauth-native")]
-    RotateOauthKey,
+    RotateOauthKey {
+        /// Algorithm of the key to rotate
+        #[arg(long, default_value = "RS256", value_parser = ["RS256", "ES256"])]
+        alg: String,
+    },
+    /// Reseal stored secrets under the first [security].cookie_secret entry; exits 1 when a row opens under no entry
+    #[cfg(any(feature = "identity-native", feature = "oauth-native"))]
+    Reseal,
     /// Stamp every Hydra client Forseti has no trust row for as operator-created.
     /// Run this ONCE before upgrading, while a missing row still reads as verified.
     ReconcileClientMetadata,
@@ -54,6 +61,36 @@ mod tests {
     fn rotate_oauth_key_exists_only_on_the_native_oauth_build() {
         let parsed = Cli::try_parse_from(["forseti", "rotate-oauth-key"]);
         assert_eq!(parsed.is_ok(), cfg!(feature = "oauth-native"));
+    }
+
+    #[cfg(feature = "oauth-native")]
+    #[test]
+    fn rotate_oauth_key_takes_rs256_or_es256_and_defaults_to_rs256() {
+        let alg = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.cmd) {
+            Ok(Some(Cmd::RotateOauthKey { alg })) => Some(alg),
+            _ => None,
+        };
+        assert_eq!(
+            alg(&["forseti", "rotate-oauth-key"]).as_deref(),
+            Some("RS256")
+        );
+        assert_eq!(
+            alg(&["forseti", "rotate-oauth-key", "--alg", "ES256"]).as_deref(),
+            Some("ES256")
+        );
+        assert_eq!(
+            alg(&["forseti", "rotate-oauth-key", "--alg", "HS256"]),
+            None
+        );
+    }
+
+    #[test]
+    fn reseal_exists_only_on_a_native_build() {
+        let parsed = Cli::try_parse_from(["forseti", "reseal"]);
+        assert_eq!(
+            parsed.is_ok(),
+            cfg!(any(feature = "identity-native", feature = "oauth-native"))
+        );
     }
 
     #[test]

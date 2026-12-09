@@ -8,7 +8,6 @@ use axum::{
 use crate::admin::with_org;
 use crate::admin::{AdminSection, ConfirmForm, ConfirmTemplate, render_admin_error};
 use crate::audit::{self, AuditCtx, action, target_kind};
-#[cfg(feature = "oauth-native")]
 use crate::backend::OAuthBackend;
 use crate::csrf::CsrfForm;
 use crate::extractors::Csrf;
@@ -28,7 +27,7 @@ pub async fn rotate_confirm(client_in_scope: RequireClientInScope, csrf: Csrf) -
         body: "The current secret will stop working immediately. Any deployments using it will need the new secret.".to_string(),
         action_url: format!("/admin/clients/{}/rotate-secret", crate::web::urlencode(&id)),
         cancel_url: format!("/admin/clients/{}", crate::web::urlencode(&id)),
-        submit_label: "Rotate secret",
+        submit_label: "Rotate secret".to_string(),
     })
 }
 

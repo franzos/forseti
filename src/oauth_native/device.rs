@@ -16,11 +16,12 @@ use serde_json::{Value, json};
 use super::authorize::space_list;
 use super::clients::{self, ClientAuthError, ClientCredentials};
 use super::jwt::Typ;
+use super::lifetimes::{GrantKind, TokenTtls};
 use super::token_endpoint::{
     self, REFRESH_TOKEN, authenticate_client, invalid_request, json_error, read_form, server_error,
 };
 use super::tokens::{self, Invalid, Issued};
-use super::{ACCESS_TOKEN_TTL_SECS, NativeOAuth, parse_time, random_token, to_json, token_hash};
+use super::{NativeOAuth, parse_time, random_token, to_json, token_hash};
 use crate::backend::oauth::{
     DeviceAuthorization, DeviceTokenOutcome, IdTokenClaims, OAuthClient, TokenSet,
 };
@@ -269,6 +270,7 @@ pub(super) async fn poll(
     client: &OAuthClient,
     device_code: &str,
     resource: &[String],
+    ttls: &TokenTtls,
     now: DateTime<Utc>,
 ) -> Result<Polled> {
     let client_id = client
@@ -295,9 +297,16 @@ pub(super) async fn poll(
         DENIED => Ok(Polled::Denied),
         APPROVED => {
             let refresh_allowed = token_endpoint::allows_grant(client, REFRESH_TOKEN);
-            let issued =
-                tokens::redeem_device_code(db, client_id, &hash, resource, refresh_allowed, now)
-                    .await?;
+            let issued = tokens::redeem_device_code(
+                db,
+                client_id,
+                &hash,
+                resource,
+                refresh_allowed,
+                ttls,
+                now,
+            )
+            .await?;
             Ok(Polled::Issued(Box::new(issued)))
         }
         PENDING | ACCEPTED => throttle(db, hash, row, now).await,
@@ -437,7 +446,10 @@ pub(super) async fn poll_token(
         return Ok(DeviceTokenOutcome::Expired);
     }
     let now = Utc::now();
-    let polled = match poll(&oauth.db, &client, device_code, &[], now).await {
+    let ttls = oauth
+        .lifetimes
+        .for_client(&client, GrantKind::DeviceAuthorization);
+    let polled = match poll(&oauth.db, &client, device_code, &[], &ttls, now).await {
         Ok(polled) => polled,
         Err(e) if e.downcast_ref::<Invalid>().is_some() => return Ok(DeviceTokenOutcome::Expired),
         Err(e) => return Err(e),
@@ -448,14 +460,14 @@ pub(super) async fn poll_token(
         Polled::Expired => DeviceTokenOutcome::Expired,
         Polled::Denied => DeviceTokenOutcome::Denied,
         Polled::Issued(issued) => {
-            let body = token_endpoint::mint(oauth, client_id, &issued, now).await?;
+            let body = token_endpoint::mint(oauth, &client, &issued, &ttls, now).await?;
             DeviceTokenOutcome::Token(Box::new(TokenSet {
                 access_token: body["access_token"]
                     .as_str()
                     .context("token response without an access token")?
                     .to_string(),
                 id_token: body["id_token"].as_str().map(str::to_string),
-                expires_in: ACCESS_TOKEN_TTL_SECS,
+                expires_in: ttls.access,
             }))
         }
     })

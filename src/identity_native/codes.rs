@@ -6,10 +6,12 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use diesel::prelude::*;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
-use subtle::ConstantTimeEq;
+use subtle::{Choice, ConstantTimeEq};
 
 use super::{NativeBackend, random_bytes};
 use crate::schema::{identity_codes, identity_mail_outbox};
+use crate::secrets::Secrets;
+use crate::signed_cookie::derive_subkey;
 use crate::{db_interact, short_code};
 
 /// Guesses one code allows; the submit after the last one fails even with the right code.
@@ -317,8 +319,8 @@ impl NativeBackend {
     }
 }
 
-/// HMAC-SHA256 key over `|`-joined parts.
-pub(super) struct MacKey([u8; 32]);
+/// HMAC-SHA256 keys over `|`-joined parts, one per operator secret: the first MACs, any matches.
+pub(super) struct MacKey(Vec<[u8; 32]>);
 
 impl std::fmt::Debug for MacKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -326,33 +328,56 @@ impl std::fmt::Debug for MacKey {
     }
 }
 
-impl MacKey {
-    pub(super) fn new(key: [u8; 32]) -> Self {
-        Self(key)
-    }
-
-    fn tag(&self, parts: &[&str]) -> [u8; 32] {
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.0).expect("HMAC accepts any key length");
-        for (i, part) in parts.iter().enumerate() {
-            if i > 0 {
-                mac.update(b"|");
-            }
-            mac.update(part.as_bytes());
+fn tag(key: &[u8; 32], parts: &[&str]) -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            mac.update(b"|");
         }
-        mac.finalize().into_bytes().into()
+        mac.update(part.as_bytes());
+    }
+    mac.finalize().into_bytes().into()
+}
+
+impl MacKey {
+    /// The `label` subkey of each of `secrets`.
+    pub(super) fn from_secrets(secrets: &Secrets, label: &[u8]) -> Self {
+        Self(
+            secrets
+                .all()
+                .map(|secret| derive_subkey(secret, label))
+                .collect(),
+        )
     }
 
-    /// Lowercase hex MAC for storage.
+    #[cfg(test)]
+    pub(super) fn new(key: [u8; 32]) -> Self {
+        Self(vec![key])
+    }
+
+    /// Lowercase hex MAC for storage, under the first key.
     pub(super) fn hex(&self, parts: &[&str]) -> String {
-        hex::encode(self.tag(parts))
+        hex::encode(tag(&self.0[0], parts))
     }
 
-    /// Constant-time check of `parts` against a stored [`MacKey::hex`] value.
+    /// [`MacKey::hex`] under every key, first key first.
+    pub(super) fn all_hex(&self, parts: &[&str]) -> Vec<String> {
+        self.0
+            .iter()
+            .map(|key| hex::encode(tag(key, parts)))
+            .collect()
+    }
+
+    /// Constant-time check of `parts` against a stored [`MacKey::hex`] value made under any key.
     pub(super) fn matches_hex(&self, parts: &[&str], stored: &str) -> bool {
         let Ok(stored) = hex::decode(stored) else {
             return false;
         };
-        bool::from(self.tag(parts).as_slice().ct_eq(&stored))
+        let mut matched = Choice::from(0);
+        for key in &self.0 {
+            matched |= tag(key, parts).as_slice().ct_eq(&stored);
+        }
+        bool::from(matched)
     }
 }
 
@@ -501,6 +526,45 @@ mod tests {
                 identity_id: None,
                 address: "dee@x.test".into(),
             })
+        );
+    }
+
+    #[test]
+    fn a_code_matches_under_any_listed_key_and_is_minted_under_the_first() {
+        let label = b"forseti::identity::code-mac::v1";
+        let (old, new) = ([0x61; 32], [0x62; 32]);
+        let under_old = MacKey::from_secrets(&Secrets::single(&old), label);
+        let under_new = MacKey::from_secrets(&Secrets::single(&new), label);
+        let list = MacKey::from_secrets(&Secrets::new(vec![new.into(), old.into()]), label);
+        let stored = code_mac(&under_old, "flow-1", "verification", "123456");
+        assert!(code_matches(
+            &list,
+            "flow-1",
+            "verification",
+            "123456",
+            &stored
+        ));
+        assert!(!code_matches(
+            &list,
+            "flow-1",
+            "verification",
+            "123457",
+            &stored
+        ));
+        assert!(!code_matches(
+            &under_new,
+            "flow-1",
+            "verification",
+            "123456",
+            &stored
+        ));
+        assert_eq!(
+            code_mac(&list, "flow-1", "verification", "123456"),
+            code_mac(&under_new, "flow-1", "verification", "123456")
+        );
+        assert_eq!(
+            MacKey::new(derive_subkey(&old, label)).hex(&["a"]),
+            under_old.hex(&["a"])
         );
     }
 

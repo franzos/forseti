@@ -8,7 +8,6 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use tokio::sync::Mutex;
 
-#[cfg(feature = "oauth-native")]
 use crate::backend::OAuthBackend;
 use crate::backend::oauth::OidcDiscovery;
 use crate::backend::{IdentityBackend, IdentityImpl, OAuthImpl};
@@ -62,8 +61,8 @@ pub struct AppState {
     pub signing_key: SigningKey,
     /// Commercial-tier license state. Lock-free; swapped on activation at `/admin/license`.
     pub license: LicenseHandle,
-    /// Master secret for the signed-cookie codec ([`crate::signed_cookie`]); ephemeral per-boot key when unset.
-    pub cookie_secret: Arc<[u8]>,
+    /// Master secrets for the signed-cookie codec ([`crate::signed_cookie`]); ephemeral per-boot key when unset.
+    pub cookie_secret: Arc<crate::secrets::Secrets>,
     /// Salt for audit IP pseudonymization, derived once at boot from `[audit].ip_salt` or the cookie secret.
     pub ip_salt: Arc<str>,
     /// Cached Hydra OIDC discovery doc; lazily fetched, falls back to config-derived paths on error.
@@ -85,7 +84,8 @@ impl AppState {
         identity: Arc<IdentityImpl>,
         cookie_secret: &[u8],
     ) -> Self {
-        let oauth = crate::backend::build_oauth(&cfg, &db, cookie_secret);
+        let cookie_secret = crate::secrets::Secrets::single(cookie_secret);
+        let oauth = crate::backend::build_oauth(&cfg, &db, &cookie_secret);
         Self {
             cfg: Arc::new(cfg),
             identity,
@@ -97,7 +97,7 @@ impl AppState {
                 crate::commercial::LicenseStatus::Unlicensed,
                 crate::commercial::GRACE_DAYS,
             ),
-            cookie_secret: cookie_secret.into(),
+            cookie_secret: Arc::new(cookie_secret),
             ip_salt: "test-salt".into(),
             discovery: DiscoveryCache::default(),
             idp_providers: ProviderCache::default(),

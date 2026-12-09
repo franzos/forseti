@@ -1,5 +1,6 @@
 //! Token revocation (RFC 7009) and introspection (RFC 7662), the access token denylist in
-//! `oauth_revoked_tokens` and the grant-wide revocation instant that userinfo honours as well.
+//! `oauth_revoked_tokens`, which also ends grantless access tokens, and the grant-wide
+//! revocation instant that userinfo honours as well.
 
 use anyhow::Result;
 use axum::body::Body;
@@ -10,10 +11,11 @@ use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use serde_json::{Map, Value, json};
 
+use super::grantless::TRUSTED_ISSUER_CLAIM;
 use super::grants::{self, GrantRow};
 use super::jwt::Typ;
 use super::token_endpoint::{Form, authenticate_client, invalid_request, read_form, server_error};
-use super::{NativeOAuth, from_json, parse_time, tokens};
+use super::{NativeOAuth, clients, from_json, parse_time, tokens, trusted_issuers};
 use crate::db::{DbPool, rfc3339};
 use crate::db_interact;
 use crate::schema::oauth_revoked_tokens;
@@ -151,6 +153,39 @@ pub(super) async fn live_grant(db: &DbPool, claims: &Value) -> Result<Option<Gra
     Ok(Some(grant))
 }
 
+/// Whether a verified access token is in force at `now`. One with a `gid` needs [`live_grant`]; one
+/// without is in force while its client exists, was registered no later than the token was
+/// issued, and the token's `jti` is not denied, and one minted on a trusted-issuer row also while
+/// that row exists and is unexpired.
+pub(super) async fn live_token(db: &DbPool, claims: &Value, now: DateTime<Utc>) -> Result<bool> {
+    if claims.get("gid").is_some() {
+        return Ok(live_grant(db, claims).await?.is_some());
+    }
+    let (Some(client_id), Some(jti), Some(iat)) = (
+        claims["client_id"].as_str(),
+        claims["jti"].as_str(),
+        claims["iat"].as_i64(),
+    ) else {
+        return Ok(false);
+    };
+    let Some(client) = clients::get(db, client_id).await? else {
+        return Ok(false);
+    };
+    // A client deleted and registered again under the same id does not revive older tokens.
+    let registered = match client.created_at.as_deref() {
+        Some(t) => parse_time(t)?.timestamp(),
+        None => return Ok(false),
+    };
+    if registered > iat || denied(db, jti).await? {
+        return Ok(false);
+    }
+    match claims.get(TRUSTED_ISSUER_CLAIM) {
+        None => Ok(true),
+        Some(Value::String(row)) => trusted_issuers::live(db, row, now).await,
+        Some(_) => Ok(false),
+    }
+}
+
 /// RFC 7662 on the internal listener, for confidential clients only. Any of them may introspect
 /// any token.
 pub(super) async fn introspect(
@@ -178,14 +213,14 @@ pub(super) async fn introspect(
 }
 
 /// RFC 7662 section 2.2. An access token is active while it verifies, `exp` is ahead of `now`
-/// and [`live_grant`] holds; a refresh token while it is stored, unused and unexpired.
+/// and [`live_token`] holds; a refresh token while it is stored, unused and unexpired.
 async fn introspection(oauth: &NativeOAuth, token: &str, now: DateTime<Utc>) -> Result<Value> {
     let inactive = json!({ "active": false });
     if let Ok(claims) = oauth.verify_jwt(token, Typ::AccessToken, None).await {
         let unexpired = claims["exp"]
             .as_i64()
             .is_some_and(|exp| exp > now.timestamp());
-        if !unexpired || live_grant(&oauth.db, &claims).await?.is_none() {
+        if !unexpired || !live_token(&oauth.db, &claims, now).await? {
             return Ok(inactive);
         }
         let mut out = Map::new();

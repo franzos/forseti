@@ -10,14 +10,16 @@ use serde_json::{Map, Value};
 use crate::config::AppConfig;
 use crate::db::DbPool;
 use crate::flow_view::Flow;
+use crate::secrets::Secrets;
 
 use identity::{
     BrowserSession, CourierStatus, FlowFetch, FlowInit, FlowKind, FlowOutcome, Identity,
     IdentityState, RecoveryCode, SelfServiceError, Session, SessionOrigin, WhoamiOutcome,
 };
 use oauth::{
-    ConsentRequest, ConsentSession, DeviceAuthorization, DeviceTokenOutcome, IdTokenClaims,
-    JwkSummary, LoginRequest, LogoutRequest, OAuthClient, OidcDiscovery, RedirectTo,
+    ConsentRequest, ConsentSession, DeviceAuthorization, DeviceTokenOutcome, GrantPath,
+    IdTokenClaims, JwkSummary, LoginAccept, LoginRequest, LogoutRequest, OAuthClient,
+    OidcDiscovery, RedirectTo,
 };
 
 pub mod identity;
@@ -44,24 +46,56 @@ pub type OAuthImpl = NativeOAuth;
 
 /// Hydra keeps its own state, so it ignores the pool and the cookie secret.
 #[cfg(feature = "oauth-ory")]
-pub fn build_oauth(cfg: &AppConfig, _db: &DbPool, _cookie_secret: &[u8]) -> Arc<OAuthImpl> {
+pub fn build_oauth(cfg: &AppConfig, _db: &DbPool, _cookie_secret: &Secrets) -> Arc<OAuthImpl> {
     HydraBackend::from_config(cfg)
 }
 
 #[cfg(feature = "oauth-native")]
-pub fn build_oauth(cfg: &AppConfig, db: &DbPool, cookie_secret: &[u8]) -> Arc<OAuthImpl> {
+pub fn build_oauth(cfg: &AppConfig, db: &DbPool, cookie_secret: &Secrets) -> Arc<OAuthImpl> {
     NativeOAuth::new(cfg, db, cookie_secret)
 }
 
 /// Kratos keeps its own state, so it ignores the pool and the cookie secret.
 #[cfg(feature = "identity-ory")]
-pub fn build_identity(cfg: &AppConfig, _db: &DbPool, _cookie_secret: &[u8]) -> Arc<IdentityImpl> {
+pub fn build_identity(
+    cfg: &AppConfig,
+    _db: &DbPool,
+    _cookie_secret: &Secrets,
+) -> Arc<IdentityImpl> {
     KratosBackend::from_config(cfg)
 }
 
 #[cfg(feature = "identity-native")]
-pub fn build_identity(cfg: &AppConfig, db: &DbPool, cookie_secret: &[u8]) -> Arc<IdentityImpl> {
+pub fn build_identity(cfg: &AppConfig, db: &DbPool, cookie_secret: &Secrets) -> Arc<IdentityImpl> {
     NativeBackend::new(cfg, db, cookie_secret)
+}
+
+/// The server's backends, sharing one pool of Argon2 permits so password and client secret
+/// hashing together stay within the CPU count.
+#[cfg(all(feature = "identity-native", feature = "oauth-native"))]
+pub fn build_backends(
+    cfg: &AppConfig,
+    db: &DbPool,
+    cookie_secret: &Secrets,
+) -> (Arc<IdentityImpl>, Arc<OAuthImpl>) {
+    let permits = crate::argon2_pool::permits();
+    (
+        NativeBackend::with_permits(cfg, db, cookie_secret, Arc::clone(&permits)),
+        NativeOAuth::with_permits(cfg, db, cookie_secret, permits),
+    )
+}
+
+/// The server's backends; at most one of them hashes with Argon2.
+#[cfg(not(all(feature = "identity-native", feature = "oauth-native")))]
+pub fn build_backends(
+    cfg: &AppConfig,
+    db: &DbPool,
+    cookie_secret: &Secrets,
+) -> (Arc<IdentityImpl>, Arc<OAuthImpl>) {
+    (
+        build_identity(cfg, db, cookie_secret),
+        build_oauth(cfg, db, cookie_secret),
+    )
 }
 
 /// Identities, sessions and self-service flows.
@@ -144,18 +178,13 @@ pub trait IdentityBackend: Send + Sync + 'static {
 }
 
 /// OAuth2/OIDC authorization server: login, consent and logout challenges, clients and grants.
-// `HydraBackend`'s inherent methods shadow these at every call site, so the Ory build calls few of them.
-#[allow(async_fn_in_trait, dead_code)]
+#[allow(async_fn_in_trait)]
 pub trait OAuthBackend: Send + Sync + 'static {
     async fn get_login_request(&self, challenge: &str) -> Result<LoginRequest>;
     async fn accept_login_request(
         &self,
         challenge: &str,
-        subject: &str,
-        remember: bool,
-        remember_for: i64,
-        amr: Vec<String>,
-        acr: Option<String>,
+        accept: LoginAccept,
     ) -> Result<RedirectTo>;
     async fn reject_login_request(
         &self,
@@ -169,7 +198,7 @@ pub trait OAuthBackend: Send + Sync + 'static {
         challenge: &str,
         grant_scope: Vec<String>,
         grant_audience: Vec<String>,
-        remember: bool,
+        path: GrantPath,
         id_token_session: Value,
         access_token_session: Map<String, Value>,
     ) -> Result<RedirectTo>;
@@ -262,3 +291,24 @@ const _: fn(&IdentityImpl, &OAuthImpl) = |identity, oauth| {
     require_send(OAuthBackend::get_login_request(oauth, ""));
     require_send(OAuthBackend::fetch_discovery(oauth));
 };
+
+#[cfg(all(test, feature = "identity-native", feature = "oauth-native"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn identity_and_oauth_share_the_boot_semaphore() {
+        let cfg = AppConfig::test_fixture();
+        let db = crate::db::test_pool().await;
+        let secret = Secrets::single(&[0x42; 32]);
+        let (identity, oauth) = build_backends(&cfg, &db, &secret);
+        assert!(Arc::ptr_eq(identity.hash_permits(), oauth.hash_permits()));
+        let (other, _) = build_backends(&cfg, &db, &secret);
+        assert!(!Arc::ptr_eq(identity.hash_permits(), other.hash_permits()));
+        let (identity, oauth) = (
+            build_identity(&cfg, &db, &secret),
+            build_oauth(&cfg, &db, &secret),
+        );
+        assert!(!Arc::ptr_eq(identity.hash_permits(), oauth.hash_permits()));
+    }
+}

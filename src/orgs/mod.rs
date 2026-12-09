@@ -196,7 +196,7 @@ impl AdminScope {
 /// switcher avoid a duplicate DB roundtrip.
 pub fn active_org(
     memberships: &[Membership],
-    cookie_secret: &[u8],
+    cookie_secret: &crate::secrets::Secrets,
     cookie_ttl_secs: u64,
     headers: &HeaderMap,
 ) -> Option<Membership> {

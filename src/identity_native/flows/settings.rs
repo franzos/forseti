@@ -12,10 +12,12 @@ use super::{
     AfterEffect, Context, FlowRecord, Form, SAVE_ATTEMPTS, Saved, Submission, SubmitOutcome,
     Submitted,
 };
+use crate::argon2_pool::HashError;
 use crate::audit::{AuditEvent, action, target_kind};
 use crate::backend::identity::Aal;
 use crate::identity_native::codes::Purpose;
-use crate::identity_native::password::{self, HashError, PasswordConfig, PolicyError};
+use crate::identity_native::mail::Notice;
+use crate::identity_native::password::{self, PasswordConfig, PolicyError};
 use crate::identity_native::session::{self, SessionRow, StepUp};
 use crate::identity_native::store::keys::{self, Key, KeyAdded, KeyKind, KeyRemoved, NewKey};
 use crate::identity_native::store::{
@@ -301,8 +303,8 @@ async fn profile(mut c: Change<'_>) -> Result<Submitted> {
     c.saved(|_| {}, event, Vec::new(), None).await
 }
 
-/// A new password: policy, optional breach check, hash, then the credential is replaced. The
-/// route ends the OP sessions of every other browser; identity sessions stay.
+/// A new password: policy, optional breach check, hash, then the credential is replaced and the
+/// identity's other sessions are revoked. The route ends the OP sessions of every other browser.
 async fn change_password(mut c: Change<'_>) -> Result<Submitted> {
     if !c.privileged() {
         return Ok(c.refresh_required());
@@ -338,6 +340,12 @@ async fn change_password(mut c: Change<'_>) -> Result<Submitted> {
     if written.await?.is_err() {
         return Ok(signed_out());
     }
+    // The recovery that opened a handoff flow already sent its notice.
+    if !c.flow.ctx.recovery_handoff {
+        c.backend
+            .queue_notice(&c.row, Notice::PasswordChanged)
+            .await;
+    }
     let event = c.event(action::PASSWORD_CHANGED, &c.row.email);
     let after = AfterEffect::PasswordChanged {
         identity_id: c.row.id.clone(),
@@ -360,7 +368,11 @@ async fn totp_method(mut c: Change<'_>) -> Result<Submitted> {
         if !enrolled {
             return c.reject(NO_STRATEGY).await;
         }
-        store::keys::remove_totp(db, &c.row.id).await?;
+        if store::keys::remove_totp(db, &c.row.id).await? > 0 {
+            backend
+                .queue_notice(&c.row, Notice::SecondFactorRemoved)
+                .await;
+        }
         let event = c.event(action::MFA_TOTP_DISABLED, &c.row.email);
         let clear = |ctx: &mut Context| {
             ctx.lookup_codes = None;
@@ -391,6 +403,9 @@ async fn totp_method(mut c: Change<'_>) -> Result<Submitted> {
         Err(Refused::NotVerified) => return c.reject(NOT_VERIFIED).await,
         Err(Refused::SignedOut) => return Ok(signed_out()),
     }
+    backend
+        .queue_notice(&c.row, Notice::SecondFactorAdded)
+        .await;
     let event = c.event(action::MFA_TOTP_ENROLLED, &c.row.email);
     let set_cookies = match session::step_up(db, &c.session, "totp", None, Aal::Aal2).await? {
         StepUp::Rotated(token) => vec![c.backend.session_set_cookie(&token)],
@@ -553,6 +568,11 @@ async fn add_key(mut c: Change<'_>, kind: KeyKind, response: &str) -> Result<Sub
         KeyAdded::Refused(Refused::NotVerified) => return c.reject(NOT_VERIFIED).await,
         KeyAdded::Refused(Refused::SignedOut) => return Ok(signed_out()),
     }
+    let notice = match kind {
+        KeyKind::Passkey => Notice::PasskeyAdded,
+        KeyKind::Webauthn => Notice::SecondFactorAdded,
+    };
+    backend.queue_notice(&c.row, notice).await;
     let event = c.key_event(action::MFA_WEBAUTHN_ADDED, kind);
     let mut set_cookies = Vec::new();
     // An AAL1 session here means the identity had no second factor before this key.
@@ -583,6 +603,11 @@ async fn remove_key(c: Change<'_>, kind: KeyKind, row_id: &str) -> Result<Submit
         KeyRemoved::Refused(Refused::NotVerified) => return c.reject(NOT_VERIFIED).await,
         KeyRemoved::Refused(Refused::SignedOut) => return Ok(signed_out()),
     }
+    let notice = match kind {
+        KeyKind::Passkey => Notice::PasskeyRemoved,
+        KeyKind::Webauthn => Notice::SecondFactorRemoved,
+    };
+    backend.queue_notice(&c.row, notice).await;
     let event = c.key_event(action::MFA_WEBAUTHN_REMOVED, kind);
     let clear: fn(&mut Context) = match kind {
         KeyKind::Passkey => clear_ceremonies,
@@ -923,7 +948,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_password_change_replaces_the_credential_and_leaves_other_sessions() {
+    async fn a_password_change_replaces_the_credential_and_ends_other_sessions() {
         let (db, backend) = setup().await;
         let identity = identity_with_password(&db, "pw@x.test", true).await;
         let browser = signed_in(&backend, &identity).await;
@@ -979,7 +1004,7 @@ mod tests {
 
         assert_eq!(login(&backend, "pw@x.test", PASSWORD).await.1, [4_000_006]);
         assert!(login(&backend, "pw@x.test", STRONG).await.0.is_some());
-        assert!(matches!(
+        assert!(!matches!(
             whoami(&backend, &elsewhere).await,
             WhoamiOutcome::Ok(_)
         ));
@@ -1296,7 +1321,7 @@ mod tests {
         let session = held(&backend, &signed_in(&backend, &squatted).await)
             .await
             .id;
-        let (_, reset) = store::verify_recovered(&db, &squatted, "reset@x.test")
+        let (_, reset) = store::verify_recovered(&db, &squatted, "reset@x.test", true)
             .await
             .unwrap()
             .unwrap();
@@ -1346,8 +1371,12 @@ mod tests {
     #[tokio::test]
     async fn a_password_change_whose_session_ends_during_the_breach_check_stores_nothing() {
         let db = crate::db::test_pool().await;
-        let mut built =
-            NativeBackend::build(&crate::config::AppConfig::test_fixture(), &db, &[0x42; 32]);
+        let mut built = NativeBackend::build(
+            &crate::config::AppConfig::test_fixture(),
+            &db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+            crate::argon2_pool::permits(),
+        );
         let identity = identity_with_password(&db, "race@x.test", true).await;
         let (stub_db, stub_identity) = (db.clone(), identity.clone());
         let range = axum::Router::new().route(
@@ -2105,7 +2134,7 @@ mod tests {
             scopes: None,
             id_token_signed_response_alg: None,
         }];
-        let backend = NativeBackend::new(&cfg, &db, &[0x42; 32]);
+        let backend = NativeBackend::new(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
         let identity = store::create(&db, "link@x.test", None, None, true)
             .await
             .unwrap()
@@ -2841,5 +2870,240 @@ mod tests {
         while backend.limiters.settings_changes.admit(&identity) {}
         let done = remove(&backend, &browser, &id, "passkey_remove", &passkey).await;
         refused(&backend, &id, &done, 9_000_001).await;
+    }
+
+    async fn set_password(backend: &NativeBackend, browser: &Browser) -> Submitted {
+        let id = open(backend, browser, PASSWORD_PAGE).await;
+        change(
+            backend,
+            browser,
+            &id,
+            &[("method", "password"), ("password", STRONG)],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn notice_is_sent_after_a_password_change() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "notice-pw@x.test", true).await;
+        let browser = signed_in(&backend, &identity).await;
+        let id = open(&backend, &browser, PASSWORD_PAGE).await;
+        change(
+            &backend,
+            &browser,
+            &id,
+            &[("method", "password"), ("password", "short")],
+        )
+        .await;
+        assert!(backend.notices("notice-pw@x.test").await.is_empty());
+
+        let done = set_password(&backend, &browser).await;
+        assert_eq!(location(&done), PASSWORD_PAGE);
+        assert_eq!(
+            backend.notices("notice-pw@x.test").await,
+            [Notice::PasswordChanged]
+        );
+
+        // An unverified address is not mailed.
+        let unproven = identity_with_password(&db, "notice-nv@x.test", false).await;
+        let browser = signed_in(&backend, &unproven).await;
+        assert_eq!(
+            location(&set_password(&backend, &browser).await),
+            PASSWORD_PAGE
+        );
+        assert!(backend.notices("notice-nv@x.test").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn notice_failure_does_not_fail_the_change() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "notice-fail@x.test", true).await;
+        let browser = signed_in(&backend, &identity).await;
+        crate::identity_native::test_support::sql(&db, |c| {
+            diesel::sql_query("DROP TABLE identity_mail_outbox").execute(c)
+        })
+        .await;
+        let done = set_password(&backend, &browser).await;
+        assert_eq!(location(&done), PASSWORD_PAGE);
+        assert!(audit_lines(&done)[0].contains("password.changed"));
+        assert!(done.after.is_some());
+        assert!(
+            login(&backend, "notice-fail@x.test", STRONG)
+                .await
+                .0
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn address_change_notice_goes_to_the_old_address() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "before@x.test", true).await;
+        let browser = signed_in(&backend, &identity).await;
+        let (flow, code) = request_address(&backend, &browser, "after@x.test").await;
+        assert!(
+            backend.notices("before@x.test").await.is_empty(),
+            "a request alone changes nothing"
+        );
+        let Dispatch::Done(_) = enter_code(&backend, &browser, &flow, &code).await else {
+            panic!("the change applies");
+        };
+        assert_eq!(
+            address(&backend, &identity).await,
+            ("after@x.test".to_string(), true)
+        );
+        assert_eq!(
+            backend.notices("before@x.test").await,
+            [Notice::AddressChanged]
+        );
+        assert!(backend.notices("after@x.test").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn notice_is_sent_after_a_second_factor_is_added() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "add-2fa@x.test", true).await;
+        let browser = signed_in(&backend, &identity).await;
+        let id = open(&backend, &browser, TWO_FA).await;
+        let secret = secret_of(&page(&backend, &browser, &id).await);
+        let code = totp_code(&secret, totp::unix_now());
+        let done = change(
+            &backend,
+            &browser,
+            &id,
+            &[("method", "totp"), ("totp_code", &code)],
+        )
+        .await;
+        assert_eq!(location(&done), TWO_FA);
+        assert_eq!(
+            backend.notices("add-2fa@x.test").await,
+            [Notice::SecondFactorAdded]
+        );
+
+        let raised = Browser {
+            session: session_cookie(&done),
+            ..browser.clone()
+        };
+        let done = enrol(
+            &backend,
+            &raised,
+            &id,
+            KeyKind::Webauthn,
+            &mut Authenticator::security_key(),
+        )
+        .await;
+        assert_eq!(location(&done), TWO_FA);
+        assert_eq!(
+            backend.notices("add-2fa@x.test").await,
+            [Notice::SecondFactorAdded, Notice::SecondFactorAdded]
+        );
+
+        // Backup codes are no notice of their own.
+        change(
+            &backend,
+            &raised,
+            &id,
+            &[
+                ("method", "lookup_secret"),
+                ("lookup_secret_regenerate", "true"),
+            ],
+        )
+        .await;
+        let done = change(
+            &backend,
+            &raised,
+            &id,
+            &[
+                ("method", "lookup_secret"),
+                ("lookup_secret_confirm", "true"),
+            ],
+        )
+        .await;
+        assert_eq!(location(&done), TWO_FA);
+        assert_eq!(backend.notices("add-2fa@x.test").await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn notice_is_sent_after_a_second_factor_is_removed() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "rm-2fa@x.test", true).await;
+        plant_totp(&backend, &identity).await;
+        let key = plant(&db, &identity, KeyKind::Webauthn).await;
+        let browser = stepped_up(&backend, signed_in(&backend, &identity).await).await;
+        let id = open(&backend, &browser, TWO_FA).await;
+        let done = change(
+            &backend,
+            &browser,
+            &id,
+            &[("method", "totp"), ("totp_unlink", "true")],
+        )
+        .await;
+        assert_eq!(location(&done), TWO_FA);
+        assert_eq!(
+            backend.notices("rm-2fa@x.test").await,
+            [Notice::SecondFactorRemoved]
+        );
+        let done = remove(&backend, &browser, &id, "webauthn_remove", &key).await;
+        assert_eq!(location(&done), TWO_FA);
+        assert_eq!(
+            backend.notices("rm-2fa@x.test").await,
+            [Notice::SecondFactorRemoved, Notice::SecondFactorRemoved]
+        );
+
+        // The admin reset removes factors on the user's behalf; one with nothing to remove is silent.
+        plant_totp(&backend, &identity).await;
+        assert!(
+            !backend
+                .admin_reset_second_factors(&identity)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(backend.notices("rm-2fa@x.test").await.len(), 3);
+        assert!(
+            backend
+                .admin_reset_second_factors(&identity)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(backend.notices("rm-2fa@x.test").await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn notice_is_sent_after_a_passkey_is_added() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "add-pk@x.test", true).await;
+        let browser = signed_in(&backend, &identity).await;
+        let id = open(&backend, &browser, TWO_FA).await;
+        let done = enrol(
+            &backend,
+            &browser,
+            &id,
+            KeyKind::Passkey,
+            &mut Authenticator::passkey(),
+        )
+        .await;
+        assert_eq!(location(&done), TWO_FA);
+        assert_eq!(
+            backend.notices("add-pk@x.test").await,
+            [Notice::PasskeyAdded]
+        );
+    }
+
+    #[tokio::test]
+    async fn notice_is_sent_after_a_passkey_is_removed() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "rm-pk@x.test", true).await;
+        let passkey = plant(&db, &identity, KeyKind::Passkey).await;
+        let browser = signed_in(&backend, &identity).await;
+        let id = open(&backend, &browser, TWO_FA).await;
+        let done = remove(&backend, &browser, &id, "passkey_remove", &passkey).await;
+        assert_eq!(location(&done), TWO_FA);
+        assert_eq!(
+            backend.notices("rm-pk@x.test").await,
+            [Notice::PasskeyRemoved]
+        );
     }
 }

@@ -11,6 +11,7 @@ use super::{REMEMBER_CAP_SECS, parse_time};
 use crate::db::DbPool;
 use crate::db_interact;
 use crate::schema::{oauth_authorization_codes, oauth_login_sessions};
+use crate::secrets::Secrets;
 use crate::signed_cookie::{SignedCookie, unix_seconds_now};
 
 const OP_COOKIE: &str = "forseti_op";
@@ -133,12 +134,12 @@ fn op_cookie(secure: bool) -> SignedCookie<'static> {
 }
 
 /// The `sid` the `forseti_op` cookie names; a tampered or foreign value reads as absent.
-pub(super) fn read_op_cookie(secret: &[u8], headers: &HeaderMap) -> Option<String> {
+pub(super) fn read_op_cookie(secret: &Secrets, headers: &HeaderMap) -> Option<String> {
     let payload = op_cookie(false).decode(secret, headers, unix_seconds_now())?;
     String::from_utf8(payload).ok().filter(|s| !s.is_empty())
 }
 
-pub(super) fn set_op_cookie(secret: &[u8], sid: &str, max_age: i64, secure: bool) -> String {
+pub(super) fn set_op_cookie(secret: &Secrets, sid: &str, max_age: i64, secure: bool) -> String {
     let codec = op_cookie(secure);
     let value = codec.encode(secret, sid.as_bytes(), unix_seconds_now());
     format!("{}; Max-Age={max_age}", codec.set_header(&value))

@@ -39,7 +39,7 @@ Where the playground sits relative to current OAuth / OIDC normative work (as of
 
 If you're building an MCP server, see also [Protecting an MCP server](#protecting-an-mcp-server) — Forseti does not host RFC 9728 Protected Resource Metadata on your behalf.
 
-The table describes the Hydra build. The built-in server differs on RFC 9068 (`typ: at+jwt`), PAR (no endpoint) and JAR (request objects refused); see the next section.
+The table describes the Hydra build. The built-in server differs on RFC 9068 (`typ: at+jwt`), PAR (no endpoint) and JAR (signed request objects with OIDC Core's merge rules, `none` refused); see the next section.
 
 ## The built-in OAuth server
 
@@ -62,39 +62,49 @@ The issuer is the operator's Forseti URL, without a path or trailing slash. The 
 
 Point your library at the discovery URL and pin `iss` to the `issuer` it returns. Introspection exists only on the operator's internal listener and isn't in discovery (see [Logout, revocation, introspection, device grant, CIMD](#logout-revocation-introspection-device-grant-cimd)).
 
-The JWKS answers `Cache-Control: no-store` and is rate limited per IP (by default 300 per minute and 3000 per hour; the operator can change both). Cache it and refetch when a token names a `kid` you don't have; fetching it on every validation, or from many processes behind one address, gets `429`. Retired keys stay in it for 30 days after a rotation.
+A browser app can call the token, device authorization, revocation and userinfo endpoints directly. They answer every origin with `Access-Control-Allow-Origin: *` and no `Access-Control-Allow-Credentials`, errors included, and a preflight allows `GET` and `POST` with the `Authorization` and `Content-Type` headers. Discovery and the JWKS send `Access-Control-Allow-Origin: *` as well. None of them reads a cookie, so send credentials in the request, and `allowed_cors_origins` on your client has no effect.
+
+The JWKS answers `Cache-Control: no-store` and is rate limited per IP (by default 300 per minute and 3000 per hour; the operator can change both). Cache it and refetch when a token names a `kid` you don't have; fetching it on every validation, or from many processes behind one address, gets `429`. Retired keys stay in it after a rotation for the absolute refresh lifetime plus a day (91 days by default).
+
+The JWKS holds an RSA key (`alg: RS256`) and a P-256 key (`kty: EC`, `crv: P-256`, `alg: ES256`), plus retired ones of either kind; a JWKS parser that only reads RSA keys must skip the EC entries rather than fail. Discovery lists `id_token_signing_alg_values_supported: ["RS256", "ES256"]`. Your client's tokens are RS256 unless it's registered with `id_token_signed_response_alg: ES256`.
 
 ### Client registration
 
 - **Redirect URIs match exactly**, byte for byte. The only exception is `http` on `localhost`, `127.0.0.1` or `[::1]`, where any port matches the registered one, for native apps that pick a port per login.
 - **PKCE** is `S256` only, and required for public clients (`token_endpoint_auth_method: none`); a public client's request without `code_challenge` is answered with `invalid_request`. Confidential clients may use it and should.
-- **Client authentication** is `none`, `client_secret_basic` (the default) or `client_secret_post`, exactly the registered one. The operator sees the secret once, on create or rotate; ask again for a rotation if it's lost.
+- **Client authentication** is `none`, `client_secret_basic` (the default), `client_secret_post` or `private_key_jwt` (see [Client assertions](#client-assertions-private_key_jwt)), exactly the registered one. The operator sees the secret once, on create or rotate; ask again for a rotation if it's lost.
 - **Refresh tokens** need `refresh_token` among the client's grant types and `offline_access` (or `offline`) in the granted scope.
-- **Grant types** are `authorization_code`, `refresh_token` and the device code grant; there is no `client_credentials`, so a machine-to-machine client can't be registered. **Response types** may list `code` and `id_token`; the authorization endpoint serves `code` only.
-- **`backchannel_logout_uri`, `frontchannel_logout_uri`, `client_uri` and `logo_uri`** must be absolute `http` or `https` URIs without fragment or userinfo. A back-channel logout URI on a private or loopback address, or with `http`, gets no logout token on a production install (see [Logout, revocation, introspection, device grant, CIMD](#logout-revocation-introspection-device-grant-cimd)).
+- **Grant types** are `authorization_code`, `refresh_token`, `client_credentials`, the device code grant and the JWT bearer grant. `client_credentials` and the JWT bearer grant need a confidential client (see [Machine-to-machine](#machine-to-machine-client_credentials) and [JWT bearer grant](#jwt-bearer-grant)). **Response types** may list `code` and `id_token`; the authorization endpoint serves `code` only.
+- **`backchannel_logout_uri`, `client_uri` and `logo_uri`** must be absolute `http` or `https` URIs without fragment or userinfo. An `http` back-channel logout URI needs a confidential client; a public client (`none`) with one is refused. A back-channel logout URI on a private or loopback address, or with `http`, gets no logout token on a production install (see [Logout, revocation, introspection, device grant, CIMD](#logout-revocation-introspection-device-grant-cimd)).
+- **`frontchannel_logout_uri`** must be empty; there is no front-channel logout. Use back-channel logout.
+- **`id_token_signed_response_alg`** is `RS256` (the default) or `ES256`, and applies to every token your client gets: access, ID and back-channel logout tokens. Any other value is refused.
 - **`audience`** values in the request must be registered on the client. `resource` (RFC 8707) is read and goes through the resource registry at consent, as on the Hydra build.
 
 ### Authorization requests and responses
 
-- `response_type=code` only, with `response_mode` `query` (default) or `form_post`. No implicit or hybrid flows, no `request` or `request_uri`.
+- `response_type=code` only, with `response_mode` `query` (default) or `form_post`. No implicit or hybrid flows. Signed request objects work (see [Request objects](#request-objects)).
 - `prompt` takes `none`, `login`, `consent` and `create`; `select_account` is accepted and ignored. `prompt=none` combined with another value is `invalid_request`.
 - Every response to your `redirect_uri` carries `iss` (RFC 9207), on success and on error. Check it against the issuer if your library supports that.
-- An unknown `client_id`, a missing or unregistered `redirect_uri`, or a repeated `client_id` or `redirect_uri` ends on Forseti's error page, not at your callback.
+- An unknown `client_id`, a missing or unregistered `redirect_uri`, or a repeated `client_id` or `redirect_uri` ends on Forseti's error page, not at your callback. The one exception: a request without the `openid` scope from a client with exactly one registered redirect URI may leave `redirect_uri` out, and that URI is used.
+- `id_token_hint` must be an ID token Forseti issued to your client: its signature and issuer are checked, and its single `aud` must be your `client_id`. `exp` isn't checked, so an expired one works. Anything else is `invalid_request` at your callback. If the user who signs in, or whose existing session answers the request, isn't the hint's `sub`, you get `login_required`.
+- `auth_time` is when the user's Forseti session authenticated, the same time `max_age` is measured against, not when your authorization request was accepted.
 - The `form_post` page lets the browser submit to your redirect URI's origin only. If your callback answers the POST with a redirect to another origin, Chrome and Safari can block that hop; finish the callback on its own origin.
-- At the token endpoint, send `redirect_uri` exactly as in the authorization request.
+- At the token endpoint, send `redirect_uri` exactly as in the authorization request, and leave it out when the authorization request did.
 
 ### Tokens
 
 | Token | Format | Lifetime |
 |---|---|---|
 | Authorization code | opaque, one use | 10 minutes |
-| Access token | RS256 JWT, header `typ: at+jwt` | 5 minutes |
-| ID token | RS256 JWT, header `typ: JWT` | 1 hour |
-| Refresh token | opaque | 720 hours from its issue |
+| Access token | RS256 or ES256 JWT (your client's `id_token_signed_response_alg`), header `typ: at+jwt` | 5 minutes by default |
+| ID token | RS256 or ES256 JWT (your client's `id_token_signed_response_alg`), header `typ: JWT` | 1 hour by default |
+| Refresh token | opaque | 30 days by default, from its issue, and never past the absolute refresh lifetime |
 
-The lifetimes are fixed. `sub` is the identity id for every client; there are no pairwise subjects.
+The operator sets the defaults, and a client registration can override them per grant with Hydra's lifespan fields (at most 24 hours for ID and access tokens). Read `expires_in` and `exp` rather than assuming 5 minutes. The absolute refresh lifetime, 90 days by default, counts from the consent that started the authorization: a refresh token expires by then at the latest, rotation doesn't extend it, and a refresh after it answers `invalid_grant`, so send the user through the authorization endpoint again. `sub` is the identity id for every client; there are no pairwise subjects.
 
 **Access tokens follow RFC 9068.** The header `typ` is `at+jwt`. A validator that pins `typ` to `JWT` (the right setting for the Hydra build) rejects every token here, so accept `at+jwt`. The payload has `iss`, `sub`, `aud` (an array), `client_id`, `iat`, `nbf`, `exp`, `jti` and the granted scopes twice: RFC 9068's space-separated `scope` and Hydra's `scp` array. `ext` carries the consent-time access-token claims as on the Hydra build, `acr` is set when known, and `gid` is a private claim naming the consent grant. A validator written for the Hydra build works unchanged once it accepts `at+jwt`.
+
+**`aud` is never empty.** It holds the audience granted at consent (a `resource` or `audience` the operator allows), and when nothing was granted it holds the issuer, `["https://accounts.example.com"]`, as RFC 9068 section 3 requires. On the Hydra build such a token has `aud: []`. For an app that signs in through this server and never asks for an audience, Stackpit and Kenning among them, that is the one difference in the access token; a resource server that checks `aud` against its own resource URI is unaffected, and one that expected an empty `aud` has to accept the issuer.
 
 ```json
 {
@@ -114,16 +124,114 @@ The lifetimes are fixed. `sub` is the identity id for every client; there are no
 }
 ```
 
-**Refresh tokens rotate on every use.** Each refresh returns a new `refresh_token`; store it and drop the old one. Presenting a refresh token a second time is treated as theft: every refresh token descended from the same authorization code is deleted and the answer is `invalid_grant`, so the next step is a new authorization. Redeeming a code twice does the same. There is no grace period, so serialize refreshes across processes and tabs. Access tokens already issued stay valid until they expire. A refresh may ask for a narrower `scope` or `resource` for that one response; the new refresh token still carries the full grant.
+**Refresh tokens rotate on every use.** Each refresh returns a new `refresh_token`; store it and drop the old one. Presenting a refresh token a second time is treated as theft: every refresh token descended from the same authorization code is deleted, the access tokens of that authorization stop working at `/userinfo` and introspection, and the answer is `invalid_grant`, so the next step is a new authorization. Redeeming a code twice does the same. There is no grace period, so serialize refreshes across processes and tabs. A resource server that validates access tokens locally accepts the ones already issued until they expire. A refresh may ask for a narrower `scope` or `resource` for that one response; the new refresh token still carries the full grant.
 
 **Userinfo** returns `sub` and the consent-time claims, as on the Hydra build. Once the user revokes your app, or your client revokes the grant's refresh token or the access token itself, `/userinfo` answers `401 invalid_token` for those tokens, and a revoked refresh token stops working.
 
+### Request objects
+
+You can send the authorization parameters as a signed JWT (OIDC Core section 6), by value in `request` or by reference in `request_uri`. Your client needs registered keys (`jwks` or `jwks_uri`, as for [client assertions](#client-assertions-private_key_jwt)); a `request_uri` must also be registered on the client in `request_uris`, exactly as you send it.
+
+- **Header**: `alg` `RS256` or `ES256` with a key from your set, `kid` naming it. `typ` may be absent, `JWT` or `oauth-authz-req+jwt`. `none`, HMAC and encrypted objects (JWE) are refused.
+- **Claims**: `client_id` and `response_type` are required and must equal the query's. `iss` (your `client_id`), `aud` (the issuer, as a string or one entry of an array) and `exp` are optional and checked when present, with 60 seconds of skew; so is `nbf`.
+- **Parameters**: `redirect_uri`, `scope`, `state`, `nonce`, `prompt`, `max_age`, `login_hint`, `id_token_hint`, `acr_values`, `ui_locales`, `display`, `code_challenge`, `code_challenge_method`, `response_mode`, `resource`, `audience`, `idp_hint` and `organization_id` in the object replace the query's, one by one. A parameter the object doesn't carry is taken from the query as sent, unsigned, so put every parameter you rely on in the object. Send them as strings, `max_age` as a non-negative integer or a string, `resource` and `audience` as a string or an array of strings. Other claims are ignored. The object may not carry `request` or `request_uri`.
+- **The query** still carries `client_id`, `response_type`, and for an OpenID request `scope` with `openid` (OIDC Core 6.1). Keep `redirect_uri` and `state` in the query as well: an object that fails is answered at the query's `redirect_uri` with the query's `state`.
+- **Size**: the object is at most 8 KiB, by value or by reference. A `request_uri` is served over `https` with no redirect, answered within 5 seconds, with a body of at most 16 KiB; surrounding whitespace is ignored and the content type isn't checked. Forseti fetches it on every request and caches nothing, at most 10 times per minute per client and user IP and 600 times per minute per client.
+- **Not required**: a request without an object is still accepted from your client, so the signature protects a request only when you send one.
+
+Sign a payload like this one with your JWT library, header `{"alg":"RS256","kid":"my-key","typ":"oauth-authz-req+jwt"}`:
+
+```json
+{
+  "client_id": "my-app",
+  "response_type": "code",
+  "aud": "https://accounts.example.com",
+  "exp": 1700000300,
+  "redirect_uri": "https://app.example.com/callback",
+  "scope": "openid email",
+  "state": "af0ifjsldkj",
+  "nonce": "n-0S6_WzA2Mj",
+  "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+  "code_challenge_method": "S256"
+}
+```
+
+and send it in the query next to the parameters the query must carry:
+
+```
+https://accounts.example.com/oauth2/authorize?client_id=my-app&response_type=code&scope=openid
+  &redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback&state=af0ifjsldkj&request=<JWT>
+```
+
+By reference, publish the same JWT at a registered URI and send `request_uri=https%3A%2F%2Fapp.example.com%2Frequest.jwt` instead of `request`.
+
+**Errors**: a bad object is `invalid_request_object`, a `request_uri` that isn't registered, can't be fetched or serves an object over 8 KiB is `invalid_request_uri`, and `request` together with `request_uri` is `invalid_request`, each at your callback. A failed fetch or signature has a generic description; a claim that fails once the signature verifies is named in it. Errors in the merged parameters, such as a scope the client may not request, are answered as for a plain request, with the object's `state`. A `redirect_uri` in the object must be registered like one in the query.
+
+### Machine-to-machine (`client_credentials`)
+
+A backend service that acts as itself asks the operator for a client with the `client_credentials` grant (the machine-to-machine type in the admin UI) and authenticates with `client_secret_basic`, `client_secret_post` or `private_key_jwt`. A public client (`none`) can't register the grant.
+
+```bash
+curl -u "$CLIENT_ID:$CLIENT_SECRET" https://accounts.example.com/oauth2/token \
+  -d grant_type=client_credentials -d scope=billing:read \
+  -d resource=https://billing.example.com
+```
+
+- **Response**: `access_token`, `token_type: bearer`, `expires_in` and `scope`. There is no refresh token and no ID token; ask for a new access token when it expires.
+- **Scope** is the requested part of the client's registered `scope`, and empty when the request sends none. `openid`, `offline_access` and `offline` are `invalid_scope`, as is any scope the client doesn't have.
+- **Token**: an `at+jwt` access token signed like your other tokens, with `iss`, `sub` (your `client_id`), `aud`, `client_id`, `iat`, `nbf`, `exp`, `jti`, `scope`, `scp` and an empty `ext`. `aud` is the client's registered `audience`, narrowed to the `resource` values you send (one outside it is `invalid_target`), or the issuer when the client has none. There is no `gid`, `sid`, `acr`, `auth_time` or user claim.
+- **Errors**: a wrong or missing secret, or a public client, is `401 invalid_client`; a client without the grant is `400 unauthorized_client`.
+- **Userinfo** refuses the token with `401 invalid_token`: it has no user.
+- **Introspection** reports it `active` while it is unexpired, its client exists and it hasn't been revoked, with `sub` and `client_id` equal to your `client_id`. Deleting the client ends it there.
+- **Revocation**: your client revokes the token at `/oauth2/revoke` like any access token; its `jti` is denied until it expires. A resource server that validates the JWT locally accepts it until `exp`.
+
+### Client assertions (`private_key_jwt`)
+
+Instead of a secret, a confidential client can sign a short JWT with its own key (RFC 7523 section 2.2, OIDC Core section 9). The operator registers the client with `token_endpoint_auth_method: private_key_jwt` and either your public JWK Set (`jwks`) or the `https` URL that serves it (`jwks_uri`). Send a fresh assertion on every request that authenticates your client: the token endpoint, revocation, introspection and device authorization.
+
+```bash
+curl https://accounts.example.com/oauth2/token \
+  -d grant_type=client_credentials \
+  -d client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
+  -d client_assertion="$ASSERTION"
+```
+
+- **Header**: `alg` is `RS256` with an RSA key of at least 2048 bits, or `ES256` with a P-256 key; `kid` names the key in your set. Without `kid` the set must hold exactly one key of that type. `none` and the HMAC algorithms are refused.
+- **Claims**: `iss` and `sub` are your `client_id`. `aud` is the issuer (`https://accounts.example.com`) or the token endpoint URL (`https://accounts.example.com/oauth2/token`), as a string or one entry of an array, compared exactly, and either works at all four endpoints. `exp` is required and at most 5 minutes ahead. `jti` is required and at most 256 bytes. `iat` and `nbf` are optional and must not lie in the future. Forseti allows 60 seconds of clock skew on each time.
+- **Single use**: each `jti` is accepted once for your client; reusing one is `invalid_client`. Mint one assertion per request.
+- **Size**: an assertion is at most 8 KiB.
+- **One method per request**: an assertion next to `client_secret`, an `Authorization: Basic` header or a `client_id` other than its `sub` is `400 invalid_request`. A `client_id` equal to `sub` may be sent.
+- **Errors**: every other failure, a bad signature, an unknown `kid`, a wrong `aud`, an expired or reused assertion, or a client registered with another method, is `401 invalid_client` with no detail.
+- **Key rotation** with `jwks_uri`: publish the new key at least 5 minutes before signing with it, and keep the old one published until no assertion signed with it is in flight. Forseti caches your set for 5 minutes and refetches on an unknown `kid` at most once per 30 seconds, so a key used the moment it appears can be refused for up to 30 seconds. With an inline `jwks`, ask the operator to update it.
+
+Discovery lists `private_key_jwt` in `token_endpoint_auth_methods_supported` and `revocation_endpoint_auth_methods_supported`, and `RS256` and `ES256` in `token_endpoint_auth_signing_alg_values_supported` and `revocation_endpoint_auth_signing_alg_values_supported`.
+
+### JWT bearer grant
+
+A client can exchange an assertion signed by another party for an access token (RFC 7523 section 2.1), for example a token from your workload identity system or a partner IdP. The operator adds that party as a trusted issuer: its `iss`, one public key with its `kid`, the subject it may speak for (or any subject), the scope it may grant and an expiry. Your client needs the `urn:ietf:params:oauth:grant-type:jwt-bearer` grant and must be confidential. Discovery lists the grant in `grant_types_supported`.
+
+```bash
+curl -u "$CLIENT_ID:$CLIENT_SECRET" https://accounts.example.com/oauth2/token \
+  -d grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer \
+  -d assertion="$ASSERTION" -d scope=billing:read
+```
+
+- **Client authentication** is required: a secret or a `private_key_jwt` client assertion. With `private_key_jwt` the request carries both `client_assertion` (signed by your client, `iss` and `sub` your `client_id`) and `assertion` (signed by the trusted issuer); each needs its own fresh `jti`, and the two are tracked apart. When the operator also trusts your client's key as an issuer under your `client_id`, one JWT may serve as both; resending it is then `invalid_client`.
+- **Header**: `alg` is `RS256` for an RSA key or `ES256` for an EC P-256 key, and `kid` is required: it names the key the operator registered. `iss`, `sub` and `kid` with control characters, and `iss` or `sub` with spaces at either end, are `invalid_grant`.
+- **Claims**: `iss` is the trusted issuer exactly as registered, `sub` the subject the token is for (it must equal the registered subject unless the row allows any). `aud` is the issuer (`https://accounts.example.com`) or the token endpoint URL, as a string or one entry of an array. `exp` is required and at most 5 minutes ahead, `jti` is required, at most 256 bytes and accepted once per issuer, and `iat` and `nbf` are optional and must not lie in the future, with 60 seconds of skew. At most 8 KiB.
+- **Scope** is the requested `scope` within the trusted issuer's allowed scope and your client's `scope`; without `scope` you get every scope the two share. When they share none, every request is `invalid_scope`, with or without `scope`; so is a request none of whose scopes is allowed, or one with `openid`, `offline_access` or `offline`. `resource` narrows `aud` as for `client_credentials`.
+- **Response**: `access_token`, `token_type: bearer`, `expires_in` and `scope`. No refresh token and no ID token.
+- **Token**: shaped like a `client_credentials` token, but `sub` is the assertion's `sub`, as sent, and `client_id` is your client. It also carries the private claim `tiid`, the id of the trusted-issuer row it was minted on. There is no `gid`, `sid`, `acr`, `auth_time` or user claim: Forseti doesn't look the subject up, so treat `sub` as the issuer's identifier, not as a Forseti user. The lifetime is your client's `jwt_bearer_grant_access_token_lifespan` or the server default, at most 24 hours and never past the trusted issuer's expiry.
+- **Errors**: client authentication failures are `401 invalid_client`, a client without the grant `400 unauthorized_client`, a missing `assertion` `400 invalid_request`. Every assertion failure, an unknown issuer or `kid`, a bad signature, a subject the issuer isn't trusted for, an expired trusted issuer, a reused `jti`, a wrong `aud` or `exp`, is `400 invalid_grant` with no detail.
+- **Telling token kinds apart**: introspection returns the RFC 7662 fields only (`scope`, `client_id`, `sub`, `exp`, `iat`, `nbf`, `aud`, `iss`, `jti`), not the private claims `gid` or `tiid`, so its answer looks the same for a user token, a `client_credentials` token and a JWT bearer token. A resource server that needs to know reads the verified JWT: `gid` marks a token of a user's consent, whose `sub` is a Forseti identity id; `tiid` marks a JWT bearer token, whose `sub` is the trusted issuer's subject; neither marks a `client_credentials` token, whose `sub` is the `client_id`. Use introspection for whether a token is active and the JWT for what kind it is.
+- **Lifetime of the grant**: the token belongs to no user session and no consent. A password change, account deletion or session revocation doesn't end it. It ends at `exp`, or at introspection once the operator deletes the trusted issuer or your client. `/userinfo` refuses it, and your client can revoke it at `/oauth2/revoke`. A resource server that only checks the signature accepts it until `exp`; introspect where deletion has to take effect at once.
+
 ### Logout, revocation, introspection, device grant, CIMD
 
-- **RP-initiated logout** works as in [Global logout via RP-initiated logout](#global-logout-via-rp-initiated-logout), at `/oauth2/sessions/logout` on Forseti's origin. Send `id_token_hint`: without one, `post_logout_redirect_uri` is refused. The hint's session ends, and so does the browser's current session if it's another session of the same user. `post_logout_redirect_uri` must be an `http` or `https` URI registered on your client, byte for byte, and `state` may be up to 2048 bytes. Anything wrong with the request ends on Forseti's error page, never at your redirect URI. Your grants survive, so refresh tokens keep working.
+- **RP-initiated logout** works as in [Global logout via RP-initiated logout](#global-logout-via-rp-initiated-logout), at `/oauth2/sessions/logout` on Forseti's origin. Send `id_token_hint`: without one, `post_logout_redirect_uri` is refused. The hint's session ends, and so does the browser's current session if it's another session of the same user. `post_logout_redirect_uri` must be an `http` or `https` URI registered on your client, byte for byte, and `state` may be up to 2048 bytes. A request without a hint from a browser with no live Forseti session has nothing to end and lands on Forseti's `/signed-out` page. Anything wrong with the request ends on Forseti's error page; neither goes to your redirect URI. Your grants survive, so refresh tokens keep working.
 - **Back-channel logout** reaches your `backchannel_logout_uri` when a login session that holds a grant of yours ends by `sid`: RP-initiated logout, the user signing out of Forseti, or a session ended on the sessions pages. It is one `POST` of `logout_token=<jwt>` with a 3 second timeout and no retry; answer `2xx`. The token has header `typ: logout+jwt` and claims `iss`, `aud` (your `client_id`), `iat`, `exp` (120 seconds after `iat`), `jti`, `sub`, `sid` and the `events` member, never `nonce`. Hydra's token has no `exp` and `typ: JWT`, so accept both if you face either build. An admin disable or an account deletion ends each recorded session by `sid` first, which sends tokens as above; the subject-wide revoke that follows as a backstop sends none. Delivery goes to `https` URIs on public addresses only, unless the operator runs a development install.
-- **Revocation** at `/oauth2/revoke` (RFC 7009) authenticates your client as the token endpoint does; a public client sends its `client_id`. Unknown tokens and other clients' tokens answer `200` and change nothing. Revoking a refresh token ends it, every refresh token of the same authorization, and the grant's access tokens at `/userinfo` and introspection. Revoking an access token ends it there too. A resource server that validates JWTs locally against the JWKS still accepts those access tokens until `exp`, at most 5 minutes.
-- **Introspection** (RFC 7662) is `POST /oauth2/introspect` on the operator's internal listener, for confidential clients only, and any of them may introspect any token. It reports a revoked or denylisted access token as `active: false`. Each call costs an Argon2 check of your secret and shares capacity with the token endpoint, so validate JWTs locally on the hot path and introspect only where the 5-minute window matters.
+- **Revocation** at `/oauth2/revoke` (RFC 7009) authenticates your client as the token endpoint does, which discovery states in `revocation_endpoint_auth_methods_supported`; a public client sends its `client_id`. Unknown tokens and other clients' tokens answer `200` and change nothing. Revoking a refresh token ends it, every refresh token of the same authorization, and the grant's access tokens at `/userinfo` and introspection. Revoking an access token ends it there too. A resource server that validates JWTs locally against the JWKS still accepts those access tokens until `exp`, by default at most 5 minutes.
+- **Introspection** (RFC 7662) is `POST /oauth2/introspect` on the operator's internal listener, for confidential clients only, and any of them may introspect any token. It reports a revoked or denylisted access token as `active: false`. With a secret your operator set rather than one Forseti generated, each call costs an Argon2 check of it and shares capacity with the token endpoint. Either way, validate JWTs locally on the hot path and introspect only where the 5-minute window matters.
 - **Device grant** (RFC 8628) at `/oauth2/device/auth` and the token endpoint. It serves Forseti's Linux PAM sign-in; the verification page approves only device sessions a PAM host started, so another client's device codes are never approved.
 - **CIMD** works as on the Hydra build (see [The two client paths](#the-two-client-paths-cimd-and-pre-registered)): a URL-shaped `client_id` at the authorization endpoint is fetched, validated and registered. Point `authorization_servers` in your RFC 9728 document at the issuer, `https://accounts.example.com`.
 - **Dynamic client registration** is retired, as on the Hydra build.
@@ -160,7 +268,7 @@ From the operator, capture:
 
 Config changes later go back through the operator (admin UI or admin API) — there is no client-held management credential.
 
-For the operator-side CLI invocation, see [`operator-guide.md`](./operator-guide.md#client-registration). On the built-in OAuth server, public clients must use PKCE, there is no `client_credentials` grant, and the logout and web URIs must be absolute http(s); see [Client registration](#client-registration) there.
+For the operator-side CLI invocation, see [`operator-guide.md`](./operator-guide.md#client-registration). On the built-in OAuth server, public clients must use PKCE, `client_credentials` needs a confidential client, and the logout and web URIs must be absolute http(s); see [Client registration](#client-registration) there.
 
 ## The auth code flow
 
@@ -381,7 +489,7 @@ Forseti applies restrictions the spec doesn't require, because apps key on the v
 Validation steps:
 
 1. Fetch the JWKS from `https://hydra.example.com/.well-known/jwks.json`. Cache with a TTL (~24h). When you see a `kid` not in your cache, refetch immediately.
-2. Look up the public key by the token's `kid` header. Verify the signature with the declared `alg` (RS256).
+2. Look up the public key by the token's `kid` header. Verify the signature with that key's algorithm, and refuse a token whose header `alg` differs from it. Tokens are RS256 unless your client is registered with `id_token_signed_response_alg: ES256`, which the built-in OAuth server honours.
 3. Verify `iss == https://hydra.example.com` (exact match).
 4. Verify `aud` contains your `client_id`.
 5. Verify `exp > now` (allow a small clock skew, e.g. 60 seconds).

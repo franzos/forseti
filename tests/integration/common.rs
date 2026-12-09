@@ -2831,10 +2831,11 @@ pub async fn address_verified(id: &str, email: &str) -> bool {
 
 /// The config file the running Forseti was started with in CI.
 pub fn ci_config_path() -> &'static str {
-    if is_native() {
-        "config.ci.native.toml"
-    } else {
-        "config.ci.toml"
+    match (is_native(), is_native_oauth()) {
+        (false, false) => "config.ci.toml",
+        (true, false) => "config.ci.native.toml",
+        (false, true) => "config.ci.kratos-native-oauth.toml",
+        (true, true) => "config.ci.native-oauth.toml",
     }
 }
 

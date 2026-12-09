@@ -4,8 +4,9 @@ use serde_json::{Map, Value};
 use super::{NativeOAuth, challenge, clients, device, discovery, grants, logout, sessions};
 use crate::backend::OAuthBackend;
 use crate::backend::oauth::{
-    ConsentRequest, ConsentSession, DeviceAuthorization, DeviceTokenOutcome, IdTokenClaims,
-    JwkSummary, LoginRequest, LogoutRequest, OAuthClient, OidcDiscovery, RedirectTo,
+    ConsentRequest, ConsentSession, DeviceAuthorization, DeviceTokenOutcome, GrantPath,
+    IdTokenClaims, JwkSummary, LoginAccept, LoginRequest, LogoutRequest, OAuthClient,
+    OidcDiscovery, RedirectTo,
 };
 
 impl OAuthBackend for NativeOAuth {
@@ -16,13 +17,9 @@ impl OAuthBackend for NativeOAuth {
     async fn accept_login_request(
         &self,
         challenge: &str,
-        subject: &str,
-        remember: bool,
-        remember_for: i64,
-        amr: Vec<String>,
-        acr: Option<String>,
+        accept: LoginAccept,
     ) -> Result<RedirectTo> {
-        challenge::accept_login(self, challenge, subject, remember, remember_for, amr, acr).await
+        challenge::accept_login(self, challenge, accept).await
     }
 
     async fn reject_login_request(
@@ -43,7 +40,7 @@ impl OAuthBackend for NativeOAuth {
         challenge: &str,
         grant_scope: Vec<String>,
         grant_audience: Vec<String>,
-        remember: bool,
+        path: GrantPath,
         id_token_session: Value,
         access_token_session: Map<String, Value>,
     ) -> Result<RedirectTo> {
@@ -52,7 +49,7 @@ impl OAuthBackend for NativeOAuth {
             challenge,
             grant_scope,
             grant_audience,
-            crate::oauth::consent::GrantPath::Interactive { remember },
+            path,
             id_token_session,
             access_token_session,
         )
@@ -132,11 +129,26 @@ impl OAuthBackend for NativeOAuth {
     }
 
     async fn create_client(&self, client: OAuthClient) -> Result<OAuthClient> {
-        clients::create(&self.db, &self.hash_permits, client).await
+        self.lifetimes.check_client(&client)?;
+        clients::create(
+            &self.db,
+            &self.hash_permits,
+            client,
+            self.allow_private_targets,
+        )
+        .await
     }
 
     async fn update_client(&self, id: &str, client: OAuthClient) -> Result<OAuthClient> {
-        clients::update(&self.db, &self.hash_permits, id, client).await
+        self.lifetimes.check_client(&client)?;
+        clients::update(
+            &self.db,
+            &self.hash_permits,
+            id,
+            client,
+            self.allow_private_targets,
+        )
+        .await
     }
 
     async fn delete_client(&self, id: &str) -> Result<()> {
@@ -154,7 +166,7 @@ impl OAuthBackend for NativeOAuth {
     }
 
     async fn rotate_client_secret(&self, id: &str) -> Result<OAuthClient> {
-        clients::rotate_secret(&self.db, &self.hash_permits, id).await
+        clients::rotate_secret(&self.db, id).await
     }
 
     async fn list_consent_sessions_by_subject(&self, subject: &str) -> Result<Vec<ConsentSession>> {
@@ -240,18 +252,40 @@ mod tests {
     #[tokio::test]
     async fn ready_once_keys_are_loaded_and_lists_the_active_kid() {
         let db = crate::db::test_pool().await;
-        let oauth = NativeOAuth::new(&AppConfig::test_fixture(), &db, &[0x42; 32]);
+        let oauth = NativeOAuth::new(
+            &AppConfig::test_fixture(),
+            &db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        );
         assert!(oauth.health_alive().await.is_ok());
         assert!(oauth.health_ready().await.is_err());
         oauth.init().await.unwrap();
         assert!(oauth.health_ready().await.is_ok());
-        let active = oauth.keys().unwrap().signing().kid.clone();
-        let keys = oauth.signing_keys().await.unwrap();
-        assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].kid, active);
-        assert_eq!(
-            (keys[0].alg.as_str(), keys[0].kty.as_str()),
-            ("RS256", "RSA")
-        );
+        let loaded = oauth.keys().unwrap();
+        let mut listed: Vec<_> = oauth
+            .signing_keys()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|k| (k.kid, k.alg, k.kty))
+            .collect();
+        listed.sort();
+        let mut want = vec![
+            (
+                loaded.signing().kid.clone(),
+                "RS256".to_string(),
+                "RSA".to_string(),
+            ),
+            (
+                loaded
+                    .signing_for(crate::oauth_native::Alg::Es256)
+                    .kid
+                    .clone(),
+                "ES256".to_string(),
+                "EC".to_string(),
+            ),
+        ];
+        want.sort();
+        assert_eq!(listed, want);
     }
 }

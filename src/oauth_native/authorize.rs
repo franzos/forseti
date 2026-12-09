@@ -1,9 +1,18 @@
 //! Authorization request validation (RFC 6749 section 4.1.1, OIDC Core 3.1.2.1, RFC 7636,
-//! RFC 8707) and the login-skip decision. Pure: the client and the login session are inputs.
+//! RFC 8707), request objects (OIDC Core section 6) and the login-skip decision. Only [`expand`]
+//! does I/O; the client and the login session are inputs.
 
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 
-use super::clients::{AUTH_NONE, has_whitespace_or_control};
+use super::clients::{
+    AUTH_NONE, REQUEST_OBJECT_ALG_FIELD, REQUEST_URIS_FIELD, has_whitespace_or_control,
+};
+use super::{NativeOAuth, assertion};
 use crate::backend::oauth::{OAuthClient, OidcContext};
 
 pub(crate) const AUTHORIZE_PATH: &str = "/oauth2/authorize";
@@ -15,6 +24,74 @@ const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
 
 /// Length of a base64url SHA-256 digest without padding.
 const S256_CHALLENGE_LEN: usize = 43;
+
+/// `request_uri` fetch attempts per minute and instance, failed ones included: per client id and
+/// client address (an IPv6 /64), and per client id as a ceiling.
+pub(super) const REQUEST_URI_FETCHES_PER_IP: usize = 10;
+const REQUEST_URI_FETCHES_PER_CLIENT: usize = 600;
+const REQUEST_URI_LIMITER_MAX_KEYS: usize = 50_000;
+
+pub(crate) struct RequestUriLimit {
+    pub(super) per_client_ip: crate::rate_limit::KeyedQuota,
+    pub(super) per_client: crate::rate_limit::KeyedQuota,
+}
+
+impl RequestUriLimit {
+    pub(super) fn new() -> Self {
+        let quota = |limit| {
+            crate::rate_limit::KeyedQuota::bounded(
+                Duration::from_secs(60),
+                limit,
+                REQUEST_URI_LIMITER_MAX_KEYS,
+            )
+        };
+        Self {
+            per_client_ip: quota(REQUEST_URI_FETCHES_PER_IP),
+            per_client: quota(REQUEST_URI_FETCHES_PER_CLIENT),
+        }
+    }
+
+    /// Without a client address nothing is fetched, as the governor layers refuse a request
+    /// whose key cannot be extracted.
+    fn admit(&self, client_id: &str, ip: Option<std::net::IpAddr>) -> bool {
+        let Some(ip) = ip else {
+            return false;
+        };
+        let key = format!("{}|{client_id}", crate::client_ip::limiter_key(ip));
+        self.per_client_ip.admit(&key) && self.per_client.admit(client_id)
+    }
+}
+
+/// Longer request objects are refused before they are parsed.
+const MAX_REQUEST_OBJECT_BYTES: usize = 8 * 1024;
+/// Read cap on a `request_uri` body; the object in it is held to [`MAX_REQUEST_OBJECT_BYTES`].
+const MAX_REQUEST_URI_BODY_BYTES: usize = 16 * 1024;
+const REQUEST_URI_TIMEOUT: Duration = Duration::from_secs(5);
+/// Accepted `typ` headers of a request object, compared ignoring case (RFC 9101 section 10.8).
+const OBJECT_TYPES: [&str; 3] = [
+    "JWT",
+    "oauth-authz-req+jwt",
+    "application/oauth-authz-req+jwt",
+];
+/// Single-valued parameters a request object may set, as strings. `max_age` and the
+/// [`REPEATABLE`] ones are converted apart; `client_id` and `response_type` are only compared.
+const OBJECT_STRING_PARAMS: [&str; 15] = [
+    "redirect_uri",
+    "scope",
+    "state",
+    "nonce",
+    "prompt",
+    "login_hint",
+    "id_token_hint",
+    "acr_values",
+    "ui_locales",
+    "display",
+    "code_challenge",
+    "code_challenge_method",
+    "response_mode",
+    "idp_hint",
+    "organization_id",
+];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ResponseMode {
@@ -37,8 +114,8 @@ pub(crate) enum ErrorCode {
     InvalidRequest,
     UnsupportedResponseType,
     InvalidScope,
-    RequestNotSupported,
-    RequestUriNotSupported,
+    InvalidRequestObject,
+    InvalidRequestUri,
     InvalidTarget,
     LoginRequired,
     UnauthorizedClient,
@@ -50,8 +127,8 @@ impl ErrorCode {
             Self::InvalidRequest => "invalid_request",
             Self::UnsupportedResponseType => "unsupported_response_type",
             Self::InvalidScope => "invalid_scope",
-            Self::RequestNotSupported => "request_not_supported",
-            Self::RequestUriNotSupported => "request_uri_not_supported",
+            Self::InvalidRequestObject => "invalid_request_object",
+            Self::InvalidRequestUri => "invalid_request_uri",
             Self::InvalidTarget => "invalid_target",
             Self::LoginRequired => "login_required",
             Self::UnauthorizedClient => "unauthorized_client",
@@ -103,6 +180,8 @@ pub(crate) struct Prompt {
 pub(crate) struct AuthorizeRequest {
     pub(crate) client_id: String,
     pub(crate) delivery: Delivery,
+    /// False when the request omitted `redirect_uri` and the only registered one stands in.
+    pub(crate) redirect_uri_sent: bool,
     /// Deduplicated, in request order.
     pub(crate) scope: Vec<String>,
     /// An `S256` challenge.
@@ -167,6 +246,13 @@ impl AuthorizeQuery {
         self.first_duplicate().is_some()
     }
 
+    /// The pairs as `application/x-www-form-urlencoded`.
+    pub(crate) fn encode(&self) -> String {
+        url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(&self.pairs)
+            .finish()
+    }
+
     fn count(&self, name: &str) -> usize {
         self.pairs.iter().filter(|(k, _)| k == name).count()
     }
@@ -196,31 +282,12 @@ pub(crate) fn validate(
     client: Option<&OAuthClient>,
 ) -> Result<AuthorizeRequest, AuthorizeError> {
     use ErrorCode::{
-        InvalidRequest, InvalidScope, InvalidTarget, RequestNotSupported, RequestUriNotSupported,
-        UnauthorizedClient, UnsupportedResponseType,
+        InvalidRequest, InvalidScope, InvalidTarget, UnauthorizedClient, UnsupportedResponseType,
     };
 
-    if query.count("client_id") > 1 {
-        return Err(AuthorizeError::Page(PageError::DuplicateParameter(
-            "client_id",
-        )));
-    }
+    let client = named_client(query, client)?;
     let client_id = query.client_id();
-    let Some(client) =
-        client.filter(|c| client_id.is_some() && c.client_id.as_deref() == client_id)
-    else {
-        return Err(AuthorizeError::Page(PageError::UnknownClient));
-    };
-    let redirect_uri = checked_redirect_uri(query, client).map_err(AuthorizeError::Page)?;
-
-    let state = (query.count("state") == 1)
-        .then(|| query.get("state").map(str::to_string))
-        .flatten();
-    let mut delivery = Delivery {
-        redirect_uri,
-        mode: ResponseMode::Query,
-        state,
-    };
+    let (delivery, redirect_uri_sent) = delivery(query, client)?;
     let fail = |delivery: &Delivery, error, description| {
         Err(AuthorizeError::Redirect(RedirectError {
             delivery: delivery.clone(),
@@ -229,42 +296,8 @@ pub(crate) fn validate(
         }))
     };
 
-    if query.count("response_mode") > 1 {
-        return fail(&delivery, InvalidRequest, "response_mode is repeated");
-    }
-    delivery.mode = match query.get("response_mode") {
-        None | Some("query") => ResponseMode::Query,
-        Some("form_post")
-            if url::Url::parse(&delivery.redirect_uri)
-                .is_ok_and(|u| matches!(u.scheme(), "http" | "https")) =>
-        {
-            ResponseMode::FormPost
-        }
-        Some("form_post") => {
-            return fail(
-                &delivery,
-                InvalidRequest,
-                "response_mode=form_post needs an http or https redirect_uri",
-            );
-        }
-        Some(_) => return fail(&delivery, InvalidRequest, "unsupported response_mode"),
-    };
     if query.has_duplicate() {
         return fail(&delivery, InvalidRequest, "a parameter is repeated");
-    }
-    if query.get("request").is_some() {
-        return fail(
-            &delivery,
-            RequestNotSupported,
-            "request objects are not supported",
-        );
-    }
-    if query.get("request_uri").is_some() {
-        return fail(
-            &delivery,
-            RequestUriNotSupported,
-            "request_uri is not supported",
-        );
     }
     match query.get("response_type") {
         None => return fail(&delivery, InvalidRequest, "response_type is missing"),
@@ -277,9 +310,7 @@ pub(crate) fn validate(
             );
         }
     }
-    if !registered_or(client.grant_types.as_deref(), "authorization_code")
-        || !registered_or(client.response_types.as_deref(), "code")
-    {
+    if !code_flow_client(client) {
         return fail(
             &delivery,
             UnauthorizedClient,
@@ -385,6 +416,7 @@ pub(crate) fn validate(
     Ok(AuthorizeRequest {
         client_id: client_id.unwrap_or_default().to_string(),
         delivery,
+        redirect_uri_sent,
         scope,
         code_challenge,
         prompt,
@@ -401,22 +433,357 @@ pub(crate) fn validate(
     })
 }
 
-fn checked_redirect_uri(query: &AuthorizeQuery, client: &OAuthClient) -> Result<String, PageError> {
+/// The registration `query` names, when `client` is it.
+fn named_client<'a>(
+    query: &AuthorizeQuery,
+    client: Option<&'a OAuthClient>,
+) -> Result<&'a OAuthClient, AuthorizeError> {
+    if query.count("client_id") > 1 {
+        return Err(AuthorizeError::Page(PageError::DuplicateParameter(
+            "client_id",
+        )));
+    }
+    let client_id = query.client_id();
+    client
+        .filter(|c| client_id.is_some() && c.client_id.as_deref() == client_id)
+        .ok_or(AuthorizeError::Page(PageError::UnknownClient))
+}
+
+/// Where the response to `query` goes, and whether it sent `redirect_uri`.
+fn delivery(
+    query: &AuthorizeQuery,
+    client: &OAuthClient,
+) -> Result<(Delivery, bool), AuthorizeError> {
+    let (redirect_uri, redirect_uri_sent) =
+        checked_redirect_uri(query, client).map_err(AuthorizeError::Page)?;
+    let state = (query.count("state") == 1)
+        .then(|| query.get("state").map(str::to_string))
+        .flatten();
+    let mut delivery = Delivery {
+        redirect_uri,
+        mode: ResponseMode::Query,
+        state,
+    };
+    let fail = |delivery: Delivery, description| {
+        Err(AuthorizeError::Redirect(RedirectError {
+            delivery,
+            error: ErrorCode::InvalidRequest,
+            description,
+        }))
+    };
+    if query.count("response_mode") > 1 {
+        return fail(delivery, "response_mode is repeated");
+    }
+    delivery.mode = match query.get("response_mode") {
+        None | Some("query") => ResponseMode::Query,
+        Some("form_post")
+            if url::Url::parse(&delivery.redirect_uri)
+                .is_ok_and(|u| matches!(u.scheme(), "http" | "https")) =>
+        {
+            ResponseMode::FormPost
+        }
+        Some("form_post") => {
+            return fail(
+                delivery,
+                "response_mode=form_post needs an http or https redirect_uri",
+            );
+        }
+        Some(_) => return fail(delivery, "unsupported response_mode"),
+    };
+    Ok((delivery, redirect_uri_sent))
+}
+
+/// Resolves a request object (OIDC Core section 6): `None` when the request carries neither
+/// `request` nor `request_uri`, else the query with the verified object's parameters in place of
+/// its own and without `request` and `request_uri`. Refusals go where the query alone says.
+pub(crate) async fn expand(
+    oauth: &NativeOAuth,
+    query: &AuthorizeQuery,
+    client: Option<&OAuthClient>,
+    ip: Option<std::net::IpAddr>,
+) -> Result<Option<AuthorizeQuery>, AuthorizeError> {
+    use ErrorCode::{InvalidRequest, InvalidRequestObject, InvalidRequestUri};
+    let (by_value, by_reference) = (query.get("request"), query.get("request_uri"));
+    // `validate` refuses a repeated parameter.
+    if (by_value.is_none() && by_reference.is_none()) || query.has_duplicate() {
+        return Ok(None);
+    }
+    let client = named_client(query, client)?;
+    let refuse = |error, description, reason: &str| {
+        tracing::info!(reason, "authorization request object refused");
+        refusal(query, client, error, description)
+    };
+    // Nothing is fetched or verified for a request no object could make answerable: the
+    // object may supply a missing `redirect_uri`, never repair a wrong one.
+    match delivery(query, client) {
+        Err(AuthorizeError::Page(PageError::MissingRedirectUri)) | Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    if !code_flow_client(client) {
+        return Err(refuse(
+            ErrorCode::UnauthorizedClient,
+            "the client is not registered for the authorization code flow",
+            "no code grant",
+        ));
+    }
+    let object = match (by_value, by_reference) {
+        (Some(_), Some(_)) => {
+            return Err(refuse(
+                InvalidRequest,
+                "request and request_uri are both present",
+                "both present",
+            ));
+        }
+        (Some(object), None) if object.len() > MAX_REQUEST_OBJECT_BYTES => {
+            return Err(refuse(
+                InvalidRequestObject,
+                "the request object is larger than 8 KiB",
+                "too large",
+            ));
+        }
+        (Some(object), None) => object.to_string(),
+        (None, Some(uri)) => fetch_request_uri(oauth, client, uri, ip)
+            .await
+            .map_err(|why| refuse(InvalidRequestUri, "request_uri can't be used", why))?,
+        (None, None) => return Ok(None),
+    };
+    let claims = verify_object(oauth, client, &object)
+        .await
+        .map_err(|why| refuse(InvalidRequestObject, "the request object is not valid", why))?;
+    merge(query, &claims, &oauth.issuer, Utc::now().timestamp())
+        .map(Some)
+        .map_err(|(error, description)| refuse(error, description, description))
+}
+
+/// `error` at the query's redirect URI, or the page error that leaves none.
+fn refusal(
+    query: &AuthorizeQuery,
+    client: &OAuthClient,
+    error: ErrorCode,
+    description: &'static str,
+) -> AuthorizeError {
+    let delivery = match delivery(query, client) {
+        Ok((delivery, _)) => delivery,
+        Err(AuthorizeError::Redirect(e)) => e.delivery,
+        Err(page @ AuthorizeError::Page(_)) => return page,
+    };
+    AuthorizeError::Redirect(RedirectError {
+        delivery,
+        error,
+        description,
+    })
+}
+
+/// The compact JWT at `uri`, one of the client's registered `request_uris`, fetched through
+/// `outbound` within the client's fetch limit.
+async fn fetch_request_uri(
+    oauth: &NativeOAuth,
+    client: &OAuthClient,
+    uri: &str,
+    ip: Option<std::net::IpAddr>,
+) -> Result<String, &'static str> {
+    let registered = client
+        .extra
+        .get(REQUEST_URIS_FIELD)
+        .and_then(Value::as_array)
+        .is_some_and(|uris| uris.iter().any(|r| r.as_str() == Some(uri)));
+    if !registered {
+        return Err("request_uri is not registered for the client");
+    }
+    let allow_private = oauth.allow_private_targets;
+    let url = url::Url::parse(uri).map_err(|_| "registered request_uri is malformed")?;
+    crate::outbound::check_target(&url, allow_private)
+        .map_err(|_| "registered request_uri is not an allowed target")?;
+    if !oauth
+        .request_uri_fetches
+        .admit(client.client_id.as_deref().unwrap_or_default(), ip)
+    {
+        return Err("request_uri fetch limit reached");
+    }
+    let resp = crate::outbound::get_ok(
+        crate::outbound::client(allow_private),
+        url.as_str(),
+        Some("application/oauth-authz-req+jwt"),
+        REQUEST_URI_TIMEOUT,
+    )
+    .await
+    .map_err(|_| "request_uri fetch failed")?;
+    let body = crate::outbound::read_capped(resp, MAX_REQUEST_URI_BODY_BYTES)
+        .await
+        .map_err(|_| "request_uri body is over 16 KiB or unreadable")?;
+    let object = String::from_utf8(body)
+        .map(|b| b.trim().to_string())
+        .map_err(|_| "request_uri body is not UTF-8")?;
+    if object.len() > MAX_REQUEST_OBJECT_BYTES {
+        return Err("the fetched request object is larger than 8 KiB");
+    }
+    Ok(object)
+}
+
+/// The claims of `object` once it verifies as a JWS under the client's registered keys: RS256 or
+/// ES256, never `none`, an HMAC or a JWE.
+async fn verify_object(
+    oauth: &NativeOAuth,
+    client: &OAuthClient,
+    object: &str,
+) -> Result<Value, &'static str> {
+    match object.split('.').count() {
+        3 => {}
+        5 => return Err("encrypted request object"),
+        _ => return Err("not a compact JWS"),
+    }
+    let header: Value = object
+        .split('.')
+        .next()
+        .and_then(|h| URL_SAFE_NO_PAD.decode(h).ok())
+        .and_then(|h| serde_json::from_slice(&h).ok())
+        .ok_or("malformed header")?;
+    if header.get("enc").is_some() {
+        return Err("encrypted request object");
+    }
+    match header.get("typ") {
+        None => {}
+        Some(Value::String(typ)) if OBJECT_TYPES.iter().any(|t| t.eq_ignore_ascii_case(typ)) => {}
+        Some(_) => return Err("typ is not JWT or oauth-authz-req+jwt"),
+    }
+    let alg = header.get("alg").and_then(Value::as_str);
+    if alg.is_none_or(|a| a == "none") {
+        return Err("unsigned request object");
+    }
+    if let Some(Value::String(registered)) = client.extra.get(REQUEST_OBJECT_ALG_FIELD)
+        && !registered.is_empty()
+        && alg != Some(registered.as_str())
+    {
+        return Err("alg is not the client's request_object_signing_alg");
+    }
+    let client_id = client.client_id.as_deref().unwrap_or_default();
+    assertion::verify_with_client_keys(oauth, client_id, &client.extra, object).await
+}
+
+/// `query` with the parameters of the verified object `claims` in place of its own, and without
+/// `request` and `request_uri`. `now` is unix seconds.
+fn merge(
+    query: &AuthorizeQuery,
+    claims: &Value,
+    issuer: &str,
+    now: i64,
+) -> Result<AuthorizeQuery, (ErrorCode, &'static str)> {
+    let refuse = |description| Err((ErrorCode::InvalidRequestObject, description));
+    let Some(object) = claims.as_object() else {
+        return refuse("the request object's payload is not a JSON object");
+    };
+    let text = |name| object.get(name).and_then(Value::as_str);
+    if object.contains_key("request") || object.contains_key("request_uri") {
+        return refuse("the request object carries request or request_uri");
+    }
+    let client_id = query.client_id().unwrap_or_default();
+    if text("client_id") != Some(client_id) {
+        return refuse("the request object's client_id is missing or not the query's");
+    }
+    if text("response_type").is_none() || text("response_type") != query.get("response_type") {
+        return refuse("the request object's response_type is missing or not the query's");
+    }
+    if object
+        .get("iss")
+        .is_some_and(|iss| iss.as_str() != Some(client_id))
+    {
+        return refuse("the request object's iss is not the client_id");
+    }
+    let aud_ok = match object.get("aud") {
+        None => true,
+        Some(Value::String(aud)) => aud == issuer,
+        Some(Value::Array(aud)) => aud.iter().any(|a| a.as_str() == Some(issuer)),
+        Some(_) => false,
+    };
+    if !aud_ok {
+        return refuse("the request object's aud does not name the issuer");
+    }
+    if let Some(exp) = object.get("exp")
+        && assertion::numeric(exp).is_none_or(|exp| exp + assertion::SKEW_SECS < now)
+    {
+        return refuse("the request object expired");
+    }
+    if let Some(nbf) = object.get("nbf")
+        && assertion::numeric(nbf).is_none_or(|nbf| nbf > now + assertion::SKEW_SECS)
+    {
+        return refuse("the request object is not valid yet");
+    }
+
+    let mut pairs: Vec<(String, String)> = query
+        .pairs
+        .iter()
+        .filter(|(k, _)| k != "request" && k != "request_uri")
+        .cloned()
+        .collect();
+    for (name, value) in object {
+        let name = name.as_str();
+        let values = if OBJECT_STRING_PARAMS.contains(&name) {
+            match value {
+                Value::String(v) => vec![v.clone()],
+                _ => return refuse("a request object parameter is not a string"),
+            }
+        } else if name == "max_age" {
+            match value {
+                Value::String(v) => vec![v.clone()],
+                Value::Number(n) if n.as_u64().is_some() => vec![n.to_string()],
+                _ => return refuse("the request object's max_age is not a non-negative integer"),
+            }
+        } else if REPEATABLE.contains(&name) {
+            match value {
+                Value::String(v) => vec![v.clone()],
+                Value::Array(list) => match list
+                    .iter()
+                    .map(|v| v.as_str().map(str::to_string))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    Some(list) => list,
+                    None => return refuse("a request object resource or audience is not a string"),
+                },
+                _ => return refuse("a request object resource or audience is not a string"),
+            }
+        } else {
+            continue;
+        };
+        pairs.retain(|(k, _)| k != name);
+        pairs.extend(values.into_iter().map(|v| (name.to_string(), v)));
+    }
+    let merged = AuthorizeQuery { pairs };
+    // OIDC Core 6.1: an OpenID request keeps `openid` in the query's `scope`.
+    let openid = |q: &AuthorizeQuery| space_list(q.get("scope")).iter().any(|s| s == "openid");
+    if openid(query) != openid(&merged) {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "the query's scope must hold openid exactly when the request object's does",
+        ));
+    }
+    Ok(merged)
+}
+
+/// The redirect URI and whether the request sent it.
+fn checked_redirect_uri(
+    query: &AuthorizeQuery,
+    client: &OAuthClient,
+) -> Result<(String, bool), PageError> {
     if query.count("redirect_uri") > 1 {
         return Err(PageError::DuplicateParameter("redirect_uri"));
     }
+    let registered = client.redirect_uris.as_deref().unwrap_or_default();
     let Some(requested) = query.get("redirect_uri") else {
-        return Err(PageError::MissingRedirectUri);
+        // RFC 6749 3.1.2.3 allows the default; OIDC Core 3.1.2.1 requires the parameter.
+        let openid = space_list(query.get("scope")).iter().any(|s| s == "openid");
+        return match registered {
+            [only] if !openid => Ok((only.clone(), false)),
+            _ => Err(PageError::MissingRedirectUri),
+        };
     };
     if !is_acceptable_redirect_uri(requested) {
         return Err(PageError::InvalidRedirectUri);
     }
-    let registered = client.redirect_uris.as_deref().unwrap_or_default();
     if registered
         .iter()
         .any(|r| redirect_uri_matches(requested, r))
     {
-        Ok(requested.to_string())
+        Ok((requested.to_string(), true))
     } else {
         Err(PageError::UnregisteredRedirectUri)
     }
@@ -472,6 +839,11 @@ fn loopback_host(authority: &str) -> Option<&'static str> {
                 })
         })
     })
+}
+
+fn code_flow_client(client: &OAuthClient) -> bool {
+    registered_or(client.grant_types.as_deref(), "authorization_code")
+        && registered_or(client.response_types.as_deref(), "code")
 }
 
 /// Whether `registered` names `value`; an empty or missing list stands for `value` alone, as
