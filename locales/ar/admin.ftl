@@ -99,7 +99,7 @@ admin-error-back = العودة إلى حالة الإدارة
 
 # قائمة العملاء (clients_list.html)
 admin-clients-page-title = عملاء OAuth2
-admin-clients-subtitle = الأطراف المعتمِدة المُسجَّلة في Hydra.
+admin-clients-subtitle = أطراف OAuth2 المعتمِدة المُسجَّلة.
 admin-clients-action-new = عميل جديد
 admin-clients-search-placeholder = البحث باسم العميل أو المعرّف
 admin-clients-filter-all-types = جميع الأنواع
@@ -146,9 +146,9 @@ admin-client-field-redirect-uris = معرّفات إعادة التوجيه (URI
 admin-client-field-redirect-uris-hint = واحد في كل سطر (أو مفصولة بفواصل).
 admin-client-field-post-logout-uris = معرّفات إعادة التوجيه بعد تسجيل الخروج
 admin-client-section-logout-fanout = توزيع تسجيل الخروج في OIDC
-admin-client-section-logout-fanout-desc = عندما ينهي المستخدم جلسته عبر Forseti، يُخطر Hydra العملاء على هذه المعرّفات ليتمكّن كل تطبيق من مسح جلسته المحلية. اتركه فارغًا لاستثناء هذا العميل من التوزيع.
+admin-client-section-logout-fanout-desc = عندما ينهي المستخدم جلسته عبر Forseti، يُخطر خادم التفويض العملاء على هذه المعرّفات ليتمكّن كل تطبيق من مسح جلسته المحلية. اتركه فارغًا لاستثناء هذا العميل من التوزيع.
 admin-client-field-backchannel-uri = معرّف تسجيل الخروج عبر القناة الخلفية
-admin-client-field-backchannel-uri-hint = يرسل Hydra عبر POST رمز تسجيل خروج موقّعًا هنا (من خادم إلى خادم). عادةً ما يكون ذا معنى فقط لتطبيقات الويب المُقدَّمة من الخادم وواجهات BFF.
+admin-client-field-backchannel-uri-hint = يرسل خادم التفويض عبر POST رمز تسجيل خروج موقّعًا هنا (من خادم إلى خادم). عادةً ما يكون ذا معنى فقط لتطبيقات الويب المُقدَّمة من الخادم وواجهات BFF.
 admin-client-field-backchannel-sid-prefix = يتطلب مطالبة
 admin-client-field-backchannel-sid-suffix = في رمز تسجيل الخروج عبر القناة الخلفية
 admin-client-field-backchannel-sid-short = مطالبة
@@ -171,7 +171,7 @@ admin-client-field-jwks-hint = لـ private_key_jwt: الصق مجموعة JWK �
 admin-client-field-request-uris = عناوين URI لكائنات الطلب
 admin-client-field-request-uris-hint = عنوان https واحد في كل سطر. لا يرسل العميل request_uri إلا بأحد هذه العناوين، ويوقّع كائنات الطلب بالمفاتيح أعلاه.
 admin-client-field-audience = قائمة السماح للجمهور
-admin-client-field-audience-hint-short = واحد في كل سطر. يتطلب Hydra تسجيل قيم الجمهور مسبقًا هنا.
+admin-client-field-audience-hint-short = واحد في كل سطر. لا يستطيع العميل أن يطلب إلا قيم الجمهور المسجَّلة هنا.
 admin-client-field-require-pkce = يتطلب PKCE (للعلم)
 admin-client-field-skip-consent = عميل موثوق (تخطّي شاشة الموافقة)
 admin-client-field-webhook-url = رابط خطاف حذف الحساب
@@ -646,13 +646,14 @@ admin-client-field-response-types-hint-part2 = (رمز التفويض) أو
 admin-client-field-response-types-hint-part3 = (بيانات اعتماد العميل).
 
 # client_form.html - تلميح الجمهور (شيفرة: audience=<value>)
-admin-client-field-audience-hint-part1 = واحد في كل سطر. يتطلب Hydra تسجيل قيم الجمهور مسبقًا هنا (فهو لا يدعم RFC 8707 بعد). يمرّر العملاء
+admin-client-field-audience-hint-part1 = واحد في كل سطر. لا يستطيع العميل أن يطلب إلا قيم الجمهور المسجَّلة هنا. يمرّر العملاء
 admin-client-field-audience-hint-part2 = في طلب التفويض.
 
 # client_form.html - تلميح PKCE (شيفرة: hydra.yml, oauth2.pkce.enforced_for_public_clients)
 admin-client-field-pkce-hint-part1 = يعيش الفرض العام في
 admin-client-field-pkce-hint-part2 = (
 admin-client-field-pkce-hint-part3 = ). هذه العلامة لنيّة المشغّل.
+admin-client-field-pkce-hint-native = العملاء العامّون (طريقة مصادقة none عند نقطة نهاية الرموز) يحتاجون دائمًا إلى PKCE. هذه العلامة لنيّة المشغّل.
 
 # client_form.html + client_show.html - تلميح خطاف الويب (شيفرة: account-purged, /.well-known/webhook-jwks.json)
 admin-client-field-webhook-hint-part1 = عندما يحذف مستخدم نفسه، يرسل Forseti عبر POST رمز حدث أمني RFC 8417 (RISC
@@ -671,6 +672,7 @@ admin-client-discovery-error-part2 = .
 # client_show.html - مقدمة قسم التعديل (شيفرة: PUT /admin/clients/<id>)
 admin-client-edit-intro-part1 = حدّث حقول العميل أدناه. تُدفَع التغييرات عبر واجهة
 admin-client-edit-intro-part2 = في Hydra؛ تُحفظ الحقول غير ذات الصلة.
+admin-client-edit-intro-native = حدّث حقول العميل أدناه؛ تُحفظ الحقول غير ذات الصلة.
 
 # client_type_picker.html - وصف التطبيقات الشائعة (شيفرة: YOUR_DOMAIN, PROVIDER_NAME)
 admin-client-type-popular-desc-part1 = مُعبّأ مسبقًا لتطبيق معروف. تستخدم الروابط عناصر نائبة

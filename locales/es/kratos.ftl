@@ -116,3 +116,4 @@ kratos-4070006 = El código de verificación no es válido o ya se ha usado. Int
 # --- Limitación de intentos (9000xxx) ---
 kratos-9000001 = Hay demasiados intentos de inicio de sesión en este momento. Inténtelo de nuevo en unos minutos.
 kratos-9000002 = No se pudo iniciar sesión con el proveedor. Inténtelo de nuevo.
+kratos-9000003 = Este método de inicio de sesión está desactivado tras demasiados intentos fallidos. Recupere su cuenta o pida a un administrador que restablezca su segundo factor.

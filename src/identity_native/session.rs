@@ -185,6 +185,24 @@ pub(super) async fn create(
     lifespan: chrono::Duration,
     device: Device<'_>,
 ) -> Result<Issued> {
+    let (row, issued) = new_row(identity_id, method, provider, aal, lifespan, device)?;
+    db_interact!(db, |c| {
+        diesel::insert_into(identity_sessions::table)
+            .values(&row)
+            .execute(c)
+    })?;
+    Ok(issued)
+}
+
+/// The row [`create`] inserts, and its id and token.
+pub(super) fn new_row(
+    identity_id: &str,
+    method: &str,
+    provider: Option<&str>,
+    aal: Aal,
+    lifespan: chrono::Duration,
+    device: Device<'_>,
+) -> Result<(SessionRow, Issued)> {
     let aal = storable(aal)?;
     let now = chrono::Utc::now();
     let expires = now
@@ -211,12 +229,7 @@ pub(super) async fn create(
         user_agent: device.user_agent.map(crate::audit::cap_user_agent),
     };
     let id = row.id.clone();
-    db_interact!(db, |c| {
-        diesel::insert_into(identity_sessions::table)
-            .values(&row)
-            .execute(c)
-    })?;
-    Ok(Issued { id, token })
+    Ok((row, Issued { id, token }))
 }
 
 /// How [`record_method`] ended.
@@ -764,7 +777,7 @@ pub(super) fn logout_token(key: &MacKey, session_id: &str) -> String {
 }
 
 impl NativeBackend {
-    fn session_lifespan(&self) -> chrono::Duration {
+    pub(super) fn session_lifespan(&self) -> chrono::Duration {
         chrono::Duration::hours(i64::from(self.settings.session_lifespan_hours))
     }
 

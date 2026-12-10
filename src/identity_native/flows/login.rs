@@ -2,22 +2,26 @@
 //! factor.
 
 use anyhow::{Result, anyhow};
+use diesel::prelude::*;
+use diesel::result::Error as DieselError;
 use webauthn_rs::prelude::AuthenticationResult;
 
-use super::{FlowRecord, Submission, SubmitOutcome, Submitted};
+use super::{FINISHED, FlowRecord, Submission, SubmitOutcome, Submitted};
 use crate::argon2_pool::HashError;
 use crate::audit::{AuditEvent, action, target_kind};
 use crate::backend::identity::Aal;
 use crate::identity_native::failures::{self, Charge, Factor};
 use crate::identity_native::lookup::{self, LookupConfig};
 use crate::identity_native::password::{self, PasswordConfig};
-use crate::identity_native::session::{self, SessionRow, StepUp};
+use crate::identity_native::session::{self, Device, Issued, SessionRow, StepUp};
 use crate::identity_native::store::keys::{self, Key, KeyKind, KeyUsed};
 use crate::identity_native::store::{self, IdentityRow};
 use crate::identity_native::totp::{self, TotpConfig};
 use crate::identity_native::ui::Message;
 use crate::identity_native::webauthn::{self, Refusal, Slot};
 use crate::identity_native::{NativeBackend, errors};
+use crate::schema::{identities, identity_credentials, identity_flows, identity_sessions};
+use crate::serialized_txn;
 
 /// Kratos's message ids and English texts for the outcomes below.
 pub(super) const INVALID_CREDENTIALS: (u64, &str) = (
@@ -41,6 +45,20 @@ const THROTTLED: (u64, &str) = (
     9_000_001,
     "Too many sign-in attempts right now. Please try again in a few minutes.",
 );
+/// Forseti's own id: Kratos has no permanent lockout.
+const DISABLED: (u64, &str) = (
+    9_000_003,
+    "This sign-in method is disabled after too many failed attempts. Recover your account or ask an administrator to reset your second factor.",
+);
+
+/// The answer to a second-factor attempt [`failures::charge`] refused with `reason`.
+fn refused_factor(reason: &str) -> (u64, &'static str) {
+    if reason == "disabled" {
+        DISABLED
+    } else {
+        THROTTLED
+    }
+}
 
 /// Read-compare-swap rounds before a contended credential update gives up.
 const SWAP_ATTEMPTS: usize = 3;
@@ -245,7 +263,8 @@ async fn password_login(backend: &NativeBackend, mut s: Submission<'_>) -> Resul
         return reject(backend, s.flow, THROTTLED, vec![event]).await;
     }
     let target = store::login_target(&backend.db, &identifier).await?;
-    let (row, config) = target.map_or((None, None), |(r, c)| (Some(r), c));
+    let (row, credential) = target.map_or((None, None), |(r, c)| (Some(r), c));
+    let (config, version) = credential.map_or((None, None), |(c, v)| (Some(c), Some(v)));
     let phc = phc_of(config.as_deref())?;
     let charge = match row.as_ref().filter(|_| phc.is_some()) {
         Some(known) => match failures::charge(&backend.db, &known.id, Factor::Password).await? {
@@ -255,32 +274,123 @@ async fn password_login(backend: &NativeBackend, mut s: Submission<'_>) -> Resul
         None => None,
     };
     let matched = password_matches(backend, password, phc).await;
-    let Some(matches) = settle(backend, charge, matched, |m| *m).await? else {
-        return reject(backend, s.flow, THROTTLED, Vec::new()).await;
-    };
-    let row = match row {
-        Some(row) if matches && store::is_active(&row) => row,
-        other => {
-            let event = failed_event(&s.flow, other.as_ref(), "password", "invalid_credentials");
+    // A match is settled only once the session is issued or refused.
+    let (row, version) = match (matched, row, version) {
+        (Ok(Some(true)), Some(row), Some(version)) => (row, version),
+        (matched, row, _) => {
+            if settle(backend, charge, matched, |m| *m).await?.is_none() {
+                return reject(backend, s.flow, THROTTLED, Vec::new()).await;
+            }
+            let event = failed_event(&s.flow, row.as_ref(), "password", "invalid_credentials");
             return reject(backend, s.flow, INVALID_CREDENTIALS, vec![event]).await;
         }
     };
-    if row.email_verified_at.is_none() {
-        let event = failed_event(&s.flow, Some(&row), "password", "address_not_verified");
-        return reject(backend, s.flow, NOT_VERIFIED, vec![event]).await;
+    let refused = if !store::is_active(&row) {
+        Some((INVALID_CREDENTIALS, "invalid_credentials"))
+    } else if row.email_verified_at.is_none() {
+        Some((NOT_VERIFIED, "address_not_verified"))
+    } else {
+        None
+    };
+    if let Some((message, reason)) = refused {
+        if let Some(charge) = &charge {
+            failures::record_success(&backend.db, charge).await?;
+        }
+        let event = failed_event(&s.flow, Some(&row), "password", reason);
+        return reject(backend, s.flow, message, vec![event]).await;
     }
-    if !s.flow.finish(&backend.db).await? {
-        return Ok(expired());
-    }
-    let issued = backend
-        .issue_session(&row.id, "password", None, Aal::Aal1, s.device)
-        .await?;
+    let issued = issue_after_password(backend, &mut s.flow, &row.id, version, s.device).await;
+    // A stale read verified the old hash: neither a failure nor a success.
+    let issued = settle(backend, charge, issued, |i| {
+        (!matches!(i, PasswordSession::Stale)).then_some(true)
+    })
+    .await?;
+    let issued = match issued {
+        PasswordSession::Issued(issued) => issued,
+        PasswordSession::FlowUsed => return Ok(expired()),
+        PasswordSession::Stale => {
+            let event = failed_event(&s.flow, Some(&row), "password", "stale");
+            return reject(backend, s.flow, INVALID_CREDENTIALS, vec![event]).await;
+        }
+    };
     let event = login_event(&s.flow, &row, &issued.id, "password");
     Ok(signed_in(
         return_to(&s.flow),
         vec![backend.session_set_cookie(&issued.token)],
         vec![event],
     ))
+}
+
+/// How [`issue_after_password`] ended; nothing is written unless `Issued`.
+enum PasswordSession {
+    Issued(Issued),
+    /// The identity is gone or inactive, or its password credential moved past the version read.
+    Stale,
+    /// Another request finished the flow first.
+    FlowUsed,
+}
+
+/// Finish `flow` and issue the AAL1 password session under the identity row lock, while the
+/// identity is active and its password credential is still at `version`, the one verified.
+async fn issue_after_password(
+    backend: &NativeBackend,
+    flow: &mut FlowRecord,
+    identity_id: &str,
+    version: i32,
+    device: Device<'_>,
+) -> Result<PasswordSession> {
+    let (session, issued) = session::new_row(
+        identity_id,
+        "password",
+        None,
+        Aal::Aal1,
+        backend.session_lifespan(),
+        device,
+    )?;
+    let (id, flow_id) = (identity_id.to_string(), flow.row.id.clone());
+    let outcome = serialized_txn!(backend.db, Option<bool>, DieselError, |c| {
+        if store::identity_lock(id.clone()).execute(c)? == 0 {
+            return Ok(None);
+        }
+        let row: IdentityRow = identities::table
+            .find(&id)
+            .select(IdentityRow::as_select())
+            .first(c)?;
+        let current: Option<i32> = identity_credentials::table
+            .filter(identity_credentials::identity_id.eq(&id))
+            .filter(identity_credentials::kind.eq("password"))
+            .select(identity_credentials::version)
+            .first(c)
+            .optional()?;
+        if !store::is_active(&row) || current != Some(version) {
+            return Ok(None);
+        }
+        let claimed = diesel::update(
+            identity_flows::table
+                .find(&flow_id)
+                .filter(identity_flows::state.ne(FINISHED)),
+        )
+        .set((
+            identity_flows::state.eq(FINISHED),
+            identity_flows::version.eq(identity_flows::version + 1),
+        ))
+        .execute(c)?;
+        if claimed == 0 {
+            return Ok(Some(false));
+        }
+        diesel::insert_into(identity_sessions::table)
+            .values(&session)
+            .execute(c)?;
+        Ok(Some(true))
+    })?;
+    Ok(match outcome {
+        None => PasswordSession::Stale,
+        Some(false) => PasswordSession::FlowUsed,
+        Some(true) => {
+            flow.row.state = FINISHED.to_string();
+            PasswordSession::Issued(issued)
+        }
+    })
 }
 
 /// Limiter key of an identity's passkey attempts, apart from its second-factor attempts.
@@ -449,7 +559,7 @@ async fn refresh_passkey(
         Ok(charge) => charge,
         Err(reason) => {
             let event = failed_event(&s.flow, Some(&row), "passkey", reason);
-            return reject(backend, s.flow, THROTTLED, vec![event]).await;
+            return reject(backend, s.flow, refused_factor(reason), vec![event]).await;
         }
     };
     let used = async {
@@ -528,7 +638,7 @@ async fn second_factor(
         Ok(charge) => Some(charge),
         Err(reason) => {
             let event = failed_event(&s.flow, Some(&row), method, reason);
-            return reject(backend, s.flow, THROTTLED, vec![event]).await;
+            return reject(backend, s.flow, refused_factor(reason), vec![event]).await;
         }
     };
     if let Some(response) = key_response {
@@ -1561,7 +1671,7 @@ mod tests {
             &[("method", "totp"), ("totp_code", &code)],
         )
         .await;
-        assert_eq!(messages(&backend, &id).await.0, [9_000_001]);
+        assert_eq!(messages(&backend, &id).await.0, [9_000_003]);
         assert!(actions(&done)[0].contains("disabled"));
         assert_eq!(failures::count_of(&db, &identity, Factor::Totp).await, 100);
         submit(
@@ -2506,5 +2616,120 @@ mod tests {
         assert_eq!(done.outcome, SubmitOutcome::Page);
         assert!(done.audit.is_empty());
         assert_eq!(messages(&backend, &id).await.0, [9_000_001]);
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Change {
+        Password,
+        Recovery,
+    }
+
+    /// A password sign-in that has read the credential and waits for a hashing permit while
+    /// `change` commits, then finishes with [`PASSWORD`].
+    async fn login_across(db: DbPool, change: Change) {
+        const NEW_PASSWORD: &str = "violet staircase 42";
+        let backend = NativeBackend::new(
+            &AppConfig::test_fixture(),
+            &db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        );
+        let email = format!("{}@x.test", uuid::Uuid::new_v4());
+        let identity = identity_with_password(&db, &email, true).await;
+        let config = serde_json::to_string(&PasswordConfig {
+            hashed_password: password::hash(&backend.hash_permits, NEW_PASSWORD.to_string())
+                .await
+                .unwrap(),
+        })
+        .unwrap();
+        let acting = backend
+            .issue_session(&identity, "password", None, Aal::Aal1, DEVICE)
+            .await
+            .unwrap();
+
+        let all = u32::try_from(backend.hash_permits.available_permits()).unwrap();
+        let held = backend
+            .hash_permits
+            .clone()
+            .acquire_many_owned(all)
+            .await
+            .unwrap();
+        let browser = Browser::new();
+        let id = start(&backend, &browser, InitParams::default()).await;
+        let login = {
+            let (backend, browser, id, email) =
+                (backend.clone(), browser.clone(), id.clone(), email.clone());
+            tokio::spawn(async move { password(&backend, &browser, &id, &email, PASSWORD).await })
+        };
+        // The attempt is charged after the credential read and before the hash.
+        while failures::count_of(&db, &identity, Factor::Password).await == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let kept = match change {
+            Change::Password => {
+                let writer = store::Writer {
+                    identity_id: &identity,
+                    session_id: &acting.id,
+                    verified_only: false,
+                };
+                let written = store::write_credential(&db, writer, "password", &config, true);
+                assert_eq!(written.await.unwrap(), Ok(true));
+                vec![acting.id.clone()]
+            }
+            Change::Recovery => {
+                store::verify_recovered(&db, &identity, &email, true)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                Vec::new()
+            }
+        };
+        drop(held);
+        let done = login.await.unwrap();
+
+        assert_eq!(done.outcome, SubmitOutcome::Page, "{change:?}");
+        assert!(session_cookie(&done).is_none());
+        assert_eq!(messages(&backend, &id).await.0, [4_000_006]);
+        let audit = actions(&done);
+        assert!(audit[0].contains("auth.login_failed"), "{}", audit[0]);
+        assert!(audit[0].contains("stale"), "{}", audit[0]);
+        let live: Vec<String> = session::live_for_identity(&db, &identity, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(live, kept, "{change:?}");
+        assert_eq!(
+            failures::count_of(&db, &identity, Factor::Password).await,
+            0,
+            "not counted as a failure"
+        );
+
+        // The flow stays usable, like after a wrong password.
+        let current = match change {
+            Change::Password => NEW_PASSWORD,
+            Change::Recovery => PASSWORD,
+        };
+        let done = password(&backend, &browser, &id, &email, current).await;
+        assert!(session_cookie(&done).is_some(), "{change:?}");
+        store::delete(&db, &identity).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_login_that_read_the_old_hash_gets_no_session_after_a_password_change() {
+        login_across(crate::db::test_pool().await, Change::Password).await;
+    }
+
+    #[tokio::test]
+    async fn a_login_that_read_the_old_hash_gets_no_session_after_recovery() {
+        login_across(crate::db::test_pool().await, Change::Recovery).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    async fn a_login_that_read_the_old_hash_gets_no_session_on_postgres() {
+        for change in [Change::Password, Change::Recovery] {
+            login_across(crate::db::test_postgres_pool().await, change).await;
+        }
     }
 }

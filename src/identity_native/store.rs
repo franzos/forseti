@@ -377,12 +377,12 @@ pub(super) async fn find_by_email(db: &DbPool, email: &str) -> Result<Option<(Id
     Ok(one(db, row).await?.map(|identity| (identity, verified)))
 }
 
-/// The identity holding `email` and its password credential config, in one query so a known and
-/// an unknown address cost the same round trips.
+/// The identity holding `email` and its password credential config with its version, in one
+/// query so a known and an unknown address cost the same round trips.
 pub(super) async fn login_target(
     db: &DbPool,
     email: &str,
-) -> Result<Option<(IdentityRow, Option<String>)>> {
+) -> Result<Option<(IdentityRow, Option<(String, i32)>)>> {
     let norm = email_norm(email);
     Ok(db_interact!(db, |conn| {
         identities::table
@@ -394,7 +394,7 @@ pub(super) async fn login_target(
             .filter(identities::email_norm.eq(&norm))
             .select((
                 IdentityRow::as_select(),
-                identity_credentials::config.nullable(),
+                (identity_credentials::config, identity_credentials::version).nullable(),
             ))
             .first(conn)
             .optional()
@@ -1558,7 +1558,8 @@ pub(super) struct Reset {
 /// whose address was never verified before loses its live sessions, every credential and
 /// WebAuthn key, every provider link, its offline passphrase, its outstanding codes and its
 /// pending address changes, in the same transaction; `end_sessions`, set by a completed recovery,
-/// revokes the live sessions of any identity and clears its failure counts. The row afterwards and the reset, if one happened; `None`
+/// revokes the live sessions of any identity, clears its failure counts and bumps its password
+/// credential's version. The row afterwards and the reset, if one happened; `None`
 /// when the identity is gone or holds another address now.
 pub(super) async fn verify_recovered(
     db: &DbPool,
@@ -1586,6 +1587,14 @@ pub(super) async fn verify_recovered(
             let first: Option<String> = target.select(identities::first_verified_at).first(c)?;
             if end_sessions {
                 failures::clear_in(c, &id, &Factor::ALL)?;
+                // A password sign-in that verified the hash before this commits issues no session.
+                diesel::update(
+                    identity_credentials::table
+                        .filter(identity_credentials::identity_id.eq(&id))
+                        .filter(identity_credentials::kind.eq("password")),
+                )
+                .set(identity_credentials::version.eq(identity_credentials::version + 1))
+                .execute(c)?;
             }
             let sessions = if end_sessions || first.is_none() {
                 session::revoke_live_in(c, &id, None, &now)?

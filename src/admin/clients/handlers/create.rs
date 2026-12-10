@@ -22,7 +22,7 @@ use crate::state::AppState;
 
 use super::list::ListQuery;
 use crate::admin::clients::app_templates::AppTemplate;
-use crate::admin::clients::form::ClientForm;
+use crate::admin::clients::form::{ClientForm, lists_auth_method};
 use crate::admin::clients::presets::{ClientTypeCard, Preset, picker_cards};
 use crate::admin::clients::scope::{constrain_org_scoped_client, resolve_create_target_org};
 
@@ -116,6 +116,10 @@ impl ClientFormTemplate {
     /// resorting to closure syntax (Askama doesn't parse it).
     fn has_grant(&self, name: &str) -> bool {
         self.grant_types_selected.iter().any(|s| s == name)
+    }
+
+    fn auth_method_unlisted(&self) -> bool {
+        !lists_auth_method(&self.token_endpoint_auth_method)
     }
 
     /// Single point of truth for the create form: editable values from
@@ -539,6 +543,36 @@ mod template_seed_tests {
         );
         assert!(form.scope.contains("offline_access"));
         assert_eq!(form.require_pkce.as_deref(), Some("on"));
+    }
+
+    #[test]
+    fn an_unlisted_auth_method_renders_as_the_selected_option() {
+        let chrome = PageChrome::from_brand_with_admin(
+            crate::config::AppConfig::test_fixture().brand,
+            String::new(),
+            String::new(),
+            true,
+            "en".parse().unwrap(),
+        );
+        let mut form = seed_form_from_preset(Preset::WebApp);
+        form.token_endpoint_auth_method = "tls_client_auth\"><b>".to_string();
+        let page = ClientFormTemplate::from_form(chrome, &form, None, None, String::new());
+        let html = askama::Template::render(&page).unwrap();
+        let select = html
+            .split("name=\"token_endpoint_auth_method\"")
+            .nth(1)
+            .and_then(|rest| rest.split("</select>").next())
+            .unwrap();
+        let selected: Vec<&str> = select
+            .split("<option")
+            .filter(|o| o.contains("selected"))
+            .collect();
+        assert_eq!(selected.len(), 1, "{select}");
+        assert!(
+            selected[0].contains("value=\"tls_client_auth&#34;"),
+            "{select}"
+        );
+        assert!(!select.contains("<b>"), "{select}");
     }
 
     #[test]

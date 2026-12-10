@@ -372,7 +372,11 @@
 <section>
   <h2 class="font-label-sm text-label-sm text-on-surface-variant mb-stack-md uppercase tracking-widest">{{ chrome.t("admin-client-section-edit") }}</h2>
   <p class="font-body-sm text-body-sm text-on-surface-variant mb-stack-md">
+    {% if native_oauth %}
+    {{ chrome.t("admin-client-edit-intro-native") }}
+    {% else %}
     {{ chrome.t("admin-client-edit-intro-part1") }} <code class="font-mono">PUT /admin/clients/&lt;id&gt;</code>{{ chrome.t("admin-client-edit-intro-part2") }}
+    {% endif %}
   </p>
   <form method="POST"
         action="/admin/clients/{{ row.id|urlencode_strict }}"
@@ -508,6 +512,9 @@
                 {% if token_endpoint_auth_method == "private_key_jwt" %}selected{% endif %}>
           private_key_jwt
         </option>
+        {% endif %}
+        {% if self.auth_method_unlisted() %}
+        <option value="{{ token_endpoint_auth_method }}" selected>{{ token_endpoint_auth_method }}</option>
         {% endif %}
       </select>
     </label>

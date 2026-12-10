@@ -206,6 +206,9 @@
           private_key_jwt {{ chrome.t("admin-client-token-auth-private-key-jwt-hint") }}
         </option>
         {% endif %}
+        {% if self.auth_method_unlisted() %}
+        <option value="{{ token_endpoint_auth_method }}" selected>{{ token_endpoint_auth_method }}</option>
+        {% endif %}
       </select>
     </label>
 
@@ -262,7 +265,11 @@
              {% if require_pkce %}checked{% endif %}>
       <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-require-pkce") }}</span>
     </label>
+    {% if native_oauth %}
+    <span class="font-label-sm text-label-sm text-on-surface-variant -mt-2">{{ chrome.t("admin-client-field-pkce-hint-native") }}</span>
+    {% else %}
     <span class="font-label-sm text-label-sm text-on-surface-variant -mt-2">{{ chrome.t("admin-client-field-pkce-hint-part1") }} <code class="font-mono">hydra.yml</code> {{ chrome.t("admin-client-field-pkce-hint-part2") }}<code class="font-mono">oauth2.pkce.enforced_for_public_clients</code>{{ chrome.t("admin-client-field-pkce-hint-part3") }}</span>
+    {% endif %}
 
     <label class="flex items-center gap-2">
       <input type="checkbox"

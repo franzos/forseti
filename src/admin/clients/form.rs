@@ -34,6 +34,23 @@ fn renders_grant(grant: &str) -> bool {
     FORM_GRANTS.contains(&grant) && (cfg!(feature = "oauth-native") || grant != JWT_BEARER)
 }
 
+const PRIVATE_KEY_JWT: &str = "private_key_jwt";
+
+/// The token endpoint auth methods the client forms list; `private_key_jwt` is listed on native
+/// OAuth builds only. Any other stored method renders as an extra option of its own.
+const FORM_AUTH_METHODS: &[&str] = &[
+    "client_secret_post",
+    "client_secret_basic",
+    "none",
+    PRIVATE_KEY_JWT,
+];
+
+/// Whether this build lists `method` in the token endpoint auth method select.
+pub(super) fn lists_auth_method(method: &str) -> bool {
+    FORM_AUTH_METHODS.contains(&method)
+        && (cfg!(feature = "oauth-native") || method != PRIVATE_KEY_JWT)
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct ClientForm {
     pub(super) name: String,
@@ -401,6 +418,70 @@ mod tests {
         }
         let saved = posted_by_the_edit_form(&pam).to_oauth2_client(Some(pam));
         assert_eq!(saved.grant_types, Some(vec![device.to_string()]));
+    }
+
+    /// The token endpoint auth method `<option>` values `template` lists, and whether it adds a
+    /// selected option holding the stored value when that is not one of them.
+    fn rendered_auth_methods(template: &str) -> (Vec<String>, bool) {
+        let select = template
+            .split("name=\"token_endpoint_auth_method\"")
+            .nth(1)
+            .and_then(|rest| rest.split("</select>").next())
+            .expect("the template has the select");
+        let mut listed = Vec::new();
+        let mut keeps_stored = false;
+        for option in select.split("<option ").skip(1) {
+            let value = option
+                .split_once("value=\"")
+                .and_then(|(_, rest)| rest.split_once('"'))
+                .map(|(value, _)| value)
+                .expect("an option value");
+            if value == "{{ token_endpoint_auth_method }}" {
+                keeps_stored = option.contains(" selected>");
+            } else {
+                listed.push(value.to_string());
+            }
+        }
+        (listed, keeps_stored)
+    }
+
+    #[test]
+    fn an_unlisted_auth_method_survives_a_save() {
+        for template in [
+            include_str!("../../../templates/admin/client_show.html"),
+            include_str!("../../../templates/admin/client_form.html"),
+        ] {
+            let (listed, keeps_stored) = rendered_auth_methods(template);
+            assert_eq!(listed, FORM_AUTH_METHODS);
+            assert!(
+                keeps_stored,
+                "the stored value renders as a selected option"
+            );
+        }
+        for method in [
+            "client_secret_basic",
+            "none",
+            "private_key_jwt",
+            "client_secret_jwt",
+            "tls_client_auth",
+        ] {
+            let stored = OAuthClient {
+                token_endpoint_auth_method: Some(method.to_string()),
+                ..OAuthClient::default()
+            };
+            assert_eq!(
+                lists_auth_method(method),
+                method != "client_secret_jwt"
+                    && method != "tls_client_auth"
+                    && (cfg!(feature = "oauth-native") || method != "private_key_jwt"),
+                "{method}"
+            );
+            // The browser posts the selected option, listed or the stored value's own.
+            let mut posted = form("");
+            posted.token_endpoint_auth_method = method.to_string();
+            let saved = posted.to_oauth2_client(Some(stored));
+            assert_eq!(saved.token_endpoint_auth_method.as_deref(), Some(method));
+        }
     }
 
     #[test]

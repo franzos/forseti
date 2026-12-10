@@ -99,7 +99,7 @@ admin-error-back = Voltar ao estado da administração
 
 # Lista de clientes (clients_list.html)
 admin-clients-page-title = Clientes OAuth2
-admin-clients-subtitle = Relying parties registadas no Hydra.
+admin-clients-subtitle = Relying parties OAuth2 registadas.
 admin-clients-action-new = Novo cliente
 admin-clients-search-placeholder = Procurar por nome ou ID do cliente
 admin-clients-filter-all-types = Todos os tipos
@@ -146,9 +146,9 @@ admin-client-field-redirect-uris = URIs de redirecionamento
 admin-client-field-redirect-uris-hint = Um por linha (ou separados por vírgulas).
 admin-client-field-post-logout-uris = URIs de redirecionamento pós-logout
 admin-client-section-logout-fanout = Distribuição de logout OIDC
-admin-client-section-logout-fanout-desc = Quando o utilizador encerra a sua sessão através do Forseti, o Hydra notifica os clientes nestes URIs para que cada aplicação possa limpar a sua sessão local. Deixe em branco para excluir este cliente da distribuição.
+admin-client-section-logout-fanout-desc = Quando o utilizador encerra a sua sessão através do Forseti, o servidor de autorização notifica os clientes nestes URIs para que cada aplicação possa limpar a sua sessão local. Deixe em branco para excluir este cliente da distribuição.
 admin-client-field-backchannel-uri = URI de logout back-channel
-admin-client-field-backchannel-uri-hint = O Hydra faz POST de um token de logout assinado aqui (servidor para servidor). Normalmente só faz sentido para aplicações web renderizadas no servidor e BFFs.
+admin-client-field-backchannel-uri-hint = O servidor de autorização faz POST de um token de logout assinado aqui (servidor para servidor). Normalmente só faz sentido para aplicações web renderizadas no servidor e BFFs.
 admin-client-field-backchannel-sid-prefix = Exigir a claim
 admin-client-field-backchannel-sid-suffix = no token de logout back-channel
 admin-client-field-backchannel-sid-short = claim
@@ -171,7 +171,7 @@ admin-client-field-jwks-hint = Para private_key_jwt: cole o JWK Set público do 
 admin-client-field-request-uris = URIs de request objects
 admin-client-field-request-uris-hint = Uma URL https por linha. O cliente só pode enviar request_uri com uma delas e assina seus request objects com as chaves acima.
 admin-client-field-audience = Lista de audiências permitidas
-admin-client-field-audience-hint-short = Uma por linha. O Hydra exige que os valores de audiência sejam previamente registados aqui.
+admin-client-field-audience-hint-short = Uma por linha. Um cliente só pode pedir os valores de audiência registados aqui.
 admin-client-field-require-pkce = Exigir PKCE (informativo)
 admin-client-field-skip-consent = Cliente fidedigno (ignorar o ecrã de consentimento)
 admin-client-field-webhook-url = URL do webhook de eliminação de conta
@@ -642,13 +642,14 @@ admin-client-field-response-types-hint-part2 = (auth code) ou
 admin-client-field-response-types-hint-part3 = (client credentials).
 
 # client_form.html - dica de audiência (código: audience=<value>)
-admin-client-field-audience-hint-part1 = Uma por linha. O Hydra exige que os valores de audiência sejam previamente registados aqui (ainda não suporta a RFC 8707). Os clientes passam
+admin-client-field-audience-hint-part1 = Uma por linha. Um cliente só pode pedir os valores de audiência registados aqui. Os clientes passam
 admin-client-field-audience-hint-part2 = no pedido de autorização.
 
 # client_form.html - dica de PKCE (código: hydra.yml, oauth2.pkce.enforced_for_public_clients)
 admin-client-field-pkce-hint-part1 = A aplicação global reside em
 admin-client-field-pkce-hint-part2 = (
 admin-client-field-pkce-hint-part3 = ). Este indicador serve para a intenção do operador.
+admin-client-field-pkce-hint-native = Os clientes públicos (método de autenticação none no endpoint de token) precisam sempre de PKCE. Este indicador serve para a intenção do operador.
 
 # client_form.html + client_show.html - dica de webhook (código: account-purged, /.well-known/webhook-jwks.json)
 admin-client-field-webhook-hint-part1 = Quando um utilizador se auto-elimina, o Forseti faz POST de um Security Event Token da RFC 8417 (RISC
@@ -667,6 +668,7 @@ admin-client-discovery-error-part2 = .
 # client_show.html - introdução da secção de edição (código: PUT /admin/clients/<id>)
 admin-client-edit-intro-part1 = Atualize os campos do cliente abaixo. As alterações são enviadas via
 admin-client-edit-intro-part2 = do Hydra; os campos não relacionados são preservados.
+admin-client-edit-intro-native = Atualize os campos do cliente abaixo; os campos não relacionados são preservados.
 
 # client_type_picker.html - descrição de aplicações populares (código: YOUR_DOMAIN, PROVIDER_NAME)
 admin-client-type-popular-desc-part1 = Pré-preenchido para uma aplicação conhecida. Os URLs usam os marcadores

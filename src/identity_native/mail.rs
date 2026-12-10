@@ -132,8 +132,14 @@ fn body(payload: &Payload) -> String {
     }
 }
 
-/// Subject and body of `notice` for a change at `created_at`.
-fn notice_mail(notice: Notice, site: &str, self_url: &str, created_at: &str) -> (String, String) {
+/// Subject and body of `notice` for a change at `created_at`. `support` is `[brand].support_email`.
+fn notice_mail(
+    notice: Notice,
+    site: &str,
+    self_url: &str,
+    support: Option<&str>,
+    created_at: &str,
+) -> (String, String) {
     let (subject, what) = match notice {
         Notice::PasswordChanged => (
             "Your password was changed",
@@ -168,9 +174,13 @@ fn notice_mail(notice: Notice, site: &str, self_url: &str, created_at: &str) -> 
         |_| created_at.to_string(),
         |t| t.with_timezone(&Utc).format("%Y-%m-%d %H:%M").to_string(),
     );
-    let body = format!(
-        "{what} at {at} UTC.\n\nIf this was not you, recover your account at {self_url}/recovery\n"
-    );
+    // The address-change notice goes to the old address; recovery would mail the new one.
+    let closing = match (notice, support) {
+        (Notice::AddressChanged, Some(support)) => format!("contact {support}."),
+        (Notice::AddressChanged, None) => format!("contact the administrator of {site}."),
+        _ => format!("recover your account at {self_url}/recovery"),
+    };
+    let body = format!("{what} at {at} UTC.\n\nIf this was not you, {closing}\n");
     (subject.to_string(), body)
 }
 
@@ -437,6 +447,7 @@ fn compose(backend: &NativeBackend, row: &OutboxRow) -> Result<(String, String),
             notice,
             &backend.site_name,
             &backend.self_url,
+            backend.support_email.as_deref(),
             &row.created_at,
         ));
     }
@@ -1075,12 +1086,12 @@ mod tests {
                 body.contains("Test account") && body.contains(" UTC."),
                 "{body}"
             );
-            assert!(
-                body.ends_with(
-                    "If this was not you, recover your account at http://localhost:3000/recovery\n"
-                ),
-                "{body}"
-            );
+            let closing = if subject == "Your email address was changed" {
+                "If this was not you, contact the administrator of Test.\n"
+            } else {
+                "If this was not you, recover your account at http://localhost:3000/recovery\n"
+            };
+            assert!(body.ends_with(closing), "{body}");
             assert!(!body.contains('?') && !body.contains('!'), "{body}");
             subjects.push(subject.clone());
         }
@@ -1092,6 +1103,7 @@ mod tests {
             Notice::PasswordChanged,
             "Test",
             "http://localhost:3000",
+            None,
             "2026-12-09T14:03:27.123456+00:00",
         );
         assert_eq!(subject, "Your password was changed");
@@ -1099,6 +1111,29 @@ mod tests {
             body,
             "The password of your Test account was changed at 2026-12-09 14:03 UTC.\n\nIf this was not you, recover your account at http://localhost:3000/recovery\n"
         );
+    }
+
+    #[tokio::test]
+    async fn the_address_change_notice_names_the_support_address_when_set() {
+        let db = crate::db::test_pool().await;
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.brand.support_email = Some("help@x.test".to_string());
+        let backend = NativeBackend::new(&cfg, &db, &Secrets::single(&[0x42; 32]));
+        let sender: Arc<Recorder> = Arc::default();
+        let row = verified_row(&backend, "moved@x.test").await;
+        backend.queue_notice(&row, Notice::AddressChanged).await;
+        backend.queue_notice(&row, Notice::PasswordChanged).await;
+        drain_once(&backend, &sender).await.unwrap();
+        let sent = sender.sent.lock().unwrap().clone();
+        for (_, subject, body) in &sent {
+            let closing = if subject == "Your email address was changed" {
+                "If this was not you, contact help@x.test.\n"
+            } else {
+                "If this was not you, recover your account at http://localhost:3000/recovery\n"
+            };
+            assert!(body.ends_with(closing), "{body}");
+        }
+        assert_eq!(sent.len(), 2);
     }
 
     #[tokio::test]

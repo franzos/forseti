@@ -20,7 +20,9 @@ use crate::page_chrome::PageChrome;
 use crate::render::render;
 use crate::state::AppState;
 
-use crate::admin::clients::form::{ClientForm, ID_TOKEN_ALG, JWKS, JWKS_URI, REQUEST_URIS};
+use crate::admin::clients::form::{
+    ClientForm, ID_TOKEN_ALG, JWKS, JWKS_URI, REQUEST_URIS, lists_auth_method,
+};
 use crate::admin::clients::projection::{
     ClientRow, project_row, read_client_type, read_require_pkce,
 };
@@ -138,6 +140,10 @@ struct ClientShowTemplate {
 impl ClientShowTemplate {
     fn has_grant(&self, name: &str) -> bool {
         self.grant_types_selected.iter().any(|s| s == name)
+    }
+
+    fn auth_method_unlisted(&self) -> bool {
+        !lists_auth_method(&self.token_endpoint_auth_method)
     }
 }
 

@@ -99,7 +99,7 @@ admin-error-back = Back to admin status
 
 # Clients list (clients_list.html)
 admin-clients-page-title = OAuth2 clients
-admin-clients-subtitle = Hydra-registered relying parties.
+admin-clients-subtitle = Registered OAuth2 relying parties.
 admin-clients-action-new = New client
 admin-clients-search-placeholder = Search by client name or ID
 admin-clients-filter-all-types = All types
@@ -146,9 +146,9 @@ admin-client-field-redirect-uris = Redirect URIs
 admin-client-field-redirect-uris-hint = One per line (or comma-separated).
 admin-client-field-post-logout-uris = Post-logout redirect URIs
 admin-client-section-logout-fanout = OIDC logout fan-out
-admin-client-section-logout-fanout-desc = When the user ends their session via Forseti, Hydra notifies clients on these URIs so each app can clear its local session. Leave blank to opt this client out of the fan-out.
+admin-client-section-logout-fanout-desc = When the user ends their session via Forseti, the authorization server notifies clients on these URIs so each app can clear its local session. Leave blank to opt this client out of the fan-out.
 admin-client-field-backchannel-uri = Back-channel logout URI
-admin-client-field-backchannel-uri-hint = Hydra POSTs a signed logout token here (server-to-server). Typically only meaningful for server-rendered web apps and BFFs.
+admin-client-field-backchannel-uri-hint = The authorization server POSTs a signed logout token here (server-to-server). Typically only meaningful for server-rendered web apps and BFFs.
 admin-client-field-backchannel-sid-prefix = Require
 admin-client-field-backchannel-sid-suffix = claim in back-channel logout token
 admin-client-field-backchannel-sid-short = claim
@@ -171,7 +171,7 @@ admin-client-field-jwks-hint = For private_key_jwt: paste the client's public JW
 admin-client-field-request-uris = Request object URIs
 admin-client-field-request-uris-hint = One https URL per line. The client may send request_uri only with one of these, and signs its request objects with the keys above.
 admin-client-field-audience = Audience allow-list
-admin-client-field-audience-hint-short = One per line. Hydra requires audience values to be pre-registered here.
+admin-client-field-audience-hint-short = One per line. A client can request only the audience values registered here.
 admin-client-field-require-pkce = Require PKCE (informational)
 admin-client-field-skip-consent = Trusted client (skip consent screen)
 admin-client-field-webhook-url = Account deletion webhook URL
@@ -642,13 +642,14 @@ admin-client-field-response-types-hint-part2 = (auth code) or
 admin-client-field-response-types-hint-part3 = (client credentials).
 
 # client_form.html - audience hint (code: audience=<value>)
-admin-client-field-audience-hint-part1 = One per line. Hydra requires audience values to be pre-registered here (it does not yet support RFC 8707). Clients pass
+admin-client-field-audience-hint-part1 = One per line. A client can request only the audience values registered here. Clients pass
 admin-client-field-audience-hint-part2 = on the authorization request.
 
 # client_form.html - PKCE hint (code: hydra.yml, oauth2.pkce.enforced_for_public_clients)
 admin-client-field-pkce-hint-part1 = Global enforcement lives in
 admin-client-field-pkce-hint-part2 = (
 admin-client-field-pkce-hint-part3 = ). This flag is for operator intent.
+admin-client-field-pkce-hint-native = Public clients (token endpoint auth method none) always need PKCE. This flag is for operator intent.
 
 # client_form.html + client_show.html - webhook hint (code: account-purged, /.well-known/webhook-jwks.json)
 admin-client-field-webhook-hint-part1 = When a user self-deletes, Forseti POSTs an RFC 8417 Security Event Token (RISC
@@ -667,6 +668,7 @@ admin-client-discovery-error-part2 = .
 # client_show.html - edit section intro (code: PUT /admin/clients/<id>)
 admin-client-edit-intro-part1 = Update the client fields below. Changes are pushed via Hydra's
 admin-client-edit-intro-part2 = ; unrelated fields are preserved.
+admin-client-edit-intro-native = Update the client fields below; unrelated fields are preserved.
 
 # client_type_picker.html - popular-apps desc (code: YOUR_DOMAIN, PROVIDER_NAME)
 admin-client-type-popular-desc-part1 = Pre-filled for a known app. URLs use

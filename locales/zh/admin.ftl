@@ -99,7 +99,7 @@ admin-error-back = 返回管理状态页
 
 # Clients list (clients_list.html)
 admin-clients-page-title = OAuth2 客户端
-admin-clients-subtitle = 已在 Hydra 注册的依赖方。
+admin-clients-subtitle = 已注册的 OAuth2 依赖方。
 admin-clients-action-new = 新建客户端
 admin-clients-search-placeholder = 按客户端名称或 ID 搜索
 admin-clients-filter-all-types = 所有类型
@@ -146,9 +146,9 @@ admin-client-field-redirect-uris = 重定向 URI
 admin-client-field-redirect-uris-hint = 每行一条（或以逗号分隔）。
 admin-client-field-post-logout-uris = 退出后重定向 URI
 admin-client-section-logout-fanout = OIDC 退出广播
-admin-client-section-logout-fanout-desc = 当用户通过 Forseti 结束会话时，Hydra 会通知这些 URI，以便每个应用清除本地会话。留空即表示此客户端不参与广播。
+admin-client-section-logout-fanout-desc = 当用户通过 Forseti 结束会话时，授权服务器会通知这些 URI，以便每个应用清除本地会话。留空即表示此客户端不参与广播。
 admin-client-field-backchannel-uri = 后端通道退出 URI
-admin-client-field-backchannel-uri-hint = Hydra 会向此处 POST 一个签名的退出令牌（服务器到服务器）。通常只对服务端渲染的 Web 应用和 BFF 有意义。
+admin-client-field-backchannel-uri-hint = 授权服务器会向此处 POST 一个签名的退出令牌（服务器到服务器）。通常只对服务端渲染的 Web 应用和 BFF 有意义。
 admin-client-field-backchannel-sid-prefix = 要求后端通道退出令牌中包含
 admin-client-field-backchannel-sid-suffix = 声明
 admin-client-field-backchannel-sid-short = 声明
@@ -171,7 +171,7 @@ admin-client-field-jwks-hint = 用于 private_key_jwt：粘贴客户端的公开
 admin-client-field-request-uris = 请求对象 URI
 admin-client-field-request-uris-hint = 每行一个 https URL。客户端只能使用其中之一发送 request_uri，并用上方的密钥签名请求对象。
 admin-client-field-audience = Audience 允许列表
-admin-client-field-audience-hint-short = 每行一条。Hydra 要求 audience 值必须先在此处注册。
+admin-client-field-audience-hint-short = 每行一条。客户端只能请求在此处注册的 audience 值。
 admin-client-field-require-pkce = 要求 PKCE（仅作说明）
 admin-client-field-skip-consent = 受信任客户端（跳过授权页面）
 admin-client-field-webhook-url = 账号删除 Webhook URL
@@ -641,13 +641,14 @@ admin-client-field-response-types-hint-part2 = （授权码）或
 admin-client-field-response-types-hint-part3 = （客户端凭据）。
 
 # client_form.html - audience hint (code: audience=<value>)
-admin-client-field-audience-hint-part1 = 每行一条。Hydra 要求 audience 值必须先在此处注册（它尚不支持 RFC 8707）。客户端在授权请求上传递
+admin-client-field-audience-hint-part1 = 每行一条。客户端只能请求在此处注册的 audience 值。客户端在授权请求上传递
 admin-client-field-audience-hint-part2 = 。
 
 # client_form.html - PKCE hint (code: hydra.yml, oauth2.pkce.enforced_for_public_clients)
 admin-client-field-pkce-hint-part1 = 全局强制设置位于
 admin-client-field-pkce-hint-part2 = （
 admin-client-field-pkce-hint-part3 = ）。此标记仅表示运维意图。
+admin-client-field-pkce-hint-native = 公共客户端（令牌端点认证方式为 none）始终需要 PKCE。此标记仅表示运维意图。
 
 # client_form.html + client_show.html - webhook hint (code: account-purged, /.well-known/webhook-jwks.json)
 admin-client-field-webhook-hint-part1 = 当用户自行删除账号时，Forseti 会向此处 POST 一个符合 RFC 8417 的安全事件令牌（RISC
@@ -666,6 +667,7 @@ admin-client-discovery-error-part2 = 。
 # client_show.html - edit section intro (code: PUT /admin/clients/<id>)
 admin-client-edit-intro-part1 = 在下方更新客户端字段。更改通过 Hydra 的
 admin-client-edit-intro-part2 = 推送；无关字段会被保留。
+admin-client-edit-intro-native = 在下方更新客户端字段；无关字段会被保留。
 
 # client_type_picker.html - popular-apps desc (code: YOUR_DOMAIN, PROVIDER_NAME)
 admin-client-type-popular-desc-part1 = 已针对已知应用预填。URL 使用

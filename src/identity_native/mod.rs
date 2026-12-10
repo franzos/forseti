@@ -46,6 +46,8 @@ pub struct NativeBackend {
     https: bool,
     /// `[brand].name`, or Forseti: the issuer in authenticator apps and the site in notice mail.
     site_name: String,
+    /// `[brand].support_email`, if set: the contact in the address-change notice.
+    support_email: Option<String>,
     keys: Keys,
     /// Operator cookie secrets; [`crate::signed_cookie::SignedCookie`] derives per-cookie keys from them.
     cookie_secret: Secrets,
@@ -179,6 +181,13 @@ impl NativeBackend {
             self_url: cfg.self_.url.trim_end_matches('/').to_string(),
             https: cfg.self_.is_https(),
             site_name: site_name.to_string(),
+            support_email: cfg
+                .brand
+                .support_email
+                .as_deref()
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+                .map(str::to_string),
             keys: Keys::derive(cookie_secret),
             cookie_secret: cookie_secret.clone(),
             limiters: Limiters::new(&cfg.identity),

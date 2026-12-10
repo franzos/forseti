@@ -109,7 +109,7 @@ Mail is a hard requirement, and it shapes the bootstrap. There is no admin seedi
 
 ### Notice mail
 
-Besides codes, the native build mails a plain-text notice with no code and no sign-in link when an account changes: a password change, a TOTP or security key added or removed (including an admin [second-factor reset](#second-factor-reset)), a passkey added or removed, a completed recovery (mailed or admin code), and an address change. The notice goes to the account's address at the time of the change; for an address change it goes to the old address, once the new one is confirmed. The text is English and names the change, `[brand].name`, the time in UTC and `<[self].url>/recovery` for an owner who did not make the change.
+Besides codes, the native build mails a plain-text notice with no code and no sign-in link when an account changes: a password change, a TOTP or security key added or removed (including an admin [second-factor reset](#second-factor-reset)), a passkey added or removed, a completed recovery (mailed or admin code), and an address change. The notice goes to the account's address at the time of the change; for an address change it goes to the old address, once the new one is confirmed. The text is English and names the change, `[brand].name`, the time in UTC and `<[self].url>/recovery` for an owner who did not make the change. The address-change notice, which goes to the old address while recovery mails the new one, names `[brand].support_email` instead, or the administrator of `[brand].name` when that is not set.
 
 | Change | Subject |
 |---|---|
@@ -139,6 +139,8 @@ Three changes revoke sessions in the same database transaction as the change its
 - A password change revokes every other session of the identity; the browser that made the change stays signed in.
 - Entering a mailed recovery code revokes every session of the identity before the recovering browser gets its own. A recovery code an admin minted revokes nothing.
 - Removing the last second factor (TOTP or the last security key at `/settings/2fa`, or a [second-factor reset](#second-factor-reset)) revokes the identity's AAL1 sessions, the ones waiting at the step-up. AAL2 sessions, including the one that removed the factor, stay. Removing a passkey, or a factor while another one remains, revokes nothing.
+
+A password sign-in that checked the password before a password change or a mailed recovery code committed gets no session; it answers like a wrong password, with audit reason `stale`. A mailed recovery does not change the password: the old one keeps working, on a new sign-in attempt, until a new password is set.
 
 ## Passkeys and security keys
 
@@ -203,7 +205,7 @@ The database also counts consecutive failed attempts per account and authenticat
 - An attempt is counted as it starts, so parallel attempts cannot get past a wait. A successful attempt resets the count, and one that never gets checked (hashing at capacity, an error) is taken back.
 - An attempt refused while waiting or disabled is not counted, and refused even with the right password or code.
 - An attempt with an authenticator the account does not have is not counted. Setting a password, enrolling or removing TOTP, generating or deleting backup codes, and adding or removing a passkey or security key start that authenticator's count afresh.
-- A refused password attempt runs the same Argon2 verify as a wrong password and gets the same answer (message `4000006`), so it does not tell whether the account exists. A refused second factor or passkey re-authentication answers with message `9000001`.
+- A refused password attempt runs the same Argon2 verify as a wrong password and gets the same answer (message `4000006`), so it does not tell whether the account exists. A refused second factor or passkey re-authentication answers with message `9000001` while waiting and `9000003` ("This sign-in method is disabled after too many failed attempts...") once disabled.
 - The audit row is `auth.login_failed` with reason `throttled` (waiting) or `disabled`.
 - Addresses without an account are not counted here, only by the per-address limit above. A passkey sign-in is not counted either: its assertion names an account only once the signature verifies.
 

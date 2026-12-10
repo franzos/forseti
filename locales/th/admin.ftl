@@ -99,7 +99,7 @@ admin-error-back = กลับไปยังสถานะผู้ดูแ�
 
 # รายการไคลเอนต์ (clients_list.html)
 admin-clients-page-title = ไคลเอนต์ OAuth2
-admin-clients-subtitle = ฝ่ายที่พึ่งพา (relying party) ที่ลงทะเบียนกับ Hydra
+admin-clients-subtitle = ฝ่ายที่พึ่งพา (relying party) OAuth2 ที่ลงทะเบียนไว้
 admin-clients-action-new = ไคลเอนต์ใหม่
 admin-clients-search-placeholder = ค้นหาด้วยชื่อหรือ ID ของไคลเอนต์
 admin-clients-filter-all-types = ทุกประเภท
@@ -146,9 +146,9 @@ admin-client-field-redirect-uris = URI สำหรับเปลี่ยน�
 admin-client-field-redirect-uris-hint = หนึ่งรายการต่อบรรทัด (หรือคั่นด้วยจุลภาค)
 admin-client-field-post-logout-uris = URI เปลี่ยนเส้นทางหลังออกจากระบบ
 admin-client-section-logout-fanout = การกระจายการออกจากระบบ OIDC
-admin-client-section-logout-fanout-desc = เมื่อผู้ใช้สิ้นสุดเซสชันผ่าน Forseti Hydra จะแจ้งเตือนไคลเอนต์บน URI เหล่านี้เพื่อให้แต่ละแอปสามารถล้างเซสชันในเครื่องได้ เว้นว่างไว้เพื่อยกเลิกการรวมไคลเอนต์นี้เข้าในการกระจาย
+admin-client-section-logout-fanout-desc = เมื่อผู้ใช้สิ้นสุดเซสชันผ่าน Forseti เซิร์ฟเวอร์การอนุญาตจะแจ้งเตือนไคลเอนต์บน URI เหล่านี้เพื่อให้แต่ละแอปสามารถล้างเซสชันในเครื่องได้ เว้นว่างไว้เพื่อยกเลิกการรวมไคลเอนต์นี้เข้าในการกระจาย
 admin-client-field-backchannel-uri = URI การออกจากระบบแบบ back-channel
-admin-client-field-backchannel-uri-hint = Hydra จะ POST โทเคนการออกจากระบบที่ลงลายเซ็นมาที่นี่ (เซิร์ฟเวอร์ต่อเซิร์ฟเวอร์) โดยทั่วไปมีความหมายเฉพาะกับเว็บแอปที่แสดงผลฝั่งเซิร์ฟเวอร์และ BFF
+admin-client-field-backchannel-uri-hint = เซิร์ฟเวอร์การอนุญาตจะ POST โทเคนการออกจากระบบที่ลงลายเซ็นมาที่นี่ (เซิร์ฟเวอร์ต่อเซิร์ฟเวอร์) โดยทั่วไปมีความหมายเฉพาะกับเว็บแอปที่แสดงผลฝั่งเซิร์ฟเวอร์และ BFF
 admin-client-field-backchannel-sid-prefix = กำหนดให้ต้องมีการอ้างสิทธิ์
 admin-client-field-backchannel-sid-suffix = ในโทเคนการออกจากระบบแบบ back-channel
 admin-client-field-backchannel-sid-short = การอ้างสิทธิ์
@@ -171,7 +171,7 @@ admin-client-field-jwks-hint = สำหรับ private_key_jwt: วาง JWK
 admin-client-field-request-uris = URI ของ request object
 admin-client-field-request-uris-hint = URL แบบ https หนึ่งรายการต่อบรรทัด ไคลเอนต์ส่ง request_uri ได้เฉพาะค่าใดค่าหนึ่งในรายการนี้ และลงนาม request object ด้วยกุญแจด้านบน
 admin-client-field-audience = รายการอนุญาต audience
-admin-client-field-audience-hint-short = หนึ่งรายการต่อบรรทัด Hydra กำหนดให้ต้องลงทะเบียนค่า audience ไว้ล่วงหน้าที่นี่
+admin-client-field-audience-hint-short = หนึ่งรายการต่อบรรทัด ไคลเอนต์ขอได้เฉพาะค่า audience ที่ลงทะเบียนไว้ที่นี่
 admin-client-field-require-pkce = กำหนดให้ต้องใช้ PKCE (เพื่อเป็นข้อมูล)
 admin-client-field-skip-consent = ไคลเอนต์ที่เชื่อถือได้ (ข้ามหน้าจอให้ความยินยอม)
 admin-client-field-webhook-url = URL webhook การลบบัญชี
@@ -641,13 +641,14 @@ admin-client-field-response-types-hint-part2 = (auth code) หรือ
 admin-client-field-response-types-hint-part3 = (client credentials)
 
 # client_form.html - คำแนะนำ audience (code: audience=<value>)
-admin-client-field-audience-hint-part1 = หนึ่งรายการต่อบรรทัด Hydra กำหนดให้ต้องลงทะเบียนค่า audience ไว้ล่วงหน้าที่นี่ (ยังไม่รองรับ RFC 8707) ไคลเอนต์ส่ง
+admin-client-field-audience-hint-part1 = หนึ่งรายการต่อบรรทัด ไคลเอนต์ขอได้เฉพาะค่า audience ที่ลงทะเบียนไว้ที่นี่ ไคลเอนต์ส่ง
 admin-client-field-audience-hint-part2 = ในคำขอ authorization
 
 # client_form.html - คำแนะนำ PKCE (code: hydra.yml, oauth2.pkce.enforced_for_public_clients)
 admin-client-field-pkce-hint-part1 = การบังคับใช้ทั่วโลกอยู่ใน
 admin-client-field-pkce-hint-part2 = (
 admin-client-field-pkce-hint-part3 = ) ธงนี้ไว้แสดงเจตนาของผู้ดำเนินการ
+admin-client-field-pkce-hint-native = ไคลเอนต์สาธารณะ (วิธียืนยันตัวตนที่ token endpoint เป็น none) ต้องใช้ PKCE เสมอ ธงนี้ไว้แสดงเจตนาของผู้ดำเนินการ
 
 # client_form.html + client_show.html - คำแนะนำ webhook (code: account-purged, /.well-known/webhook-jwks.json)
 admin-client-field-webhook-hint-part1 = เมื่อผู้ใช้ลบตนเอง Forseti จะ POST RFC 8417 Security Event Token (RISC
@@ -666,6 +667,7 @@ admin-client-discovery-error-part2 = .
 # client_show.html - บทนำส่วนแก้ไข (code: PUT /admin/clients/<id>)
 admin-client-edit-intro-part1 = อัปเดตฟิลด์ไคลเอนต์ด้านล่าง การเปลี่ยนแปลงถูกส่งผ่าน
 admin-client-edit-intro-part2 = ของ Hydra ฟิลด์ที่ไม่เกี่ยวข้องจะถูกเก็บรักษาไว้
+admin-client-edit-intro-native = อัปเดตฟิลด์ไคลเอนต์ด้านล่าง ฟิลด์ที่ไม่เกี่ยวข้องจะถูกเก็บรักษาไว้
 
 # client_type_picker.html - คำอธิบายแอปยอดนิยม (code: YOUR_DOMAIN, PROVIDER_NAME)
 admin-client-type-popular-desc-part1 = กรอกไว้ล่วงหน้าสำหรับแอปที่รู้จัก URL ใช้ตัวยึด
