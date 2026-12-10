@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.2.40] - 2026-12-10
+
+### Added
+- Built-in OAuth: `client_credentials`, `private_key_jwt` and the JWT bearer grant with trusted issuers
+- Built-in OAuth: ES256 per client, signed request objects, CORS on the token endpoints
+- Built-in OAuth: `[oauth]` token lifetimes and a 90-day refresh limit
+- `[security].cookie_secret` takes a list, `forseti reseal` rotates stored secrets
+- Native identity: notice mail on account changes
+- Native identity: sign-in methods wait, then lock, after repeated failures
+
+### Changed
+- A password change or recovery ends the account's other sessions
+- Native identity: `password_breach_check` defaults to on, passwords are NFC-normalised
+- Built-in OAuth: access tokens without an audience carry the issuer as `aud`
+- Built-in OAuth: `id_token_hint` is verified, `auth_time` is the sign-in time
+
+### Fixed
+- Account export listed only the first 250 sessions on Kratos
+- Admin client form dropped grants and auth methods it does not list
+
 ## [0.2.39] - 2026-12-08
 
 ### Changed
