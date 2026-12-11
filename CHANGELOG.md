@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.2.41] - 2026-12-11
+
+### Added
+- Built-in OAuth: front-channel logout
+- Admin client form: per-client token lifespans
+- Kratos: admin second-factor reset
+- `[oauth].jwt_bearer_assertion_max_age_secs`
+
+### Changed
+- Built-in OAuth: `private_key_jwt` assertions need the issuer as the only `aud`
+- Built-in OAuth: typed request objects ignore query parameters
+- Built-in OAuth: access tokens are always RS256
+- Built-in OAuth: `client_credentials` and JWT bearer tokens carry only the requested audience
+- Built-in OAuth: `/userinfo` follows the access token's scope
+- Built-in OAuth: sign-in flows are bound to the browser that started them
+- Native identity: `password_min_length` defaults to 15
+- Kratos: recovery ends the account's other sessions
+- Disabling an identity ends its Kratos sessions
+
+### Fixed
+- Built-in OAuth: one-off consents got no account deletion webhook
+- Built-in OAuth: superseded consent grants were never pruned
+- Built-in OAuth: generated client secrets were stored as Argon2id
+- Admin client list paging on Hydra
+
 ## [0.2.40] - 2026-12-10
 
 ### Added
