@@ -35,8 +35,6 @@ mod ui;
 pub(crate) mod upstream;
 mod webauthn;
 
-pub(crate) use store::keys::SecondFactorsReset;
-
 pub struct NativeBackend {
     db: DbPool,
     settings: IdentityConfig,

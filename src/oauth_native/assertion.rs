@@ -18,7 +18,6 @@ use serde_json::{Map, Value};
 use super::NativeOAuth;
 use super::clients::{self, AUTH_PRIVATE_KEY_JWT};
 use super::keys::Alg;
-use super::token_endpoint::TOKEN_PATH;
 use crate::backend::oauth::OAuthClient;
 use crate::db::{DbPool, rfc3339};
 use crate::db_interact;
@@ -34,7 +33,7 @@ pub(super) const MAX_ASSERTION_BYTES: usize = 8 * 1024;
 const MAX_JTI_BYTES: usize = 256;
 /// Clock skew allowed on `exp`, `nbf` and `iat`.
 pub(super) const SKEW_SECS: i64 = 60;
-/// How far ahead `exp` may be, skew aside.
+/// How far ahead a client assertion's `exp` may be, skew aside.
 const MAX_LIFETIME_SECS: i64 = 300;
 const MIN_RSA_BITS: usize = 2048;
 /// A registered `jwks` may be as large as a fetched one.
@@ -144,10 +143,16 @@ pub(super) async fn authenticate(
     if claims.get("response_type").is_some() {
         return Err(Refused("assertion carries response_type"));
     }
-    let token_endpoint = format!("{}{TOKEN_PATH}", oauth.issuer);
-    let audiences = [oauth.issuer.as_str(), token_endpoint.as_str()];
     let now = Utc::now().timestamp();
-    let checked = validate(&claims, &client_id, &client_id, &audiences, now).map_err(Refused)?;
+    let checked = validate(
+        &claims,
+        &client_id,
+        &client_id,
+        Audience::Sole(&oauth.issuer),
+        MAX_LIFETIME_SECS,
+        now,
+    )
+    .map_err(Refused)?;
     if !consume_jti(
         &oauth.db,
         JtiOf::Client(&client_id),
@@ -169,7 +174,7 @@ pub(super) fn unverified_claims(assertion: &str) -> Option<Value> {
 }
 
 /// The client an assertion names before its signature is checked: `sub`, when `iss` equals it.
-fn unverified_client_id(assertion: &str) -> Option<String> {
+pub(super) fn unverified_client_id(assertion: &str) -> Option<String> {
     let claims = unverified_claims(assertion)?;
     let sub = claims.get("sub")?.as_str()?;
     (!sub.is_empty() && claims.get("iss")?.as_str()? == sub).then(|| sub.to_string())
@@ -316,36 +321,58 @@ pub(crate) struct Checked {
     pub(crate) expires_at: DateTime<Utc>,
 }
 
-/// RFC 7523 section 3: `iss` and `sub` as given, an `aud` entry among `audiences` (exact string
-/// match), an `exp` neither past nor more than [`MAX_LIFETIME_SECS`] ahead, `nbf` and `iat` when
+/// The `aud` an assertion must carry (RFC 10070 section 4).
+#[derive(Clone, Copy)]
+pub(crate) enum Audience<'a> {
+    /// This value alone, as a string or a one-element array: client authentication.
+    Sole(&'a str),
+    /// Any one entry among these: the authorization grant.
+    AnyOf(&'a [&'a str]),
+}
+
+impl Audience<'_> {
+    fn accepts(self, aud: Option<&Value>) -> bool {
+        match (self, aud) {
+            (Self::Sole(want), Some(Value::String(a))) => a == want,
+            (Self::Sole(want), Some(Value::Array(list))) => {
+                matches!(list.as_slice(), [Value::String(a)] if a == want)
+            }
+            (Self::AnyOf(all), Some(Value::String(a))) => all.contains(&a.as_str()),
+            (Self::AnyOf(all), Some(Value::Array(list))) => list
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|a| all.contains(&a)),
+            _ => false,
+        }
+    }
+}
+
+/// RFC 7523 section 3: `iss` and `sub` as given, an `aud` that `aud` accepts (exact string
+/// match), an `exp` neither past nor more than `max_lifetime_secs` ahead, `nbf` and `iat` when
 /// present not ahead, and a `jti`. Every time allows [`SKEW_SECS`]; `now` is unix seconds.
 pub(crate) fn validate(
     claims: &Value,
     iss: &str,
     sub: &str,
-    audiences: &[&str],
+    aud: Audience<'_>,
+    max_lifetime_secs: i64,
     now: i64,
 ) -> Result<Checked, &'static str> {
     let text = |name: &str| claims.get(name).and_then(Value::as_str);
     if text("iss") != Some(iss) || text("sub") != Some(sub) {
         return Err("iss or sub does not name the client");
     }
-    let aud_ok = match claims.get("aud") {
-        Some(Value::String(a)) => audiences.contains(&a.as_str()),
-        Some(Value::Array(list)) => list
-            .iter()
-            .filter_map(Value::as_str)
-            .any(|a| audiences.contains(&a)),
-        _ => false,
-    };
-    if !aud_ok {
-        return Err("aud names neither the issuer nor the token endpoint");
+    if !aud.accepts(claims.get("aud")) {
+        return Err(match aud {
+            Audience::Sole(_) => "aud is not the issuer alone",
+            Audience::AnyOf(_) => "aud names neither the issuer nor the token endpoint",
+        });
     }
     let exp = claims
         .get("exp")
         .and_then(numeric)
         .ok_or("exp is missing")?;
-    if exp > now + MAX_LIFETIME_SECS + SKEW_SECS {
+    if exp > now + max_lifetime_secs + SKEW_SECS {
         return Err("exp is too far ahead");
     }
     if exp + SKEW_SECS < now {

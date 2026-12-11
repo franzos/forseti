@@ -17,9 +17,7 @@ import { adminCredsFromEnv, signInAdminAal2 } from '../../helpers/admin';
 import { logout, registerUser } from '../../helpers/register';
 import { identityIdByEmail, markEmailVerified, sessionIsActive } from '../../helpers/identity';
 import { createOAuthClient } from '../../helpers/clients';
-import { generatePkcePair } from '../../helpers/oauth';
-
-const HYDRA_AUTHORIZE = 'http://host.containers.internal:4444/oauth2/auth';
+import { AUTHORIZE_URL, generatePkcePair } from '../../helpers/oauth';
 
 const REDIRECT_URI = 'http://localhost:9876/cb';
 
@@ -45,14 +43,14 @@ test('self-delete confirm page lists granted apps, enforces email confirm, and d
   });
 
   // 2. Logout admin, register a fresh end-user, run the OAuth
-  //    authorize → consent flow so a Hydra consent session lands on
-  //    the user's subject.
+  //    authorize → consent flow so a consent grant lands on the
+  //    user's subject.
   await logout(page);
   const endUser = await registerUser(page, 'playwright-selfdelete-user');
   await markEmailVerified(page.request, endUser.email);
 
   const pkce = generatePkcePair();
-  const authUrl = new URL(HYDRA_AUTHORIZE);
+  const authUrl = new URL(AUTHORIZE_URL);
   authUrl.searchParams.set('response_type', 'code');
   authUrl.searchParams.set('client_id', clientId);
   authUrl.searchParams.set('redirect_uri', REDIRECT_URI);
@@ -67,7 +65,7 @@ test('self-delete confirm page lists granted apps, enforces email confirm, and d
   );
 
   // Click Allow — we don't need the token, just the consent grant
-  // landing in Hydra. Wait for the callback request, ignoring the
+  // landing on the server. Wait for the callback request, ignoring the
   // ERR_CONNECTION_REFUSED that follows.
   const navPromise = page.waitForRequest((req) => req.url().startsWith(REDIRECT_URI));
   await page

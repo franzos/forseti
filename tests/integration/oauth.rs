@@ -846,6 +846,193 @@ async fn prompt_login_completes_after_the_user_reauthenticates() {
     user.cleanup().await;
 }
 
+/// `prompt` and `max_age` inside a signed `request` object, with the query carrying neither.
+/// Native OAuth covers the same in its route tests.
+#[cfg(feature = "oauth-ory")]
+mod request_object {
+    use super::*;
+    use aws_lc_rs::encoding::AsDer as _;
+    use aws_lc_rs::rsa::{KeyPair, KeySize};
+    use aws_lc_rs::signature::KeyPair as _;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use serde_json::Value;
+
+    const KID: &str = "request-object-test";
+
+    /// An RS256 key: the signing key and its public JWK.
+    fn rsa_key() -> (jsonwebtoken::EncodingKey, Value) {
+        let pair = KeyPair::generate(KeySize::Rsa2048).expect("generate RSA key");
+        let der = pair.as_der().expect("PKCS#8 DER");
+        let body = STANDARD.encode(der.as_ref());
+        let lines: Vec<&str> = body
+            .as_bytes()
+            .chunks(64)
+            .map(|l| std::str::from_utf8(l).expect("base64 is ASCII"))
+            .collect();
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            lines.join("\n")
+        );
+        let key = jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).expect("RSA PEM");
+        let public = pair.public_key();
+        let jwk = serde_json::json!({
+            "kty": "RSA",
+            "kid": KID,
+            "alg": "RS256",
+            "use": "sig",
+            "n": URL_SAFE_NO_PAD.encode(public.modulus().big_endian_without_leading_zero()),
+            "e": URL_SAFE_NO_PAD.encode(public.exponent().big_endian_without_leading_zero()),
+        });
+        (key, jwk)
+    }
+
+    /// A Hydra client that accepts RS256 request objects signed by `jwk`.
+    async fn create_client(jwk: &Value) -> (String, String) {
+        let redirect_uri = "http://127.0.0.1:5555/callback";
+        let res = browser_client()
+            .post(format!("{HYDRA_ADMIN}/admin/clients"))
+            .json(&serde_json::json!({
+                "client_name": "integration-test-client",
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "scope": "openid",
+                "redirect_uris": [redirect_uri],
+                "token_endpoint_auth_method": "client_secret_post",
+                "jwks": { "keys": [jwk] },
+                "request_object_signing_alg": "RS256",
+            }))
+            .send()
+            .await
+            .expect("hydra create client transport");
+        assert!(
+            res.status().is_success(),
+            "hydra create client: status {} body {}",
+            res.status(),
+            res.text().await.unwrap_or_default()
+        );
+        let v: Value = res.json().await.expect("hydra create client body");
+        let id = v["client_id"].as_str().expect("client_id").to_string();
+        (id, redirect_uri.to_string())
+    }
+
+    fn signed_object(key: &jsonwebtoken::EncodingKey, client_id: &str, extra: &Value) -> String {
+        let mut claims = serde_json::json!({
+            "iss": client_id,
+            "aud": oauth_issuer(),
+            "exp": chrono::Utc::now().timestamp() + 300,
+            "client_id": client_id,
+            "response_type": "code",
+            "scope": "openid",
+        });
+        for (k, v) in extra.as_object().expect("claims object") {
+            claims[k] = v.clone();
+        }
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some(KID.to_string());
+        jsonwebtoken::encode(&header, &claims, key).expect("sign request object")
+    }
+
+    /// Where a live session lands for an authorize carrying `object`, with the query unchanged.
+    async fn land_with(
+        user: &RegisteredUser,
+        key: &jsonwebtoken::EncodingKey,
+        client_id: &str,
+        redirect_uri: &str,
+        extra: &Value,
+    ) -> String {
+        let object = signed_object(key, client_id, extra);
+        let url = oauth_auth_url(
+            client_id,
+            redirect_uri,
+            "openid",
+            &format!("&request={object}"),
+        );
+        chase_auth_url(&user.client, &url).await
+    }
+
+    #[tokio::test]
+    async fn prompt_login_in_a_request_object_forces_reauthentication() {
+        assert!(portal_reachable().await);
+
+        let user = register_test_user("oauth-object-prompt").await;
+        let (key, jwk) = rsa_key();
+        let (client_id, redirect_uri) = create_client(&jwk).await;
+        mark_client_verified(&client_id);
+
+        let landed = land_with(
+            &user,
+            &key,
+            &client_id,
+            &redirect_uri,
+            &serde_json::json!({}),
+        )
+        .await;
+        assert!(
+            landed.contains("/oauth/consent"),
+            "an object without prompt must SSO through; landed on {landed}"
+        );
+
+        let landed = land_with(
+            &user,
+            &key,
+            &client_id,
+            &redirect_uri,
+            &serde_json::json!({ "prompt": "login" }),
+        )
+        .await;
+        assert!(
+            landed.contains("/login") && !landed.contains("/oauth/consent"),
+            "prompt=login in the object must bounce to a login screen; landed on {landed}"
+        );
+
+        oauth_delete_client(&client_id).await;
+        delete_client_metadata(&client_id);
+        user.cleanup().await;
+    }
+
+    // A string: Hydra v26 answers a JSON-number `max_age` in an object with a `strconv.ParseInt` error.
+    #[tokio::test]
+    async fn max_age_in_a_request_object_bounces_a_stale_session() {
+        assert!(portal_reachable().await);
+
+        let user = register_test_user("oauth-object-max-age").await;
+        let (key, jwk) = rsa_key();
+        let (client_id, redirect_uri) = create_client(&jwk).await;
+        mark_client_verified(&client_id);
+
+        let landed = land_with(
+            &user,
+            &key,
+            &client_id,
+            &redirect_uri,
+            &serde_json::json!({ "max_age": "3600" }),
+        )
+        .await;
+        assert!(
+            landed.contains("/oauth/consent"),
+            "a session inside the object's max_age must SSO through; landed on {landed}"
+        );
+
+        let landed = land_with(
+            &user,
+            &key,
+            &client_id,
+            &redirect_uri,
+            &serde_json::json!({ "max_age": "0" }),
+        )
+        .await;
+        assert!(
+            landed.contains("/login") && !landed.contains("/oauth/consent"),
+            "max_age=0 in the object must bounce to a login screen; landed on {landed}"
+        );
+
+        oauth_delete_client(&client_id).await;
+        delete_client_metadata(&client_id);
+        user.cleanup().await;
+    }
+}
+
 // --- OP logout ends the Hydra sessions (C5) -------------------------------
 
 /// Start an `/oauth2/auth` chain on the redirect-less client and return the

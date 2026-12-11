@@ -114,9 +114,13 @@ async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, CallErr
     Ok(resp)
 }
 
-/// [`send`], then decode a JSON body. A non-JSON `Content-Type` is a decode error.
+/// [`send`], then [`json_body`].
 async fn send_json<T: DeserializeOwned>(req: reqwest::RequestBuilder) -> Result<T, CallError> {
-    let resp = send(req).await?;
+    json_body(send(req).await?).await
+}
+
+/// Decode a JSON body. A non-JSON `Content-Type` is a decode error.
+async fn json_body<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, CallError> {
     let content_type = resp
         .headers()
         .get(CONTENT_TYPE)

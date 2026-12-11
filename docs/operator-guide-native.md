@@ -43,7 +43,7 @@ Keys only the native build reads. The Ory build parses and ignores them, as the 
 ```toml
 [identity]
 session_lifespan_hours = 24
-password_min_length = 8
+password_min_length = 15
 password_breach_check = true
 login_ip_rate_per_minute = 20
 login_ip_rate_per_hour = 200
@@ -59,7 +59,7 @@ client_secret_env = "FORSETI_GOOGLE_CLIENT_SECRET"
 ```
 
 - `session_lifespan_hours`: native build only. A sign-in session and its cookie end this many hours after sign-in, whether or not the session is in use. Default `24`; Forseti refuses to boot with `0` or with more than `8760` (one year).
-- `password_min_length`: native build only. Shortest accepted password, in characters after NFC normalisation. Default `8`; Forseti refuses to boot with a value below `8` or above `256`, the maximum password length. Passwords are normalised to Unicode NFC (NIST SP 800-63B-4 3.1.1.2) before the length check, the breach lookup, hashing and verification, so a composed `é` and an `e` followed by a combining accent are the same password.
+- `password_min_length`: native build only. Shortest accepted password, in characters after NFC normalisation. Default `15`, the NIST SP 800-63B-4 3.1.1.2 minimum for a password used as the only factor; values down to `8` fit only where accounts have a second factor. An install without the key requires 15 characters for new passwords; the minimum applies at registration and password change, so stored passwords shorter than it still sign in. Forseti refuses to boot with a value below `8` or above `256`, the maximum password length. Passwords are normalised to Unicode NFC (NIST SP 800-63B-4 3.1.1.2) before the length check, the breach lookup, hashing and verification, so a composed `é` and an `e` followed by a combining accent are the same password.
 - `password_breach_check`: native build only. When `true`, a new password is checked against the HaveIBeenPwned range API: Forseti sends the first five hex characters of the password's SHA-1 (with the `Add-Padding` header) and rejects the password if the rest of the hash is in the answer. The lookup times out after 2 s and a failed lookup lets the password through. Default `true`; set `false` for an install that must not reach `api.pwnedpasswords.com`.
 - `login_ip_rate_per_minute`, `login_ip_rate_per_hour`: native build only. Sign-in form submits per client IP (resolved through `[proxy]`); past either bucket the answer is a plain `429` with `Retry-After`. Defaults `20` and `200`, clamped to `1000` and `10000`; `0` turns a bucket off.
 - `login_identifier_rate_per_15m`: native build only. Password attempts per email address in 15 minutes, counted before the account is looked up, so unknown and known addresses throttle alike; past the limit the sign-in form says to try again later. Default `10`, clamped to `1000`; `0` turns it off. Someone who knows an address can use up its attempts and block password sign-in for that address for 15 minutes. TOTP, backup-code and security-key attempts are capped at 10 per account in 15 minutes, and passkey attempts at another 10. The counters live in each Forseti process, so several instances each allow their own share.
@@ -230,7 +230,7 @@ On `/admin/identities/{id}`, an admin can mint a recovery code (`POST /admin/ide
 
 ## Second-factor reset
 
-A user who lost their authenticator and their backup codes cannot pass the step-up, and a recovery code does not help. On `/admin/identities/{id}`, "Reset 2FA" shows for an identity with TOTP or a security key. After a confirm page it deletes the identity's TOTP secret, security keys and backup codes and revokes the identity's AAL1 sessions; passkeys, the password and AAL2 sessions stay. The audit row is `admin.identity.second_factors_reset` (critical) with the kinds removed and the number of security keys.
+A user who lost their authenticator and their backup codes cannot pass the step-up, and a recovery code does not help. On `/admin/identities/{id}`, "Reset 2FA" shows for an identity with TOTP or a security key. After a confirm page it deletes the identity's TOTP secret, security keys and backup codes and revokes the identity's AAL1 sessions; passkeys, the password and AAL2 sessions stay. The audit row is `admin.identity.second_factors_reset` (critical) with the kinds removed and the number of security keys; a reset that fails writes the same row marked failed, with the error. On the Kratos build the same button ends every session of the identity instead (see [Break-glass and recovery](./operator-guide-kratos.md#break-glass-and-recovery)).
 
 A session that was waiting at the step-up is revoked rather than becoming a full session. Whoever knows the password can still sign in afterwards and enrol a factor of their own, so check who is asking before you reset. An admin can reset their own second factors; `/admin` stays open for that AAL2 session and needs a newly enrolled factor after the next sign-in.
 

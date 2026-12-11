@@ -157,28 +157,49 @@ jobs:
         run: make stack-down COMPOSE="docker compose"
 
   e2e:
-    name: playwright (unlicensed)
+    name: playwright (unlicensed, ${{ matrix.features }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - features: identity-ory,oauth-ory
+            row: ory
+            config: config.ci.toml
+            stack: make stack-up COMPOSE="docker compose"
+            seed: make seed-admin COMPOSE="docker compose"
+            test: make e2e
+          - features: identity-native,oauth-native
+            row: native
+            config: config.ci.native-oauth.toml
+            stack: make stack-up-native-oauth COMPOSE="docker compose"
+            seed: make seed-admin-native-oauth
+            test: make e2e-native-oauth
+    env:
+      FORSETI_CONFIG_PATH: ${{ matrix.config }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          key: ${{ matrix.features }}
 
       - name: Map Hydra issuer host to loopback
         run: echo "127.0.0.1 host.containers.internal" | sudo tee -a /etc/hosts
 
-      - name: Bring up Ory playground
-        run: make stack-up COMPOSE="docker compose"
+      - name: Bring up the playground
+        run: ${{ matrix.stack }}
 
       - name: Seed admin identity
-        run: make seed-admin COMPOSE="docker compose"
+        if: matrix.row == 'ory'
+        run: ${{ matrix.seed }}
 
       - name: Build Forseti
-        run: cargo build --locked --bin forseti
+        run: cargo build --locked --bin forseti --no-default-features --features ${{ matrix.features }}
 
       - name: Start Forseti and wait for health
         run: |
-          FORSETI_CONFIG_PATH=config.ci.toml ./target/debug/forseti > forseti.log 2>&1 &
+          ./target/debug/forseti > forseti.log 2>&1 &
           echo $! > forseti.pid
           for i in $(seq 1 45); do
             if curl -fsS http://127.0.0.1:3000/healthz >/dev/null 2>&1; then
@@ -188,17 +209,22 @@ jobs:
           done
           echo "Forseti failed to become healthy:"; cat forseti.log; exit 1
 
-      # `make e2e` drives the unlicensed Playwright bucket inside the Microsoft
-      # Playwright image. It reads FORSETI_ADMIN_TEST_* (exported by the seed
-      # step) to drive the AAL2 admin sign-in.
+      # The native seed writes into forseti.db, which the server creates.
+      - name: Seed admin identity and the PAM device-grant client
+        if: matrix.row == 'native'
+        run: ${{ matrix.seed }}
+
+      # The e2e targets drive the unlicensed Playwright bucket inside the
+      # Microsoft Playwright image. They read FORSETI_ADMIN_TEST_* (exported by
+      # the seed step) to drive the AAL2 admin sign-in.
       - name: Run Playwright (unlicensed)
-        run: make e2e
+        run: ${{ matrix.test }}
 
       - name: Upload Playwright report
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: playwright-report
+          name: playwright-report-${{ matrix.row }}
           path: tests/e2e/playwright-report/
           if-no-files-found: ignore
 

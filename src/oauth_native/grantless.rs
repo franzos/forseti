@@ -11,7 +11,7 @@ use super::authorize::space_list;
 use super::jwt::{self, AccessTokenFor, Typ};
 use super::keys::Alg;
 use super::lifetimes::GrantKind;
-use super::tokens::{Invalid, OFFLINE_SCOPES, narrowed_audience, narrowed_scope};
+use super::tokens::{Invalid, OFFLINE_SCOPES, narrowed_scope, requested_audience};
 use crate::backend::oauth::OAuthClient;
 
 /// The access token claim naming the trusted-issuer row a JWT bearer grant token was minted on.
@@ -35,18 +35,18 @@ pub(super) struct TrustedRow {
 
 impl Grantless {
     /// A `client_credentials` request of `client`: the client is the subject, the scope is the
-    /// requested part of the client's and the audience the client's, narrowed by `resource`.
+    /// requested part of the client's and so is the audience.
     pub(super) fn client_credentials(
         client_id: &str,
         client: &OAuthClient,
         scope: &[String],
-        resource: &[String],
+        audience: &[String],
     ) -> Result<Self, Invalid> {
         Ok(Self {
             subject: client_id.to_string(),
             client_id: client_id.to_string(),
             scope: client_scope(client, scope)?,
-            audience: narrowed_audience(client.audience.as_deref().unwrap_or_default(), resource)?,
+            audience: requested_audience(client.audience.as_deref().unwrap_or_default(), audience)?,
             trusted_issuer: None,
         })
     }
@@ -65,8 +65,8 @@ fn client_scope(client: &OAuthClient, requested: &[String]) -> Result<Vec<String
     narrowed_scope(&space_list(client.scope.as_deref()), requested)
 }
 
-/// The token response for `grantless`: an access token signed in the client's algorithm, its
-/// lifetime the client's for `kind`, cut at the trusted-issuer row's expiry.
+/// The token response for `grantless`: an RS256 access token, its lifetime the client's for
+/// `kind`, cut at the trusted-issuer row's expiry.
 pub(super) fn mint_grantless(
     oauth: &NativeOAuth,
     client: &OAuthClient,
@@ -94,9 +94,8 @@ pub(super) fn mint_grantless(
     if let Some(row) = &grantless.trusted_issuer {
         claims.insert(TRUSTED_ISSUER_CLAIM.into(), json!(row.id));
     }
-    let alg = Alg::of_client(&client.extra);
     let keys = oauth.keys()?;
-    let access_token = jwt::sign(&keys, alg, Typ::AccessToken, &claims)?;
+    let access_token = jwt::sign(&keys, Alg::Rs256, Typ::AccessToken, &claims)?;
     Ok(json!({
         "access_token": access_token,
         "token_type": "bearer",

@@ -417,11 +417,9 @@ async fn busy_hashing_is_503() {
         .await
         .unwrap();
     let a = post_token(&app, &code_form("x", &[]), Some(("basic", "basic-secret"))).await;
-    assert_error(
-        &a,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "temporarily_unavailable",
-    );
+    assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(a.body, json!({ "error_description": "the server is busy" }));
+    assert_no_store(&a);
     assert_eq!(a.headers[header::RETRY_AFTER], "3");
     drop(held);
 }
@@ -549,7 +547,7 @@ async fn client_credentials_for_a_confidential_client() {
     );
     assert_eq!(grant_count(&state.db, "m2m").await, 0);
 
-    // No scope asks for none; no resource keeps the registered audience.
+    // No scope asks for none; no audience leaves the issuer as `aud`.
     let a = post_token(
         &app,
         &form(&[("grant_type", "client_credentials")]),
@@ -566,8 +564,25 @@ async fn client_credentials_for_a_confidential_client() {
         None,
     )
     .unwrap();
-    assert_eq!(at["aud"], json!([API]));
+    assert_eq!(at["aud"], json!([ISSUER]));
     assert_eq!(at["scp"], json!([]));
+
+    // Hydra's `audience` asks like `resource`, repeated or space-separated.
+    let spaced = format!("{API} {API}");
+    for pairs in [
+        vec![("audience", API)],
+        vec![("audience", spaced.as_str())],
+        vec![("audience", API), ("audience", API)],
+        vec![("audience", API), ("resource", API)],
+    ] {
+        let mut pairs = pairs;
+        pairs.push(("grant_type", "client_credentials"));
+        let a = post_token(&app, &form(&pairs), Some(("m2m", "m2m-secret"))).await;
+        assert_eq!(a.status, StatusCode::OK, "{pairs:?}: {}", a.body);
+        let access = a.body["access_token"].as_str().unwrap();
+        let at = jwt::verify(keys, ISSUER, access, Typ::AccessToken, Some(API)).unwrap();
+        assert_eq!(at["aud"], json!([API]), "{pairs:?}");
+    }
 
     // client_secret_post, and no registered audience names the issuer.
     let a = post_token(
@@ -600,6 +615,10 @@ async fn client_credentials_for_a_confidential_client() {
         (vec![("scope", "read admin")], "invalid_scope"),
         (
             vec![("resource", "https://other.example")],
+            "invalid_target",
+        ),
+        (
+            vec![("audience", "https://other.example")],
             "invalid_target",
         ),
     ] {
@@ -688,7 +707,7 @@ async fn openid_scope_is_invalid_scope() {
 }
 
 #[tokio::test]
-async fn grantless_token_follows_the_client_alg() {
+async fn grantless_token_is_rs256_for_any_client_alg() {
     let (app, state) = app().await;
     let keys = &state.oauth.keys().unwrap();
     let mut es = m2m_client("m2m-es");
@@ -700,15 +719,15 @@ async fn grantless_token_follows_the_client_alg() {
         .create_client(m2m_client("m2m-rs"))
         .await
         .unwrap();
-    for (id, alg) in [("m2m-es", Alg::Es256), ("m2m-rs", Alg::Rs256)] {
+    for id in ["m2m-es", "m2m-rs"] {
         let (status, body) = client_credentials(&app, id, &[]).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let access = body["access_token"].as_str().unwrap();
         let header = jsonwebtoken::decode_header(access).unwrap();
-        assert_eq!(header.alg, alg.jwt(), "{id}");
+        assert_eq!(header.alg, Alg::Rs256.jwt(), "{id}");
         assert_eq!(
             header.kid.as_deref(),
-            Some(keys.signing_for(alg).kid.as_str())
+            Some(keys.signing_for(Alg::Rs256).kid.as_str())
         );
         assert!(jwt::verify(keys, ISSUER, access, Typ::AccessToken, None).is_ok());
     }

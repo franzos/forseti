@@ -246,7 +246,7 @@ async fn trusted_issuer_assertion_mints_a_grantless_token() {
     let at = jwt::verify(&server_keys, ISSUER, &token, Typ::AccessToken, None).unwrap();
     assert_eq!(at["sub"], "user-1");
     assert_eq!(at["client_id"], "bearer");
-    assert_eq!(at["aud"], json!([API]));
+    assert_eq!(at["aud"], json!([ISSUER]));
     assert_eq!(at["scp"], json!(["read", "write"]));
     assert_eq!(at["ext"], json!({}));
     assert_eq!(at[TRUSTED_ISSUER_CLAIM], rs.id.as_str());
@@ -436,13 +436,20 @@ async fn scope_is_the_intersection() {
         "invalid_scope",
     );
     assert_ok(&grant(&app, &a).await);
-    // `resource` narrows the client's audience as for client_credentials.
-    let a = sign(&issuer, Alg::Rs256, &claims("user-1"));
-    assert_error(
-        &grant_with(&app, &a, &[("resource", "https://other.example")]).await,
-        StatusCode::BAD_REQUEST,
-        "invalid_target",
-    );
+    // `resource` and `audience` pick from the client's audience as for client_credentials.
+    for param in ["resource", "audience"] {
+        let a = sign(&issuer, Alg::Rs256, &claims("user-1"));
+        assert_error(
+            &grant_with(&app, &a, &[(param, "https://other.example")]).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_target",
+        );
+        let a = sign(&issuer, Alg::Rs256, &claims("user-1"));
+        let token = access_token(&grant_with(&app, &a, &[(param, API)]).await);
+        let keys = state.oauth.keys().unwrap();
+        let at = jwt::verify(&keys, ISSUER, &token, Typ::AccessToken, Some(API)).unwrap();
+        assert_eq!(at["aud"], json!([API]), "{param}");
+    }
 
     // A row whose scope the client holds none of grants nothing, with or without `scope`.
     let billing = key_pairs(8).await;
@@ -606,6 +613,24 @@ async fn unknown_issuer_is_invalid_grant() {
 }
 
 #[tokio::test]
+async fn exp_is_bounded_by_the_configured_max_age() {
+    for (max_age, accepted, refused) in [(None, 300, 400), (Some(900), 900, 1000)] {
+        let (app, state) =
+            token_app_with(|cfg| cfg.oauth.jwt_bearer_assertion_max_age_secs = max_age).await;
+        let issuer = key_pairs(7).await;
+        trust(&state.oauth.db, &issuer, Alg::Rs256, &USER_1).await;
+        bearer_client(&state, Map::new()).await;
+        let now = Utc::now().timestamp();
+        let at = |ahead: i64| {
+            let c = with(claims("user-1"), json!({ "exp": now + ahead }));
+            sign(&issuer, Alg::Rs256, &c)
+        };
+        assert_ok(&grant(&app, &at(accepted)).await);
+        assert_invalid_grant(&grant(&app, &at(refused)).await);
+    }
+}
+
+#[tokio::test]
 async fn jti_is_single_use() {
     let (app, state) = token_app().await;
     let issuer = key_pairs(7).await;
@@ -651,7 +676,7 @@ async fn jti_is_single_use() {
             &client_keys,
             Alg::Es256,
             &json!({
-                "iss": IDP, "sub": IDP, "aud": TOKEN_URL, "exp": now + 60, "jti": jti,
+                "iss": IDP, "sub": IDP, "aud": ISSUER, "exp": now + 60, "jti": jti,
             }),
         );
         let grant_assertion = sign(
@@ -1123,7 +1148,12 @@ async fn one_jwt_as_client_assertion_and_grant_assertion() {
         },
     )
     .await;
-    let jwt = sign(&keys, Alg::Es256, &claims(IDP));
+    // A client assertion takes the issuer as its only audience.
+    let jwt = sign(
+        &keys,
+        Alg::Es256,
+        &with(claims(IDP), json!({ "aud": ISSUER })),
+    );
     let both = |jwt: &str| {
         let (app, jwt) = (app.clone(), jwt.to_string());
         async move {

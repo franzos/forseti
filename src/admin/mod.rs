@@ -85,6 +85,10 @@ pub fn router() -> Router<AppState> {
         )
         .route("/admin/identities/{id}/enable", post(identities::enable))
         .route(
+            "/admin/identities/{id}/reset-2fa",
+            get(identities::reset_second_factors_confirm).post(identities::reset_second_factors),
+        )
+        .route(
             "/admin/identities/{id}/delete",
             get(identities::delete_confirm).post(identities::delete),
         )
@@ -152,7 +156,6 @@ pub fn router() -> Router<AppState> {
         .merge(crate::commercial::settings_page::router())
         .merge(client_logo_router())
         .merge(saml_router())
-        .merge(second_factor_reset_router())
         .merge(trusted_issuers_router())
 }
 
@@ -175,20 +178,6 @@ fn trusted_issuers_router() -> Router<AppState> {
 
 #[cfg(feature = "oauth-ory")]
 fn trusted_issuers_router() -> Router<AppState> {
-    Router::new()
-}
-
-#[cfg(feature = "identity-native")]
-fn second_factor_reset_router() -> Router<AppState> {
-    Router::new().route(
-        "/admin/identities/{id}/reset-2fa",
-        get(identities::reset_second_factors_confirm).post(identities::reset_second_factors),
-    )
-}
-
-/// Kratos owns the credentials, so the Ory build has no second-factor reset.
-#[cfg(feature = "identity-ory")]
-fn second_factor_reset_router() -> Router<AppState> {
     Router::new()
 }
 

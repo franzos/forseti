@@ -86,3 +86,117 @@ fn extract_csrf_form_token(html: &str) -> Option<String> {
     let end = after.find('"')?;
     Some(after[..end].to_string())
 }
+
+/// RP-initiated logout on the built-in OAuth server loads the client's front-channel logout URI,
+/// with `iss` and `sid`, in a hidden iframe on the page after confirming.
+#[cfg(feature = "oauth-native")]
+#[tokio::test]
+async fn rp_initiated_logout_renders_the_frontchannel_iframe() {
+    assert!(
+        portal_reachable().await,
+        "portal not reachable at {PORTAL}: bring up the playground first"
+    );
+    let doc: serde_json::Value = browser_client()
+        .get(format!(
+            "{}/.well-known/openid-configuration",
+            oauth_issuer()
+        ))
+        .send()
+        .await
+        .expect("discovery transport")
+        .json()
+        .await
+        .expect("discovery json");
+    assert_eq!(
+        doc["frontchannel_logout_supported"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        doc["frontchannel_logout_session_supported"],
+        serde_json::json!(true)
+    );
+
+    let user = register_test_user("fc-logout").await;
+    mark_identity_verified(&user.identity_id).await;
+    let (id, secret, redirect) = oauth_create_test_client(&["openid", "offline_access"]).await;
+    let fcl = "http://127.0.0.1:5555/fcl?tenant=a";
+    oauth_set_client_frontchannel(&id, fcl, true).await;
+
+    let auth_url = oauth_auth_url(&id, &redirect, "openid offline_access", "");
+    let (consent, csrf, _) = drive_to_consent(&user.client, &auth_url).await;
+    let code = consent_accept_chase_code(
+        &user.manual_client,
+        &csrf,
+        &consent,
+        &["openid", "offline_access"],
+        false,
+    )
+    .await
+    .expect("authorization code");
+    let tokens = exchange_code_for_tokens(&id, &secret, &redirect, &code).await;
+    let id_token = tokens["id_token"].as_str().expect("id_token");
+    let sid = decode_jwt_claims(id_token)["sid"]
+        .as_str()
+        .expect("sid claim")
+        .to_string();
+
+    let res = user
+        .manual_client
+        .get(format!("{}/oauth2/sessions/logout", oauth_public()))
+        .query(&[("id_token_hint", id_token)])
+        .send()
+        .await
+        .expect("GET /oauth2/sessions/logout");
+    assert_eq!(res.status().as_u16(), 303);
+    let confirm = res.headers()[reqwest::header::LOCATION]
+        .to_str()
+        .expect("ascii Location")
+        .to_string();
+    assert!(
+        confirm.contains("/oauth/logout?logout_challenge="),
+        "{confirm}"
+    );
+
+    let body = user
+        .client
+        .get(&confirm)
+        .send()
+        .await
+        .expect("GET /oauth/logout")
+        .text()
+        .await
+        .expect("confirmation body");
+    let csrf = extract_input_value(&body, "_csrf").expect("_csrf on the confirmation page");
+    let challenge =
+        extract_input_value(&body, "logout_challenge").expect("logout_challenge on the page");
+    let res = user
+        .client
+        .post(format!("{PORTAL}/oauth/logout"))
+        .form(&[
+            ("_csrf", csrf.as_str()),
+            ("logout_challenge", challenge.as_str()),
+        ])
+        .send()
+        .await
+        .expect("POST /oauth/logout");
+    assert!(res.status().is_success(), "accept status {}", res.status());
+    let page = res.text().await.expect("continue page");
+
+    let mut frame = url::Url::parse(fcl).expect("front-channel URI");
+    frame
+        .query_pairs_mut()
+        .append_pair("iss", oauth_issuer())
+        .append_pair("sid", &sid);
+    let src = String::from(frame).replace('&', "&#38;");
+    assert!(
+        page.contains(&format!(r#"<iframe src="{src}" hidden></iframe>"#)),
+        "{page}"
+    );
+    assert!(
+        page.contains(r#"http-equiv="refresh" content="3; url="#),
+        "{page}"
+    );
+
+    oauth_delete_client(&id).await;
+    user.cleanup().await;
+}

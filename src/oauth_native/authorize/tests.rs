@@ -457,7 +457,7 @@ fn only_known_object_claims_become_parameters() {
         "client_id": "app", "response_type": "code", "iat": 1, "jti": "j", "custom": "c",
         "claims": { "userinfo": {} }, "max_age": 300, "audience": ["stackpit-web"],
     });
-    let merged = merge(&query, &claims, "https://id.example.com", 0).unwrap();
+    let merged = merge(&query, &claims, false, "https://id.example.com", 0).unwrap();
     let mut names: Vec<&str> = merged.pairs().iter().map(|(k, _)| k.as_str()).collect();
     names.sort_unstable();
     assert_eq!(
@@ -480,6 +480,82 @@ fn only_known_object_claims_become_parameters() {
         validate(&merged, Some(&client())).unwrap().audience,
         ["stackpit-web"]
     );
+}
+
+#[test]
+fn a_jar_object_takes_nothing_but_client_id_from_the_query() {
+    let query = AuthorizeQuery::parse(&raw(&[
+        ("request", "x"),
+        ("nonce", "from-query"),
+        ("prompt", "login"),
+        ("max_age", "10"),
+    ]));
+    let claims = serde_json::json!({
+        "client_id": "app", "response_type": "code", "redirect_uri": REDIRECT,
+        "scope": "email", "nonce": "from-object",
+    });
+    let merged = merge(&query, &claims, true, "https://id.example.com", 0).unwrap();
+    let mut names: Vec<&str> = merged.pairs().iter().map(|(k, _)| k.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "client_id",
+            "nonce",
+            "redirect_uri",
+            "response_type",
+            "scope"
+        ]
+    );
+    assert_eq!(merged.get("client_id"), Some("app"));
+    assert_eq!(merged.get("scope"), Some("email"));
+    assert_eq!(merged.get("nonce"), Some("from-object"));
+
+    // Without the openid parity guard, and with no redirect_uri when the object has none.
+    let claims = serde_json::json!({ "client_id": "app", "response_type": "token" });
+    let merged = merge(&query, &claims, true, "https://id.example.com", 0).unwrap();
+    assert_eq!(merged.get("response_type"), Some("token"));
+    assert_eq!(merged.get("redirect_uri"), None);
+    assert_eq!(merged.get("state"), None);
+
+    let claims = serde_json::json!({ "client_id": "app" });
+    assert_eq!(
+        merge(&query, &claims, true, "https://id.example.com", 0)
+            .unwrap_err()
+            .0,
+        ErrorCode::InvalidRequestObject
+    );
+    let claims = serde_json::json!({ "client_id": "other", "response_type": "code" });
+    assert!(merge(&query, &claims, true, "https://id.example.com", 0).is_err());
+}
+
+#[test]
+fn a_plain_object_keeps_the_query_and_the_openid_guard() {
+    let query = AuthorizeQuery::parse(&raw(&[("request", "x"), ("nonce", "from-query")]));
+    let claims = serde_json::json!({ "client_id": "app", "response_type": "code" });
+    let merged = merge(&query, &claims, false, "https://id.example.com", 0).unwrap();
+    assert_eq!(merged.get("nonce"), Some("from-query"));
+    assert_eq!(merged.get("state"), Some("xyz"));
+    let claims = serde_json::json!({ "client_id": "app", "response_type": "token" });
+    assert!(merge(&query, &claims, false, "https://id.example.com", 0).is_err());
+    let claims =
+        serde_json::json!({ "client_id": "app", "response_type": "code", "scope": "email" });
+    assert_eq!(
+        merge(&query, &claims, false, "https://id.example.com", 0)
+            .unwrap_err()
+            .0,
+        ErrorCode::InvalidRequest
+    );
+}
+
+#[test]
+fn an_object_exp_at_i64_max_does_not_overflow() {
+    let query = AuthorizeQuery::parse(&raw(&[("request", "x")]));
+    let claims =
+        serde_json::json!({ "client_id": "app", "response_type": "code", "exp": i64::MAX });
+    for jar in [false, true] {
+        assert!(merge(&query, &claims, jar, "https://id.example.com", 0).is_ok());
+    }
 }
 
 #[test]
@@ -758,9 +834,31 @@ fn carries_what_the_handlers_read() {
             acr_values: Some(vec!["aal2".to_string(), "aal1".to_string()]),
             login_hint: Some("alice@example.com".to_string()),
             ui_locales: Some(vec!["de".to_string(), "en".to_string()]),
+            prompt: Vec::new(),
+            max_age: None,
+            id_token_hint: Some("eyJ.e30.sig".to_string()),
         }
     );
     assert_eq!(ok(&[]).oidc_context(), OidcContext::default());
+}
+
+#[test]
+fn oidc_context_orders_prompt_and_converts_max_age() {
+    let ctx = ok(&[
+        ("prompt", "select_account consent login"),
+        ("max_age", "300"),
+    ])
+    .oidc_context();
+    assert_eq!(ctx.prompt, ["login", "consent", "select_account"]);
+    assert_eq!(ctx.max_age, Some(300));
+    assert_eq!(ok(&[("prompt", "none")]).oidc_context().prompt, ["none"]);
+    assert!(ok(&[("prompt", "create")]).oidc_context().prompt.is_empty());
+    assert_eq!(
+        ok(&[("max_age", "99999999999999999999")])
+            .oidc_context()
+            .max_age,
+        None
+    );
 }
 
 fn now() -> DateTime<Utc> {

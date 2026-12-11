@@ -1,14 +1,14 @@
-// Admin-driven OAuth client creation. Extracted from Scenario B so the
-// RP-initiated-logout (E) and self-delete (G) scenarios use the same
-// `/admin/clients/new?type=web_app` form-fill path. Keep this helper
-// dumb: it just fills the visible inputs and submits. Caller is
-// responsible for the admin session (`signInAdminAal2` before this).
-import type { Browser, Page } from '@playwright/test';
-import { adminCredsFromEnv, signInAdminAal2 } from './admin';
+// Admin-driven OAuth client creation through the `/admin/clients/new` form,
+// shared by the OAuth scenarios. Keep this helper dumb: it just fills the
+// visible inputs and submits. Caller is responsible for the admin session
+// (`signInAdminAal2` before this). Form-created clients count as
+// operator-verified on both OAuth backends.
+import type { Page } from '@playwright/test';
 import { expect } from '@playwright/test';
 
 export interface CreatedClient {
   clientId: string;
+  /** Empty for a public client. */
   clientSecret: string;
 }
 
@@ -23,11 +23,15 @@ export interface CreateClientOpts {
   accountDeletionUrl?: string;
   /** Default: false — leave consent enabled so the user can click Allow. */
   skipConsent?: boolean;
+  /** Public client with PKCE (`native` preset, `token_endpoint_auth_method=none`). Default: confidential `web_app`. */
+  publicClient?: boolean;
+  /** Front-channel logout URI; also ticks the box that adds `iss` and `sid` to it. */
+  frontchannelLogoutUri?: string;
 }
 
 /**
- * Drive `/admin/clients/new?type=web_app` to create a fresh OAuth client.
- * Returns `{ clientId, clientSecret }` parsed from the show page's
+ * Drive `/admin/clients/new?type=<preset>` to create a fresh OAuth client.
+ * Returns `{ clientId, clientSecret }`, the secret parsed from the show page's
  * "Credentials: shown once" reveal block.
  *
  * Pre-requisite: the page must already be signed in at AAL2 — call
@@ -37,7 +41,7 @@ export async function createOAuthClient(
   page: Page,
   opts: CreateClientOpts,
 ): Promise<CreatedClient> {
-  await page.goto('/admin/clients/new?type=web_app');
+  await page.goto(`/admin/clients/new?type=${opts.publicClient ? 'native' : 'web_app'}`);
 
   await page.locator('input[name="name"]').fill(opts.name);
   await page.locator('textarea[name="redirect_uris"]').fill(opts.redirectUri);
@@ -52,6 +56,10 @@ export async function createOAuthClient(
   }
   if (opts.accountDeletionUrl) {
     await page.locator('input[name="account_deletion_url"]').fill(opts.accountDeletionUrl);
+  }
+  if (opts.frontchannelLogoutUri) {
+    await page.locator('input[name="frontchannel_logout_uri"]').fill(opts.frontchannelLogoutUri);
+    await page.locator('input[name="frontchannel_logout_session_required"]').check();
   }
 
   // skip_consent defaults to true on some presets; force whichever state
@@ -70,11 +78,11 @@ export async function createOAuthClient(
 
   const clientId = page.url().match(/\/admin\/clients\/([a-f0-9-]+)/)?.[1];
   if (!clientId) throw new Error(`could not parse client_id from ${page.url()}`);
+  if (opts.publicClient) return { clientId, clientSecret: '' };
 
   const revealHeader = page.getByText('Credentials: shown once');
   await revealHeader.waitFor();
-  // The secret is in the first leaf `<pre>` directly after the header —
-  // same selector strategy as Scenario B.
+  // The secret is in the first leaf `<pre>` directly after the header.
   const clientSecret = await page
     .locator('pre')
     .filter({ hasNot: page.locator(':scope > *') })
@@ -83,26 +91,4 @@ export async function createOAuthClient(
   expect(clientSecret).toMatch(/^\S{20,}$/);
 
   return { clientId, clientSecret };
-}
-
-/**
- * Mark a client created straight in Hydra as operator-verified, through the
- * admin page in a separate browser context. Forseti auto-grants a
- * `skip_consent` client only once it vouches for it.
- */
-export async function markClientVerified(browser: Browser, clientId: string): Promise<void> {
-  const creds = adminCredsFromEnv();
-  if (!creds) throw new Error('admin creds needed to verify a client');
-  const context = await browser.newContext();
-  try {
-    const page = await context.newPage();
-    await signInAdminAal2(page, creds);
-    await page.goto(`/admin/clients/${clientId}`);
-    await Promise.all([
-      page.waitForURL((u) => u.pathname === `/admin/clients/${clientId}`),
-      page.locator(`form[action="/admin/clients/${clientId}/verify"] button[type="submit"]`).click(),
-    ]);
-  } finally {
-    await context.close();
-  }
 }

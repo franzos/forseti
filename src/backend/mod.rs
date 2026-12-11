@@ -14,12 +14,13 @@ use crate::secrets::Secrets;
 
 use identity::{
     BrowserSession, CourierStatus, FlowFetch, FlowInit, FlowKind, FlowOutcome, Identity,
-    IdentityState, RecoveryCode, SelfServiceError, Session, SessionOrigin, WhoamiOutcome,
+    IdentityState, RecoveryCode, SecondFactorsReset, SelfServiceError, Session, SessionOrigin,
+    WhoamiOutcome,
 };
 use oauth::{
     ConsentRequest, ConsentSession, DeviceAuthorization, DeviceTokenOutcome, GrantPath,
-    IdTokenClaims, JwkSummary, LoginAccept, LoginRequest, LogoutRequest, OAuthClient,
-    OidcDiscovery, RedirectTo,
+    IdTokenClaims, JwkSummary, LoginAccept, LoginRequest, LogoutAccepted, LogoutRequest,
+    OAuthClient, OidcDiscovery, RedirectTo,
 };
 
 pub mod identity;
@@ -134,6 +135,8 @@ pub trait IdentityBackend: Send + Sync + 'static {
         active: Option<bool>,
     ) -> Result<Vec<Session>>;
     async fn admin_revoke_session(&self, id: &str) -> Result<()>;
+    /// Revoke every session of the identity; none left counts as done.
+    async fn admin_revoke_identity_sessions(&self, id: &str) -> Result<()>;
 
     async fn admin_get_identity(&self, id: &str) -> Result<Identity>;
     async fn admin_get_identity_optional(&self, id: &str) -> Result<Option<Identity>>;
@@ -160,6 +163,8 @@ pub trait IdentityBackend: Send + Sync + 'static {
     async fn admin_set_metadata_admin_key(&self, id: &str, key: &str, value: &str) -> Result<()>;
     async fn admin_remove_metadata_admin_key(&self, id: &str, key: &str) -> Result<bool>;
     async fn admin_delete_identity(&self, id: &str) -> Result<()>;
+    /// Delete the identity's TOTP, lookup codes and security keys; passkeys stay.
+    async fn admin_reset_second_factors(&self, id: &str) -> Result<SecondFactorsReset>;
     async fn admin_create_recovery_code(&self, identity_id: &str) -> Result<RecoveryCode>;
     /// Hand the browser a session for an identity the server has already authenticated.
     /// `return_to` must already be validated by the caller.
@@ -209,7 +214,7 @@ pub trait OAuthBackend: Send + Sync + 'static {
         error_description: &str,
     ) -> Result<RedirectTo>;
     async fn get_logout_request(&self, challenge: &str) -> Result<LogoutRequest>;
-    async fn accept_logout_request(&self, challenge: &str) -> Result<RedirectTo>;
+    async fn accept_logout_request(&self, challenge: &str) -> Result<LogoutAccepted>;
 
     async fn device_authorization(
         &self,
@@ -236,12 +241,13 @@ pub trait OAuthBackend: Send + Sync + 'static {
         iat_window_secs: u64,
     ) -> Result<IdTokenClaims>;
 
-    async fn list_clients(
+    /// One page of clients and the token of the next page, `None` on the last.
+    async fn list_clients_page(
         &self,
         page_size: i64,
         page_token: Option<&str>,
         client_name: Option<&str>,
-    ) -> Result<Vec<OAuthClient>>;
+    ) -> Result<(Vec<OAuthClient>, Option<String>)>;
     async fn get_client(&self, id: &str) -> Result<OAuthClient>;
     async fn get_client_opt(&self, id: &str) -> Result<Option<OAuthClient>>;
     async fn create_client(&self, client: OAuthClient) -> Result<OAuthClient>;

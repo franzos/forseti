@@ -3785,6 +3785,9 @@ selfservice:
                     in: header
     recovery:
       enabled: true
+      after:
+        hooks:
+          - hook: revoke_active_sessions
     login:
       after:
         password:
@@ -4339,6 +4342,9 @@ selfservice:
       required_aal: highest_available
     recovery:
       enabled: true
+      after:
+        hooks:
+          - hook: revoke_active_sessions
     login:
       after:
         password:

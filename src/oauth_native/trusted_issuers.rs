@@ -9,11 +9,11 @@ use diesel::prelude::*;
 use diesel::result::{DatabaseErrorKind, Error as DieselError};
 use serde_json::Value;
 
-use super::assertion::{self, JtiOf, MAX_ASSERTION_BYTES};
+use super::assertion::{self, Audience, JtiOf, MAX_ASSERTION_BYTES};
 use super::authorize::space_list;
 use super::grantless::{Grantless, TrustedRow};
 use super::token_endpoint::TOKEN_PATH;
-use super::tokens::{Invalid, OFFLINE_SCOPES, narrowed_audience};
+use super::tokens::{Invalid, OFFLINE_SCOPES, requested_audience};
 use super::{NativeOAuth, parse_time};
 use crate::backend::oauth::OAuthClient;
 use crate::db::{DbPool, rfc3339};
@@ -276,15 +276,16 @@ pub(super) enum GrantError {
 /// RFC 7523 sections 2.1 and 3 for `client`, already authenticated and holding the grant. The
 /// header's `kid` and the unverified `iss` and `sub` select the unexpired rows for that subject
 /// or any subject; the first whose key verifies the signature is used, the exact subject before
-/// any. Then `aud`, `exp`, `nbf`, `iat` and `jti` are checked as for a client assertion, the scope
-/// and audience narrowed, and the `jti` consumed last.
+/// any. Then `aud` (the issuer or the token endpoint), `exp` (at most
+/// `[oauth].jwt_bearer_assertion_max_age_secs` ahead), `nbf`, `iat` and `jti` are checked, the
+/// scope and the requested audience narrowed, and the `jti` consumed last.
 pub(super) async fn redeem(
     oauth: &NativeOAuth,
     client_id: &str,
     client: &OAuthClient,
     assertion: &str,
     requested: &[String],
-    resource: &[String],
+    audience: &[String],
     now: DateTime<Utc>,
 ) -> Result<Grantless, GrantError> {
     use GrantError::{Failed, Refused};
@@ -333,12 +334,19 @@ pub(super) async fn redeem(
     let sub = sub.to_string();
     let token_endpoint = format!("{}{TOKEN_PATH}", oauth.issuer);
     let audiences = [oauth.issuer.as_str(), token_endpoint.as_str()];
-    let checked = assertion::validate(&claims, &row.issuer, &sub, &audiences, now.timestamp())
-        .map_err(bad)?;
+    let checked = assertion::validate(
+        &claims,
+        &row.issuer,
+        &sub,
+        Audience::AnyOf(&audiences),
+        oauth.lifetimes.jwt_bearer_assertion_max_age(),
+        now.timestamp(),
+    )
+    .map_err(bad)?;
     let scope = granted_scope(&space_list(Some(&row.scope)), client, requested)
         .map_err(|t| Refused(t, "scope"))?;
-    let audience = narrowed_audience(client.audience.as_deref().unwrap_or_default(), resource)
-        .map_err(|t| Refused(t, "resource"))?;
+    let audience = requested_audience(client.audience.as_deref().unwrap_or_default(), audience)
+        .map_err(|t| Refused(t, "audience"))?;
     let expires_at = parse_time(&row.expires_at).map_err(Failed)?;
     if !assertion::consume_jti(
         &oauth.db,

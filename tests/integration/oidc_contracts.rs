@@ -168,6 +168,73 @@ async fn id_token_carries_email_profile_and_org_claims() {
     user.cleanup().await;
 }
 
+/// `/userinfo` releases the snapshot claims of the access token's scope: a refresh that
+/// narrows the scope drops `email` and `profile` claims the grant still holds. On the Hydra
+/// build userinfo is Hydra's own.
+#[cfg(feature = "oauth-native")]
+#[tokio::test]
+async fn userinfo_follows_the_access_token_scope() {
+    assert!(portal_reachable().await);
+
+    let user = register_test_user("userinfo-scope").await;
+    let scope = ["openid", "email", "profile", "offline"];
+    let (client_id, secret, redirect_uri) = oauth_create_test_client(&scope).await;
+    let auth_url = oauth_auth_url(&client_id, &redirect_uri, &scope.join(" "), "");
+    let (consent_challenge, csrf, _body) = drive_to_consent(&user.client, &auth_url).await;
+    let code = consent_accept_chase_code(
+        &user.manual_client,
+        &csrf,
+        &consent_challenge,
+        &scope,
+        false,
+    )
+    .await
+    .expect("authorization code on callback");
+    let tokens = exchange_code_for_tokens(&client_id, &secret, &redirect_uri, &code).await;
+
+    let userinfo = |token: String| async move {
+        let res = browser_client()
+            .get(format!("{}/userinfo", oauth_public()))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("userinfo transport");
+        assert!(res.status().is_success(), "userinfo: {}", res.status());
+        res.json::<serde_json::Value>()
+            .await
+            .expect("userinfo body")
+    };
+    let full = userinfo(tokens["access_token"].as_str().unwrap().to_string()).await;
+    assert_eq!(full["sub"].as_str(), Some(user.identity_id.as_str()));
+    assert_eq!(full["email"].as_str(), Some(user.email.as_str()));
+    assert!(full["email_verified"].is_boolean(), "{full}");
+    assert_eq!(full["name"].as_str(), Some("Test User"));
+
+    let res = browser_client()
+        .post(format!("{}/oauth2/token", oauth_public()))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id.as_str()),
+            ("client_secret", secret.as_str()),
+            ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
+            ("scope", "openid offline"),
+        ])
+        .send()
+        .await
+        .expect("refresh transport");
+    assert!(res.status().is_success(), "refresh: {}", res.status());
+    let narrowed: serde_json::Value = res.json().await.expect("refresh body");
+    let info = userinfo(narrowed["access_token"].as_str().unwrap().to_string()).await;
+    assert_eq!(
+        info,
+        serde_json::json!({"sub": user.identity_id}),
+        "a narrowed token releases no email or profile claims"
+    );
+
+    oauth_delete_client(&client_id).await;
+    user.cleanup().await;
+}
+
 /// A remembered grant must surface on `/settings/authorized-apps`, and the
 /// per-client revoke must wipe it from Hydra. Guards
 /// `list_consent_sessions_by_subject` + `revoke_consent_sessions_for_client`.

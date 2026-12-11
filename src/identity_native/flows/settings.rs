@@ -959,7 +959,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        for (password, message) in [("short", 4_000_032), ("pw@x.test1", 4_000_005)] {
+        for (password, message) in [("short", 4_000_032), ("pw@x.test-123456", 4_000_005)] {
             let done = change(
                 &backend,
                 &browser,

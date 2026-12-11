@@ -1692,9 +1692,9 @@ mod tests {
         let cfg = crate::config::AppConfig::test_fixture();
         let oauth =
             crate::backend::build_oauth(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
-        let pam = crate::oauth::device::pam_client_model("forseti-linux-pam", "pam-secret");
+        let pam = crate::oauth::device::pam_client_model("forseti-linux-pam", Some("pam-secret"));
         oauth.create_client(pam).await.unwrap();
-        let other = crate::oauth::device::pam_client_model("other", "other-secret");
+        let other = crate::oauth::device::pam_client_model("other", Some("other-secret"));
         oauth.create_client(other).await.unwrap();
         let future = "2099-01-01T00:00:00+00:00";
 

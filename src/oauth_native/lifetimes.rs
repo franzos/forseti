@@ -6,16 +6,17 @@ use serde_json::Value;
 
 use super::clients::ClientError;
 use super::jwt::LOGOUT_TOKEN_TTL_SECS;
-use crate::backend::oauth::OAuthClient;
+use crate::backend::oauth::{LIFESPAN_FIELDS, OAuthClient};
 use crate::config::OAuthConfig;
 
 const DEFAULT_ACCESS_TTL_SECS: i64 = 300;
 const DEFAULT_ID_TTL_SECS: i64 = 3600;
 const DEFAULT_REFRESH_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 const DEFAULT_REFRESH_MAX_AGE_SECS: i64 = 90 * 24 * 60 * 60;
+const DEFAULT_JWT_BEARER_ASSERTION_MAX_AGE_SECS: i64 = 300;
 const MIN_TTL_SECS: i64 = 60;
 /// Longest ID or access token lifetime, global or per client.
-const MAX_TOKEN_TTL_SECS: i64 = 24 * 60 * 60;
+pub(crate) const MAX_TOKEN_TTL_SECS: i64 = 24 * 60 * 60;
 /// How long a retired signing key outlives the longest refresh family.
 const RETIRED_KEY_SLACK_SECS: i64 = 24 * 60 * 60;
 
@@ -42,35 +43,22 @@ impl GrantKind {
 }
 
 /// What a lifespan field may hold at most.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cap {
     Token,
     Refresh,
 }
 
-/// Hydra's lifespan fields the built-in server reads, checked at registration.
-const LIFESPAN_FIELDS: &[(&str, Cap)] = &[
-    ("authorization_code_grant_access_token_lifespan", Cap::Token),
-    ("authorization_code_grant_id_token_lifespan", Cap::Token),
-    (
-        "authorization_code_grant_refresh_token_lifespan",
-        Cap::Refresh,
-    ),
-    ("refresh_token_grant_access_token_lifespan", Cap::Token),
-    ("refresh_token_grant_id_token_lifespan", Cap::Token),
-    ("refresh_token_grant_refresh_token_lifespan", Cap::Refresh),
-    (
-        "device_authorization_grant_access_token_lifespan",
-        Cap::Token,
-    ),
-    ("device_authorization_grant_id_token_lifespan", Cap::Token),
-    (
-        "device_authorization_grant_refresh_token_lifespan",
-        Cap::Refresh,
-    ),
-    ("client_credentials_grant_access_token_lifespan", Cap::Token),
-    ("jwt_bearer_grant_access_token_lifespan", Cap::Token),
-];
+impl Cap {
+    /// The cap of the [`LIFESPAN_FIELDS`] entry `name`.
+    fn of(name: &str) -> Self {
+        if name.ends_with("_refresh_token_lifespan") {
+            Self::Refresh
+        } else {
+            Self::Token
+        }
+    }
+}
 
 /// Lifetimes of the tokens one response mints, in seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +88,7 @@ impl TokenTtls {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Lifetimes {
     defaults: TokenTtls,
+    jwt_bearer_assertion_max_age: i64,
 }
 
 impl Lifetimes {
@@ -112,7 +101,16 @@ impl Lifetimes {
                 refresh: secs(cfg.refresh_token_ttl_secs, DEFAULT_REFRESH_TTL_SECS),
                 refresh_max_age: secs(cfg.refresh_token_max_age_secs, DEFAULT_REFRESH_MAX_AGE_SECS),
             },
+            jwt_bearer_assertion_max_age: secs(
+                cfg.jwt_bearer_assertion_max_age_secs,
+                DEFAULT_JWT_BEARER_ASSERTION_MAX_AGE_SECS,
+            ),
         }
+    }
+
+    /// How far ahead a JWT bearer grant assertion's `exp` may be, in seconds.
+    pub(crate) fn jwt_bearer_assertion_max_age(&self) -> i64 {
+        self.jwt_bearer_assertion_max_age
     }
 
     /// The boot checks; `maintenance_interval` is how often the signing keys are reloaded.
@@ -123,6 +121,10 @@ impl Lifetimes {
             ("id_token_ttl_secs", d.id),
             ("refresh_token_ttl_secs", d.refresh),
             ("refresh_token_max_age_secs", d.refresh_max_age),
+            (
+                "jwt_bearer_assertion_max_age_secs",
+                self.jwt_bearer_assertion_max_age,
+            ),
         ] {
             if value < MIN_TTL_SECS {
                 return Err(format!(
@@ -193,8 +195,8 @@ impl Lifetimes {
     /// Every lifespan field `client` sets is `null` or a Go duration of at least a second, at most
     /// 24 hours for ID and access tokens and at most the absolute refresh lifetime for refresh tokens.
     pub(crate) fn check_client(&self, client: &OAuthClient) -> Result<(), ClientError> {
-        for (name, cap) in LIFESPAN_FIELDS {
-            let secs = match client.extra.get(*name) {
+        for name in LIFESPAN_FIELDS {
+            let secs = match client.extra.get(name) {
                 None | Some(Value::Null) => continue,
                 Some(Value::String(raw)) => go_duration_secs(raw).filter(|s| *s > 0),
                 Some(_) => None,
@@ -204,7 +206,7 @@ impl Lifetimes {
                     "token lifespans must be Go durations of at least one second, such as 1h or 30m",
                 ));
             };
-            let within = match cap {
+            let within = match Cap::of(name) {
                 Cap::Token => secs <= MAX_TOKEN_TTL_SECS,
                 Cap::Refresh => secs <= self.defaults.refresh_max_age,
             };

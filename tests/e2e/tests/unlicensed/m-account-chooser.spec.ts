@@ -15,11 +15,7 @@ import { adminCredsFromEnv, signInAdminAal2 } from '../../helpers/admin';
 import { createOAuthClient } from '../../helpers/clients';
 import { logout, registerUser } from '../../helpers/register';
 import { markEmailVerified } from '../../helpers/orgs';
-import { generatePkcePair } from '../../helpers/oauth';
-
-// Same issuer hostname constants as Scenario B — Hydra's CSRF cookie is scoped
-// to this hostname; using `localhost:4444` breaks consent (403 CSRF mismatch).
-const HYDRA_AUTHORIZE = 'http://host.containers.internal:4444/oauth2/auth';
+import { AUTHORIZE_URL, generatePkcePair } from '../../helpers/oauth';
 
 // Unreachable callback — same trick as Scenario B: listen for the navigation
 // request and read `code` off the URL before ERR_CONNECTION_REFUSED fires.
@@ -27,7 +23,7 @@ const REDIRECT_URI = 'http://localhost:9876/cb';
 
 /** Build a PKCE authorize URL for the given client and return the URL string. */
 function buildAuthorizeUrl(clientId: string, pkce: ReturnType<typeof generatePkcePair>, state: string): string {
-  const url = new URL(HYDRA_AUTHORIZE);
+  const url = new URL(AUTHORIZE_URL);
   url.searchParams.set('response_type', 'code');
   url.searchParams.set('client_id', clientId);
   url.searchParams.set('redirect_uri', REDIRECT_URI);
@@ -73,7 +69,7 @@ test('account chooser: remember opt-in renders + switch restarts flow', async ({
   }
 
   // The remember checkbox is the new "remember on this device" field — distinct
-  // from Hydra's own `name="remember"` (which persists the consent grant).
+  // from the consent form's `name="remember"` (which persists the consent grant).
   const rememberA = page.locator('form[action="/oauth/consent"] input[name="remember_account"]');
   await expect(rememberA).toBeVisible();
   await rememberA.check();
@@ -96,7 +92,7 @@ test('account chooser: remember opt-in renders + switch restarts flow', async ({
   expect(knownAccountsCookie!.value).toBeTruthy();
 
   // 4. Log A out and sign in as a different user B (NOT remembered). B's first
-  //    consent for this client renders (Hydra only auto-skips re-consent for a
+  //    consent for this client renders (the server only auto-skips re-consent for a
   //    subject that already granted the client), and because A is remembered on
   //    this device, the consent page offers A in the "Switch account" chooser.
   await logout(page);

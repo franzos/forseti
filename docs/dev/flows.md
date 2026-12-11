@@ -440,7 +440,7 @@ Edge cases:
 - Expired code → `flow_messages` carries the error; user can request a new code.
 - Privileged window lapses before the user submits the new password → JS replaces the countdown with "Your recovery window expired. Start again" linking to `/recovery` (`templates/settings_password_handoff.html:94-100`).
 - `/recovery` accessed by an already-signed-in user → no short-circuit; Kratos handles re-auth itself.
-- Other sessions: the `password.recovered` webhook is audit-only, so the user's other sessions end only when the new password is set on the handoff page (`password.changed`, Settings below). A recovery abandoned before that leaves them signed in.
+- Other sessions: the `revoke_active_sessions` hook on `recovery.after` makes Kratos end the identity's other sessions once the code is accepted, keeping the recovery session. The `password.recovered` webhook is audit-only; Forseti's app sessions in other browsers end when the new password is set on the handoff page (`password.changed`, Settings below).
 - Admin-issued recovery codes: operators can mint a one-shot code via the admin UI (`admin_create_recovery_code`, `src/ory/kratos.rs:733`) and hand it over out-of-band — same `/recovery` flow, code path only.
 
 #### Native build
@@ -1239,10 +1239,10 @@ Hydra's admin API. The Hydra wrappers live in `src/ory/hydra.rs`.
 
 With `--features oauth-native`, `OAuthImpl` is `NativeOAuth` (`src/oauth_native/mod.rs:65`) and the same `/oauth/login`, `/oauth/register`, `/oauth/consent`, `/oauth/logout` and `/oauth/device` handlers run unchanged against its `OAuthBackend` impl (`src/oauth_native/backend.rs:11`). The challenges are Forseti's own: requests live in `oauth_authorize_requests`, and every state change is a conditional `UPDATE ... WHERE state = <expected>`, so of two concurrent accepts or resumes exactly one wins.
 
-- **Authorize** (`authorize_get`, `src/oauth_native/routes.rs:189`; GET at `/oauth2/authorize` and `/oauth2/auth`, a POST is answered with a 303 to the same request as a GET, `authorize_post`, `:226`): a URL-shaped `client_id` first goes through `resolve_cimd` (`:210`), which admits it under the CIMD per-IP limit (`CimdIpLimit`, `:46`) and calls `oauth::cimd::resolve` (see [CIMD authorization shim](#cimd-authorization-shim-get-oauth2authorize)); a request with a repeated parameter skips it. Then `authorize_request` (`:233`): `validate` (`src/oauth_native/authorize.rs:196`) checks the client and redirect URI first (a failure there goes to `/error`), then everything else answers at the redirect URI with `iss`. `checked_redirect_uri` (`:409`) takes the client's only registered URI for a request without `redirect_uri` and without `openid`, and the request and code rows store `redirect_uri_sent = 0`. An `id_token_hint` must pass `NativeOAuth::verify_hint`, have the requesting `client_id` as its single audience (`logout::hint_audience`) and carry a `sub`, else `invalid_request` at the redirect URI. `login_step` (`:557`) reads the `forseti_op` cookie's login session and decides skip, show login, `/oauth/register` (`prompt=create`) or `login_required`. `challenge::create` (`src/oauth_native/challenge.rs:291`) stores the request, and the browser gets a 303 to `/oauth/login?login_challenge=...` (or `/oauth/register`) plus a `forseti_flow` cookie with `Path=/oauth2/auth/resume/{flow_id}` binding that one request to it (`challenge::bind`, `:257`).
-- **Login accept** (`accept_login`, `src/oauth_native/challenge.rs:512`): takes a `LoginAccept` whose `auth_time` the login handler reads off the identity session (`reauth::session_auth_time`, now when absent). A fresh login stores that time, capped at now, as the login result's and the new login session's `auth_time`; a skipped login keeps the stored session's. When the stored request URL carries an `id_token_hint` that no longer verifies, was issued to another client or names another `sub` (`matches_hint`, `:627`), the request is rejected with `login_required` instead, skipped or not. Otherwise it moves the request to `login_accepted`, writes the login session for a fresh login, and returns `/oauth2/auth/resume/{flow_id}?verifier=...` as `redirect_to`. The Hydra impl drops `auth_time`; Hydra stamps its own.
-- **Resume** (`resume`, `src/oauth_native/routes.rs:349`; `challenge::resume`, `src/oauth_native/challenge.rs:834`): a path id that isn't the verifier's request is refused, and only a browser holding a valid binding cookie for that path (`challenge::is_bound`, `:266`) may consume the verifier; a refused resume consumes nothing. From `login_accepted`, `to_consent` (`:882`) computes the consent skip (`grants::consent_skip`, `src/oauth_native/grants.rs:112`, which ignores `auto_granted` grants), sets `forseti_op` for a fresh remembered login and redirects to `/oauth/consent?consent_challenge=...`. From `consent_accepted`, `issue_code` (`:931`) stores the code against the grant `accept_consent` (`:745`) wrote, and `response::success` (`src/oauth_native/response.rs:36`) delivers `code`, `state` and `iss` by query redirect or `form_post`. A rejected request goes back through `deliver_rejection` (`:987`). The code and error responses clear the binding cookie.
-- **Login and consent reads** (`get_login_request`, `get_consent_request`, `src/oauth_native/challenge.rs:496`, `:693`): a live request already past the challenge's step answers `ChallengeGone` with the stored authorize request URL as `redirect_to` (`pending_or`, `gone`, `:474`, `:489`), so a reload restarts the request on the live OP session. Accept and reject of such a challenge answer `ChallengeError::Used`; an expired or unknown one is `ChallengeError::Unknown`.
+- **Authorize** (`authorize_get`, `src/oauth_native/routes.rs:189`; GET at `/oauth2/authorize` and `/oauth2/auth`, a POST is answered with a 303 to the same request as a GET, `authorize_post`, `:226`): a URL-shaped `client_id` first goes through `resolve_cimd` (`:210`), which admits it under the CIMD per-IP limit (`CimdIpLimit`, `:46`) and calls `oauth::cimd::resolve` (see [CIMD authorization shim](#cimd-authorization-shim-get-oauth2authorize)); a request with a repeated parameter skips it. Then `authorize_request` (`:233`): `validate` (`src/oauth_native/authorize.rs:196`) checks the client and redirect URI first (a failure there goes to `/error`), then everything else answers at the redirect URI with `iss`. `checked_redirect_uri` (`:409`) takes the client's only registered URI for a request without `redirect_uri` and without `openid`, and the request and code rows store `redirect_uri_sent = 0`. An `id_token_hint` must pass `NativeOAuth::verify_hint`, have the requesting `client_id` as its single audience (`logout::hint_audience`) and carry a `sub`, else `invalid_request` at the redirect URI. `login_step` (`:557`) reads the `forseti_op` cookie's login session and decides skip, show login, `/oauth/register` (`prompt=create`) or `login_required`. `challenge::create` (`src/oauth_native/challenge.rs:305`) stores the request, and the browser gets a 303 to `/oauth/login?login_challenge=...` (or `/oauth/register`) plus a `forseti_flow` cookie with `Path=/oauth2/auth/resume/{flow_id}` binding that one request to it (`challenge::bind`, `:258`): its payload is the SHA-256 of the browser's signed `forseti_browser` value (`__Host-` prefixed on https, `Path=/`, 30 days), which `sessions::browser_value` mints when the browser has no valid one.
+- **Login accept** (`accept_login`, `src/oauth_native/challenge.rs:526`): takes a `LoginAccept` whose `auth_time` the login handler reads off the identity session (`reauth::session_auth_time`, now when absent). A fresh login stores that time, capped at now, as the login result's and the new login session's `auth_time`; a skipped login keeps the stored session's. When the stored request carries an `id_token_hint` that no longer verifies, was issued to another client or names another `sub` (`matches_hint`, `:641`), the request is rejected with `login_required` instead, skipped or not. Otherwise it moves the request to `login_accepted`, writes the login session for a fresh login, and returns `/oauth2/auth/resume/{flow_id}?verifier=...` as `redirect_to`. The Hydra impl drops `auth_time`; Hydra stamps its own.
+- **Resume** (`resume`, `src/oauth_native/routes.rs:349`; `challenge::resume`, `src/oauth_native/challenge.rs:848`): a path id that isn't the verifier's request is refused, and only a browser holding a valid binding cookie for that path whose payload matches its own `forseti_browser` value (`challenge::is_bound`, `:272`) may consume the verifier; a refused resume consumes nothing. From `login_accepted`, `to_consent` (`:896`) computes the consent skip (`grants::consent_skip`, `src/oauth_native/grants.rs:112`, which ignores `auto_granted` grants), sets `forseti_op` for a fresh remembered login and redirects to `/oauth/consent?consent_challenge=...`. From `consent_accepted`, `issue_code` (`:945`) stores the code against the grant `accept_consent` (`:759`) wrote, and `response::success` (`src/oauth_native/response.rs:36`) delivers `code`, `state` and `iss` by query redirect or `form_post`. A rejected request goes back through `deliver_rejection` (`:1001`). The code and error responses clear the binding cookie.
+- **Login and consent reads** (`get_login_request`, `get_consent_request`, `src/oauth_native/challenge.rs:510`, `:707`): a live request already past the challenge's step answers `ChallengeGone` with the stored authorize request URL as `redirect_to` (`pending_or`, `gone`, `:488`, `:503`), so a reload restarts the request on the live OP session. Accept and reject of such a challenge answer `ChallengeError::Used`; an expired or unknown one is `ChallengeError::Unknown`.
 - **Consent accept** (`accept_consent_request`, `src/oauth_native/backend.rs:41`, into `accept_consent`): `finalize_consent` passes the handler's `GrantPath` through the trait; a grant reached on the no-screen path (`GrantPath::Auto`) without an earlier grant is stored with `auto_granted = 1` and never backs a later consent skip.
 - **Token** (`token`, `src/oauth_native/token_endpoint.rs:281`): `authenticate_client` (`:242`) authenticates the client by its registered method, `Lifetimes::for_client` (`src/oauth_native/lifetimes.rs`) picks the token lifetimes for the client and grant, then the code is redeemed (`redeem_code`, `src/oauth_native/tokens.rs:372`; `redirect_uri` byte for byte, or absent when the code row has `redirect_uri_sent = 0`), the refresh token rotated (`refresh`, `:572`) or the device code redeemed (`redeem_device_code`, `:393`; both redemptions share `consume`, `:416`), then `mint` (`src/oauth_native/token_endpoint.rs:413`) signs the `at+jwt` access token and, with `openid`, the ID token. A replayed code or refresh token deletes the refresh tokens of its family; a replayed authorization code or refresh token also sets the grant's `tokens_revoked_at`. A refresh token expires at the latest at the grant's `handled_at` plus `[oauth].refresh_token_max_age_secs`, and a refresh past that is `invalid_grant`.
 - **Revocation and introspection** (`src/oauth_native/revocation.rs`): `revoke` (`:61`, `POST /oauth2/revoke`) puts an access token of the caller on the `oauth_revoked_tokens` denylist by `jti` until `exp` plus 60 s, or hands anything else to `tokens::revoke_refresh` (`src/oauth_native/tokens.rs:257`), which deletes the caller's refresh token family and sets the grant's `tokens_revoked_at`. `introspect` (`revocation.rs:156`, `POST /oauth2/introspect`) is mounted on the internal listener (`routes::internal_router`, `src/oauth_native/routes.rs:163`) for confidential clients. Userinfo and introspection read both through `live_grant` (`revocation.rs:133`).
@@ -1259,27 +1259,27 @@ sequenceDiagram
     RP->>B: redirect to /oauth2/authorize?...
     B->>F: GET /oauth2/authorize
     F->>F: validate, store request
-    F->>B: 303 /oauth/login?login_challenge=... + forseti_flow (Path=/oauth2/auth/resume/{flow_id})
+    F->>B: 303 /oauth/login?login_challenge=... + forseti_flow (Path=/oauth2/auth/resume/{flow_id}) (+ forseti_browser)
     B->>L: GET /oauth/login
     L->>F: accept_login_request (in process)
     L->>B: redirect to /oauth2/auth/resume/{flow_id}?verifier=...
-    B->>F: GET /oauth2/auth/resume/{flow_id} (binding cookie)
+    B->>F: GET /oauth2/auth/resume/{flow_id} (binding and browser cookies)
     F->>B: 303 /oauth/consent?consent_challenge=... (+ forseti_op)
     B->>L: GET /oauth/consent, user approves
     L->>F: accept_consent_request (in process)
     L->>B: continue to /oauth2/auth/resume/{flow_id}?verifier=...
-    B->>F: GET /oauth2/auth/resume/{flow_id} (binding cookie)
+    B->>F: GET /oauth2/auth/resume/{flow_id} (binding and browser cookies)
     F->>B: 303 redirect_uri?code=...&state=...&iss=... (clears forseti_flow)
     B->>RP: callback
     RP->>F: POST /oauth2/token
     F->>RP: access_token (at+jwt), id_token, refresh_token
 ```
 
-**Device flow** (`src/oauth_native/device.rs`). `POST /oauth2/device/auth` (`device::authorize`, `:351`) authenticates the client, checks the device grant and scope, and stores an `oauth_device_codes` row (device code hashed, user code `XXXX-XXXX`, 600 s, interval 5 s, at most 1000 undecided rows per client); the POSIX module calls the same code in process (`device::start`, `poll_token`). On `/oauth/device` confirm, `accept_user_code_request` normalises the typed code (`device::accept_user_code`, `:152`) and `challenge::accept_user_code` (`src/oauth_native/challenge.rs:353`) moves the row to `accepted` and stores a flow row with `response_mode = device` and no redirect URI in one transaction, returning the login URL. Login and consent run unforked, but consent skip is never consulted and `accept_consent` refuses an automatic accept. Resume needs no binding cookie for a device flow, sets no `forseti_op`, and `approve_device` (`:1030`) stores a code row keyed by the device code hash and moves the device row to `approved` (or `denied` on rejection), then answers `/oauth/device/done`. The poll at the token endpoint redeems it once through `redeem_device_code`; RFC 8628 errors, with `slow_down` raising the interval by 5 s. `/oauth/device` itself only approves a POSIX `device_sessions` row whose device code owns that user code (`posix::db::device_session_by_user_code`, the `oauth-native` variant, `src/posix/db.rs:1329`).
+**Device flow** (`src/oauth_native/device.rs`). `POST /oauth2/device/auth` (`device::authorize`, `:351`) authenticates the client, checks the device grant and scope, and stores an `oauth_device_codes` row (device code hashed, user code `XXXX-XXXX`, 600 s, interval 5 s, at most 1000 undecided rows per client); the POSIX module calls the same code in process (`device::start`, `poll_token`). On `/oauth/device` confirm, `accept_user_code_request` normalises the typed code (`device::accept_user_code`, `:152`) and `challenge::accept_user_code` (`src/oauth_native/challenge.rs:367`) moves the row to `accepted` and stores a flow row with `response_mode = device` and no redirect URI in one transaction, returning the login URL. Login and consent run unforked, but consent skip is never consulted and `accept_consent` refuses an automatic accept. Resume needs no binding cookie for a device flow, sets no `forseti_op`, and `approve_device` (`:1044`) stores a code row keyed by the device code hash and moves the device row to `approved` (or `denied` on rejection), then answers `/oauth/device/done`. The poll at the token endpoint redeems it once through `redeem_device_code`; RFC 8628 errors, with `slow_down` raising the interval by 5 s. `/oauth/device` itself only approves a POSIX `device_sessions` row whose device code owns that user code (`posix::db::device_session_by_user_code`, the `oauth-native` variant, `src/posix/db.rs:1329`).
 
-**Logout** (`src/oauth_native/logout.rs`). `GET|POST /oauth2/sessions/logout` (`get`, `post`, `:102`, `:115`) parses the parameters (`Params::parse`, `:68`: 16 KiB cap, `state` up to 2048 bytes, no repeats) and `open` (`:161`) stores an `oauth_logout_requests` row: with an `id_token_hint` (`NativeOAuth::verify_hint`, signature, issuer and `typ`, `exp` ignored) the hint's `aud`, `sid` and `sub`, a matching `client_id`, a registered http(s) `post_logout_redirect_uri`, and as `browser_sid` the `forseti_op` session when it is another session of the hint's `sub`; without one the `forseti_op` session and no redirect URI. Every refusal is a 303 to `/error`, success a 303 to `/oauth/logout?logout_challenge=...`. The shared `/oauth/logout` POST calls `accept_logout_request` (`:311`), which ends the session, then `browser_sid` if it still belongs to the request's subject, consumes the row once, and returns the redirect URI with `state` if still registered, else `/signed-out`.
+**Logout** (`src/oauth_native/logout.rs`). `GET|POST /oauth2/sessions/logout` (`get`, `post`, `:102`, `:115`) parses the parameters (`Params::parse`, `:68`: 16 KiB cap, `state` up to 2048 bytes, no repeats) and `open` (`:161`) stores an `oauth_logout_requests` row: with an `id_token_hint` (`NativeOAuth::verify_hint`, signature, issuer and `typ`, `exp` ignored) the hint's `aud`, `sid` and `sub`, a matching `client_id`, a registered http(s) `post_logout_redirect_uri`, and as `browser_sid` the `forseti_op` session when it is another session of the hint's `sub`; without one the `forseti_op` session and no redirect URI. Every refusal is a 303 to `/error`, success a 303 to `/oauth/logout?logout_challenge=...`. The shared `/oauth/logout` POST calls `accept_logout_request` (`:317`), which ends the session, then `browser_sid` if it still belongs to the request's subject, consumes the row once, and returns the redirect URI with `state` if still registered, else `/signed-out`, with the front-channel logout URLs of both session ends joined, exact duplicates removed. `continue_nav::continue_after_logout` (`src/oauth/continue_nav.rs:76`) renders the continue page with one hidden iframe per http(s) URL and a 3 s refresh delay when there is at least one; the Hydra adapter returns no URLs, since Hydra renders its own.
 
-**Back-channel logout.** `revoke_login_session_by_sid` (`src/oauth_native/backend.rs:195`) is `logout::end_session` (`src/oauth_native/logout.rs:390`): it reads the session and the clients with a grant under the `sid` and a `backchannel_logout_uri` (`recipients`, `:361`), deletes the session (`sessions::revoke_by_sid`), and only if that call deleted the row spawns one delivery per recipient into a tracked `JoinSet` (`spawn_deliveries`, `:404`). `Delivery::send` (`:462`) checks the target with `outbound::check_target`, signs a `logout+jwt` (`jwt::logout_token_claims`, `src/oauth_native/jwt.rs:132`: `iss`, `aud`, `iat`, `exp` 120 s, `jti`, `sub`, `sid`, `events`) and POSTs `logout_token=` with a 3 s timeout; a failure logs the client id and host and audits `oauth.backchannel_logout.failed`, without retry. `drain_deliveries` (`src/oauth_native/mod.rs:184`) waits up to 5 s for them at server shutdown and before `delete-identity` and `unverified-prune` exit. `revoke_login_sessions_for_subject` sends none.
+**Back-channel logout.** `revoke_login_session_by_sid` (`src/oauth_native/backend.rs:207`) is `logout::end_session` (`src/oauth_native/logout.rs:462`) with its front-channel URLs discarded: it reads the session and the clients with a grant under the `sid` and a `backchannel_logout_uri` or `frontchannel_logout_uri` (`recipients`, `:405`), deletes the session (`sessions::revoke_by_sid`), and only if that call deleted the row spawns one delivery per back-channel recipient into a tracked `JoinSet` (`spawn_deliveries`, `:477`) and returns the front-channel URLs, with `iss` and `sid` appended for clients with `frontchannel_logout_session_required` (`frontchannel_url`, `:447`). `Delivery::send` (`:535`) checks the target with `outbound::check_target`, signs a `logout+jwt` (`jwt::logout_token_claims`, `src/oauth_native/jwt.rs:132`: `iss`, `aud`, `iat`, `exp` 120 s, `jti`, `sub`, `sid`, `events`) and POSTs `logout_token=` with a 3 s timeout; a failure logs the client id and host and audits `oauth.backchannel_logout.failed`, without retry. `drain_deliveries` (`src/oauth_native/mod.rs:184`) waits up to 5 s for them at server shutdown and before `delete-identity` and `unverified-prune` exit. `revoke_login_sessions_for_subject` sends none.
 
 ```mermaid
 sequenceDiagram
@@ -1288,6 +1288,7 @@ sequenceDiagram
     participant F as Forseti (/oauth2/sessions/logout)
     participant L as Forseti (/oauth/logout)
     participant C as Clients' backchannel_logout_uri
+    participant FC as Clients' frontchannel_logout_uri
     RP->>B: redirect to /oauth2/sessions/logout?id_token_hint=...&post_logout_redirect_uri=...&state=...
     B->>F: GET
     F->>F: verify_hint, check client and redirect URI, store request
@@ -1295,7 +1296,9 @@ sequenceDiagram
     B->>L: GET, confirm, POST
     L->>F: accept_logout_request (in process): end_session(sid), end_session(browser_sid)
     F--)C: POST logout_token=<logout+jwt> (detached, 3 s, once)
-    L->>B: continue to post_logout_redirect_uri?state=... or /signed-out
+    L->>B: continue page with hidden iframes, refresh after 3 s (0 s without frames)
+    B->>FC: GET frontchannel_logout_uri?iss=...&sid=... (one iframe per client)
+    B->>RP: continue to post_logout_redirect_uri?state=... or /signed-out
 ```
 
 `maintenance::prune` (`src/oauth_native/maintenance.rs:87`), started by `maintenance::spawn` (`:48`), runs hourly and reloads the signing keys after each pass.
@@ -1310,9 +1313,14 @@ call from the relying party.
 Behaviour:
 
 1. `OAuthBackend::get_login_request` to resolve the challenge.
-2. `prompt` is read from the challenge's `request_url` (`reauth::parse_prompt`).
-   `none` combined with any other value is rejected with `invalid_request`
-   (behind Hydra v26 this rarely triggers: with `login` in the value Hydra
+2. `prompt`, `max_age` and `id_token_hint` are read from the challenge's
+   `oidc_context`. The built-in server fills them from the stored request;
+   the Hydra adapter (`lift_request_params`, `src/ory/hydra.rs`) from the
+   `request_url` query, with a `request` object's values in their place
+   (Hydra verified it). A `request_uri` object isn't read on Hydra, so its
+   values don't count there. `organization_id` and `idp_hint` are read from
+   `request_url`. `prompt=none` combined with any other value is rejected
+   with `invalid_request` (behind Hydra v26 this rarely triggers: with `login` in the value Hydra
    disregards the remembered session and answers `login_required` itself).
    With `prompt=none`, every step below that would show a page rejects the
    challenge instead: no session or an AAL/`max_age`/`prompt=login` re-auth →
@@ -1481,7 +1489,8 @@ The same `is_admin_vouched` read drives the "Reviewed by your administrator"
 badge, `/settings/authorized-apps`, and the handoff "Return to <app>"
 banner. An `source = 'org'` client renders a distinct, weaker label instead.
 Operator clients that predate the metadata table are stamped by the one-shot
-`forseti reconcile-client-metadata` verb, which is a **deploy step**, not a
+`forseti reconcile-client-metadata` verb, which follows the client list's
+next-page cursor to the end and is a **deploy step**, not a
 boot task — Forseti's database and Hydra's are separate servers, so no
 migration can enumerate Hydra's clients. Before
 auto-granting or rendering the page, the handler verifies the Kratos session
@@ -1926,9 +1935,10 @@ POST path:
 4. `HydraBackend::accept_logout_request` → returns the RP-specified
    post-logout URL. 302 there. Hydra sends back-channel logout to every
    client of that login session. On the built-in OAuth build this is
-   `logout::accept_logout_request`, which ends the session by `sid` and
-   sends the back-channel tokens itself (see
-   [Built-in OAuth build](#built-in-oauth-build)).
+   `logout::accept_logout_request`, which ends the session by `sid`,
+   sends the back-channel tokens itself, and returns the clients'
+   front-channel logout URLs, which the continue page loads in hidden
+   iframes (see [Built-in OAuth build](#built-in-oauth-build)).
 
 The confirmation page says an app asked to sign the user out only when the
 logout request names a client; a bare `/oauth2/sessions/logout` with no
@@ -2216,7 +2226,7 @@ Templates: `clients_list.html`, `client_form.html`, `client_show.html`,
 
 Ory calls (all `HydraBackend` methods):
 
-- `list_clients(limit=50, page_token, filter_name)` — `src/ory/hydra.rs:702`
+- `list_clients_page(limit=50, page_token, filter_name)` — `src/ory/hydra.rs:783`
 - `get_client(id)` — `src/ory/hydra.rs:725`
 - `create_client(payload)` — `src/ory/hydra.rs:740`
 - `update_client(id, payload)` — `src/ory/hydra.rs:754`
@@ -2228,6 +2238,16 @@ Edit semantics: on update, an empty form field means "leave alone"
 `src/admin/clients.rs:281`). Without this, saving the show page after
 editing only the name would wipe `grant_types`, `scope`, etc.
 `skip_consent` is a checkbox — absence always means "off".
+
+The `token_lifespans` textarea holds one `field=value` per line, each field
+one of `LIFESPAN_FIELDS` (`src/backend/oauth.rs`). It is rendered with the
+stored values in that order, so saving replaces all 11 fields with the
+posted lines and an empty textarea clears them. An unknown field, a line
+without `=`, an empty value or a repeated field is refused with
+`flash-client-token-lifespans-rejected` (create re-renders the form, update
+shows the admin error page) and nothing is saved. The Ory build
+passes the values to Hydra as they are; native checks them in
+`Lifetimes::check_client`.
 
 Secret reveal pattern: when a client is created or its secret is rotated,
 the new secret is stashed server-side via
@@ -2244,9 +2264,13 @@ way a multi-instance deployment can mint on one node and reveal on
 another without sticky routing. TTL is enforced application-side on
 take (rows older than `REVEAL_TTL` are pruned best-effort).
 
-Pagination on the list view is best-effort — `HydraBackend::list_clients` doesn't
-read Hydra's `Link` header, so a full page hints at "there might be more" using the
-last `client_id` as the cursor.
+The list view's next-page cursor is the one `list_clients_page` returns: Hydra's
+`Link: rel="next"` token, or on the built-in OAuth server the last `client_id`
+when more rows follow. Type, verification and org filters apply after the page
+is fetched, so a filtered page can be short while a next page exists.
+
+Self-audience templates add the new client's id to its `audience` with an
+update that carries no `client_secret`, so the stored secret stays as created.
 
 ```mermaid
 sequenceDiagram
@@ -2302,19 +2326,19 @@ non-endpoint client values.
 | `/admin/identity-picker` | GET | `pick` | `src/admin/identities.rs:378` |
 | `/admin/identities/{id}` | GET | `show` | `src/admin/identities.rs:377` |
 | `/admin/identities/{id}/recovery` | POST | `recovery` | `src/admin/identities.rs:489` |
-| `/admin/identities/{id}/disable` | GET | `disable_confirm` | `src/admin/identities.rs:552` |
-| `/admin/identities/{id}/disable` | POST | `disable` | `src/admin/identities.rs:568` |
-| `/admin/identities/{id}/enable` | POST | `enable` | `src/admin/identities.rs:616` |
-| `/admin/identities/{id}/reset-2fa` (native build) | GET | `reset_second_factors_confirm` | `src/admin/identities.rs:654` |
-| `/admin/identities/{id}/reset-2fa` (native build) | POST | `reset_second_factors` | `src/admin/identities.rs:675` |
-| `/admin/identities/{id}/delete` | GET | `delete_confirm` | `src/admin/identities.rs:728` |
-| `/admin/identities/{id}/delete` | POST | `delete` | `src/admin/identities.rs:744` |
+| `/admin/identities/{id}/disable` | GET | `disable_confirm` | `src/admin/identities.rs:546` |
+| `/admin/identities/{id}/disable` | POST | `disable` | `src/admin/identities.rs:562` |
+| `/admin/identities/{id}/enable` | POST | `enable` | `src/admin/identities.rs:634` |
+| `/admin/identities/{id}/reset-2fa` | GET | `reset_second_factors_confirm` | `src/admin/identities.rs:676` |
+| `/admin/identities/{id}/reset-2fa` | POST | `reset_second_factors` | `src/admin/identities.rs:696` |
+| `/admin/identities/{id}/delete` | GET | `delete_confirm` | `src/admin/identities.rs:757` |
+| `/admin/identities/{id}/delete` | POST | `delete` | `src/admin/identities.rs:773` |
 
 Templates: `identities_list.html`, `identity_show.html`, `confirm.html`.
 
-On the native build, `disable` ends the identity's sessions: `store::set_state` (`src/identity_native/store.rs:1097`) revokes its live sessions in the transaction that changes the state, and the liveness and listing queries (`session::is_live_for`, `live_for_identity`, `list_all`) only count sessions of an active identity. Enabling restores none.
+`disable` sets the state, then calls `IdentityBackend::admin_revoke_identity_sessions` and ends the OP sessions. On Kratos that is `DELETE /admin/identities/{id}/sessions`, where a 404 (no session left) counts as done. On the native build `store::set_state` (`src/identity_native/store.rs:1097`) already revokes the live sessions in the transaction that changes the state, so the call finds none; the liveness and listing queries (`session::is_live_for`, `live_for_identity`, `list_all`) only count sessions of an active identity. A failed revoke, like a failed OP-session end, appends `flash-oauth-sessions-partial` to the flash; the audit row then carries `sessions_revoked: false`. Enabling restores none.
 
-`reset_second_factors` exists on the native build only (the Ory build registers no route) and shows as "Reset 2FA" for an identity with TOTP or a security key. It calls `keys::reset_second_factors` (`src/identity_native/store/keys.rs:365`), which deletes TOTP, backup codes and security keys in one transaction and, when TOTP or a security key went, revokes the identity's sessions below AAL2 in it; passkeys and AAL2 sessions stay. It audits `admin.identity.second_factors_reset` (critical) with the kinds removed; with nothing to remove it only sets a flash.
+`reset_second_factors` shows as "Reset 2FA" while `has_second_factor` is true and calls `IdentityBackend::admin_reset_second_factors`. On the native build that is `keys::reset_second_factors` (`src/identity_native/store/keys.rs:361`), which deletes TOTP, backup codes and security keys in one transaction and, when TOTP or a security key went, revokes the identity's sessions below AAL2 in it; passkeys and AAL2 sessions stay. On Kratos, `has_second_factor` comes from the full identity fetch: `totp`, `lookup_secret`, or a `webauthn` credential holding a key that is not passwordless (Kratos seeds an empty `webauthn` credential on password identities). The reset reads the identity with the `webauthn` config. With a second factor present it revokes every session of the identity (`DELETE /admin/identities/{id}/sessions`, a 404 counts as done), deletes each present type through `DELETE /admin/identities/{id}/credentials/{type}` (a 404 counts as already gone), and when one went, revokes the sessions again. A failed first revoke returns an error with nothing deleted, so a retry finds the credentials and starts over; without a second factor nothing is called after the read. Kratos keeps passkeys and passwordless `webauthn` keys on that delete. Each removed type counts 1. A failure part way returns an error naming the types already removed. It audits `admin.identity.second_factors_reset` (critical) with the kinds removed, or a failed row with the error; with nothing to remove it only sets a flash.
 
 `delete` (POST) calls `identity::delete::delete_identity` with
 `DeleteReason::Admin` and the admin as actor (see [Identity
@@ -3176,11 +3200,14 @@ has no `device_sessions` row, so `/oauth/device` can't approve it.
 
 `src/oauth/device.rs` owns the `forseti-linux-pam` confidential client model
 (device-code grant, `openid` scope, `client_secret_basic`, `skip_consent =
-false`). `ensure_pam_client` (`device.rs:61`) is create-if-absent and
+false`). `ensure_pam_client` (`device.rs:104`) is create-if-absent and
 idempotent — it **never overwrites** an existing client — and is driven only
-by the `forseti posix-init-client` CLI verb (`src/main.rs:97`), which reveals a
-freshly-minted secret exactly once. On the built-in OAuth build it creates
-the client in `oauth_clients` through the same trait call.
+by the `forseti posix-init-client` CLI verb (`src/main.rs:97`). It sends
+`[posix].pam_client_secret` when set; otherwise it sends no secret, the backend
+generates one, and the verb reveals it exactly once. On the built-in OAuth
+build it creates the client in `oauth_clients` through the same trait call,
+where the generated secret is stored as SHA-256 and a configured one as
+Argon2id.
 
 ### Host-side PAM module
 

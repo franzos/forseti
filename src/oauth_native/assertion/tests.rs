@@ -42,7 +42,7 @@ fn kid(keys: &KeySet, alg: Alg) -> String {
 fn claims(client_id: &str) -> Value {
     let now = Utc::now().timestamp();
     json!({
-        "iss": client_id, "sub": client_id, "aud": TOKEN_URL, "iat": now, "exp": now + 120,
+        "iss": client_id, "sub": client_id, "aud": ISSUER, "iat": now, "exp": now + 120,
         "jti": uuid::Uuid::new_v4().to_string(),
     })
 }
@@ -238,11 +238,9 @@ async fn valid_rs256_and_es256_assertions_authenticate() {
         assert_eq!(at["client_id"], "pkjwt");
         assert_eq!(at["sub"], "pkjwt");
     }
-    // The issuer is an accepted audience, and a header without `kid` selects the one key of
-    // its algorithm's type.
+    // A header without `kid` selects the one key of its algorithm's type.
     for alg in Alg::ALL {
-        let c = with(claims("pkjwt"), json!({ "aud": ISSUER }));
-        assert_ok(&token(&app, &sign_as(&keys, alg, None, &c)).await);
+        assert_ok(&token(&app, &sign_as(&keys, alg, None, &claims("pkjwt"))).await);
     }
 
     let with_assertion = |a: &str, pairs: &[(&'static str, &str)]| -> Vec<(String, String)> {
@@ -381,19 +379,20 @@ async fn concurrent_replays_have_one_winner_on_postgres() {
 }
 
 #[tokio::test]
-async fn aud_must_be_the_issuer_or_token_endpoint() {
+async fn aud_must_be_the_issuer_alone() {
     let (app, state) = token_app().await;
     let keys = key_pairs(7).await;
     register(&state, "pkjwt", json!({ "jwks": public_set(&keys) })).await;
-    for aud in [
-        json!(ISSUER),
-        json!(TOKEN_URL),
-        json!(["https://other.example", TOKEN_URL]),
-    ] {
+    for aud in [json!(ISSUER), json!([ISSUER])] {
         let c = with(claims("pkjwt"), json!({ "aud": aud }));
         assert_ok(&token(&app, &sign(&keys, Alg::Rs256, &c)).await);
     }
     for aud in [
+        json!(TOKEN_URL),
+        json!([TOKEN_URL]),
+        json!([ISSUER, TOKEN_URL]),
+        json!(["https://other.example", ISSUER]),
+        json!([ISSUER, ISSUER]),
         json!("https://id.example.com/"),
         json!("https://id.example.com/oauth2/revoke"),
         json!("https://other.example"),
@@ -408,7 +407,9 @@ async fn aud_must_be_the_issuer_or_token_endpoint() {
 
 #[tokio::test]
 async fn exp_over_five_minutes_is_refused() {
-    let (app, state) = token_app().await;
+    // The grant assertion maximum does not apply to client assertions.
+    let (app, state) =
+        token_app_with(|cfg| cfg.oauth.jwt_bearer_assertion_max_age_secs = Some(3600)).await;
     let keys = key_pairs(7).await;
     register(&state, "pkjwt", json!({ "jwks": public_set(&keys) })).await;
     let now = Utc::now().timestamp();
@@ -445,16 +446,28 @@ async fn exp_over_five_minutes_is_refused() {
 fn a_consumed_jti_outlives_every_replay_window() {
     let now = Utc::now().timestamp();
     let c = with(claims("c"), json!({ "exp": now - 30 }));
-    let checked = validate(&c, "c", "c", &[TOKEN_URL], now).unwrap();
+    let checked = validate(&c, "c", "c", Audience::Sole(ISSUER), MAX_LIFETIME_SECS, now).unwrap();
     let last = (now..)
-        .take_while(|t| validate(&c, "c", "c", &[TOKEN_URL], *t).is_ok())
+        .take_while(|t| {
+            validate(&c, "c", "c", Audience::Sole(ISSUER), MAX_LIFETIME_SECS, *t).is_ok()
+        })
         .last()
         .unwrap();
     // Validation reads whole seconds, so it still accepts at `last` plus a fraction; prune
     // deletes rows whose `expires_at` lies before now.
     let latest_accepted = DateTime::from_timestamp(last, 999_999_000).unwrap();
     assert!(checked.expires_at > latest_accepted);
-    assert!(validate(&c, "c", "c", &[TOKEN_URL], last + 1).is_err());
+    assert!(
+        validate(
+            &c,
+            "c",
+            "c",
+            Audience::Sole(ISSUER),
+            MAX_LIFETIME_SECS,
+            last + 1
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -767,10 +780,11 @@ async fn assertion_plus_secret_is_invalid_request() {
         (vec![("client_secret", "s")], None),
         (vec![], Some(("pkjwt", "s"))),
         (vec![], Some(("basic", "basic-secret"))),
-        (vec![("client_id", "basic")], None),
     ] {
         assert_invalid_request(&token_with(&app, &a, &extra, basic).await);
     }
+    // RFC 7521 section 4.2.1: a client_id naming another client fails authentication.
+    assert_invalid_client(&token_with(&app, &a, &[("client_id", "basic")], None).await);
     let only_assertion = post(
         &app,
         "/oauth2/token",

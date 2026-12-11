@@ -5,8 +5,8 @@ use super::{NativeOAuth, challenge, clients, device, discovery, grants, logout, 
 use crate::backend::OAuthBackend;
 use crate::backend::oauth::{
     ConsentRequest, ConsentSession, DeviceAuthorization, DeviceTokenOutcome, GrantPath,
-    IdTokenClaims, JwkSummary, LoginAccept, LoginRequest, LogoutRequest, OAuthClient,
-    OidcDiscovery, RedirectTo,
+    IdTokenClaims, JwkSummary, LoginAccept, LoginRequest, LogoutAccepted, LogoutRequest,
+    OAuthClient, OidcDiscovery, RedirectTo,
 };
 
 impl OAuthBackend for NativeOAuth {
@@ -69,7 +69,7 @@ impl OAuthBackend for NativeOAuth {
         logout::get_logout_request(&self.db, challenge).await
     }
 
-    async fn accept_logout_request(&self, challenge: &str) -> Result<RedirectTo> {
+    async fn accept_logout_request(&self, challenge: &str) -> Result<LogoutAccepted> {
         logout::accept_logout_request(self, challenge).await
     }
 
@@ -109,12 +109,12 @@ impl OAuthBackend for NativeOAuth {
         device::verify_id_token(self, id_token, issuer, client_id, iat_window_secs).await
     }
 
-    async fn list_clients(
+    async fn list_clients_page(
         &self,
         page_size: i64,
         page_token: Option<&str>,
         client_name: Option<&str>,
-    ) -> Result<Vec<OAuthClient>> {
+    ) -> Result<(Vec<OAuthClient>, Option<String>)> {
         clients::list(&self.db, page_size, page_token, client_name).await
     }
 
@@ -203,9 +203,10 @@ impl OAuthBackend for NativeOAuth {
     }
 
     /// Sends back-channel logout to the clients with a grant under `sid`; an unknown `sid` counts
-    /// as revoked.
+    /// as revoked. Without a browser page, front-channel logout is not sent.
     async fn revoke_login_session_by_sid(&self, sid: &str) -> Result<()> {
-        logout::end_session(self, sid).await
+        logout::end_session(self, sid).await?;
+        Ok(())
     }
 
     async fn health_alive(&self) -> Result<()> {

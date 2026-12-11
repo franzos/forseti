@@ -467,11 +467,8 @@ async fn busy_hashing_at_revocation_is_503() {
         .await
         .unwrap();
     let r = revoke_by(&a, BASIC, "x").await;
-    assert_error(
-        &r,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "temporarily_unavailable",
-    );
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.body, json!({ "error_description": "the server is busy" }));
     assert_eq!(r.headers[header::RETRY_AFTER], "3");
     drop(held);
 }
@@ -609,7 +606,7 @@ async fn grantless_token_introspects_active_until_the_jti_is_denied() {
         "exp": claims["exp"],
         "iat": claims["iat"],
         "nbf": claims["nbf"],
-        "aud": [API],
+        "aud": [ISSUER],
         "iss": ISSUER,
         "jti": claims["jti"],
         "token_type": "bearer",

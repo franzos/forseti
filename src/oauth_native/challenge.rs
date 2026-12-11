@@ -170,6 +170,9 @@ impl FlowRow {
             acr_values: s.acr_values,
             login_hint: s.login_hint,
             ui_locales: s.ui_locales,
+            prompt: s.prompt,
+            max_age: s.max_age,
+            id_token_hint: s.id_token_hint,
         })
     }
 }
@@ -179,6 +182,12 @@ struct StoredOidcContext {
     acr_values: Option<Vec<String>>,
     login_hint: Option<String>,
     ui_locales: Option<Vec<String>>,
+    #[serde(default)]
+    prompt: Vec<String>,
+    #[serde(default)]
+    max_age: Option<i64>,
+    #[serde(default)]
+    id_token_hint: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -253,24 +262,38 @@ fn binding_cookie(path: &str, secure: bool) -> SignedCookie<'_> {
     }
 }
 
-/// The `Set-Cookie` that binds the request `flow_id` to this browser for the request's lifetime.
-pub(super) fn bind(secret: &Secrets, flow_id: &str, secure: bool) -> String {
+/// The `Set-Cookie` that binds the request `flow_id` to the browser whose `forseti_browser`
+/// cookie holds `browser_value`, for the request's lifetime.
+pub(super) fn bind(secret: &Secrets, flow_id: &str, browser_value: &str, secure: bool) -> String {
     let path = resume_path(flow_id);
     let codec = binding_cookie(&path, secure);
-    let value = codec.encode(secret, &[], unix_seconds_now());
+    let value = codec.encode(
+        secret,
+        token_hash(browser_value).as_bytes(),
+        unix_seconds_now(),
+    );
     format!("{}; Max-Age={FLOW_TTL_SECS}", codec.set_header(&value))
 }
 
-/// Whether this browser holds a valid binding for `flow_id`. Any one of several same-named
-/// cookies (another domain or path can add one) is enough.
-pub(super) fn is_bound(secret: &Secrets, headers: &HeaderMap, flow_id: &str) -> bool {
+/// Whether this browser holds a valid binding for `flow_id` made for its `forseti_browser`
+/// cookie. Any one of several same-named binding cookies (another domain or path can add one)
+/// is enough.
+pub(super) fn is_bound(secret: &Secrets, headers: &HeaderMap, flow_id: &str, secure: bool) -> bool {
+    let Some(browser) = sessions::read_browser_cookie(secret, headers, secure) else {
+        return false;
+    };
+    let browser = token_hash(&browser);
     let path = resume_path(flow_id);
-    let codec = binding_cookie(&path, false);
+    let codec = binding_cookie(&path, secure);
     let now = unix_seconds_now();
     axum_extra::extract::cookie::Cookie::split_parse(crate::cookies::cookie_header(headers))
         .filter_map(Result::ok)
         .filter(|c| c.name() == BINDING_COOKIE)
-        .any(|c| codec.verify(secret, c.value(), now).is_some())
+        .any(|c| {
+            codec
+                .verify(secret, c.value(), now)
+                .is_some_and(|(_, payload)| payload == browser.as_bytes())
+        })
 }
 
 /// The `Set-Cookie` that clears the binding of `flow_id`.
@@ -321,6 +344,9 @@ pub(super) async fn create(
             acr_values: oidc.acr_values,
             login_hint: oidc.login_hint,
             ui_locales: oidc.ui_locales,
+            prompt: oidc.prompt,
+            max_age: oidc.max_age,
+            id_token_hint: oidc.id_token_hint,
         })?,
         session_id: remembered.map_or_else(|| uuid::Uuid::new_v4().to_string(), |s| s.sid.clone()),
         skip_login: i32::from(remembered.is_some()),
@@ -374,6 +400,9 @@ pub(super) async fn accept_user_code(oauth: &NativeOAuth, user_code: &str) -> Re
             acr_values: None,
             login_hint: None,
             ui_locales: None,
+            prompt: Vec::new(),
+            max_age: None,
+            id_token_hint: None,
         })?,
         session_id: uuid::Uuid::new_v4().to_string(),
         skip_login: 0,
@@ -543,7 +572,8 @@ pub(super) async fn accept_login(
     } else {
         auth_time.min(now)
     };
-    if !matches_hint(oauth, &row.request_url, &row.client_id, subject).await {
+    let hint = row.oidc_context()?.id_token_hint;
+    if !matches_hint(oauth, hint.as_deref(), &row.client_id, subject).await {
         let by = Lookup::Login(token_hash(challenge));
         return reject(
             oauth,
@@ -626,16 +656,14 @@ pub(super) async fn accept_login(
 /// names `subject` (OIDC Core 3.1.2.1).
 async fn matches_hint(
     oauth: &NativeOAuth,
-    request_url: &str,
+    hint: Option<&str>,
     client_id: &str,
     subject: &str,
 ) -> bool {
-    let Some(hint) = crate::oauth::login::request_url_param(request_url, "id_token_hint")
-        .filter(|h| !h.is_empty())
-    else {
+    let Some(hint) = hint.filter(|h| !h.is_empty()) else {
         return true;
     };
-    oauth.verify_hint(&hint).await.is_ok_and(|claims| {
+    oauth.verify_hint(hint).await.is_ok_and(|claims| {
         super::logout::hint_audience(&claims) == Some(client_id)
             && claims["sub"].as_str() == Some(subject)
     })
@@ -885,8 +913,7 @@ async fn to_consent(db: &DbPool, row: FlowRow, verifier_hash: String) -> Result<
         .ok_or(ChallengeError::Unknown)?;
     let login: LoginResult = from_json(row.login_result.as_deref().unwrap_or("null"))?;
     let subject = row.subject.clone().ok_or(ChallengeError::EmptySubject)?;
-    let prompt_consent = crate::oauth::login::request_url_param(&row.request_url, "prompt")
-        .is_some_and(|p| p.split(' ').any(|v| v == "consent"));
+    let prompt_consent = row.oidc_context()?.prompt.iter().any(|p| p == "consent");
     let mut required_audience: Vec<String> = from_json(&row.requested_audience)?;
     required_audience.extend(from_json::<Vec<String>>(&row.requested_resource)?);
     let skip = !row.is_device()

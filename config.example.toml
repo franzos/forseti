@@ -162,6 +162,11 @@ support_email = "support@example.com"
 # lifetime plus 3600 or over `refresh_token_max_age_secs`. Retired signing keys
 # are kept for `refresh_token_max_age_secs` plus a day.
 #
+# `jwt_bearer_assertion_max_age_secs` is how far ahead the `exp` of a JWT
+# bearer grant assertion may be. Read only with `oauth-native`. Default 300;
+# the boot refuses a value under 60. Client assertions (`private_key_jwt`)
+# stay at 300.
+#
 # Rate-limit values are clamped at config-load time to sanity ceilings
 # (per-minute: 1_000, per-hour: 10_000) so an operator typo can't
 # silently disable protection. A clamped value emits a `tracing::warn!`
@@ -182,6 +187,7 @@ support_email = "support@example.com"
 # id_token_ttl_secs                = 3600
 # refresh_token_ttl_secs           = 2592000
 # refresh_token_max_age_secs       = 7776000
+# jwt_bearer_assertion_max_age_secs = 300
 # allowed_resource_audiences = ["https://stackpit.gofranz.com/mcp"]
 
 # CIMD authorization shim (`GET /oauth2/authorize` with a URL-shaped
@@ -320,7 +326,8 @@ support_email = "support@example.com"
 # `session_lifespan_hours` (1 to 8760): a session ends this long after sign-in,
 # however active it is.
 # `password_min_length` (8 to 256): shortest accepted password, counted in
-# characters after NFC normalisation.
+# characters after NFC normalisation. Values below 15 fit only with a second
+# factor (NIST SP 800-63B-4).
 # `password_breach_check`: sends the first five hex characters of the
 # password's SHA-1 to the HaveIBeenPwned range API and lets the password
 # through when the lookup fails. Set false where Forseti must not reach
@@ -336,7 +343,7 @@ support_email = "support@example.com"
 # unverified_ttl_days = 7
 # privileged_session_minutes = 15
 # session_lifespan_hours = 24
-# password_min_length = 8
+# password_min_length = 15
 # password_breach_check = true
 # login_ip_rate_per_minute = 20
 # login_ip_rate_per_hour = 200

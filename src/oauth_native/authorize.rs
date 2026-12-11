@@ -204,10 +204,24 @@ pub(crate) struct AuthorizeRequest {
 impl AuthorizeRequest {
     pub(crate) fn oidc_context(&self) -> OidcContext {
         let non_empty = |v: &Vec<String>| (!v.is_empty()).then(|| v.clone());
+        let p = &self.prompt;
+        let prompt = [
+            (p.none, "none"),
+            (p.login, "login"),
+            (p.consent, "consent"),
+            (p.select_account, "select_account"),
+        ]
+        .into_iter()
+        .filter(|(set, _)| *set)
+        .map(|(_, name)| name.to_string())
+        .collect();
         OidcContext {
             acr_values: non_empty(&self.acr_values),
             login_hint: self.login_hint.clone(),
             ui_locales: non_empty(&self.ui_locales),
+            prompt,
+            max_age: self.max_age.and_then(|n| i64::try_from(n).ok()),
+            id_token_hint: self.id_token_hint.clone(),
         }
     }
 }
@@ -547,10 +561,10 @@ pub(crate) async fn expand(
             .map_err(|why| refuse(InvalidRequestUri, "request_uri can't be used", why))?,
         (None, None) => return Ok(None),
     };
-    let claims = verify_object(oauth, client, &object)
+    let (claims, jar) = verify_object(oauth, client, &object)
         .await
         .map_err(|why| refuse(InvalidRequestObject, "the request object is not valid", why))?;
-    merge(query, &claims, &oauth.issuer, Utc::now().timestamp())
+    merge(query, &claims, jar, &oauth.issuer, Utc::now().timestamp())
         .map(Some)
         .map_err(|(error, description)| refuse(error, description, description))
 }
@@ -621,12 +635,13 @@ async fn fetch_request_uri(
 }
 
 /// The claims of `object` once it verifies as a JWS under the client's registered keys: RS256 or
-/// ES256, never `none`, an HMAC or a JWE.
+/// ES256, never `none`, an HMAC or a JWE. The flag is whether its `typ` marks it as an RFC 9101
+/// request object.
 async fn verify_object(
     oauth: &NativeOAuth,
     client: &OAuthClient,
     object: &str,
-) -> Result<Value, &'static str> {
+) -> Result<(Value, bool), &'static str> {
     match object.split('.').count() {
         3 => {}
         5 => return Err("encrypted request object"),
@@ -641,11 +656,13 @@ async fn verify_object(
     if header.get("enc").is_some() {
         return Err("encrypted request object");
     }
-    match header.get("typ") {
-        None => {}
-        Some(Value::String(typ)) if OBJECT_TYPES.iter().any(|t| t.eq_ignore_ascii_case(typ)) => {}
+    let jar = match header.get("typ") {
+        None => false,
+        Some(Value::String(typ)) if OBJECT_TYPES.iter().any(|t| t.eq_ignore_ascii_case(typ)) => {
+            assertion::is_request_object_typ(typ)
+        }
         Some(_) => return Err("typ is not JWT or oauth-authz-req+jwt"),
-    }
+    };
     let alg = header.get("alg").and_then(Value::as_str);
     if alg.is_none_or(|a| a == "none") {
         return Err("unsigned request object");
@@ -657,14 +674,18 @@ async fn verify_object(
         return Err("alg is not the client's request_object_signing_alg");
     }
     let client_id = client.client_id.as_deref().unwrap_or_default();
-    assertion::verify_with_client_keys(oauth, client_id, &client.extra, object).await
+    let claims =
+        assertion::verify_with_client_keys(oauth, client_id, &client.extra, object).await?;
+    Ok((claims, jar))
 }
 
 /// `query` with the parameters of the verified object `claims` in place of its own, and without
-/// `request` and `request_uri`. `now` is unix seconds.
+/// `request` and `request_uri`; for a `jar` object (RFC 9101 6.3) the object's parameters and the
+/// query's `client_id` alone. `now` is unix seconds.
 fn merge(
     query: &AuthorizeQuery,
     claims: &Value,
+    jar: bool,
     issuer: &str,
     now: i64,
 ) -> Result<AuthorizeQuery, (ErrorCode, &'static str)> {
@@ -680,7 +701,10 @@ fn merge(
     if text("client_id") != Some(client_id) {
         return refuse("the request object's client_id is missing or not the query's");
     }
-    if text("response_type").is_none() || text("response_type") != query.get("response_type") {
+    let Some(response_type) = text("response_type") else {
+        return refuse("the request object's response_type is missing or not the query's");
+    };
+    if !jar && Some(response_type) != query.get("response_type") {
         return refuse("the request object's response_type is missing or not the query's");
     }
     if object
@@ -699,7 +723,7 @@ fn merge(
         return refuse("the request object's aud does not name the issuer");
     }
     if let Some(exp) = object.get("exp")
-        && assertion::numeric(exp).is_none_or(|exp| exp + assertion::SKEW_SECS < now)
+        && assertion::numeric(exp).is_none_or(|exp| exp.saturating_add(assertion::SKEW_SECS) < now)
     {
         return refuse("the request object expired");
     }
@@ -709,12 +733,18 @@ fn merge(
         return refuse("the request object is not valid yet");
     }
 
-    let mut pairs: Vec<(String, String)> = query
-        .pairs
-        .iter()
-        .filter(|(k, _)| k != "request" && k != "request_uri")
-        .cloned()
-        .collect();
+    let mut pairs: Vec<(String, String)> = if jar {
+        [("client_id", client_id), ("response_type", response_type)]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .to_vec()
+    } else {
+        query
+            .pairs
+            .iter()
+            .filter(|(k, _)| k != "request" && k != "request_uri")
+            .cloned()
+            .collect()
+    };
     for (name, value) in object {
         let name = name.as_str();
         let values = if OBJECT_STRING_PARAMS.contains(&name) {
@@ -750,7 +780,7 @@ fn merge(
     let merged = AuthorizeQuery { pairs };
     // OIDC Core 6.1: an OpenID request keeps `openid` in the query's `scope`.
     let openid = |q: &AuthorizeQuery| space_list(q.get("scope")).iter().any(|s| s == "openid");
-    if openid(query) != openid(&merged) {
+    if !jar && openid(query) != openid(&merged) {
         return Err((
             ErrorCode::InvalidRequest,
             "the query's scope must hold openid exactly when the request object's does",

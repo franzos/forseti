@@ -5,6 +5,9 @@
 //! the public endpoint, `/admin/...` on the admin one). Failures of the
 //! spec'd calls read `kratos <operation> failed: error in <reqwest|serde|response>: ...`.
 
+use std::collections::HashMap;
+
+use anyhow::Context as _;
 use reqwest::Method;
 use reqwest::header::COOKIE;
 
@@ -12,8 +15,8 @@ use super::kratos_wire as wire;
 use super::*;
 
 use crate::backend::identity::{
-    CourierStatus, FlowFetch, FlowKind, FlowOutcome, Identity, IdentityState, PrivilegedReason,
-    RecoveryCode, SelfServiceError, Session, WhoamiOutcome,
+    CourierStatus, Credential, FlowFetch, FlowKind, FlowOutcome, Identity, IdentityState,
+    PrivilegedReason, RecoveryCode, SecondFactorsReset, SelfServiceError, Session, WhoamiOutcome,
 };
 use crate::flow_view::Flow;
 use crate::web::urlencode;
@@ -426,6 +429,23 @@ pub async fn admin_revoke_identity_sessions_except(
     Ok(revoked)
 }
 
+/// `DELETE /admin/identities/{id}/sessions`. Kratos answers 404 when there was no session.
+pub async fn admin_revoke_identity_sessions(
+    clients: &KratosClients,
+    identity_id: &str,
+) -> Result<()> {
+    let req = clients
+        .kratos_admin
+        .request(Method::DELETE, &identity_sessions_path(identity_id));
+    match send(req).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.is_not_found() => Ok(()),
+        Err(e) => Err(anyhow::anyhow!(
+            "kratos admin delete_identity_sessions failed: {e}"
+        )),
+    }
+}
+
 async fn walk_identity_sessions(
     clients: &KratosClients,
     identity_id: &str,
@@ -573,12 +593,50 @@ pub async fn admin_list_identities_by_ids(
 
 const FULL_CREDENTIAL_TYPES: &[&str] = &["password", "totp", "webauthn", "lookup_secret", "oidc"];
 
+/// The second-factor credential types `creds` holds, in reset order. A `webauthn` credential
+/// counts only with a key that is not passwordless; Kratos seeds an empty one on password
+/// identities. Needs the `webauthn` config.
+fn second_factor_types(creds: Option<&HashMap<String, Credential>>) -> Vec<&'static str> {
+    let Some(creds) = creds else {
+        return Vec::new();
+    };
+    let security_key = |c: &Credential| {
+        c.config
+            .as_ref()
+            .and_then(|cfg| cfg.get("credentials"))
+            .and_then(|v| v.as_array())
+            .is_some_and(|keys| {
+                keys.iter().any(|k| {
+                    !k.get("is_passwordless")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                })
+            })
+    };
+    ["totp", "lookup_secret", "webauthn"]
+        .into_iter()
+        .filter(|kind| {
+            creds
+                .get(*kind)
+                .is_some_and(|c| *kind != "webauthn" || security_key(c))
+        })
+        .collect()
+}
+
+/// The identity of a credential-including fetch, with [`Identity::has_second_factor`] set.
+fn full_identity(wire: wire::Identity) -> Identity {
+    let mut identity = Identity::from(wire);
+    identity.has_second_factor =
+        Some(!second_factor_types(identity.credentials.as_ref()).is_empty());
+    identity
+}
+
 /// Like [`admin_get_identity`] but asks Kratos to include the identity's
 /// credentials in the response (passwords stay hashed/redacted; this surfaces which methods are configured, not the secrets).
 pub async fn admin_get_identity_full(clients: &KratosClients, id: &str) -> Result<Identity> {
     fetch_identity(clients, id, FULL_CREDENTIAL_TYPES)
         .await
-        .map(Identity::from)
+        .map(full_identity)
         .map_err(|e| anyhow::anyhow!("kratos admin get_identity_full failed: {e}"))
 }
 
@@ -588,7 +646,7 @@ pub async fn admin_get_identity_full_optional(
     id: &str,
 ) -> Result<Option<Identity>> {
     match fetch_identity(clients, id, FULL_CREDENTIAL_TYPES).await {
-        Ok(identity) => Ok(Some(identity.into())),
+        Ok(identity) => Ok(Some(full_identity(identity))),
         Err(e) if e.is_not_found() => Ok(None),
         Err(e) => Err(anyhow::anyhow!(
             "kratos admin get_identity_full failed: {e}"
@@ -760,6 +818,54 @@ pub async fn admin_delete_identity(clients: &KratosClients, id: &str) -> Result<
         .await
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("kratos admin delete_identity failed: {e}"))
+}
+
+/// Revoke all of the identity's sessions, delete its `totp`, `lookup_secret` and `webauthn`
+/// credentials, then revoke the sessions again when one went. Nothing is called past the fetch
+/// without a second factor. Kratos keeps passkeys and passwordless `webauthn` keys. Kratos
+/// returns no counts, so each removed type counts 1.
+pub async fn admin_reset_second_factors(
+    clients: &KratosClients,
+    id: &str,
+) -> Result<SecondFactorsReset> {
+    let identity = fetch_identity(clients, id, &["webauthn"])
+        .await
+        .map(Identity::from)
+        .map_err(|e| anyhow::anyhow!("kratos admin get_identity failed: {e}"))?;
+    let present = second_factor_types(identity.credentials.as_ref());
+    if present.is_empty() {
+        return Ok(SecondFactorsReset::default());
+    }
+    // Revoking first keeps a retry possible: a failure here leaves every credential in place.
+    admin_revoke_identity_sessions(clients, id).await?;
+    let mut reset = SecondFactorsReset::default();
+    let mut removed: Vec<&str> = Vec::new();
+    for kind in present {
+        let req = clients.kratos_admin.request(
+            Method::DELETE,
+            &format!("{}/credentials/{kind}", identity_path(id)),
+        );
+        match send(req).await {
+            Ok(_) => {}
+            Err(e) if e.is_not_found() => continue,
+            Err(e) => anyhow::bail!(
+                "kratos admin delete_identity_credentials ({kind}) failed after removing [{}]: {e}",
+                removed.join(", ")
+            ),
+        }
+        removed.push(kind);
+        match kind {
+            "totp" => reset.totp = 1,
+            "lookup_secret" => reset.lookup_secret = 1,
+            _ => reset.security_keys = 1,
+        }
+    }
+    if !reset.is_empty() {
+        admin_revoke_identity_sessions(clients, id)
+            .await
+            .with_context(|| format!("removed [{}]", removed.join(", ")))?;
+    }
+    Ok(reset)
 }
 
 /// List the ids of every identity schema registered with Kratos. The admin

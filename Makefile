@@ -21,7 +21,7 @@ endif
 	stack-up-kratos-native-oauth stack-up-saml stack-up-native-saml stack-wait stack-down \
 	stack-reset stack-logs seed-admin seed-admin-native seed-admin-native-oauth \
 	seed-admin-kratos-native-oauth \
-	e2e e2e-native e2e-expired e2e-licensed e2e-licensed-native e2e-trace license-fixtures \
+	e2e e2e-native e2e-native-oauth e2e-expired e2e-licensed e2e-licensed-native e2e-trace license-fixtures \
 	test-linux-host linux-test-seed linux-test-unseed linux-test-build
 
 # Compose engine. Defaults to podman-compose for local GUIX dev; CI overrides
@@ -291,6 +291,10 @@ e2e: ## Run unlicensed-bucket Playwright e2e against the locally running stack
 e2e-native: ## Run unlicensed-bucket Playwright e2e against a native Forseti (stack-up-native + seed-admin-native)
 	$(call FORSETI_HEALTH_CHECK)
 	$(call PLAYWRIGHT_RUN,unlicensed,$(PLAYWRIGHT_NATIVE_FLAGS))
+
+e2e-native-oauth: ## Run unlicensed-bucket Playwright e2e against a fully native Forseti (stack-up-native-oauth + seed-admin-native-oauth)
+	$(call FORSETI_HEALTH_CHECK)
+	$(call PLAYWRIGHT_RUN,unlicensed,$(PLAYWRIGHT_NATIVE_FLAGS) -e FORSETI_OAUTH_BACKEND=native)
 
 # License-state pre-checks for the two gated buckets. `forseti_license` is a
 # singleton row written by `/admin/license`; `expires_at` is an RFC 3339

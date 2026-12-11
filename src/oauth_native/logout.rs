@@ -17,7 +17,7 @@ use super::challenge::ChallengeError;
 use super::keys::{Alg, KeySet};
 use super::{NativeOAuth, clients, from_json, jwt, random_token, sessions, token_hash};
 use crate::audit::{self, AuditEvent, action, severity, target_kind};
-use crate::backend::oauth::{LogoutRequest, RedirectTo};
+use crate::backend::oauth::{LogoutAccepted, LogoutRequest};
 use crate::db::{DbPool, rfc3339};
 use crate::schema::{oauth_clients, oauth_consent_grants, oauth_logout_requests};
 use crate::state::AppState;
@@ -312,19 +312,24 @@ pub(super) async fn get_logout_request(db: &DbPool, challenge: &str) -> Result<L
 /// Ends the request's login session, and the browser's session while it still belongs to the
 /// request's subject, then consumes the request; of two concurrent accepts one succeeds. A failed
 /// session end leaves the request usable. The redirect URI, with `state`, only while the client
-/// still registers it; otherwise `/signed-out`. Grants stay.
+/// still registers it; otherwise `/signed-out`. Grants stay. The front-channel logout URLs of
+/// both sessions, without exact duplicates.
 pub(super) async fn accept_logout_request(
     oauth: &NativeOAuth,
     challenge: &str,
-) -> Result<RedirectTo> {
+) -> Result<LogoutAccepted> {
     let row = pending(&oauth.db, challenge).await?;
-    end_session(oauth, &row.sid).await?;
+    let mut frames = end_session(oauth, &row.sid).await?;
     if let Some(browser_sid) = &row.browser_sid
         && sessions::find(&oauth.db, browser_sid)
             .await?
             .is_some_and(|s| s.subject == row.subject)
     {
-        end_session(oauth, browser_sid).await?;
+        for url in end_session(oauth, browser_sid).await? {
+            if !frames.contains(&url) {
+                frames.push(url);
+            }
+        }
     }
     let (id, now) = (row.id.clone(), rfc3339(Utc::now()));
     let consumed = db_interact!(oauth.db, |c| {
@@ -348,7 +353,10 @@ pub(super) async fn accept_logout_request(
             format!("{}/signed-out", oauth.issuer)
         }
     };
-    Ok(RedirectTo { redirect_to })
+    Ok(LogoutAccepted {
+        redirect_to,
+        frontchannel_logout_urls: frames,
+    })
 }
 
 async fn honoured_redirect(db: &DbPool, row: &LogoutRow) -> Result<Option<String>> {
@@ -383,12 +391,22 @@ struct Recipient {
     alg: Alg,
 }
 
-/// Clients with a grant under `sid` and a `backchannel_logout_uri`.
-async fn recipients(db: &DbPool, sid: &str) -> Result<Vec<Recipient>> {
-    let sid = sid.to_string();
+/// The clients with a grant under `sid` to notify: back-channel recipients, and front-channel
+/// logout URLs.
+#[derive(Debug, Default)]
+struct Recipients {
+    backchannel: Vec<Recipient>,
+    frontchannel: Vec<String>,
+}
+
+type RecipientRow = (String, Option<String>, Option<String>, Option<i32>, String);
+
+/// Clients with a grant under `sid` and a `backchannel_logout_uri` or `frontchannel_logout_uri`.
+async fn recipients(db: &DbPool, issuer: &str, sid: &str) -> Result<Recipients> {
+    let sid_owned = sid.to_string();
     let rows = db_interact!(db, |c| {
         let granted: Vec<String> = oauth_consent_grants::table
-            .filter(oauth_consent_grants::session_id.eq(&sid))
+            .filter(oauth_consent_grants::session_id.eq(&sid_owned))
             .select(oauth_consent_grants::client_id)
             .distinct()
             .load(c)?;
@@ -397,18 +415,26 @@ async fn recipients(db: &DbPool, sid: &str) -> Result<Vec<Recipient>> {
             .select((
                 oauth_clients::client_id,
                 oauth_clients::backchannel_logout_uri,
+                oauth_clients::frontchannel_logout_uri,
+                oauth_clients::frontchannel_logout_session_required,
                 oauth_clients::extra,
             ))
             .order(oauth_clients::client_id)
-            .load::<(String, Option<String>, String)>(c)
+            .load::<RecipientRow>(c)
     })?;
-    let mut out = Vec::new();
-    for (client_id, uri, extra) in rows {
-        let Some(uri) = uri.filter(|u| !u.is_empty()) else {
+    let mut out = Recipients::default();
+    for (client_id, back, front, session_required, extra) in rows {
+        if let Some(uri) = front.filter(|u| !u.is_empty())
+            && let Some(url) =
+                frontchannel_url(&uri, session_required.is_some_and(|b| b != 0), issuer, sid)
+        {
+            out.frontchannel.push(url);
+        }
+        let Some(uri) = back.filter(|u| !u.is_empty()) else {
             continue;
         };
         let alg = Alg::of_client(&from_json(&extra)?);
-        out.push(Recipient {
+        out.backchannel.push(Recipient {
             client_id,
             uri,
             alg,
@@ -417,20 +443,35 @@ async fn recipients(db: &DbPool, sid: &str) -> Result<Vec<Recipient>> {
     Ok(out)
 }
 
+/// Front-Channel Logout 1.0 section 2: `iss` and `sid` appended to any query the URI has, when
+/// the client requires them. `None` for a URI that does not parse.
+fn frontchannel_url(uri: &str, session_required: bool, issuer: &str, sid: &str) -> Option<String> {
+    let mut url = url::Url::parse(uri).ok()?;
+    if !session_required {
+        return Some(uri.to_string());
+    }
+    url.query_pairs_mut()
+        .append_pair("iss", issuer)
+        .append_pair("sid", sid);
+    Some(url.into())
+}
+
 /// Deletes login session `sid` and its unredeemed codes. Only the call that deleted the row sends
-/// back-channel logout, so a `sid` is announced at most once across retries and races. The
-/// recipients are read first, while the grants under the `sid` still exist.
-pub(super) async fn end_session(oauth: &NativeOAuth, sid: &str) -> Result<()> {
+/// back-channel logout and returns the front-channel logout URLs, so a `sid` is announced at most
+/// once across retries and races. The recipients are read first, while the grants under the `sid`
+/// still exist.
+pub(super) async fn end_session(oauth: &NativeOAuth, sid: &str) -> Result<Vec<String>> {
     let session = sessions::find(&oauth.db, sid).await?;
     let recipients = match &session {
-        Some(_) => recipients(&oauth.db, sid).await?,
-        None => Vec::new(),
+        Some(_) => recipients(&oauth.db, &oauth.issuer, sid).await?,
+        None => Recipients::default(),
     };
     let deleted = sessions::revoke_by_sid(&oauth.db, sid).await?;
-    if let (true, Some(session)) = (deleted, session) {
-        spawn_deliveries(oauth, &session.subject, sid, recipients);
-    }
-    Ok(())
+    let (true, Some(session)) = (deleted, session) else {
+        return Ok(Vec::new());
+    };
+    spawn_deliveries(oauth, &session.subject, sid, recipients.backchannel);
+    Ok(recipients.frontchannel)
 }
 
 /// Detached, so neither a dropped request nor a slow client holds up the caller.

@@ -155,7 +155,6 @@ pub mod action {
     pub const ADMIN_IDENTITY_ENABLED: &str = "admin.identity.enabled";
     pub const ADMIN_IDENTITY_DELETED: &str = "admin.identity.deleted";
     pub const ADMIN_IDENTITY_RECOVERY_CODE_MINTED: &str = "admin.identity.recovery_code_minted";
-    #[cfg(feature = "identity-native")]
     pub const ADMIN_IDENTITY_SECOND_FACTORS_RESET: &str = "admin.identity.second_factors_reset";
     /// Hand-rolled "claim this email" flow has deleted an unverified
     /// identity that previously held a desired email address. Emitted at

@@ -7,7 +7,7 @@
 
 use serde::Deserialize;
 
-use crate::backend::oauth::OAuthClient;
+use crate::backend::oauth::{LIFESPAN_FIELDS, OAuthClient};
 
 /// The client field that picks the signing algorithm of the client's tokens on native OAuth.
 pub(super) const ID_TOKEN_ALG: &str = "id_token_signed_response_alg";
@@ -51,6 +51,41 @@ pub(super) fn lists_auth_method(method: &str) -> bool {
         && (cfg!(feature = "oauth-native") || method != PRIVATE_KEY_JWT)
 }
 
+/// A token lifespans line that is not `field=value` with a known field, or repeats a field.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BadLifespanLine(pub(crate) String);
+
+/// The `field=value` lines of the token lifespans textarea.
+fn parse_lifespans(raw: &str) -> Result<Vec<(&'static str, &str)>, BadLifespanLine> {
+    let mut parsed: Vec<(&'static str, &str)> = Vec::new();
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let bad = || BadLifespanLine(line.to_string());
+        let (name, value) = line.split_once('=').ok_or_else(bad)?;
+        let (name, value) = (name.trim(), value.trim());
+        let field = LIFESPAN_FIELDS
+            .into_iter()
+            .find(|f| *f == name)
+            .ok_or_else(bad)?;
+        if value.is_empty() || parsed.iter().any(|(f, _)| *f == field) {
+            return Err(bad());
+        }
+        parsed.push((field, value));
+    }
+    Ok(parsed)
+}
+
+/// The lifespans `c` sets, one `field=value` line each, for the token lifespans textarea.
+pub(super) fn lifespans_text(c: &OAuthClient) -> String {
+    LIFESPAN_FIELDS
+        .into_iter()
+        .filter_map(|f| {
+            let value = c.extra.get(f)?.as_str()?;
+            Some(format!("{f}={value}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct ClientForm {
     pub(super) name: String,
@@ -68,8 +103,8 @@ pub(crate) struct ClientForm {
     /// to this client.
     #[serde(default)]
     pub(super) backchannel_logout_uri: String,
-    /// OIDC front-channel logout URI — iframe-loaded by Hydra during the
-    /// logout flow. Optional; blank disables.
+    /// OIDC front-channel logout URI, loaded in an iframe when the user signs
+    /// out. Optional; blank disables.
     #[serde(default)]
     pub(super) frontchannel_logout_uri: String,
     /// Whether `sid` must be included in the back-channel logout token.
@@ -97,6 +132,9 @@ pub(crate) struct ClientForm {
     /// rule as redirect_uris.
     #[serde(default)]
     pub(super) audience: String,
+    /// One `field=value` per line, each field one of [`LIFESPAN_FIELDS`].
+    #[serde(default)]
+    pub(super) token_lifespans: String,
     #[serde(default)]
     pub(super) require_pkce: Option<String>,
     #[serde(default)]
@@ -137,12 +175,23 @@ impl ClientForm {
         )
     }
 
-    pub(super) fn to_oauth2_client(&self, existing: Option<OAuthClient>) -> OAuthClient {
+    pub(super) fn to_oauth2_client(
+        &self,
+        existing: Option<OAuthClient>,
+    ) -> Result<OAuthClient, BadLifespanLine> {
+        let lifespans = parse_lifespans(&self.token_lifespans)?;
         let editing = existing.is_some();
         let mut c = existing.unwrap_or_default();
         self.merge_form_into_client(&mut c, editing);
         self.merge_forseti_metadata(&mut c);
-        c
+        // The textarea is rendered with the stored values, so a field left out clears it.
+        for field in LIFESPAN_FIELDS {
+            c.extra.remove(field);
+        }
+        for (field, value) in lifespans {
+            c.extra.insert(field.to_string(), value.into());
+        }
+        Ok(c)
     }
 
     /// Apply top-level OAuth2 client fields from the form onto `c`.
@@ -212,15 +261,10 @@ impl ClientForm {
             &self.backchannel_logout_uri,
             c.backchannel_logout_uri.as_ref(),
         );
-        // The native store refuses one, so a saved edit clears a stored value it cannot show.
-        c.frontchannel_logout_uri = if cfg!(feature = "oauth-native") {
-            None
-        } else {
-            parse_optional(
-                &self.frontchannel_logout_uri,
-                c.frontchannel_logout_uri.as_ref(),
-            )
-        };
+        c.frontchannel_logout_uri = parse_optional(
+            &self.frontchannel_logout_uri,
+            c.frontchannel_logout_uri.as_ref(),
+        );
         // Checkboxes — absence means false; always honour the form.
         c.backchannel_logout_session_required =
             Some(self.backchannel_logout_session_required_flag());
@@ -348,12 +392,138 @@ mod tests {
             jwks_uri: String::new(),
             request_uris: String::new(),
             audience: String::new(),
+            token_lifespans: String::new(),
             require_pkce: None,
             skip_consent: None,
             account_deletion_url: String::new(),
             client_type: String::new(),
             template: String::new(),
         }
+    }
+
+    fn with_lifespans(fields: &[(&str, &str)]) -> OAuthClient {
+        let mut c = OAuthClient::default();
+        for (field, value) in fields {
+            c.extra.insert((*field).to_string(), (*value).into());
+        }
+        c
+    }
+
+    fn lifespans(c: &OAuthClient) -> Vec<(String, serde_json::Value)> {
+        LIFESPAN_FIELDS
+            .into_iter()
+            .filter_map(|f| Some((f.to_string(), c.extra.get(f)?.clone())))
+            .collect()
+    }
+
+    fn posting_lifespans(text: &str) -> ClientForm {
+        ClientForm {
+            token_lifespans: text.to_string(),
+            ..form("")
+        }
+    }
+
+    #[test]
+    fn lifespans_set_replace_and_clear() {
+        let stored = with_lifespans(&[
+            ("authorization_code_grant_access_token_lifespan", "10m"),
+            ("refresh_token_grant_refresh_token_lifespan", "720h"),
+        ]);
+        let set = posting_lifespans(
+            "\r\n  client_credentials_grant_access_token_lifespan = 5m \r\n\n\
+             authorization_code_grant_access_token_lifespan=1h\n",
+        )
+        .to_oauth2_client(Some(stored.clone()))
+        .unwrap();
+        assert_eq!(
+            lifespans(&set),
+            [
+                (
+                    "authorization_code_grant_access_token_lifespan".to_string(),
+                    "1h".into()
+                ),
+                (
+                    "client_credentials_grant_access_token_lifespan".to_string(),
+                    "5m".into()
+                ),
+            ]
+        );
+        let cleared = posting_lifespans("  \n ")
+            .to_oauth2_client(Some(stored))
+            .unwrap();
+        assert!(lifespans(&cleared).is_empty());
+        let created = posting_lifespans("jwt_bearer_grant_access_token_lifespan=30m")
+            .to_oauth2_client(None)
+            .unwrap();
+        assert_eq!(
+            lifespans(&created),
+            [(
+                "jwt_bearer_grant_access_token_lifespan".to_string(),
+                "30m".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_bad_lifespan_line_is_refused() {
+        for (text, line) in [
+            (
+                "implicit_grant_access_token_lifespan=1h",
+                "implicit_grant_access_token_lifespan=1h",
+            ),
+            (
+                "jwt_bearer_grant_access_token_lifespan 1h",
+                "jwt_bearer_grant_access_token_lifespan 1h",
+            ),
+            (
+                "jwt_bearer_grant_access_token_lifespan= ",
+                "jwt_bearer_grant_access_token_lifespan=",
+            ),
+            (
+                "jwt_bearer_grant_access_token_lifespan=1h\n jwt_bearer_grant_access_token_lifespan=2h",
+                "jwt_bearer_grant_access_token_lifespan=2h",
+            ),
+        ] {
+            let stored = with_lifespans(&[("authorization_code_grant_id_token_lifespan", "1h")]);
+            assert_eq!(
+                posting_lifespans(text).to_oauth2_client(Some(stored)),
+                Err(BadLifespanLine(line.to_string())),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lifespans_render_in_field_order() {
+        let mut stored = with_lifespans(&[
+            ("jwt_bearer_grant_access_token_lifespan", "30m"),
+            ("refresh_token_grant_id_token_lifespan", "2h"),
+            ("authorization_code_grant_access_token_lifespan", "10m"),
+            ("implicit_grant_access_token_lifespan", "1h"),
+        ]);
+        stored.extra.insert(
+            "device_authorization_grant_id_token_lifespan".to_string(),
+            serde_json::Value::Null,
+        );
+        assert_eq!(
+            lifespans_text(&stored),
+            "authorization_code_grant_access_token_lifespan=10m\n\
+             refresh_token_grant_id_token_lifespan=2h\n\
+             jwt_bearer_grant_access_token_lifespan=30m"
+        );
+    }
+
+    #[test]
+    fn editing_another_field_keeps_the_lifespans() {
+        let stored = with_lifespans(&[
+            ("client_credentials_grant_access_token_lifespan", "10m0s"),
+            ("refresh_token_grant_refresh_token_lifespan", "720h"),
+        ]);
+        let mut posted = posting_lifespans(&lifespans_text(&stored));
+        posted.name = "Renamed".to_string();
+        let saved = posted.to_oauth2_client(Some(stored.clone())).unwrap();
+        assert_eq!(saved.client_name.as_deref(), Some("Renamed"));
+        assert_eq!(lifespans(&saved), lifespans(&stored));
     }
 
     #[test]
@@ -368,7 +538,7 @@ mod tests {
         let mut posted = form("");
         for (value, native_wants) in [("", "ES256"), ("ES256", "ES256"), ("RS256", "RS256")] {
             posted.id_token_signed_response_alg = value.to_string();
-            let saved = posted.to_oauth2_client(Some(stored.clone()));
+            let saved = posted.to_oauth2_client(Some(stored.clone())).unwrap();
             let want = if cfg!(feature = "oauth-native") {
                 native_wants
             } else {
@@ -377,7 +547,7 @@ mod tests {
             assert_eq!(alg(&saved), Some(want.into()), "{value:?}");
         }
         posted.id_token_signed_response_alg = "ES256".to_string();
-        let created = posted.to_oauth2_client(None);
+        let created = posted.to_oauth2_client(None).unwrap();
         let want = cfg!(feature = "oauth-native").then(|| "ES256".into());
         assert_eq!(alg(&created), want);
     }
@@ -408,7 +578,7 @@ mod tests {
 
     #[test]
     fn saving_the_pam_client_keeps_the_device_grant() {
-        let pam = crate::oauth::device::pam_client_model("forseti-linux-pam", "s3cret");
+        let pam = crate::oauth::device::pam_client_model("forseti-linux-pam", Some("s3cret"));
         let device = "urn:ietf:params:oauth:grant-type:device_code";
         for template in [
             include_str!("../../../templates/admin/client_show.html"),
@@ -416,7 +586,9 @@ mod tests {
         ] {
             assert_eq!(rendered_grants(template), FORM_GRANTS);
         }
-        let saved = posted_by_the_edit_form(&pam).to_oauth2_client(Some(pam));
+        let saved = posted_by_the_edit_form(&pam)
+            .to_oauth2_client(Some(pam))
+            .unwrap();
         assert_eq!(saved.grant_types, Some(vec![device.to_string()]));
     }
 
@@ -479,7 +651,7 @@ mod tests {
             // The browser posts the selected option, listed or the stored value's own.
             let mut posted = form("");
             posted.token_endpoint_auth_method = method.to_string();
-            let saved = posted.to_oauth2_client(Some(stored));
+            let saved = posted.to_oauth2_client(Some(stored)).unwrap();
             assert_eq!(saved.token_endpoint_auth_method.as_deref(), Some(method));
         }
     }
@@ -497,7 +669,7 @@ mod tests {
         };
         let mut posted = posted_by_the_edit_form(&stored);
         posted.grant_types.retain(|g| g != "refresh_token");
-        let saved = posted.to_oauth2_client(Some(stored));
+        let saved = posted.to_oauth2_client(Some(stored)).unwrap();
         assert_eq!(
             saved.grant_types,
             Some(vec![
@@ -518,7 +690,7 @@ mod tests {
         };
         let mut posted = form("");
         posted.grant_types = vec!["client_credentials".to_string()];
-        let saved = posted.to_oauth2_client(Some(stored));
+        let saved = posted.to_oauth2_client(Some(stored)).unwrap();
         let mut want = vec!["client_credentials".to_string()];
         if cfg!(feature = "oauth-ory") {
             want.push(JWT_BEARER.to_string());
@@ -541,19 +713,20 @@ mod tests {
         let mut posted = form("");
         posted.jwks = serde_json::to_string_pretty(&set).unwrap();
         posted.jwks_uri = "https://rp.example/jwks".to_string();
-        let saved = posted.to_oauth2_client(Some(stored.clone()));
+        let saved = posted.to_oauth2_client(Some(stored.clone())).unwrap();
         assert_eq!(saved.extra.get(JWKS), Some(&set));
         assert_eq!(
             saved.extra.get(JWKS_URI),
             Some(&"https://rp.example/jwks".into())
         );
 
-        let cleared = form("").to_oauth2_client(Some(stored.clone()));
+        let cleared = form("").to_oauth2_client(Some(stored.clone())).unwrap();
         let not_json = ClientForm {
             jwks: "-----BEGIN PUBLIC KEY-----".to_string(),
             ..form("")
         }
-        .to_oauth2_client(None);
+        .to_oauth2_client(None)
+        .unwrap();
         if cfg!(feature = "oauth-native") {
             assert!(!cleared.extra.contains_key(JWKS));
             assert!(!cleared.extra.contains_key(JWKS_URI));
@@ -578,15 +751,15 @@ mod tests {
         };
         let mut posted = form("");
         posted.request_uris = "https://rp.example/a\nhttps://rp.example/b".to_string();
-        let saved = posted.to_oauth2_client(Some(stored.clone()));
+        let saved = posted.to_oauth2_client(Some(stored.clone())).unwrap();
         assert_eq!(saved.extra.get(REQUEST_URIS), Some(&uris));
 
-        let cleared = form("").to_oauth2_client(Some(stored.clone()));
+        let cleared = form("").to_oauth2_client(Some(stored.clone())).unwrap();
         if cfg!(feature = "oauth-native") {
             assert!(!cleared.extra.contains_key(REQUEST_URIS));
         } else {
             assert_eq!(cleared.extra, stored.extra);
-            let created = posted.to_oauth2_client(None);
+            let created = posted.to_oauth2_client(None).unwrap();
             assert!(!created.extra.contains_key(REQUEST_URIS));
         }
     }
@@ -597,7 +770,7 @@ mod tests {
         posted.request_uris =
             "https://rp.example/r?a=1,2\r\n  https://rp.example/b \nhttps://rp.example/c"
                 .to_string();
-        let saved = posted.to_oauth2_client(None);
+        let saved = posted.to_oauth2_client(None).unwrap();
         if cfg!(feature = "oauth-native") {
             assert_eq!(
                 saved.extra.get(REQUEST_URIS),
@@ -611,25 +784,31 @@ mod tests {
     }
 
     #[test]
-    fn frontchannel_uri_is_dropped_on_native_and_kept_on_ory() {
+    fn frontchannel_uri_is_saved_on_both_builds() {
         let stored = OAuthClient {
             frontchannel_logout_uri: Some("https://app.example/fcl".to_string()),
             ..OAuthClient::default()
         };
-        let edited = form("").to_oauth2_client(Some(stored));
-        let created = form("https://app.example/new").to_oauth2_client(None);
-        if cfg!(feature = "oauth-native") {
-            assert_eq!(edited.frontchannel_logout_uri, None);
-            assert_eq!(created.frontchannel_logout_uri, None);
-        } else {
-            assert_eq!(
-                edited.frontchannel_logout_uri.as_deref(),
-                Some("https://app.example/fcl")
-            );
-            assert_eq!(
-                created.frontchannel_logout_uri.as_deref(),
-                Some("https://app.example/new")
-            );
-        }
+        let edited = form("").to_oauth2_client(Some(stored)).unwrap();
+        let created = form("https://app.example/new")
+            .to_oauth2_client(None)
+            .unwrap();
+        assert_eq!(
+            edited.frontchannel_logout_uri.as_deref(),
+            Some("https://app.example/fcl")
+        );
+        assert_eq!(
+            created.frontchannel_logout_uri.as_deref(),
+            Some("https://app.example/new")
+        );
+        let mut required = form("https://app.example/new");
+        required.frontchannel_logout_session_required = Some("on".to_string());
+        assert_eq!(
+            required
+                .to_oauth2_client(None)
+                .unwrap()
+                .frontchannel_logout_session_required,
+            Some(true)
+        );
     }
 }

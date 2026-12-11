@@ -250,6 +250,8 @@ selfservice:
       ui_url: {forseti_recovery}
       after:
         default_browser_return_url: {forseti_root}
+        hooks:
+          - hook: revoke_active_sessions
 
     verification:
       enabled: true
@@ -529,6 +531,21 @@ mod tests {
 
         assert!(bad_k.is_empty(), "kratos findings: {bad_k:?}");
         assert!(bad_h.is_empty(), "hydra findings: {bad_h:?}");
+    }
+
+    #[test]
+    fn generated_recovery_revokes_active_sessions() {
+        let (kratos_yaml, _, _) = render_configs(&InitInputs::default());
+        let kratos_v: Value =
+            crate::yamlutil::parse_yaml(&kratos_yaml).expect("kratos yaml parses");
+        let hooks = kratos_v["selfservice"]["flows"]["recovery"]["after"]["hooks"]
+            .as_array()
+            .expect("recovery after hooks");
+        assert!(
+            hooks
+                .iter()
+                .any(|h| h["hook"].as_str() == Some("revoke_active_sessions"))
+        );
     }
 
     #[test]

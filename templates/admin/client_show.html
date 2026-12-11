@@ -279,7 +279,6 @@
         {% endif %}
       </dd>
     </div>
-    {% if !native_oauth %}
     <div class="sm:col-span-2">
       <dt class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-field-frontchannel-uri") }}</dt>
       <dd class="font-body-md text-body-md text-on-surface mt-1 font-mono">
@@ -293,7 +292,6 @@
         {% endif %}
       </dd>
     </div>
-    {% endif %}
     <div class="sm:col-span-2">
       <dt class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-field-audience") }}</dt>
       <dd class="font-body-md text-body-md text-on-surface mt-1 font-mono">
@@ -304,6 +302,14 @@
         {% endif %}
       </dd>
     </div>
+    {% if !token_lifespans.is_empty() %}
+      <div class="sm:col-span-2">
+        <dt class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-field-token-lifespans") }}</dt>
+        <dd class="font-body-md text-body-md text-on-surface mt-1 font-mono">
+          <pre class="whitespace-pre-wrap">{{ token_lifespans }}</pre>
+        </dd>
+      </div>
+    {% endif %}
     <div>
       <dt class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-config-token-auth") }}</dt>
       <dd class="font-body-md text-body-md text-on-surface mt-1 font-mono">
@@ -477,7 +483,6 @@
                {% if backchannel_logout_session_required %}checked{% endif %}>
         <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-backchannel-sid-prefix") }} <code class="font-mono">sid</code> {{ chrome.t("admin-client-field-backchannel-sid-short") }}</span>
       </label>
-      {% if !native_oauth %}
       <label class="flex flex-col gap-1 mt-stack-sm">
         <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-frontchannel-uri") }}</span>
         <input type="url"
@@ -491,7 +496,6 @@
                {% if frontchannel_logout_session_required %}checked{% endif %}>
         <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-frontchannel-sid-prefix") }} <code class="font-mono">iss</code> {{ chrome.t("admin-client-field-frontchannel-sid-middle") }} <code class="font-mono">sid</code> {{ chrome.t("admin-client-field-frontchannel-sid-short") }}</span>
       </label>
-      {% endif %}
     </fieldset>
     <label class="flex flex-col gap-1">
       <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-token-auth") }}</span>
@@ -551,6 +555,13 @@
       <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-field-request-uris-hint") }}</span>
     </label>
     {% endif %}
+    <label class="flex flex-col gap-1">
+      <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-token-lifespans") }}</span>
+      <textarea name="token_lifespans"
+                rows="2"
+                class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2 font-mono">{{ token_lifespans }}</textarea>
+      <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-field-token-lifespans-hint") }}</span>
+    </label>
     <label class="flex flex-col gap-1">
       <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-audience") }}</span>
       <textarea name="audience"

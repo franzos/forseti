@@ -1,6 +1,6 @@
 // Scenario N: sign in from inside an authorize chain for a client that skips
-// consent. The whole run — Kratos login POST → portal /oauth/login → Hydra →
-// portal /oauth/consent (auto-grant) → Hydra → the client's redirect_uri — is
+// consent. The whole run — login POST → portal /oauth/login → issuer →
+// portal /oauth/consent (auto-grant) → issuer → the client's redirect_uri — is
 // one navigation started by a form submission, and `form-action` is enforced
 // across every hop of it. Miss the client's origin in the header and the
 // browser silently drops the last redirect: the server logs a clean 303 and
@@ -11,51 +11,54 @@
 // client's redirect URIs.
 //
 // The second case covers the step-up render, where `return_to` exists only
-// inside the Kratos flow (the URL is a bare `/login?flow=…`) — that's the shape
+// inside the login flow (the URL is a bare `/login?flow=…`) — that's the shape
 // a 2FA user actually hits.
-import { test, expect, type Page, type APIRequestContext } from '@playwright/test';
+import { test, expect, type Browser, type Page } from '@playwright/test';
 import { registerUser, logout, skipUsernameStep } from '../../helpers/register';
-import { adminCredsFromEnv } from '../../helpers/admin';
+import { adminCredsFromEnv, signInAdminAal2, type AdminCreds } from '../../helpers/admin';
 import { isNative, markEmailVerified } from '../../helpers/identity';
-import { markClientVerified } from '../../helpers/clients';
+import { createOAuthClient } from '../../helpers/clients';
 import { freshTotp } from '../../helpers/totp';
-import { generatePkcePair } from '../../helpers/oauth';
+import { AUTHORIZE_URL, generatePkcePair } from '../../helpers/oauth';
 
-const HYDRA_AUTHORIZE = 'http://host.containers.internal:4444/oauth2/auth';
-const HYDRA_ADMIN = 'http://localhost:4445';
-// Unreachable on purpose — the assertion is the navigation attempt, not a page.
+// The assertion is the navigation attempt, not a page.
 const REDIRECT_URI = 'http://localhost:9876/cb';
 
 /**
- * Public client with `skip_consent`, created straight through Hydra's admin
- * API so the scenarios don't need a portal admin session.
+ * Public client with `skip_consent`, created through the admin form in a
+ * separate browser context so the scenario's page stays signed out.
  */
-async function createSkipConsentClient(request: APIRequestContext, label: string): Promise<string> {
-  const created = await request.post(`${HYDRA_ADMIN}/admin/clients`, {
-    data: {
-      client_name: `e2e-skip-consent-${label}-${Date.now()}`,
-      redirect_uris: [REDIRECT_URI],
-      grant_types: ['authorization_code', 'refresh_token'],
-      response_types: ['code'],
-      scope: 'openid email profile offline_access',
-      token_endpoint_auth_method: 'none',
-      skip_consent: true,
-    },
-  });
-  expect(created.ok()).toBeTruthy();
-  return (await created.json()).client_id as string;
+async function createSkipConsentClient(
+  browser: Browser,
+  creds: AdminCreds,
+  label: string,
+): Promise<string> {
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    await signInAdminAal2(page, creds);
+    const { clientId } = await createOAuthClient(page, {
+      name: `e2e-skip-consent-${label}-${Date.now()}`,
+      redirectUri: REDIRECT_URI,
+      publicClient: true,
+      skipConsent: true,
+    });
+    return clientId;
+  } finally {
+    await context.close();
+  }
 }
 
 /** Start the authorize request for `clientId` in the browser. */
 async function startAuthorize(page: Page, clientId: string): Promise<void> {
   const pkce = generatePkcePair();
-  const authUrl = new URL(HYDRA_AUTHORIZE);
+  const authUrl = new URL(AUTHORIZE_URL);
   authUrl.searchParams.set('response_type', 'code');
   authUrl.searchParams.set('client_id', clientId);
   authUrl.searchParams.set('redirect_uri', REDIRECT_URI);
   authUrl.searchParams.set('scope', 'openid email profile');
   authUrl.searchParams.set('state', `e2e-state-${Date.now()}`);
-  // Hydra enforces PKCE for public clients; without it the last hop still
+  // Public clients need PKCE; without it the last hop still
   // fires but carries `error=invalid_request` instead of a code.
   authUrl.searchParams.set('code_challenge', pkce.challenge);
   authUrl.searchParams.set('code_challenge_method', 'S256');
@@ -90,8 +93,9 @@ test('login inside an authorize chain reaches a skip-consent client callback', a
   request,
   browser,
 }) => {
-  const clientId = await createSkipConsentClient(request, 'pwd');
-  await markClientVerified(browser, clientId);
+  const creds = adminCredsFromEnv();
+  test.skip(!creds, 'Set FORSETI_ADMIN_TEST_{EMAIL,PASSWORD,TOTP_SECRET} to create the client');
+  const clientId = await createSkipConsentClient(browser, creds!, 'pwd');
 
   // A fresh user, signed out again: the authorize chain has to run the login
   // form itself, which is the navigation under test.
@@ -112,13 +116,10 @@ test('login inside an authorize chain reaches a skip-consent client callback', a
   });
   await page.locator('button[name="method"][value="password"]').click();
   await expectCallback(page, callback, cspViolations);
-
-  await request.delete(`${HYDRA_ADMIN}/admin/clients/${clientId}`);
 });
 
 test('second-factor submit inside an authorize chain reaches the callback', async ({
   page,
-  request,
   browser,
 }) => {
   const creds = adminCredsFromEnv();
@@ -128,8 +129,7 @@ test('second-factor submit inside an authorize chain reaches the callback', asyn
   );
   test.slow(isNative, 'waits up to one TOTP step for an unused code');
 
-  const clientId = await createSkipConsentClient(request, 'aal2');
-  await markClientVerified(browser, clientId);
+  const clientId = await createSkipConsentClient(browser, creds!, 'aal2');
   // The seeded admin is a new account without a username.
   await skipUsernameStep(page, creds!.email);
   const cspViolations = watchCsp(page);
@@ -154,6 +154,4 @@ test('second-factor submit inside an authorize chain reaches the callback', asyn
   });
   await page.locator('button[name="method"][value="totp"]').click();
   await expectCallback(page, callback, cspViolations);
-
-  await request.delete(`${HYDRA_ADMIN}/admin/clients/${clientId}`);
 });

@@ -100,12 +100,12 @@ pub async fn list(
     // can paste a client ID directly into the search box. Hydra's
     // `list_o_auth2_clients` `client_name` filter doesn't match IDs,
     // so without this branch a paste-the-ID lookup returns empty.
-    let clients = if looks_like_uuid(&filter_q) {
+    let (clients, next_page_token) = if looks_like_uuid(&filter_q) {
         match state.oauth.get_client(&filter_q).await {
-            Ok(c) => vec![c],
+            Ok(c) => (vec![c], None),
             Err(e) => {
                 tracing::info!(error = ?e, "admin: client ID lookup miss");
-                Vec::new()
+                (Vec::new(), None)
             }
         }
     } else {
@@ -116,10 +116,10 @@ pub async fn list(
         };
         match state
             .oauth
-            .list_clients(CLIENTS_PAGE_SIZE, page_token, name_filter)
+            .list_clients_page(CLIENTS_PAGE_SIZE, page_token, name_filter)
             .await
         {
-            Ok(c) => c,
+            Ok(page) => page,
             Err(e) => {
                 tracing::error!(error = ?e, "admin: list_clients failed");
                 return render_admin_error(
@@ -154,16 +154,6 @@ pub async fn list(
             project_row(&ctx.locale, c, meta)
         })
         .collect();
-
-    // `list_clients` returns no next-page token; on a full page use the last row's ID
-    // (Hydra accepts client_id there). Compute before any client-side filter so
-    // later pages don't skip Hydra rows filtered out on this page.
-    let next_page_token = if rows.len() == CLIENTS_PAGE_SIZE as usize && !looks_like_uuid(&filter_q)
-    {
-        rows.last().map(|r| r.id.clone()).unwrap_or_default()
-    } else {
-        String::new()
-    };
 
     // Org-scoped callers see only clients whose `oauth_client_metadata.org_id`
     // matches; orphan rows stay invisible (only Forseti admins triage them).
@@ -204,7 +194,7 @@ pub async fn list(
         filter_type,
         filter_verification,
         type_options: picker_cards().iter().map(|c| (c.slug, c.label)).collect(),
-        next_page_token,
+        next_page_token: next_page_token.unwrap_or_default(),
         has_prev,
     })
 }

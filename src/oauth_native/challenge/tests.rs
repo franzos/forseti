@@ -901,9 +901,16 @@ fn value_of(set_cookie: &str) -> String {
     stored(set_cookie).split_once('=').unwrap().1.to_string()
 }
 
+/// A fresh browser cookie: its value and the `name=value` the browser sends.
+fn browser(secure: bool) -> (String, String) {
+    let (value, set) = sessions::browser_value(&secret(), &HeaderMap::new(), secure);
+    (value, stored(&set.unwrap()))
+}
+
 #[test]
 fn a_binding_is_scoped_to_its_flows_resume_path() {
-    let set = bind(&secret(), FLOW_A, true);
+    let (value, cookie) = browser(true);
+    let set = bind(&secret(), FLOW_A, &value, true);
     assert!(set.starts_with("forseti_flow="), "{set}");
     let path = format!("Path=/oauth2/auth/resume/{FLOW_A}");
     for attr in [
@@ -915,45 +922,93 @@ fn a_binding_is_scoped_to_its_flows_resume_path() {
     ] {
         assert!(set.contains(attr), "{attr}: {set}");
     }
-    let headers = jar(&[stored(&set)]);
-    assert!(is_bound(&secret(), &headers, FLOW_A));
+    let headers = jar(&[cookie.clone(), stored(&set)]);
+    assert!(is_bound(&secret(), &headers, FLOW_A, true));
     assert!(
-        !is_bound(&secret(), &headers, FLOW_B),
+        !is_bound(&secret(), &headers, FLOW_B, true),
         "A's value on B's path"
     );
     assert!(!is_bound(
         &crate::secrets::Secrets::single(&[0x43; 32]),
         &headers,
-        FLOW_A
+        FLOW_A,
+        true
     ));
-    assert!(!is_bound(&secret(), &jar(&[]), FLOW_A));
+    assert!(!is_bound(&secret(), &jar(&[]), FLOW_A, true));
+    assert!(
+        !is_bound(&secret(), &headers, FLOW_A, false),
+        "the secure name only"
+    );
 
-    let other_name = jar(&[format!("forseti_op={}", value_of(&set))]);
-    assert!(!is_bound(&secret(), &other_name, FLOW_A));
+    let other_name = jar(&[cookie, format!("forseti_op={}", value_of(&set))]);
+    assert!(!is_bound(&secret(), &other_name, FLOW_A, true));
+}
+
+#[test]
+fn a_binding_holds_only_in_the_browser_it_was_made_for() {
+    let (value, cookie) = browser(true);
+    let binding = stored(&bind(&secret(), FLOW_A, &value, true));
+    assert!(cookie.starts_with("__Host-forseti_browser="), "{cookie}");
+    assert!(is_bound(
+        &secret(),
+        &jar(&[cookie.clone(), binding.clone()]),
+        FLOW_A,
+        true
+    ));
+
+    let (_, other) = browser(true);
+    assert!(!is_bound(
+        &secret(),
+        &jar(&[other, binding.clone()]),
+        FLOW_A,
+        true
+    ));
+    assert!(
+        !is_bound(
+            &secret(),
+            &jar(std::slice::from_ref(&binding)),
+            FLOW_A,
+            true
+        ),
+        "no browser cookie"
+    );
+
+    let mut tampered = cookie;
+    let last = if tampered.ends_with('0') { "1" } else { "0" };
+    tampered.replace_range(tampered.len() - 1.., last);
+    assert!(!is_bound(
+        &secret(),
+        &jar(&[tampered, binding]),
+        FLOW_A,
+        true
+    ));
 }
 
 #[test]
 fn an_expired_binding_is_not_bound() {
+    let (value, cookie) = browser(false);
     let path = resume_path(FLOW_A);
     let old = binding_cookie(&path, false).encode(
         &secret(),
-        &[],
+        token_hash(&value).as_bytes(),
         unix_seconds_now() - FLOW_TTL_SECS.unsigned_abs() - 1,
     );
     assert!(!is_bound(
         &secret(),
-        &jar(&[format!("forseti_flow={old}")]),
-        FLOW_A
+        &jar(&[cookie, format!("forseti_flow={old}")]),
+        FLOW_A,
+        false
     ));
 }
 
 #[test]
 fn any_valid_value_among_same_named_cookies_binds() {
-    let set = bind(&secret(), FLOW_A, false);
+    let (value, cookie) = browser(false);
+    let set = bind(&secret(), FLOW_A, &value, false);
     let junk = "forseti_flow=1.00.00".to_string();
-    let other_flow = stored(&bind(&secret(), FLOW_B, false));
-    let headers = jar(&[junk.clone(), other_flow, stored(&set), junk]);
-    assert!(is_bound(&secret(), &headers, FLOW_A));
+    let other_flow = stored(&bind(&secret(), FLOW_B, &value, false));
+    let headers = jar(&[cookie, junk.clone(), other_flow, stored(&set), junk]);
+    assert!(is_bound(&secret(), &headers, FLOW_A, false));
 }
 
 #[test]
@@ -1394,4 +1449,15 @@ async fn concurrent_accepts_of_one_user_code_win_once_on_postgres() {
         "{flows:?}"
     );
     assert_eq!(stored, i64::try_from(ROUNDS).unwrap());
+}
+
+#[test]
+fn a_stored_context_without_prompt_max_age_or_hint_still_loads() {
+    let s: StoredOidcContext =
+        serde_json::from_str(r#"{"acr_values":["aal2"],"login_hint":null,"ui_locales":null}"#)
+            .unwrap();
+    assert_eq!(s.acr_values, Some(vec!["aal2".to_string()]));
+    assert!(s.prompt.is_empty());
+    assert_eq!(s.max_age, None);
+    assert_eq!(s.id_token_hint, None);
 }

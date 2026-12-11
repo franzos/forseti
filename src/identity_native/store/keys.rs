@@ -9,6 +9,7 @@ use diesel::result::{DatabaseErrorKind, Error as DieselError};
 use webauthn_rs::prelude::{AuthenticationResult, Passkey, SecurityKey};
 
 use super::{OwnedWriter, Refused, Writer, admit, identity_lock};
+use crate::backend::identity::SecondFactorsReset;
 use crate::db::DbPool;
 use crate::identity_native::failures::{self, Factor};
 use crate::identity_native::session;
@@ -137,20 +138,6 @@ pub(in crate::identity_native) enum KeyUsed {
     /// The counter did not advance past the stored one: a replay or a cloned authenticator.
     Replayed,
     Gone,
-}
-
-/// What [`reset_second_factors`] deleted.
-#[derive(Debug, Default, PartialEq)]
-pub(crate) struct SecondFactorsReset {
-    pub(crate) totp: usize,
-    pub(crate) lookup_secret: usize,
-    pub(crate) security_keys: usize,
-}
-
-impl SecondFactorsReset {
-    pub(crate) fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
 }
 
 enum AddAbort {

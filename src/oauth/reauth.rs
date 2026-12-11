@@ -1,12 +1,10 @@
 //! RP-driven re-authentication for the Hydra login bridge: OIDC Core's
 //! `prompt=login` and `max_age` (3.1.2.1).
 //!
-//! Hydra hands Forseti the verbatim `/oauth2/auth` URL as `request_url` but
-//! does not act on either parameter itself — it stamps `auth_time` at the
-//! moment `accept_login_request` is called, so an RP asking for a fresh
-//! authentication used to get a "fresh" token without the user touching a
-//! credential. The asks are parsed here and enforced by bouncing through
-//! Kratos with `refresh=true`.
+//! Hydra does not act on either parameter itself: it stamps `auth_time` at the
+//! moment `accept_login_request` is called. The asks are read from the login
+//! request's [`OidcContext`] and enforced by bouncing through Kratos with
+//! `refresh=true`.
 //!
 //! The bounce needs a terminator, or `prompt=login` re-fires on the way back
 //! and loops. [`ReauthMark`] is a signed cookie carrying the challenge, the
@@ -20,6 +18,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::identity::Session;
+use crate::backend::oauth::OidcContext;
 use crate::signed_cookie::SignedCookie;
 
 /// Longer than a Kratos login flow's 10m lifespan, so a user who takes their
@@ -77,47 +76,23 @@ impl ReauthAsk {
     pub(crate) fn is_empty(&self) -> bool {
         !self.prompt_login && self.max_age.is_none()
     }
-}
 
-/// The `prompt` values in Hydra's `request_url` (a space-delimited set, OIDC
-/// Core 3.1.2.1), deduplicated in order. Empty when absent or unparseable.
-pub(crate) fn parse_prompt(request_url: &str) -> Vec<String> {
-    let Ok(url) = url::Url::parse(request_url) else {
-        return Vec::new();
-    };
-    let mut out: Vec<String> = Vec::new();
-    for (_, v) in url.query_pairs().filter(|(k, _)| k == "prompt") {
-        for p in v.split_whitespace() {
-            if !out.iter().any(|x| x == p) {
-                out.push(p.to_string());
-            }
+    /// The ask in the request's OIDC parameters; a negative `max_age` is ignored.
+    pub(crate) fn from_context(ctx: Option<&OidcContext>) -> Self {
+        let Some(ctx) = ctx else {
+            return Self::default();
+        };
+        Self {
+            prompt_login: ctx.prompt.iter().any(|p| p == "login"),
+            // Clamped: the window is compared in milliseconds, and an RP-supplied
+            // value near `i64::MAX` would overflow the conversion. Anything past
+            // the cap already means "don't care".
+            max_age: ctx
+                .max_age
+                .filter(|n| *n >= 0)
+                .map(|n| n.min(MAX_AGE_CAP_SECS)),
         }
     }
-    out
-}
-
-/// Parse `prompt` and `max_age` out of Hydra's `request_url` (the verbatim
-/// `/oauth2/auth` URL the RP called).
-pub(crate) fn parse_reauth_ask(request_url: &str) -> ReauthAsk {
-    let Ok(url) = url::Url::parse(request_url) else {
-        return ReauthAsk::default();
-    };
-    let mut ask = ReauthAsk {
-        prompt_login: parse_prompt(request_url).iter().any(|p| p == "login"),
-        max_age: None,
-    };
-    for (k, v) in url.query_pairs() {
-        // Clamped: the window is compared in milliseconds, and an RP-supplied
-        // value near `i64::MAX` would overflow the conversion. Anything past
-        // the cap already means "don't care".
-        if k == "max_age"
-            && let Ok(n) = v.trim().parse::<i64>()
-            && n >= 0
-        {
-            ask.max_age = Some(n.min(MAX_AGE_CAP_SECS));
-        }
-    }
-    ask
 }
 
 /// When the user last proved a credential on this session: the later of the
@@ -228,65 +203,43 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prompt_parses_as_a_deduplicated_set() {
-        assert_eq!(
-            parse_prompt("https://h/oauth2/auth?prompt=none%20login+none&client_id=x"),
-            vec!["none", "login"]
-        );
-        assert!(parse_prompt("https://h/oauth2/auth?client_id=x").is_empty());
-        assert!(parse_prompt("not a url").is_empty());
+    fn ask(prompt: &[&str], max_age: Option<i64>) -> ReauthAsk {
+        ReauthAsk::from_context(Some(&OidcContext {
+            prompt: prompt.iter().map(ToString::to_string).collect(),
+            max_age,
+            ..OidcContext::default()
+        }))
     }
 
     #[test]
     fn no_params_is_an_empty_ask() {
-        let ask = parse_reauth_ask("https://hydra.example.com/oauth2/auth?client_id=x");
-        assert!(ask.is_empty());
+        assert!(ask(&[], None).is_empty());
+        assert!(ReauthAsk::from_context(None).is_empty());
     }
 
     #[test]
-    fn prompt_login_is_parsed_among_other_values() {
-        let ask = parse_reauth_ask("https://h/oauth2/auth?prompt=consent%20login&client_id=x");
-        assert!(ask.prompt_login);
+    fn prompt_login_is_read_among_other_values() {
+        assert!(ask(&["consent", "login"], None).prompt_login);
     }
 
     #[test]
     fn prompt_consent_alone_is_not_a_login_ask() {
-        let ask = parse_reauth_ask("https://h/oauth2/auth?prompt=consent");
-        assert!(!ask.prompt_login);
-        assert!(ask.is_empty());
+        let a = ask(&["consent"], None);
+        assert!(!a.prompt_login);
+        assert!(a.is_empty());
     }
 
     #[test]
     fn prompt_none_is_not_a_login_ask() {
-        let ask = parse_reauth_ask("https://h/oauth2/auth?prompt=none");
-        assert!(!ask.prompt_login);
+        assert!(!ask(&["none"], None).prompt_login);
     }
 
     #[test]
-    fn max_age_is_parsed_and_malformed_is_ignored() {
-        assert_eq!(
-            parse_reauth_ask("https://h/oauth2/auth?max_age=300").max_age,
-            Some(300)
-        );
-        assert_eq!(
-            parse_reauth_ask("https://h/oauth2/auth?max_age=0").max_age,
-            Some(0)
-        );
-        assert_eq!(
-            parse_reauth_ask("https://h/oauth2/auth?max_age=abc").max_age,
-            None
-        );
-        assert_eq!(
-            parse_reauth_ask("https://h/oauth2/auth?max_age=-5").max_age,
-            None
-        );
-    }
-
-    #[test]
-    fn unparseable_request_url_yields_an_empty_ask() {
-        assert!(parse_reauth_ask("not a url").is_empty());
-        assert!(parse_reauth_ask("").is_empty());
+    fn max_age_is_kept_negative_is_ignored_and_huge_is_capped() {
+        assert_eq!(ask(&[], Some(300)).max_age, Some(300));
+        assert_eq!(ask(&[], Some(0)).max_age, Some(0));
+        assert_eq!(ask(&[], Some(-5)).max_age, None);
+        assert_eq!(ask(&[], Some(i64::MAX)).max_age, Some(MAX_AGE_CAP_SECS));
     }
 
     #[test]
@@ -468,13 +421,13 @@ mod tests {
 
     #[test]
     fn max_age_is_capped_so_the_millisecond_conversion_cannot_overflow() {
-        let ask = parse_reauth_ask(&format!("https://h/oauth2/auth?max_age={}", i64::MAX));
-        let capped = ask.max_age.expect("a huge max_age still parses");
+        let huge = ask(&[], Some(i64::MAX));
+        let capped = huge.max_age.expect("a huge max_age is kept");
         assert!(capped <= MAX_AGE_CAP_SECS);
         // The comparison must not overflow or panic.
         assert_eq!(
             decide(
-                &ask,
+                &huge,
                 Some(t("2020-01-01T00:00:00Z")),
                 t("2026-01-01T00:00:00Z"),
                 None

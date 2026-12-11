@@ -3,6 +3,7 @@
 //! consumed assertion `jti`s, and a reload of the signing keys. The active signing key is never
 //! deleted here.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use tokio_util::sync::CancellationToken;
 
-use super::{NativeOAuth, keys};
+use super::{CODE_TTL_SECS, NativeOAuth, keys, lifetimes};
 use crate::db::{DbPool, rfc3339};
 use crate::db_interact;
 use crate::schema::{
@@ -33,6 +34,11 @@ const CODE_GRACE: chrono::Duration = chrono::Duration::hours(1);
 const USED_REFRESH_GRACE: chrono::Duration = chrono::Duration::days(7);
 /// Denylisted access tokens stay this long past the expiry stored with them.
 const REVOKED_TOKEN_GRACE: chrono::Duration = chrono::Duration::hours(1);
+/// A superseded remembered grant stays until every access token naming it has expired; a code
+/// can be redeemed [`CODE_TTL_SECS`] after the grant was given.
+const SUPERSEDED_GRANT_GRACE: chrono::Duration =
+    chrono::Duration::seconds(lifetimes::MAX_TOKEN_TTL_SECS + CODE_TTL_SECS);
+const GRANT_DELETE_CHUNK: usize = 500;
 
 /// Rows deleted by one [`prune`], per table.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -90,8 +96,11 @@ pub(crate) fn spawn(
 }
 
 /// Deletes what the retention rules no longer need as of `now`. A one-off or skipped grant stays
-/// while a refresh token or its login session row exists. Grants go last so one whose refresh
-/// tokens or login session were pruned in this pass goes in the same pass. Retired signing keys
+/// while a refresh token or its login session row exists. A remembered grant older than the longest
+/// access token lifetime goes once a newer remembered grant of the same subject, client and kind
+/// (confirmed or auto-granted) exists and no refresh token, code or login session row refers to
+/// it. Grants go last so one whose refresh tokens, codes or login session were pruned in this pass
+/// goes in the same pass. Retired signing keys
 /// stay `retired_key_grace` after their retirement. A consumed `jti` goes once its `expires_at`,
 /// which already covers the assertion's skew, has passed.
 pub(crate) async fn prune(
@@ -105,6 +114,7 @@ pub(crate) async fn prune(
     let used_refresh_grace = rfc3339(now - USED_REFRESH_GRACE);
     let revoked_grace = rfc3339(now - REVOKED_TOKEN_GRACE);
     let retired_key_grace = rfc3339(now - retired_key_grace);
+    let superseded_grace = rfc3339(now - SUPERSEDED_GRANT_GRACE);
     Ok(db_interact!(db, |c| {
         let flows = diesel::delete(
             oauth_authorize_requests::table.filter(oauth_authorize_requests::expires_at.lt(&grace)),
@@ -147,6 +157,61 @@ pub(crate) async fn prune(
                 ))),
         )
         .execute(c)?;
+        let remembered = oauth_consent_grants::remember
+            .eq(1)
+            .and(oauth_consent_grants::skipped.eq(0));
+        let newest: HashMap<(String, String, i32), String> = oauth_consent_grants::table
+            .filter(remembered)
+            .group_by((
+                oauth_consent_grants::subject,
+                oauth_consent_grants::client_id,
+                oauth_consent_grants::auto_granted,
+            ))
+            .select((
+                oauth_consent_grants::subject,
+                oauth_consent_grants::client_id,
+                oauth_consent_grants::auto_granted,
+                diesel::dsl::max(oauth_consent_grants::handled_at),
+            ))
+            .load::<(String, String, i32, Option<String>)>(c)?
+            .into_iter()
+            .filter_map(|(subject, client, auto, newest)| Some(((subject, client, auto), newest?)))
+            .collect();
+        let superseded: Vec<String> = oauth_consent_grants::table
+            .filter(remembered)
+            .filter(oauth_consent_grants::handled_at.lt(&superseded_grace))
+            .filter(diesel::dsl::not(oauth_consent_grants::id.eq_any(
+                oauth_refresh_tokens::table.select(oauth_refresh_tokens::grant_id),
+            )))
+            .filter(diesel::dsl::not(oauth_consent_grants::id.eq_any(
+                oauth_authorization_codes::table.select(oauth_authorization_codes::grant_id),
+            )))
+            .filter(diesel::dsl::not(oauth_consent_grants::session_id.eq_any(
+                oauth_login_sessions::table.select(oauth_login_sessions::sid),
+            )))
+            .select((
+                oauth_consent_grants::id,
+                oauth_consent_grants::subject,
+                oauth_consent_grants::client_id,
+                oauth_consent_grants::auto_granted,
+                oauth_consent_grants::handled_at,
+            ))
+            .load::<(String, String, String, i32, String)>(c)?
+            .into_iter()
+            .filter_map(|(id, subject, client, auto, handled_at)| {
+                newest
+                    .get(&(subject, client, auto))
+                    .is_some_and(|newest| handled_at < *newest)
+                    .then_some(id)
+            })
+            .collect();
+        let mut grants = grants;
+        for chunk in superseded.chunks(GRANT_DELETE_CHUNK) {
+            grants += diesel::delete(
+                oauth_consent_grants::table.filter(oauth_consent_grants::id.eq_any(chunk)),
+            )
+            .execute(c)?;
+        }
         let revoked_tokens = diesel::delete(
             oauth_revoked_tokens::table.filter(oauth_revoked_tokens::expires_at.lt(&revoked_grace)),
         )
@@ -564,6 +629,137 @@ mod tests {
         );
 
         assert_eq!(prune(&db, now, days(30)).await.unwrap(), Pruned::default());
+    }
+
+    async fn remembered_grant(
+        db: &DbPool,
+        id: &str,
+        client: &str,
+        auto: bool,
+        sid: &str,
+        handled_at: &str,
+    ) {
+        let auto = i32::from(auto);
+        exec(
+            db,
+            format!(
+                "INSERT INTO oauth_consent_grants (id, client_id, subject, session_id, scope, \
+                 audience, id_token_claims, access_token_claims, remember, skipped, handled_at, \
+                 auto_granted) \
+                 VALUES ('{id}', '{client}', 'sub', '{sid}', '[\"openid\"]', '[]', '{{}}', '{{}}', \
+                 1, 0, '{handled_at}', {auto})"
+            ),
+        )
+        .await;
+    }
+
+    async fn grant_ids_of(db: &DbPool, clients: Vec<String>) -> Vec<String> {
+        let load = async {
+            Ok::<_, anyhow::Error>(db_interact!(db, |c| {
+                oauth_consent_grants::table
+                    .filter(oauth_consent_grants::client_id.eq_any(clients))
+                    .order(oauth_consent_grants::id)
+                    .select(oauth_consent_grants::id)
+                    .load::<String>(c)
+            })?)
+        };
+        load.await.unwrap()
+    }
+
+    /// Seeds remembered grants of clients `cid` and `{cid}-d`, prunes, and checks which survive.
+    async fn prunes_superseded_grants_of(db: &DbPool, cid: &str) -> Pruned {
+        let now = Utc::now();
+        let t = |offset| at(now, offset);
+        let other = format!("{cid}-d");
+        for client in [cid, other.as_str()] {
+            exec(
+                db,
+                format!(
+                    "INSERT INTO oauth_clients (client_id, token_endpoint_auth_method, extra, \
+                     created_at, updated_at) VALUES ('{client}', 'none', '{{}}', '{0}', '{0}')",
+                    t(-days(400))
+                ),
+            )
+            .await;
+        }
+        let g = |name: &str| format!("{cid}-{name}");
+        let (gone, live) = (g("s-gone"), g("s-live"));
+        session(db, &live, &t(days(30))).await;
+
+        remembered_grant(db, &g("old"), cid, false, &gone, &t(-days(30))).await;
+        remembered_grant(db, &g("25h"), cid, false, &gone, &t(-hours(25))).await;
+        remembered_grant(db, &g("refresh"), cid, false, &gone, &t(-days(10))).await;
+        remembered_grant(db, &g("code"), cid, false, &gone, &t(-days(10))).await;
+        remembered_grant(db, &g("session"), cid, false, &live, &t(-days(10))).await;
+        remembered_grant(db, &g("young"), cid, false, &gone, &t(-hours(23))).await;
+        remembered_grant(db, &g("newest"), cid, false, &gone, &t(-hours(1))).await;
+        remembered_grant(db, &g("auto-old"), cid, true, &gone, &t(-days(5))).await;
+        remembered_grant(db, &g("auto-newest"), cid, true, &gone, &t(-days(3))).await;
+        let tie = t(-days(10));
+        remembered_grant(db, &g("d-confirmed"), &other, false, &gone, &tie).await;
+        remembered_grant(db, &g("d-tie"), &other, false, &gone, &tie).await;
+        remembered_grant(db, &g("d-auto"), &other, true, &gone, &t(-days(2))).await;
+        refresh(db, &g("r"), &g("refresh"), &t(days(20)), None).await;
+        code(db, &g("c"), &g("code"), &t(mins(5)), None).await;
+
+        let pruned = prune(db, now, days(30)).await.unwrap();
+        let mut kept: Vec<String> = [
+            "auto-newest",
+            "code",
+            "d-auto",
+            "d-confirmed",
+            "d-tie",
+            "newest",
+            "refresh",
+            "session",
+            "young",
+        ]
+        .iter()
+        .map(|n| g(n))
+        .collect();
+        kept.sort();
+        assert_eq!(grant_ids_of(db, vec![cid.to_string(), other]).await, kept);
+
+        let client = crate::backend::oauth::OAuthClient {
+            client_id: Some(cid.to_string()),
+            token_endpoint_auth_method: Some("none".to_string()),
+            ..Default::default()
+        };
+        let openid = ["openid".to_string()];
+        let skip = super::super::grants::consent_skip(
+            db,
+            "sub",
+            &client,
+            "https://app.example/cb",
+            &openid,
+            &[],
+            false,
+        );
+        assert!(skip.await.unwrap());
+        pruned
+    }
+
+    #[tokio::test]
+    async fn prunes_superseded_remembered_grants() {
+        let db = crate::db::test_pool().await;
+        let pruned = prunes_superseded_grants_of(&db, "c").await;
+        assert_eq!(pruned.grants, 3);
+        assert_eq!(
+            prune(&db, Utc::now(), days(30)).await.unwrap(),
+            Pruned::default()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    async fn prunes_superseded_remembered_grants_on_postgres() {
+        let db = crate::db::test_postgres_pool().await;
+        let cid = format!("test-{}", uuid::Uuid::new_v4());
+        prunes_superseded_grants_of(&db, &cid).await;
+        let clients = format!("DELETE FROM oauth_clients WHERE client_id IN ('{cid}', '{cid}-d')");
+        exec(&db, clients).await;
+        let session = format!("DELETE FROM oauth_login_sessions WHERE sid = '{cid}-s-live'");
+        exec(&db, session).await;
     }
 
     #[tokio::test]

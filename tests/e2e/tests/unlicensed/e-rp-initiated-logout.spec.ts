@@ -1,12 +1,12 @@
 // Scenario E: OIDC RP-initiated logout end-to-end.
 //
-// Hydra's `/oauth2/sessions/logout?id_token_hint=...` lands on the
+// The issuer's `/oauth2/sessions/logout?id_token_hint=...` lands on the
 // portal's `/oauth/logout` confirm page. Submitting the form tears down
-// the Kratos session AND accepts the Hydra logout challenge, which
-// redirects to the registered `post_logout_redirect_uri`. The Rust
-// suite verifies the Hydra-side handshake; what's browser-specific is
-// the confirm-page render + the cookie clear + the post-logout
-// redirect actually landing.
+// the identity session AND accepts the logout, which redirects to the
+// registered `post_logout_redirect_uri`. The Rust suite verifies the
+// server-side handshake; what's browser-specific is the confirm-page
+// render + the cookie clear + the post-logout redirect actually landing,
+// and on native OAuth the front-channel logout iframe.
 //
 // Skips when admin env vars aren't set (needs admin to create the OAuth
 // client).
@@ -15,14 +15,19 @@ import { adminCredsFromEnv, signInAdminAal2 } from '../../helpers/admin';
 import { logout, registerUser } from '../../helpers/register';
 import { markEmailVerified, sessionIsActive } from '../../helpers/identity';
 import { createOAuthClient } from '../../helpers/clients';
-import { generatePkcePair } from '../../helpers/oauth';
-
-const HYDRA_AUTHORIZE = 'http://host.containers.internal:4444/oauth2/auth';
-const HYDRA_TOKEN = 'http://host.containers.internal:4444/oauth2/token';
-const HYDRA_LOGOUT = 'http://host.containers.internal:4444/oauth2/sessions/logout';
+import {
+  AUTHORIZE_URL,
+  ISSUER,
+  LOGOUT_URL,
+  TOKEN_URL,
+  generatePkcePair,
+  isNativeOAuth,
+} from '../../helpers/oauth';
 
 const REDIRECT_URI = 'http://localhost:9876/cb';
 const POST_LOGOUT_URI = 'http://localhost:9876/post-logout';
+// Must share its origin with a redirect URI.
+const FRONTCHANNEL_URI = 'http://localhost:9876/fcl?tenant=a';
 
 test('RP-initiated logout clears the session and redirects to post_logout_redirect_uri', async ({
   page,
@@ -35,12 +40,13 @@ test('RP-initiated logout clears the session and redirects to post_logout_redire
   );
 
   // 1. Admin signs in (AAL2) and creates an OAuth client with a
-  //    post_logout_redirect_uri so Hydra can redirect after accept.
+  //    post_logout_redirect_uri so the server can redirect after accept.
   await signInAdminAal2(page, adminCreds!);
   const { clientId, clientSecret } = await createOAuthClient(page, {
     name: `playwright-rp-logout-${Date.now()}`,
     redirectUri: REDIRECT_URI,
     postLogoutRedirectUris: [POST_LOGOUT_URI],
+    frontchannelLogoutUri: isNativeOAuth ? FRONTCHANNEL_URI : undefined,
   });
 
   // 2. Log the admin out, register a fresh end-user, drive the OAuth
@@ -52,7 +58,7 @@ test('RP-initiated logout clears the session and redirects to post_logout_redire
 
   const pkce = generatePkcePair();
   const state = `e2e-state-${Date.now()}`;
-  const authUrl = new URL(HYDRA_AUTHORIZE);
+  const authUrl = new URL(AUTHORIZE_URL);
   authUrl.searchParams.set('response_type', 'code');
   authUrl.searchParams.set('client_id', clientId);
   authUrl.searchParams.set('redirect_uri', REDIRECT_URI);
@@ -77,7 +83,7 @@ test('RP-initiated logout clears the session and redirects to post_logout_redire
   expect(code).toBeTruthy();
 
   // 3. Exchange the code for tokens; we need `id_token` as the hint.
-  const tokenRes = await request.post(HYDRA_TOKEN, {
+  const tokenRes = await request.post(TOKEN_URL, {
     form: {
       grant_type: 'authorization_code',
       code: code!,
@@ -91,11 +97,10 @@ test('RP-initiated logout clears the session and redirects to post_logout_redire
   const tokens = (await tokenRes.json()) as { id_token: string };
   expect(tokens.id_token).toBeTruthy();
 
-  // 4. Drive RP-initiated logout. Hydra mints a `logout_challenge` and
-  //    303s to the portal's `/oauth/logout?logout_challenge=...`
-  //    confirm page.
+  // 4. Drive RP-initiated logout. The server 303s to the portal's
+  //    `/oauth/logout` confirm page.
   const logoutState = `plw-logout-${Date.now()}`;
-  const logoutUrl = new URL(HYDRA_LOGOUT);
+  const logoutUrl = new URL(LOGOUT_URL);
   logoutUrl.searchParams.set('id_token_hint', tokens.id_token);
   logoutUrl.searchParams.set('post_logout_redirect_uri', POST_LOGOUT_URI);
   logoutUrl.searchParams.set('state', logoutState);
@@ -114,14 +119,25 @@ test('RP-initiated logout clears the session and redirects to post_logout_redire
     POST_LOGOUT_URI,
   );
 
-  // 6. Click "Sign out". The portal does the Kratos session teardown +
-  //    Hydra accept_logout, then 303s to the post_logout_redirect_uri.
-  //    `localhost:9876` is unreachable — capture the navigation request
-  //    instead of waiting for the URL.
-  const postLogoutNav = page.waitForRequest((req) =>
-    req.url().startsWith(POST_LOGOUT_URI),
-  );
+  // 6. Click "Sign out". The portal tears down the identity session,
+  //    accepts the logout and sends the browser to the
+  //    post_logout_redirect_uri. On native OAuth the page in between loads
+  //    one front-channel iframe per client and redirects after a 3 s meta
+  //    refresh.
+  const frontchannelReq = isNativeOAuth
+    ? page.waitForRequest((req) => req.url().startsWith(FRONTCHANNEL_URI))
+    : undefined;
+  const postLogoutNav = page.waitForRequest((req) => req.url().startsWith(POST_LOGOUT_URI), {
+    timeout: 15_000,
+  });
   await page.locator('form[action="/oauth/logout"] button[type="submit"]').click();
+  if (frontchannelReq) {
+    const fcReq = await frontchannelReq;
+    expect(fcReq.frame()).not.toBe(page.mainFrame());
+    const fcUrl = new URL(fcReq.url());
+    expect(fcUrl.searchParams.get('iss')).toBe(ISSUER);
+    expect(fcUrl.searchParams.get('sid')).toBeTruthy();
+  }
   const postLogoutReq = await postLogoutNav;
   const postLogoutUrl = new URL(postLogoutReq.url());
   expect(postLogoutUrl.searchParams.get('state')).toBe(logoutState);

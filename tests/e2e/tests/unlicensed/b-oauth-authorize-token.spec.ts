@@ -1,11 +1,10 @@
 // Scenario B: full OAuth authorize → consent → callback → token exchange.
 //
-// The Rust suite covers refresh-token rotation against Hydra but doesn't
-// exercise the cross-origin browser dance (portal at :3000, Hydra at
-// :4444). That's what this scenario covers — specifically the CSRF cookie
-// scoping that breaks the moment you hit `localhost:4444` instead of the
-// issuer hostname `host.containers.internal:4444` (see
-// `.claude/skills/e2e-review/SKILL.md`, "Known traps").
+// The Rust suite covers refresh-token rotation but doesn't exercise the
+// browser dance across portal and authorization server. On Hydra that is
+// cross-origin (portal at :3000, Hydra at :4444) and the CSRF cookie only
+// scopes on the issuer hostname `host.containers.internal:4444`, never
+// `localhost:4444` (see `.claude/skills/e2e-review/SKILL.md`, "Known traps").
 //
 // Skips when admin env vars aren't set (need an admin session to create
 // the OAuth client).
@@ -13,14 +12,13 @@ import { test, expect } from '@playwright/test';
 import { adminCredsFromEnv, signInAdminAal2 } from '../../helpers/admin';
 import { logout, registerUser } from '../../helpers/register';
 import { identityIdByEmail, markEmailVerified } from '../../helpers/identity';
-import { decodeJwtClaims, generatePkcePair } from '../../helpers/oauth';
-
-// Use the issuer hostname so Hydra's CSRF cookie scopes correctly. The
-// Rust suite uses `localhost:4444` for backend POSTs (no browser involved
-// → no cookie scoping race), but the browser-driven authorize URL MUST
-// match Hydra's `issuer` value (see `infra/hydra/hydra.yml`).
-const HYDRA_AUTHORIZE = 'http://host.containers.internal:4444/oauth2/auth';
-const HYDRA_TOKEN = 'http://host.containers.internal:4444/oauth2/token';
+import { createOAuthClient } from '../../helpers/clients';
+import {
+  AUTHORIZE_URL,
+  TOKEN_URL,
+  decodeJwtClaims,
+  generatePkcePair,
+} from '../../helpers/oauth';
 
 // Unreachable callback — Playwright reads the code off `page.url()`
 // before the redirect can actually load.
@@ -33,43 +31,13 @@ test('OAuth authorize → consent → token exchange end-to-end', async ({ page,
     'Set FORSETI_ADMIN_TEST_{EMAIL,PASSWORD,TOTP_SECRET} to run the admin-gated OAuth scenario',
   );
 
-  // 1. Admin signs in (AAL2) and creates a fresh OAuth client. The
-  //    show page renders the client secret in a `<pre>` block under
-  //    "Credentials: shown once".
+  // 1. Admin signs in (AAL2) and creates a fresh confidential client with
+  //    consent enabled.
   await signInAdminAal2(page, adminCreds!);
-
-  // The /admin/clients/new picker step is just navigation — go straight
-  // to the web_app preset form.
-  await page.goto('/admin/clients/new?type=web_app');
-
-  const clientName = `playwright-oauth-${Date.now()}`;
-  await page.locator('input[name="name"]').fill(clientName);
-  await page.locator('textarea[name="redirect_uris"]').fill(REDIRECT_URI);
-  // Web-app preset defaults are correct; we just need to confirm the
-  // scope contains openid email profile offline_access.
-  await page.locator('input[name="scope"]').fill('openid email profile offline_access');
-  // Make sure consent isn't skipped — we WANT to click Allow.
-  const skipConsent = page.locator('input[name="skip_consent"]');
-  if (await skipConsent.isChecked()) {
-    await skipConsent.uncheck();
-  }
-  await Promise.all([
-    page.waitForURL(/\/admin\/clients\/[a-f0-9-]+/),
-    page.locator('form[action="/admin/clients"] button[type="submit"]').click(),
-  ]);
-
-  // Capture client_id from the URL and secret from the reveal banner.
-  const clientId = page.url().match(/\/admin\/clients\/([a-f0-9-]+)/)?.[1];
-  if (!clientId) throw new Error(`could not parse client_id from ${page.url()}`);
-  const revealHeader = page.getByText('Credentials: shown once');
-  await revealHeader.waitFor();
-  // The secret lives in the first `<pre>` immediately after the header.
-  const clientSecret = await page
-    .locator('pre')
-    .filter({ hasNot: page.locator(':scope > *') })
-    .first()
-    .innerText();
-  expect(clientSecret).toMatch(/^\S{20,}$/);
+  const { clientId, clientSecret } = await createOAuthClient(page, {
+    name: `playwright-oauth-${Date.now()}`,
+    redirectUri: REDIRECT_URI,
+  });
 
   // 2. Log the admin out and register a fresh end-user; they're the one
   //    who'll grant consent. (We could re-use the admin session, but
@@ -79,12 +47,12 @@ test('OAuth authorize → consent → token exchange end-to-end', async ({ page,
   const endUser = await registerUser(page, 'playwright-oauth-user');
   await markEmailVerified(page.request, endUser.email);
 
-  // 3. Drive the authorize URL. Hydra prompts login (we already have a
-  //    session — Kratos accepts), then consent (we click Allow), then
+  // 3. Drive the authorize URL. The server prompts login (we already
+  //    have a session, so it is accepted), then consent (we click Allow), then
   //    redirects to the unreachable callback with `?code=…`.
   const pkce = generatePkcePair();
   const state = `e2e-state-${Date.now()}`;
-  const authUrl = new URL(HYDRA_AUTHORIZE);
+  const authUrl = new URL(AUTHORIZE_URL);
   authUrl.searchParams.set('response_type', 'code');
   authUrl.searchParams.set('client_id', clientId);
   authUrl.searchParams.set('redirect_uri', REDIRECT_URI);
@@ -116,8 +84,8 @@ test('OAuth authorize → consent → token exchange end-to-end', async ({ page,
     const code = callbackUrl.searchParams.get('code');
     expect(code).toBeTruthy();
 
-    // 4. Exchange the code for tokens via the Hydra token endpoint.
-    const tokenRes = await request.post(HYDRA_TOKEN, {
+    // 4. Exchange the code for tokens at the token endpoint.
+    const tokenRes = await request.post(TOKEN_URL, {
       form: {
         grant_type: 'authorization_code',
         code: code!,

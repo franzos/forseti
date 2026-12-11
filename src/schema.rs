@@ -751,6 +751,7 @@ diesel::allow_tables_to_appear_in_same_query!(
 diesel::allow_tables_to_appear_in_same_query!(posix_group_members, posix_accounts);
 diesel::allow_tables_to_appear_in_same_query!(oauth_consent_grants, oauth_refresh_tokens);
 diesel::allow_tables_to_appear_in_same_query!(oauth_consent_grants, oauth_login_sessions);
+diesel::allow_tables_to_appear_in_same_query!(oauth_consent_grants, oauth_authorization_codes);
 diesel::allow_tables_to_appear_in_same_query!(
     posix_accounts,
     organization_members,

@@ -103,11 +103,7 @@ fn identity_is_assured(client: &OAuthClient, redirect_uri: &str) -> bool {
     if client.token_endpoint_auth_method.as_deref() != Some(AUTH_NONE) {
         return true;
     }
-    url::Url::parse(redirect_uri).is_ok_and(|u| match u.scheme() {
-        "https" => true,
-        "http" => matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
-        _ => false,
-    })
+    super::clients::is_https_or_loopback_http(redirect_uri)
 }
 
 /// Whether the newest remembered, unskipped, user-confirmed grant of `subject` to `client` covers
@@ -150,13 +146,12 @@ pub(super) async fn consent_skip(
         && audience.iter().all(|a| granted_audience.contains(a)))
 }
 
-/// Remembered, unskipped grants of `subject`, newest first, optionally under one `sid`.
+/// Unskipped grants of `subject`, remembered or not, newest first, optionally under one `sid`.
 async fn listed(db: &DbPool, subject: &str, sid: Option<&str>) -> Result<Vec<ConsentSession>> {
     let (subject, sid) = (subject.to_string(), sid.map(str::to_string));
     let rows = db_interact!(db, |c| {
         let mut q = oauth_consent_grants::table
             .filter(oauth_consent_grants::subject.eq(subject))
-            .filter(oauth_consent_grants::remember.eq(1))
             .filter(oauth_consent_grants::skipped.eq(0))
             .order(oauth_consent_grants::handled_at.desc())
             .select(GrantRow::as_select())
@@ -187,7 +182,7 @@ async fn listed(db: &DbPool, subject: &str, sid: Option<&str>) -> Result<Vec<Con
             grant_access_token_audience: Some(from_json(&row.audience)?),
             grant_scope: Some(from_json(&row.scope)?),
             handled_at: Some(row.handled_at),
-            remember: Some(true),
+            remember: Some(row.remember != 0),
             remember_for: Some(0),
         });
     }

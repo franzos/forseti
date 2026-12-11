@@ -419,6 +419,15 @@ fn fixture_identity(configs: bool) -> Identity {
     }
 }
 
+/// `identity_credentials.json` as the full fetch returns it: its `totp` is a second factor, its
+/// seeded `webauthn` is not.
+fn full_fixture_identity() -> Identity {
+    Identity {
+        has_second_factor: Some(true),
+        ..fixture_identity(true)
+    }
+}
+
 fn plain_identity() -> Identity {
     let email = "fixture-plain@example.test";
     Identity {
@@ -1127,7 +1136,7 @@ async fn admin_get_identity_variants_map_404() {
     assert!(admin_get_identity_optional(c, "x").await.is_err());
     assert_eq!(
         admin_get_identity_full(c, "x").await.unwrap(),
-        fixture_identity(true)
+        full_fixture_identity()
     );
     assert_eq!(
         admin_get_identity_full(c, "x")
@@ -1138,7 +1147,7 @@ async fn admin_get_identity_variants_map_404() {
     );
     assert_eq!(
         admin_get_identity_full_optional(c, "x").await.unwrap(),
-        Some(fixture_identity(true))
+        Some(full_fixture_identity())
     );
     assert_eq!(
         admin_get_identity_full_optional(c, "x").await.unwrap(),
@@ -1612,5 +1621,322 @@ fn error_fixtures_are_kratos_error_bodies() {
     assert_eq!(
         decode::<Value>(ERROR_AAL2_REQUIRED)["error"]["id"],
         "session_aal2_required"
+    );
+}
+
+// --- second-factor reset and identity session revoke -------------------------------
+
+/// An identity with `credentials`, as `GET /admin/identities/{id}` sends it.
+fn identity_with(credentials: Value) -> String {
+    json!({
+        "id": FULL_ID,
+        "schema_id": "default",
+        "schema_url": "",
+        "traits": {"email": "t@x.test"},
+        "credentials": credentials,
+    })
+    .to_string()
+}
+
+fn security_key(passwordless: bool) -> Value {
+    json!({"identifiers": ["t@x.test"], "config": {
+        "user_handle": "aGFuZGxl",
+        "credentials": [{"id": "a2V5", "is_passwordless": passwordless}],
+    }})
+}
+
+fn seeded_webauthn() -> Value {
+    json!({"identifiers": ["t@x.test"], "config": {"user_handle": "aGFuZGxl"}})
+}
+
+fn has_second_factor(credentials: Value) -> Option<bool> {
+    full_identity(serde_json::from_str(&identity_with(credentials)).unwrap()).has_second_factor
+}
+
+#[test]
+fn second_factor_follows_totp_lookup_and_security_keys() {
+    let id = json!({"identifiers": ["t@x.test"]});
+    for kind in ["totp", "lookup_secret"] {
+        assert_eq!(has_second_factor(json!({ kind: id })), Some(true), "{kind}");
+    }
+    assert_eq!(
+        has_second_factor(json!({"webauthn": security_key(false)})),
+        Some(true)
+    );
+    assert_eq!(
+        has_second_factor(json!({
+            "password": id, "oidc": id, "passkey": id, "code": id,
+            "webauthn": seeded_webauthn(),
+        })),
+        Some(false)
+    );
+    assert_eq!(
+        has_second_factor(json!({"webauthn": security_key(true)})),
+        Some(false),
+        "a passwordless key is no second factor"
+    );
+    assert_eq!(
+        Identity::from(
+            serde_json::from_str::<wire::Identity>(&identity_with(json!({"totp": id}))).unwrap()
+        )
+        .has_second_factor,
+        None,
+        "only the full fetch sets it"
+    );
+}
+
+#[tokio::test]
+async fn revoking_all_identity_sessions_is_one_delete() {
+    let stub = Stub::new(vec![
+        no_content(),
+        reply(404, ERROR_NOT_FOUND),
+        reply(500, "{}"),
+    ])
+    .await;
+    let c = &stub.clients;
+    admin_revoke_identity_sessions(c, "i/1").await.unwrap();
+    admin_revoke_identity_sessions(c, "i").await.unwrap();
+    assert_eq!(
+        admin_revoke_identity_sessions(c, "i")
+            .await
+            .unwrap_err()
+            .to_string(),
+        "kratos admin delete_identity_sessions failed: error in response: status code 500 Internal Server Error"
+    );
+    let seen = stub.seen();
+    seen[0].assert("DELETE", "/adm/admin/identities/i%2F1/sessions", None);
+    seen[0].assert_no_body();
+    assert_eq!(seen.len(), 3);
+}
+
+/// The paths of `seen` after the identity fetch, which asks for the `webauthn` config.
+fn after_fetch(seen: &[Seen]) -> Vec<String> {
+    seen[0].assert(
+        "GET",
+        "/adm/admin/identities/x",
+        Some("include_credential=webauthn"),
+    );
+    seen[1..]
+        .iter()
+        .map(|s| format!("{} {}", s.method, s.path))
+        .collect()
+}
+
+const SESSIONS: &str = "DELETE /adm/admin/identities/x/sessions";
+
+fn deleted(kind: &str) -> String {
+    format!("DELETE /adm/admin/identities/x/credentials/{kind}")
+}
+
+#[tokio::test]
+async fn reset_ends_all_sessions_around_deleting_every_second_factor() {
+    let id = json!({"identifiers": ["t@x.test"]});
+    let stub = Stub::new(vec![
+        ok(&identity_with(json!({
+            "password": id, "passkey": id, "totp": id, "lookup_secret": id,
+            "webauthn": security_key(false),
+        }))),
+        no_content(),
+        no_content(),
+        no_content(),
+        no_content(),
+        reply(404, ERROR_NOT_FOUND),
+    ])
+    .await;
+    assert_eq!(
+        admin_reset_second_factors(&stub.clients, "x")
+            .await
+            .unwrap(),
+        SecondFactorsReset {
+            totp: 1,
+            lookup_secret: 1,
+            security_keys: 1,
+        }
+    );
+    assert_eq!(
+        after_fetch(&stub.seen()),
+        [
+            SESSIONS.to_string(),
+            deleted("totp"),
+            deleted("lookup_secret"),
+            deleted("webauthn"),
+            SESSIONS.to_string(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn reset_deletes_only_the_present_second_factors() {
+    let id = json!({"identifiers": ["t@x.test"]});
+    let stub = Stub::new(vec![
+        ok(&identity_with(json!({
+            "password": id, "totp": id, "webauthn": seeded_webauthn(),
+        }))),
+        reply(404, ERROR_NOT_FOUND),
+        no_content(),
+        no_content(),
+    ])
+    .await;
+    assert_eq!(
+        admin_reset_second_factors(&stub.clients, "x")
+            .await
+            .unwrap(),
+        SecondFactorsReset {
+            totp: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        after_fetch(&stub.seen()),
+        [SESSIONS.to_string(), deleted("totp"), SESSIONS.to_string()]
+    );
+}
+
+#[tokio::test]
+async fn reset_without_second_factors_keeps_the_sessions() {
+    let id = json!({"identifiers": ["t@x.test"]});
+    let stub = Stub::new(vec![ok(&identity_with(json!({
+        "password": id, "oidc": id, "passkey": id, "webauthn": security_key(true),
+    })))])
+    .await;
+    assert!(
+        admin_reset_second_factors(&stub.clients, "x")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(after_fetch(&stub.seen()).is_empty());
+}
+
+#[tokio::test]
+async fn reset_skips_a_type_already_gone() {
+    let id = json!({"identifiers": ["t@x.test"]});
+    let stub = Stub::new(vec![
+        ok(&identity_with(json!({"totp": id, "lookup_secret": id}))),
+        no_content(),
+        reply(404, ERROR_NOT_FOUND),
+        no_content(),
+        no_content(),
+    ])
+    .await;
+    assert_eq!(
+        admin_reset_second_factors(&stub.clients, "x")
+            .await
+            .unwrap(),
+        SecondFactorsReset {
+            lookup_secret: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        after_fetch(&stub.seen()),
+        [
+            SESSIONS.to_string(),
+            deleted("totp"),
+            deleted("lookup_secret"),
+            SESSIONS.to_string(),
+        ]
+    );
+
+    let gone = Stub::new(vec![
+        ok(&identity_with(json!({"totp": id}))),
+        no_content(),
+        reply(404, ERROR_NOT_FOUND),
+    ])
+    .await;
+    assert!(
+        admin_reset_second_factors(&gone.clients, "x")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        after_fetch(&gone.seen()),
+        [SESSIONS.to_string(), deleted("totp")],
+        "no second revoke when nothing went"
+    );
+}
+
+#[tokio::test]
+async fn a_reset_failing_half_way_names_what_went() {
+    let id = json!({"identifiers": ["t@x.test"]});
+    let stub = Stub::new(vec![
+        ok(&identity_with(json!({"totp": id, "lookup_secret": id}))),
+        no_content(),
+        no_content(),
+        reply(500, "{}"),
+    ])
+    .await;
+    let err = admin_reset_second_factors(&stub.clients, "x")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "kratos admin delete_identity_credentials (lookup_secret) failed after removing [totp]: error in response: status code 500 Internal Server Error"
+    );
+    assert_eq!(
+        after_fetch(&stub.seen()),
+        [
+            SESSIONS.to_string(),
+            deleted("totp"),
+            deleted("lookup_secret")
+        ]
+    );
+
+    let revoke_fails = Stub::new(vec![
+        ok(&identity_with(json!({"totp": id}))),
+        no_content(),
+        no_content(),
+        reply(500, "{}"),
+    ])
+    .await;
+    let err = admin_reset_second_factors(&revoke_fails.clients, "x")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        format!("{err:#}"),
+        "removed [totp]: kratos admin delete_identity_sessions failed: error in response: status code 500 Internal Server Error"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_first_revoke_deletes_nothing_and_a_retry_completes() {
+    let id = json!({"identifiers": ["t@x.test"]});
+    let identity = identity_with(json!({"totp": id, "lookup_secret": id}));
+    let stub = Stub::new(vec![ok(&identity), reply(500, "{}")]).await;
+    let err = admin_reset_second_factors(&stub.clients, "x")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "kratos admin delete_identity_sessions failed: error in response: status code 500 Internal Server Error"
+    );
+    assert_eq!(after_fetch(&stub.seen()), [SESSIONS.to_string()]);
+
+    stub.push(vec![
+        ok(&identity),
+        no_content(),
+        no_content(),
+        no_content(),
+        no_content(),
+    ]);
+    assert_eq!(
+        admin_reset_second_factors(&stub.clients, "x")
+            .await
+            .unwrap(),
+        SecondFactorsReset {
+            totp: 1,
+            lookup_secret: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        after_fetch(&stub.seen()[2..]),
+        [
+            SESSIONS.to_string(),
+            deleted("totp"),
+            deleted("lookup_secret"),
+            SESSIONS.to_string(),
+        ]
     );
 }

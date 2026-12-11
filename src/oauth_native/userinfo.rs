@@ -1,6 +1,6 @@
 //! The userinfo endpoint (OIDC Core section 5.3): `sub` and the consent-time ID token claims of
-//! the grant an access token names, unless the token was revoked. Bearer token use and errors
-//! follow RFC 6750.
+//! the grant an access token names that the token's scope releases, unless the token was
+//! revoked. Bearer token use and errors follow RFC 6750.
 
 use axum::body::Body;
 use axum::extract::State;
@@ -11,18 +11,19 @@ use serde_json::{Value, json};
 use super::jwt::Typ;
 use super::token_endpoint::{json_error, read_form, server_error};
 use super::{from_json, revocation};
+use crate::oauth::consent::claims_for_scope;
 use crate::state::AppState;
 
 pub(super) const USERINFO_PATH: &str = "/userinfo";
 
-/// RFC 6750 section 3: the error, if any, goes into the `Bearer` challenge as well.
-fn bearer_error(status: StatusCode, error: Option<&str>, description: &str) -> Response {
-    let challenge = match (error, status) {
-        (Some(e), StatusCode::FORBIDDEN) => format!("Bearer error=\"{e}\", scope=\"openid\""),
-        (Some(e), _) => format!("Bearer error=\"{e}\""),
-        (None, _) => "Bearer".to_string(),
+/// RFC 6750 section 3: the error goes into the `Bearer` challenge as well.
+fn bearer_error(status: StatusCode, error: &str, description: &str) -> Response {
+    let challenge = if status == StatusCode::FORBIDDEN {
+        format!("Bearer error=\"{error}\", scope=\"openid\"")
+    } else {
+        format!("Bearer error=\"{error}\"")
     };
-    let mut resp = json_error(status, error.unwrap_or("invalid_token"), description);
+    let mut resp = json_error(status, error, description);
     if let Ok(value) = HeaderValue::from_str(&challenge) {
         resp.headers_mut().insert(header::WWW_AUTHENTICATE, value);
     }
@@ -32,17 +33,13 @@ fn bearer_error(status: StatusCode, error: Option<&str>, description: &str) -> R
 fn invalid_token() -> Response {
     bearer_error(
         StatusCode::UNAUTHORIZED,
-        Some("invalid_token"),
+        "invalid_token",
         "the access token is invalid, expired or revoked",
     )
 }
 
 fn invalid_request(description: &str) -> Response {
-    bearer_error(
-        StatusCode::BAD_REQUEST,
-        Some("invalid_request"),
-        description,
-    )
+    bearer_error(StatusCode::BAD_REQUEST, "invalid_request", description)
 }
 
 /// `None` without a Bearer `Authorization` header; `Some(None)` for an empty one.
@@ -91,12 +88,13 @@ pub(super) async fn post(
     }
 }
 
+/// RFC 6750 section 3.1: a request without a token gets no error code.
 fn missing_token() -> Response {
-    bearer_error(
+    (
         StatusCode::UNAUTHORIZED,
-        None,
-        "an access token is required",
+        [(header::WWW_AUTHENTICATE, "Bearer")],
     )
+        .into_response()
 }
 
 async fn answer(state: &AppState, token: &str) -> Response {
@@ -108,13 +106,12 @@ async fn answer(state: &AppState, token: &str) -> Response {
     if claims.get("gid").is_none() {
         return invalid_token();
     }
-    let has_openid = claims["scope"]
-        .as_str()
-        .is_some_and(|s| s.split(' ').any(|v| v == "openid"));
+    let scope = claims["scope"].as_str().unwrap_or_default();
+    let has_openid = scope.split(' ').any(|v| v == "openid");
     if !has_openid {
         return bearer_error(
             StatusCode::FORBIDDEN,
-            Some("insufficient_scope"),
+            "insufficient_scope",
             "the access token lacks the openid scope",
         );
     }
@@ -127,7 +124,7 @@ async fn answer(state: &AppState, token: &str) -> Response {
         }
     };
     let mut info = match from_json::<Value>(&grant.id_token_claims) {
-        Ok(Value::Object(m)) => m,
+        Ok(Value::Object(m)) => claims_for_scope(m, scope.split(' ')),
         Ok(_) => serde_json::Map::new(),
         Err(e) => {
             tracing::error!(error = ?e, "oauth grant claims unreadable");

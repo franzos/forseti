@@ -309,6 +309,21 @@ pub async fn oauth_set_client_skip_consent(client_id: &str, skip: bool) {
     assert_eq!(changed, 1, "set skip_consent: no client {client_id}");
 }
 
+/// Set a client's `frontchannel_logout_uri` and `frontchannel_logout_session_required`.
+pub async fn oauth_set_client_frontchannel(client_id: &str, uri: &str, session_required: bool) {
+    let changed = conn()
+        .execute(
+            "UPDATE oauth_clients SET frontchannel_logout_uri = ?2, \
+             frontchannel_logout_session_required = ?3, updated_at = ?4 WHERE client_id = ?1",
+            params![client_id, uri, i32::from(session_required), now()],
+        )
+        .expect("set the front-channel logout fields");
+    assert_eq!(
+        changed, 1,
+        "set front-channel logout: no client {client_id}"
+    );
+}
+
 /// A public (`token_endpoint_auth_method: none`) client with a self-declared `audience` and no
 /// Forseti involvement. Returns its client_id.
 pub async fn oauth_admin_create_public_client(

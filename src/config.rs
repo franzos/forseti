@@ -587,6 +587,11 @@ pub struct OAuthConfig {
     #[serde(default)]
     #[cfg_attr(not(feature = "oauth-native"), allow(dead_code))]
     pub refresh_token_max_age_secs: Option<u32>,
+    /// How far ahead the `exp` of a JWT bearer grant assertion may be, in
+    /// seconds. `None` falls back to 300. Read only with `oauth-native`.
+    #[serde(default)]
+    #[cfg_attr(not(feature = "oauth-native"), allow(dead_code))]
+    pub jwt_bearer_assertion_max_age_secs: Option<u32>,
     /// How long Hydra remembers the login SSO session, in seconds. Mainly
     /// governs `prompt=none` silent renewals, since Forseti re-validates the
     /// live Kratos session on every login regardless; it should track the
@@ -1214,7 +1219,7 @@ fn default_session_lifespan_hours() -> u32 {
 }
 
 fn default_password_min_length() -> usize {
-    8
+    15
 }
 
 fn default_password_breach_check() -> bool {
@@ -2794,7 +2799,8 @@ mod tests {
     fn oauth_lifetime_keys_parse_on_every_build() {
         let o = parse_with(
             "[oauth]\naccess_token_ttl_secs = 600\nid_token_ttl_secs = 7200\n\
-             refresh_token_ttl_secs = 86400\nrefresh_token_max_age_secs = 604800",
+             refresh_token_ttl_secs = 86400\nrefresh_token_max_age_secs = 604800\n\
+             jwt_bearer_assertion_max_age_secs = 900",
         )
         .expect("lifetime keys parse")
         .oauth;
@@ -2803,13 +2809,21 @@ mod tests {
                 o.access_token_ttl_secs,
                 o.id_token_ttl_secs,
                 o.refresh_token_ttl_secs,
-                o.refresh_token_max_age_secs
+                o.refresh_token_max_age_secs,
+                o.jwt_bearer_assertion_max_age_secs
             ),
-            (Some(600), Some(7200), Some(86_400), Some(604_800))
+            (
+                Some(600),
+                Some(7200),
+                Some(86_400),
+                Some(604_800),
+                Some(900)
+            )
         );
         let unset = parse_with("").unwrap().oauth;
         assert_eq!(unset.access_token_ttl_secs, None);
         assert_eq!(unset.refresh_token_max_age_secs, None);
+        assert_eq!(unset.jwt_bearer_assertion_max_age_secs, None);
     }
 
     #[test]

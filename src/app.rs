@@ -996,6 +996,7 @@ mod tests {
         use super::check_native_identity;
         use crate::config::AppConfig;
         let ok = AppConfig::test_fixture();
+        assert_eq!(ok.identity.password_min_length, 15);
         assert!(check_native_identity(&ok).is_ok());
         for (hours, accepted) in [(0, false), (1, true), (8760, true), (8761, false)] {
             let mut cfg = ok.clone();

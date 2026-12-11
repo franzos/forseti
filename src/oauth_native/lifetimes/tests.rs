@@ -218,6 +218,36 @@ async fn per_client_lifespan_overrides_and_is_capped() {
     );
 }
 
+#[test]
+fn caps_follow_the_field_name() {
+    let caps: Vec<(&str, Cap)> = LIFESPAN_FIELDS.iter().map(|n| (*n, Cap::of(n))).collect();
+    assert_eq!(
+        caps,
+        [
+            ("authorization_code_grant_access_token_lifespan", Cap::Token),
+            ("authorization_code_grant_id_token_lifespan", Cap::Token),
+            (
+                "authorization_code_grant_refresh_token_lifespan",
+                Cap::Refresh
+            ),
+            ("refresh_token_grant_access_token_lifespan", Cap::Token),
+            ("refresh_token_grant_id_token_lifespan", Cap::Token),
+            ("refresh_token_grant_refresh_token_lifespan", Cap::Refresh),
+            (
+                "device_authorization_grant_access_token_lifespan",
+                Cap::Token
+            ),
+            ("device_authorization_grant_id_token_lifespan", Cap::Token),
+            (
+                "device_authorization_grant_refresh_token_lifespan",
+                Cap::Refresh
+            ),
+            ("client_credentials_grant_access_token_lifespan", Cap::Token),
+            ("jwt_bearer_grant_access_token_lifespan", Cap::Token),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn unparseable_lifespan_is_refused_at_registration() {
     let o = backend().await;
@@ -233,7 +263,7 @@ async fn unparseable_lifespan_is_refused_at_registration() {
         json!(true),
         json!({"h": 1}),
     ] {
-        for (name, _) in LIFESPAN_FIELDS {
+        for name in LIFESPAN_FIELDS {
             let c = with_extra("bad", &[(name, value.clone())]);
             let err = o.create_client(c).await.unwrap_err();
             assert!(is_invalid(&err), "{name} = {value}: {err:#}");
@@ -260,4 +290,27 @@ async fn unparseable_lifespan_is_refused_at_registration() {
         &[("implicit_grant_access_token_lifespan", json!("whenever"))],
     );
     assert!(o.create_client(implicit).await.is_ok());
+}
+
+#[test]
+fn jwt_bearer_assertion_max_age_defaults_and_is_checked() {
+    assert_eq!(lifetimes().jwt_bearer_assertion_max_age(), 300);
+    let reload = std::time::Duration::from_secs(3600);
+    for (secs, accepted) in [(60, true), (900, true), (59, false)] {
+        let l = Lifetimes::from_config(&OAuthConfig {
+            jwt_bearer_assertion_max_age_secs: Some(secs),
+            ..OAuthConfig::default()
+        });
+        assert_eq!(l.jwt_bearer_assertion_max_age(), i64::from(secs));
+        match l.check(reload) {
+            Ok(()) => assert!(accepted, "{secs}"),
+            Err(e) => {
+                assert!(!accepted, "{secs}: {e}");
+                assert!(
+                    e.starts_with("[oauth].jwt_bearer_assertion_max_age_secs "),
+                    "{e}"
+                );
+            }
+        }
+    }
 }

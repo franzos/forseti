@@ -106,7 +106,9 @@ This is the subtle part. Get the recovery model wrong and you'll lock users out 
 
 **Forgot password, 2FA user.** Email recovery alone does *not* bypass 2FA — that's the whole point of `settings.required_aal: highest_available`. The recovered session is AAL1, so it can't reset the password until it steps up. The path is: email recovery → step up with the second factor *or* a recovery code → reset the password. Forseti preserves the focused password-reset page across the step-up by keeping the `?flow=` in the step-up's `return_to`, so the user lands back on the password form after clearing AAL2, not on a generic page.
 
-**Lost device, no recovery codes, forgot password.** This user is locked out of self-service — by design. They have zero factors they can present, so there is nothing to recover with; that's exactly the property 2FA is supposed to have. The escape hatch is an **admin-minted recovery link or code**: `POST /admin/recovery/link` (driven from the admin identity page, `/admin/identities/{id}`). The operator hands it over out-of-band, the user completes a recovery flow, and re-enrols. This is *why* forcing recovery codes matters — every user without them is a future support ticket that only an admin can resolve.
+**Lost device, no recovery codes.** This user is locked out of self-service, by design. They have no factor they can present, and a recovery link or code doesn't help either: the recovered session is AAL1 and settings demand AAL2. That's exactly the property 2FA is supposed to have. The escape hatch is **Reset 2FA** on the admin identity page, `/admin/identities/{id}`, which shows while the identity has TOTP, recovery codes or a security key. After a confirm page Forseti revokes every session of the identity (`DELETE /admin/identities/{id}/sessions`), deletes its `totp`, `lookup_secret` and `webauthn` credentials through the Kratos admin API (`DELETE /admin/identities/{id}/credentials/{type}`), and revokes the sessions again, which ends any sign-in that landed in between. When the first revoke fails nothing is deleted, so a retry runs the whole reset. Passkeys and the password stay, and so do `webauthn` keys registered as passwordless, which Kratos keeps on that delete. The user then signs in with the password, or, having forgotten it too, through email recovery or an admin recovery code (`POST /admin/identities/{id}/recovery`), and re-enrols. Whoever knows the password can sign in after the reset and enrol a factor of their own, so check who is asking first. The audit row is `admin.identity.second_factors_reset` (critical) with the kinds removed; a reset that fails part way shows an error naming what it already removed and writes the same row marked failed. This is *why* forcing recovery codes matters: every user without them is a future support ticket that only an admin can resolve.
+
+**Disabling an identity.** Disable on `/admin/identities/{id}` sets the identity `inactive` in Kratos, revokes all of its Kratos sessions (`DELETE /admin/identities/{id}/sessions`) and ends its OAuth sessions. Enabling it again restores none of them. When the session revoke fails, the flash says some sessions could not be ended and the `admin.identity.disabled` audit row carries `sessions_revoked: false`.
 
 ## Config CLI
 
@@ -145,13 +147,13 @@ Each line is `[ OK ]` / `[WARN]` / `[FAIL]` followed by the key path, the curren
 - run: forseti-config check --kratos kratos.yml --hydra hydra.yml
 ```
 
-The headline checks are the two 2FA knobs from the section above: `selfservice.flows.settings.required_aal` at anything other than `highest_available` is a **FAIL** (it's the factor-removal bypass), and `session.whoami.required_aal` not at `highest_available` is a **WARN**. It also covers recovery codes (`lookup_secret`), WebAuthn-as-second-factor (`passwordless: false`), self-service recovery, a non-placeholder SMTP URI, and the Kratos/Hydra secrets (presence, no obvious placeholders, and `secrets.cipher` being exactly 32 chars). On top of those specific checks it scans both files recursively and **FAILs** on any leftover `CHANGEME_*` placeholder (naming the dotted key path) — so a half-filled `forseti-config init` output can't pass.
+The headline checks are the two 2FA knobs from the section above: `selfservice.flows.settings.required_aal` at anything other than `highest_available` is a **FAIL** (it's the factor-removal bypass), and `session.whoami.required_aal` not at `highest_available` is a **WARN**. It also covers recovery codes (`lookup_secret`), WebAuthn-as-second-factor (`passwordless: false`), self-service recovery, the `revoke_active_sessions` recovery hook (a **FAIL** when recovery is enabled without it), a non-placeholder SMTP URI, and the Kratos/Hydra secrets (presence, no obvious placeholders, and `secrets.cipher` being exactly 32 chars). On top of those specific checks it scans both files recursively and **FAILs** on any leftover `CHANGEME_*` placeholder (naming the dotted key path) — so a half-filled `forseti-config init` output can't pass.
 
 Running it against the playground reference config as-is (`forseti-config check --kratos infra/kratos/kratos.yml --hydra infra/hydra/hydra.yml`) exits `1` with well over a dozen FAILs: that's expected, not a bug. The playground ships Kratos/Hydra secrets unset and the literal `dev-playground-token-change-me` audit webhook bearer baked into every hook, both deliberately insecure defaults meant to be replaced before anything resembling production traffic touches the stack (see [`forseti-config init`](#forseti-config-init) or [`forseti-config`](#managing-configuration-with-forseti-config) below for generating or rotating real values). Don't be alarmed by a non-zero exit against the playground; be alarmed by one against a deployment you meant to be production-ready.
 
 ### `forseti-config init`
 
-Generates a recommended Kratos + Hydra config from the known-good reference, with your URLs/DSN/SMTP substituted in and fresh secrets minted from a CSPRNG. The security recommendations are baked in regardless of input — both `required_aal` knobs at `highest_available`, recovery codes on, WebAuthn as a second factor, TOTP on, recovery enabled.
+Generates a recommended Kratos + Hydra config from the known-good reference, with your URLs/DSN/SMTP substituted in and fresh secrets minted from a CSPRNG. The security recommendations are baked in regardless of input — both `required_aal` knobs at `highest_available`, recovery codes on, WebAuthn as a second factor, TOTP on, recovery enabled with the `revoke_active_sessions` hook.
 
 ```bash
 forseti-config init \
@@ -190,6 +192,8 @@ Why `forseti-config init`'s baked-in recommendations are set the way they are. T
 **Kratos `selfservice.methods.webauthn.config.passwordless: false`.** This keeps WebAuthn as a second factor (AAL2). Flipping it to `true` makes it a first-factor login and it will not satisfy the AAL2 step-up.
 
 **Kratos `selfservice.flows.settings.required_aal: highest_available`.** AAL2 is required for settings changes once the identity has a second factor. Otherwise an AAL1 session (password-only login, or an email-recovery session) could open the settings flow and remove the second factor, defeating 2FA entirely. With enforcement on, the user is already AAL2 by the time they reach settings (they stepped up at login), so this adds no extra prompt for normal use — it only blocks an un-stepped-up session from touching credentials.
+
+**Kratos `selfservice.flows.recovery.after.hooks: revoke_active_sessions`.** A completed recovery ends the identity's other Kratos sessions and keeps only the session the recovery issued, so whoever held the account before the reset is signed out even if the user never sets a new password.
 
 **Hydra `urls.self.issuer`.** The issuer must be reachable under the same hostname from both the browser and any resource servers so the `iss` claim in id_tokens validates everywhere.
 
@@ -500,6 +504,9 @@ selfservice:
     recovery:
       enabled: true
       ui_url: https://accounts.example.com/recovery
+      after:
+        hooks:
+          - hook: revoke_active_sessions
 
     verification:
       enabled: true

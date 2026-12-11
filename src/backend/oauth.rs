@@ -5,6 +5,22 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+/// The per-client token lifespan fields both backends honour, each a Go duration in
+/// [`OAuthClient::extra`].
+pub const LIFESPAN_FIELDS: [&str; 11] = [
+    "authorization_code_grant_access_token_lifespan",
+    "authorization_code_grant_id_token_lifespan",
+    "authorization_code_grant_refresh_token_lifespan",
+    "refresh_token_grant_access_token_lifespan",
+    "refresh_token_grant_id_token_lifespan",
+    "refresh_token_grant_refresh_token_lifespan",
+    "device_authorization_grant_access_token_lifespan",
+    "device_authorization_grant_id_token_lifespan",
+    "device_authorization_grant_refresh_token_lifespan",
+    "client_credentials_grant_access_token_lifespan",
+    "jwt_bearer_grant_access_token_lifespan",
+];
+
 /// An OAuth 2.0 client registration. Field names and JSON shape follow the
 /// Hydra admin API.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -61,6 +77,14 @@ pub struct OidcContext {
     pub acr_values: Option<Vec<String>>,
     pub login_hint: Option<String>,
     pub ui_locales: Option<Vec<String>>,
+    /// Deduplicated `prompt` values.
+    #[serde(default)]
+    pub prompt: Vec<String>,
+    /// `max_age` as sent; the caller drops negative values.
+    #[serde(default)]
+    pub max_age: Option<i64>,
+    #[serde(default)]
+    pub id_token_hint: Option<String>,
 }
 
 /// A pending login challenge.
@@ -122,6 +146,14 @@ pub struct ConsentSession {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct RedirectTo {
     pub redirect_to: String,
+}
+
+/// An accepted logout: where to send the browser, and the front-channel logout URLs to load
+/// first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LogoutAccepted {
+    pub redirect_to: String,
+    pub frontchannel_logout_urls: Vec<String>,
 }
 
 /// A login or consent challenge that was already handled: the browser goes to `redirect_to`.

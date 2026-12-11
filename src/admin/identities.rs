@@ -103,7 +103,7 @@ struct IdentityShowTemplate {
     credentials: Vec<CredentialView>,
     addresses: Vec<AddressView>,
     sessions: Vec<SessionRow>,
-    /// Native build only, and only while the identity has TOTP or a security key.
+    /// Only while the identity has a second factor.
     can_reset_second_factors: bool,
     /// One-time recovery code shown after a successful `POST /recovery`.
     recovery_code: Option<String>,
@@ -397,8 +397,7 @@ pub async fn show(
     };
 
     let row = project_row(&ctx.locale, &identity);
-    let can_reset_second_factors =
-        cfg!(feature = "identity-native") && identity.has_second_factor == Some(true);
+    let can_reset_second_factors = identity.has_second_factor == Some(true);
     let traits_json = identity
         .traits
         .as_ref()
@@ -544,11 +543,6 @@ pub async fn recovery(
     }
 }
 
-#[cfg(feature = "identity-ory")]
-const DISABLE_BODY: &str = "The identity will no longer be able to sign in. Its OAuth sign-in and app grants are revoked; existing Forseti browser sessions are not — use the sessions admin to do that separately.";
-#[cfg(feature = "identity-native")]
-const DISABLE_BODY: &str = "The identity will no longer be able to sign in. Its OAuth sign-in, app grants and Forseti browser sessions are revoked. Enabling it again restores none of them.";
-
 pub async fn disable_confirm(Path(id): Path<String>, admin: RequireAdmin, csrf: Csrf) -> Response {
     let RequireAdmin { ctx } = admin;
     let action_url = format!("/admin/identities/{}/disable", crate::web::urlencode(&id));
@@ -558,7 +552,7 @@ pub async fn disable_confirm(Path(id): Path<String>, admin: RequireAdmin, csrf: 
         chrome,
         admin_active: AdminSection::Identities,
         title: format!("Disable identity {id}?"),
-        body: DISABLE_BODY.to_string(),
+        body: crate::i18n::lookup(&ctx.locale, "dialog-identity-disable-body"),
         action_url,
         cancel_url,
         submit_label: "Disable identity".to_string(),
@@ -583,6 +577,17 @@ pub async fn disable(
         .await
     {
         Ok(_) => {
+            let sessions_revoked = match state.identity.admin_revoke_identity_sessions(&id).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(
+                        error = ?e,
+                        id,
+                        "admin: identity disabled, but its browser sessions were not revoked"
+                    );
+                    false
+                }
+            };
             let ended = crate::oauth::op_sessions::end_op_sessions_for_subject(
                 &state.db,
                 &state.oauth,
@@ -602,13 +607,16 @@ pub async fn disable(
                 event =
                     event.merge_metadata(crate::audit_metadata!("op_sessions_revoked" => false));
             }
+            if !sessions_revoked {
+                event = event.merge_metadata(crate::audit_metadata!("sessions_revoked" => false));
+            }
             let _ = audit::log(&state.db, event).await;
             state.flash_redirect(
                 &target,
                 &crate::oauth::op_sessions::flash_with_partial_end(
                     &ctx.locale,
                     crate::i18n::lookup(&ctx.locale, "flash-identity-disabled"),
-                    ended,
+                    ended && sessions_revoked,
                 ),
             )
         }
@@ -661,6 +669,10 @@ pub async fn enable(
 }
 
 #[cfg(feature = "identity-native")]
+const RESET_SECOND_FACTORS_BODY: &str = "dialog-reset-second-factors-body-native";
+#[cfg(feature = "identity-ory")]
+const RESET_SECOND_FACTORS_BODY: &str = "dialog-reset-second-factors-body-kratos";
+
 pub async fn reset_second_factors_confirm(
     Path(id): Path<String>,
     admin: RequireAdmin,
@@ -674,14 +686,13 @@ pub async fn reset_second_factors_confirm(
         chrome,
         admin_active: AdminSection::Identities,
         title: format!("Reset 2FA for identity {id}?"),
-        body: "This removes the identity's authenticator app, security keys and recovery codes. Passkeys stay, and so do browser sessions that passed a second factor; the others are signed out. The user signs in without a second factor until they set up 2FA again.".to_string(),
+        body: crate::i18n::lookup(&ctx.locale, RESET_SECOND_FACTORS_BODY),
         action_url,
         cancel_url,
         submit_label: "Reset 2FA".to_string(),
     })
 }
 
-#[cfg(feature = "identity-native")]
 pub async fn reset_second_factors(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -726,10 +737,18 @@ pub async fn reset_second_factors(
         }
         Err(e) => {
             tracing::error!(error = ?e, id, "admin: second-factor reset failed");
+            let _ = audit::log(
+                &state.db,
+                ctx.audit_event(action::ADMIN_IDENTITY_SECOND_FACTORS_RESET, &actx)
+                    .target(target_kind::IDENTITY, id.clone())
+                    .failed(format!("{e:#}"))
+                    .critical(),
+            )
+            .await;
             render_admin_error(
                 &state,
                 &crate::i18n::lookup(&ctx.locale, "dialog-reset-second-factors-failed-title"),
-                &format!("Could not reset 2FA: {e}"),
+                &format!("Could not reset 2FA: {e:#}"),
             )
         }
     }
@@ -801,32 +820,266 @@ pub async fn delete(
 
 #[cfg(all(test, feature = "identity-ory"))]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use axum::body::Body;
-    use axum::http::{Request, StatusCode};
+    use axum::http::{Method, Request, StatusCode, Uri, header};
+    use axum::response::{IntoResponse as _, Response};
     use tower::ServiceExt as _;
 
-    use crate::config::AppConfig;
+    use crate::backend::identity::{Aal, Identity, Session, VerifiableAddress, WhoamiOutcome};
     use crate::state::AppState;
 
-    #[tokio::test]
-    async fn the_ory_build_has_no_second_factor_reset_route() {
-        let cfg = AppConfig::test_fixture();
-        let db = crate::db::test_pool().await;
-        let identity = crate::backend::build_identity(
-            &cfg,
-            &db,
-            &crate::secrets::Secrets::single(&[0x42; 32]),
-        );
-        let router =
-            crate::admin::router().with_state(AppState::for_test(cfg, db, identity, &[0x42; 32]));
-        for method in ["GET", "POST"] {
-            let req = Request::builder()
-                .method(method)
-                .uri("/admin/identities/00000000-0000-0000-0000-000000000000/reset-2fa")
-                .body(Body::empty())
-                .unwrap();
-            let resp = router.clone().oneshot(req).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method}");
+    const ID: &str = "00000000-0000-0000-0000-000000000001";
+    const EMAIL: &str = "admin@example.test";
+    const CSRF: &str = "csrf-token";
+
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    /// Kratos admin and Hydra admin behind one address, logging `METHOD path?query`. The identity
+    /// has a password and TOTP; revoking its sessions answers `revoke`.
+    async fn stub(revoke: StatusCode) -> (AppState, Log) {
+        let log: Log = Arc::default();
+        let seen = log.clone();
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(format!("{method} {uri}"));
+                let identity = format!("/admin/identities/{ID}");
+                if uri.path() == identity && method != Method::DELETE {
+                    return axum::Json(serde_json::json!({
+                        "id": ID,
+                        "schema_id": "default",
+                        "schema_url": "",
+                        "state": "active",
+                        "traits": {"email": "t@x.test"},
+                        "credentials": {
+                            "password": {"identifiers": ["t@x.test"]},
+                            "totp": {"identifiers": [ID]},
+                        },
+                    }))
+                    .into_response();
+                }
+                if method == Method::DELETE && uri.path() == format!("{identity}/sessions") {
+                    return revoke.into_response();
+                }
+                if method == Method::DELETE {
+                    StatusCode::NO_CONTENT.into_response()
+                } else {
+                    axum::Json(serde_json::json!([])).into_response()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.admin.allowed_emails = vec![EMAIL.into()];
+        #[cfg(feature = "oauth-ory")]
+        {
+            cfg.hydra.admin_url = base.clone();
         }
+        let db = crate::db::test_pool().await;
+        let identity = crate::ory::test_kratos_backend(&base, &base);
+        (AppState::for_test(cfg, db, identity, &[0x42; 32]), log)
+    }
+
+    /// `req` through the admin router as a signed-in AAL2 allowlisted admin.
+    async fn as_admin(state: &AppState, mut req: Request<Body>) -> Response {
+        let session = Session {
+            id: "sess-admin".into(),
+            active: Some(true),
+            authenticator_assurance_level: Some(Aal::Aal2),
+            identity: Some(Box::new(Identity {
+                id: "admin-id".into(),
+                traits: Some(serde_json::json!({ "email": EMAIL })),
+                verifiable_addresses: Some(vec![VerifiableAddress {
+                    value: EMAIL.into(),
+                    via: "email".into(),
+                    status: "completed".into(),
+                    verified: true,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        req.extensions_mut()
+            .insert(crate::orgs::middleware::CachedWhoami(WhoamiOutcome::Ok(
+                Box::new(session),
+            )));
+        let csrf = format!("{}={CSRF}", crate::csrf::CSRF_COOKIE_NAME);
+        let cookie = match req.headers().get(header::COOKIE) {
+            Some(c) => format!("{csrf}; {}", c.to_str().unwrap()),
+            None => csrf,
+        };
+        req.headers_mut()
+            .insert(header::COOKIE, cookie.parse().unwrap());
+        crate::admin::router()
+            .with_state(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap()
+    }
+
+    async fn text(resp: Response) -> String {
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&body).into_owned()
+    }
+
+    async fn get(state: &AppState, uri: &str) -> String {
+        let resp = as_admin(state, Request::get(uri).body(Body::empty()).unwrap()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        text(resp).await
+    }
+
+    /// POST a confirmed form to `uri`; returns the identity page with the flash it set.
+    async fn confirm(state: &AppState, uri: &str) -> String {
+        let req = Request::post(uri)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("_csrf={CSRF}&confirm=yes")))
+            .unwrap();
+        let resp = as_admin(state, req).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let show = format!("/admin/identities/{ID}");
+        assert_eq!(resp.headers()[header::LOCATION], show.as_str());
+        let flash = resp.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let req = Request::get(&show)
+            .header(header::COOKIE, flash)
+            .body(Body::empty())
+            .unwrap();
+        text(as_admin(state, req).await).await
+    }
+
+    async fn audit_metadata(db: &crate::db::DbPool, action: &str) -> Vec<serde_json::Value> {
+        use crate::schema::audit_events;
+        use diesel::prelude::*;
+        let action = action.to_string();
+        let load = async {
+            Ok::<_, anyhow::Error>(crate::db_interact!(db, |c| {
+                audit_events::table
+                    .filter(audit_events::action.eq(action))
+                    .select(audit_events::metadata)
+                    .load::<String>(c)
+            })?)
+        };
+        load.await
+            .unwrap()
+            .iter()
+            .map(|m| serde_json::from_str(m).unwrap())
+            .collect()
+    }
+
+    fn position(log: &Log, entry: &str) -> usize {
+        let log = log.lock().unwrap();
+        log.iter()
+            .position(|e| e == entry)
+            .unwrap_or_else(|| panic!("{entry} not in {log:#?}"))
+    }
+
+    #[tokio::test]
+    async fn disable_revokes_the_sessions_after_the_state_change() {
+        let (state, log) = stub(StatusCode::NO_CONTENT).await;
+        let show = format!("/admin/identities/{ID}");
+        assert!(
+            get(&state, &format!("{show}/disable"))
+                .await
+                .contains("Forseti browser sessions are revoked")
+        );
+        let page = confirm(&state, &format!("{show}/disable")).await;
+        assert!(page.contains("Identity disabled."), "{page}");
+        assert!(!page.contains("Some sessions could not be ended."));
+        assert!(
+            position(&log, &format!("PUT {show}"))
+                < position(&log, &format!("DELETE {show}/sessions"))
+        );
+        let rows = audit_metadata(&state.db, crate::audit::action::ADMIN_IDENTITY_DISABLED).await;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].get("sessions_revoked").is_none(), "{}", rows[0]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_session_revoke_after_disable_is_flashed_and_audited() {
+        let (state, _) = stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+        let page = confirm(&state, &format!("/admin/identities/{ID}/disable")).await;
+        assert!(
+            page.contains("Identity disabled. Some sessions could not be ended."),
+            "{page}"
+        );
+        let rows = audit_metadata(&state.db, crate::audit::action::ADMIN_IDENTITY_DISABLED).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["sessions_revoked"], false);
+    }
+
+    #[tokio::test]
+    async fn second_factor_reset_ends_every_session() {
+        let (state, log) = stub(StatusCode::NO_CONTENT).await;
+        let show = format!("/admin/identities/{ID}");
+        let uri = format!("{show}/reset-2fa");
+        assert!(get(&state, &show).await.contains(&uri));
+        let dialog = get(&state, &uri).await;
+        assert!(dialog.contains(&format!("action=\"{uri}\"")));
+        assert!(dialog.contains("All of the identity"), "{dialog}");
+
+        let page = confirm(&state, &uri).await;
+        assert!(page.contains("2FA reset."), "{page}");
+        let deletes: Vec<String> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.starts_with(&format!("DELETE {show}/")))
+            .cloned()
+            .collect();
+        assert_eq!(
+            deletes,
+            [
+                format!("DELETE {show}/sessions"),
+                format!("DELETE {show}/credentials/totp"),
+                format!("DELETE {show}/sessions"),
+            ]
+        );
+        let rows = audit_metadata(
+            &state.db,
+            crate::audit::action::ADMIN_IDENTITY_SECOND_FACTORS_RESET,
+        )
+        .await;
+        assert_eq!(
+            rows,
+            [serde_json::json!({"removed": ["totp"], "security_keys": 0})]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_second_factor_reset_is_audited() {
+        let (state, _) = stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+        let req = Request::post(format!("/admin/identities/{ID}/reset-2fa"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("_csrf={CSRF}&confirm=yes")))
+            .unwrap();
+        let page = text(as_admin(&state, req).await).await;
+        assert!(page.contains("Could not reset 2FA"), "{page}");
+        let rows = audit_metadata(
+            &state.db,
+            crate::audit::action::ADMIN_IDENTITY_SECOND_FACTORS_RESET,
+        )
+        .await;
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0]["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("kratos admin delete_identity_sessions failed"),
+            "{}",
+            rows[0]
+        );
     }
 }

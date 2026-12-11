@@ -61,6 +61,8 @@ pub(crate) fn document(issuer: &str, idp_provider_ids: &[String]) -> Value {
         "request_object_signing_alg_values_supported": Alg::ALL.map(Alg::name),
         "backchannel_logout_supported": true,
         "backchannel_logout_session_supported": true,
+        "frontchannel_logout_supported": true,
+        "frontchannel_logout_session_supported": true,
         "prompt_values_supported": ["none", "login", "consent", "create"],
         "acr_values_supported": ["aal1", "aal2"],
         "authorization_response_iss_parameter_supported": true,
@@ -130,6 +132,8 @@ mod tests {
                 "request_object_signing_alg_values_supported": ["RS256", "ES256"],
                 "backchannel_logout_supported": true,
                 "backchannel_logout_session_supported": true,
+                "frontchannel_logout_supported": true,
+                "frontchannel_logout_session_supported": true,
                 "prompt_values_supported": ["none", "login", "consent", "create"],
                 "acr_values_supported": ["aal1", "aal2"],
                 "authorization_response_iss_parameter_supported": true,
@@ -162,14 +166,14 @@ mod tests {
         for key in [
             "introspection_endpoint",
             "registration_endpoint",
-            "frontchannel_logout_supported",
-            "frontchannel_logout_session_supported",
             "check_session_iframe",
         ] {
             assert!(!doc.contains_key(key), "{key}");
         }
         assert_eq!(doc["backchannel_logout_supported"], true);
         assert_eq!(doc["backchannel_logout_session_supported"], true);
+        assert_eq!(doc["frontchannel_logout_supported"], true);
+        assert_eq!(doc["frontchannel_logout_session_supported"], true);
         assert_eq!(doc["client_id_metadata_document_supported"], true);
         assert!(
             doc["grant_types_supported"]

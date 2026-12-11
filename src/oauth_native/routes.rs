@@ -342,7 +342,9 @@ async fn authorize_request(
         crate::web::urlencode(&login_challenge)
     ))
     .into_response();
-    let binding = challenge::bind(&oauth.cookie_secret, &flow_id, secure);
+    let (browser, mint_browser) = sessions::browser_value(&oauth.cookie_secret, headers, secure);
+    let binding = challenge::bind(&oauth.cookie_secret, &flow_id, &browser, secure);
+    crate::web::append_set_cookie(&mut resp, mint_browser);
     crate::web::append_set_cookie(&mut resp, Some(binding));
     crate::web::append_set_cookie(&mut resp, clear_op);
     resp
@@ -385,7 +387,7 @@ async fn resume(
     let oauth = &state.oauth;
     let issuer = oauth.issuer.as_str();
     let secure = state.cfg.self_.is_https();
-    let is_bound = |id: &str| challenge::is_bound(&oauth.cookie_secret, &headers, id);
+    let is_bound = |id: &str| challenge::is_bound(&oauth.cookie_secret, &headers, id, secure);
     match challenge::resume(&oauth.db, &flow_id, &verifier, is_bound).await {
         Ok(Resumed::Consent {
             challenge,
@@ -550,6 +552,7 @@ mod tests {
         };
         assert!(passed >= N, "limited after {passed}");
         assert!(limited.headers().contains_key(header::RETRY_AFTER));
+        assert_rate_limited_body(limited).await;
     }
 
     async fn get(app: &axum::Router, path: &str) -> (axum::http::HeaderMap, serde_json::Value) {
@@ -657,6 +660,7 @@ mod tests {
         let (sent, resp) = refused.expect("the limiter refuses within twice its burst");
         assert!(sent >= super::TOKEN_RATE_PER_MINUTE);
         assert!(resp.headers().contains_key(header::RETRY_AFTER));
+        assert_rate_limited_body(resp).await;
     }
 
     #[tokio::test]
@@ -708,6 +712,9 @@ mod tests {
                         .headers()
                         .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
                 );
+                if want.is_some() {
+                    assert_rate_limited_body(resp).await;
+                }
             }
             for _ in 0..3 {
                 let resp = send(preflight(path)).await;
@@ -844,6 +851,13 @@ mod tests {
                 .filter(|(n, _)| n == "forseti_flow")
                 .map(|(_, p)| p.clone())
                 .collect()
+        }
+
+        /// The value of the `__Host-forseti_browser` cookie this browser holds.
+        fn browser_cookie(&self) -> Option<String> {
+            self.cookies
+                .get(&("__Host-forseti_browser".to_string(), "/".to_string()))
+                .cloned()
         }
     }
 
@@ -1234,6 +1248,11 @@ mod tests {
         let resp = browser.get(&app, &authorize_query("")).await;
         let binding = binding_set(&resp).unwrap();
         assert!(!binding.contains("Secure"), "{binding}");
+        let id = set_cookie(&resp, "forseti_browser").unwrap();
+        assert!(
+            !id.contains("Secure") && id.split("; ").any(|a| a == "Path=/"),
+            "{id}"
+        );
         let challenge = param(&location(&resp), "login_challenge").unwrap();
         let resume = accept_login(&state, &challenge).await;
         let resp = browser.get(&app, &local(&resume)).await;
@@ -1380,6 +1399,8 @@ mod tests {
     async fn two_concurrent_authorizes_in_one_browser_both_stay_bound_and_complete() {
         let (app, state) = flow_app().await;
         let mut first = Browser::default();
+        // Two jars without a browser cookie would each be minted their own.
+        authorize(&app, &mut first, "").await;
         // Two tabs send from the same jar before either response lands.
         let mut second = first.clone();
         let (a, b) = tokio::join!(
@@ -1387,14 +1408,14 @@ mod tests {
             authorize(&app, &mut second, "")
         );
         first.cookies.extend(second.cookies);
-        assert_eq!(first.binding_paths().len(), 2);
+        assert_eq!(first.binding_paths().len(), 3);
 
         let consent_a = to_consent(&app, &state, &mut first, &a).await;
         let consent_b = to_consent(&app, &state, &mut first, &b).await;
         let code_a = code_of(&to_code(&app, &state, &mut first, &consent_a).await);
         let code_b = code_of(&to_code(&app, &state, &mut first, &consent_b).await);
         assert_ne!(code_a, code_b);
-        assert!(first.binding_paths().is_empty());
+        assert_eq!(first.binding_paths().len(), 1);
     }
 
     #[tokio::test]
@@ -1415,6 +1436,61 @@ mod tests {
             );
         }
         assert_eq!(browser.binding_paths().len(), 8);
+    }
+
+    #[tokio::test]
+    async fn authorize_sets_the_browser_cookie_once_and_reuses_it() {
+        let (app, _) = flow_app().await;
+        let mut browser = Browser::default();
+        let resp = browser.get(&app, &authorize_query("")).await;
+        let set = set_cookie(&resp, "__Host-forseti_browser").unwrap();
+        for attr in [
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Lax",
+            "Secure",
+            "Max-Age=2592000",
+        ] {
+            assert!(set.split("; ").any(|a| a == attr), "{attr}: {set}");
+        }
+        let value = browser.browser_cookie().unwrap();
+        for _ in 0..2 {
+            let resp = browser.get(&app, &authorize_query("")).await;
+            assert!(set_cookie(&resp, "__Host-forseti_browser").is_none());
+        }
+        assert_eq!(browser.browser_cookie(), Some(value));
+
+        let key = ("__Host-forseti_browser".to_string(), "/".to_string());
+        browser.cookies.insert(key, "1.00.00".to_string());
+        let resp = browser.get(&app, &authorize_query("")).await;
+        assert!(set_cookie(&resp, "__Host-forseti_browser").is_some());
+        assert_ne!(browser.browser_cookie().as_deref(), Some("1.00.00"));
+    }
+
+    #[tokio::test]
+    async fn a_binding_planted_in_another_browser_is_refused() {
+        let (app, state) = flow_app().await;
+        let mut owner = Browser::default();
+        let challenge = authorize(&app, &mut owner, "").await;
+        let resume = accept_login(&state, &challenge).await;
+        let key = ("forseti_flow".to_string(), only_binding(&owner));
+        let planted = owner.cookies[&key].clone();
+
+        let mut with_own_cookie = Browser::default();
+        authorize(&app, &mut with_own_cookie, "").await;
+        for victim in [&mut with_own_cookie, &mut Browser::default()] {
+            victim.cookies.insert(key.clone(), planted.clone());
+            let resp = victim.get(&app, &local(&resume)).await;
+            assert!(victim.sent.contains(&planted));
+            assert_eq!(location(&resp), "/error");
+            assert!(set_cookie(&resp, "forseti_op").is_none());
+            assert!(set_cookie(&resp, "__Host-forseti_browser").is_none());
+        }
+
+        let resp = owner.get(&app, &local(&resume)).await;
+        assert!(
+            location(&resp).starts_with("https://id.example.com/oauth/consent?consent_challenge=")
+        );
     }
 
     #[tokio::test]
@@ -1550,6 +1626,11 @@ mod tests {
             .await
             .unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    async fn assert_rate_limited_body(resp: axum::response::Response) {
+        let body: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(body, json!({ "error_description": "too many requests" }));
     }
 
     fn is_login_page(resp: &axum::response::Response) -> bool {
@@ -1831,6 +1912,9 @@ mod tests {
             "exp": now + 300,
             "client_id": "app",
             "response_type": "code",
+            "redirect_uri": REDIRECT,
+            "scope": "openid",
+            "state": "xyz",
         });
         for (k, v) in overrides.as_object().unwrap() {
             if v.is_null() {
@@ -1843,9 +1927,13 @@ mod tests {
     }
 
     fn sign_object(keys: &KeySet, alg: Alg, claims: &Value) -> String {
+        sign_typed(keys, alg, claims, "oauth-authz-req+jwt")
+    }
+
+    fn sign_typed(keys: &KeySet, alg: Alg, claims: &Value, typ: &str) -> String {
         let mut header = jsonwebtoken::Header::new(alg.jwt());
         header.kid = Some(keys.signing_for(alg).kid.clone());
-        header.typ = Some("oauth-authz-req+jwt".to_string());
+        header.typ = Some(typ.to_string());
         jsonwebtoken::encode(&header, claims, &keys.signing_for(alg).key).unwrap()
     }
 
@@ -2026,29 +2114,31 @@ mod tests {
     #[tokio::test]
     async fn client_id_or_response_type_mismatch_is_refused() {
         let keys = client_key_pairs().await;
-        let (app, _) = object_app(Some(&keys), json!({}), false).await;
-        for overrides in [
-            json!({ "client_id": "other" }),
-            json!({ "client_id": null }),
-            json!({ "client_id": 7 }),
-            json!({ "response_type": "token" }),
-            json!({ "response_type": null }),
+        let (app, state) = object_app(Some(&keys), json!({}), false).await;
+        for (overrides, typ) in [
+            (json!({ "client_id": "other" }), "oauth-authz-req+jwt"),
+            (json!({ "client_id": null }), "oauth-authz-req+jwt"),
+            (json!({ "client_id": 7 }), "oauth-authz-req+jwt"),
+            (json!({ "response_type": "token" }), "JWT"),
+            (json!({ "response_type": null }), "JWT"),
+            (json!({ "response_type": null }), "oauth-authz-req+jwt"),
         ] {
-            let object = sign_object(&keys, Alg::Es256, &object_claims(overrides.clone()));
+            let claims = object_claims(overrides.clone());
+            let object = sign_typed(&keys, Alg::Es256, &claims, typ);
             let resp = Browser::default().get(&app, &with_request(&object)).await;
             let (error, state) = client_error(&resp);
-            assert_eq!(error, "invalid_request_object", "{overrides}");
+            assert_eq!(error, "invalid_request_object", "{overrides} {typ}");
             assert_eq!(state.as_deref(), Some("xyz"));
         }
-        // The query must carry response_type itself.
-        let object = sign_object(&keys, Alg::Es256, &object_claims(json!({})));
-        let resp = Browser::default()
-            .get(
-                &app,
-                &with_request(&object).replace("&response_type=code", ""),
-            )
-            .await;
+        // Without a JAR typ the query must carry response_type itself; with one it is ignored.
+        let without = |object: &str| with_request(object).replace("&response_type=code", "");
+        let claims = object_claims(json!({}));
+        let object = sign_typed(&keys, Alg::Es256, &claims, "JWT");
+        let resp = Browser::default().get(&app, &without(&object)).await;
         assert_eq!(client_error(&resp).0, "invalid_request_object");
+        let object = sign_object(&keys, Alg::Es256, &claims);
+        let resp = Browser::default().get(&app, &without(&object)).await;
+        login_of(&state, &resp).await;
     }
 
     #[tokio::test]
@@ -2079,7 +2169,6 @@ mod tests {
             (json!({ "prompt": ["login"] }), "invalid_request_object"),
             (json!({ "state": 7 }), "invalid_request_object"),
             (json!({ "resource": [7] }), "invalid_request_object"),
-            (json!({ "scope": "email" }), "invalid_request"),
         ] {
             let object = sign_object(&keys, Alg::Rs256, &object_claims(overrides.clone()));
             let resp = Browser::default().get(&app, &with_request(&object)).await;
@@ -2087,6 +2176,11 @@ mod tests {
             assert_eq!(error, want, "{overrides}");
             assert_eq!(state.as_deref(), Some("xyz"), "{overrides}");
         }
+        // Without a JAR typ the query's scope must agree on openid.
+        let claims = object_claims(json!({ "scope": "email" }));
+        let object = sign_typed(&keys, Alg::Rs256, &claims, "JWT");
+        let resp = Browser::default().get(&app, &with_request(&object)).await;
+        assert_eq!(client_error(&resp).0, "invalid_request");
 
         // Object values pass the rules query values do; the error goes out with its state.
         let object = sign_object(
@@ -2644,11 +2738,8 @@ mod tests {
     async fn request_url_holds_the_merged_query() {
         let keys = client_key_pairs().await;
         let (app, state) = object_app(Some(&keys), json!({}), false).await;
-        let object = sign_object(
-            &keys,
-            Alg::Rs256,
-            &object_claims(json!({ "state": "s-obj", "ui_locales": "de" })),
-        );
+        let claims = object_claims(json!({ "state": "s-obj", "ui_locales": "de" }));
+        let object = sign_typed(&keys, Alg::Rs256, &claims, "JWT");
         let mut browser = Browser::default();
         let resp = browser
             .get(&app, &(with_request(&object) + "&display=page"))
@@ -2679,6 +2770,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_jar_object_ignores_the_query() {
+        let keys = client_key_pairs().await;
+        let (app, state) = object_app(Some(&keys), json!({}), false).await;
+        let claims = object_claims(json!({ "state": null, "scope": "email", "nonce": "n-obj" }));
+        let extra = "&nonce=n-query&prompt=login&max_age=0&display=page&login_hint=bob";
+        for typ in ["oauth-authz-req+jwt", "application/oauth-authz-req+jwt"] {
+            let object = sign_typed(&keys, Alg::Rs256, &claims, typ);
+            let uri = with_request(&object).replace("scope=openid", "scope=openid+email") + extra;
+            let login = login_of(&state, &Browser::default().get(&app, &uri).await).await;
+            let url = url::Url::parse(&login.request_url).unwrap();
+            let mut names: Vec<String> = url.query_pairs().map(|(k, _)| k.into_owned()).collect();
+            names.sort();
+            assert_eq!(
+                names,
+                [
+                    "client_id",
+                    "nonce",
+                    "redirect_uri",
+                    "response_type",
+                    "scope"
+                ],
+                "{typ}"
+            );
+            assert_eq!(param(url.as_str(), "nonce").as_deref(), Some("n-obj"));
+            assert_eq!(login.requested_scope.unwrap(), ["email".to_string()]);
+        }
+
+        // Nor is the query's redirect_uri.
+        let claims = object_claims(json!({ "redirect_uri": null }));
+        let resp = Browser::default()
+            .get(
+                &app,
+                &with_request(&sign_object(&keys, Alg::Rs256, &claims)),
+            )
+            .await;
+        assert_eq!(location(&resp), "/error");
+    }
+
+    #[tokio::test]
     async fn prompt_and_max_age_from_the_object_reach_reauth() {
         let keys = client_key_pairs().await;
         let (app, state) = object_app(Some(&keys), json!({}), false).await;
@@ -2694,12 +2824,11 @@ mod tests {
             )
             .await;
         let login = login_of(&state, &resp).await;
-        let ask = crate::oauth::reauth::parse_reauth_ask(&login.request_url);
+        let ctx = login.oidc_context.unwrap();
+        assert_eq!(ctx.prompt, ["login"]);
+        assert_eq!(ctx.max_age, Some(300));
+        let ask = crate::oauth::reauth::ReauthAsk::from_context(Some(&ctx));
         assert!(ask.prompt_login);
         assert_eq!(ask.max_age, Some(300));
-        assert_eq!(
-            crate::oauth::reauth::parse_prompt(&login.request_url),
-            ["login"]
-        );
     }
 }

@@ -15,8 +15,8 @@ use super::*;
 use crate::backend::OAuthBackend;
 use crate::backend::oauth::{
     ChallengeGone, ConsentRequest, ConsentSession, DeviceAuthorization, DeviceTokenOutcome,
-    GrantPath, IdTokenClaims, JwkSummary, LoginAccept, LoginRequest, LogoutRequest, OAuthClient,
-    OidcDiscovery, RedirectTo, TokenSet,
+    GrantPath, IdTokenClaims, JwkSummary, LoginAccept, LoginRequest, LogoutAccepted, LogoutRequest,
+    OAuthClient, OidcContext, OidcDiscovery, RedirectTo, TokenSet,
 };
 use crate::web::urlencode;
 
@@ -177,6 +177,76 @@ fn client_to_wire(c: OAuthClient) -> Result<Value> {
 fn with_nested_clients<T: DeserializeOwned>(mut v: Value) -> Result<T, CallError> {
     wire_nested_clients(&mut v);
     decode(v)
+}
+
+/// Fills `prompt`, `max_age` and `id_token_hint` from `request_url`'s query, with a `request`
+/// object's values winning. Hydra verified the object before issuing the challenge; a
+/// `request_uri` object is not fetched, so only the query counts for it.
+fn lift_request_params(ctx: &mut Option<OidcContext>, request_url: &str) {
+    let Ok(url) = url::Url::parse(request_url) else {
+        return;
+    };
+    let mut prompt = Vec::new();
+    let mut max_age = None;
+    let mut id_token_hint = None;
+    let mut object = None;
+    for (k, v) in url.query_pairs() {
+        match &*k {
+            "prompt" => push_prompt(&mut prompt, &v),
+            "max_age" => max_age = v.trim().parse::<i64>().ok().or(max_age),
+            "id_token_hint" if id_token_hint.is_none() && !v.is_empty() => {
+                id_token_hint = Some(v.into_owned());
+            }
+            "request" if object.is_none() => object = request_object_claims(&v),
+            _ => {}
+        }
+    }
+    if let Some(claims) = object {
+        if let Some(p) = claims.get("prompt").and_then(Value::as_str) {
+            prompt.clear();
+            push_prompt(&mut prompt, p);
+        }
+        if let Some(n) = claims.get("max_age").and_then(|v| match v {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse().ok(),
+            _ => None,
+        }) {
+            max_age = Some(n);
+        }
+        if let Some(h) = claims
+            .get("id_token_hint")
+            .and_then(Value::as_str)
+            .filter(|h| !h.is_empty())
+        {
+            id_token_hint = Some(h.to_string());
+        }
+    }
+    if prompt.is_empty() && max_age.is_none() && id_token_hint.is_none() {
+        return;
+    }
+    let ctx = ctx.get_or_insert_default();
+    ctx.prompt = prompt;
+    ctx.max_age = max_age;
+    ctx.id_token_hint = id_token_hint;
+}
+
+/// Appends each space-delimited value not already in `out`.
+fn push_prompt(out: &mut Vec<String>, raw: &str) {
+    for p in raw.split_whitespace() {
+        if !out.iter().any(|x| x == p) {
+            out.push(p.to_string());
+        }
+    }
+}
+
+/// The payload of a compact JWS, unverified; `None` when it is not one.
+fn request_object_claims(jws: &str) -> Option<Map<String, Value>> {
+    use base64::Engine;
+    let payload = jws.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Hydra carries the logout parameters only inside `request_url`.
@@ -413,10 +483,12 @@ impl OAuthBackend for HydraBackend {
             .hydra_admin
             .request(Method::GET, "/admin/oauth2/auth/requests/login")
             .query(&[("login_challenge", challenge)]);
-        send_json(req)
+        let mut login: LoginRequest = send_json(req)
             .await
             .and_then(with_nested_clients)
-            .map_err(|e| challenge_error("get_login_request", e))
+            .map_err(|e| challenge_error("get_login_request", e))?;
+        lift_request_params(&mut login.oidc_context, &login.request_url);
+        Ok(login)
     }
 
     /// Accept a Hydra login challenge for a Kratos subject. `amr`/`acr` mirror the OIDC claims RPs see;
@@ -484,10 +556,14 @@ impl OAuthBackend for HydraBackend {
             .hydra_admin
             .request(Method::GET, "/admin/oauth2/auth/requests/consent")
             .query(&[("consent_challenge", challenge)]);
-        send_json(req)
+        let mut consent: ConsentRequest = send_json(req)
             .await
             .and_then(with_nested_clients)
-            .map_err(|e| challenge_error("get_consent_request", e))
+            .map_err(|e| challenge_error("get_consent_request", e))?;
+        if let Some(url) = &consent.request_url {
+            lift_request_params(&mut consent.oidc_context, url);
+        }
+        Ok(consent)
     }
 
     /// Accept a Hydra consent challenge with the granted scopes and the id_token and access-token claim payloads (Hydra's `session.id_token` / `session.access_token`).
@@ -559,14 +635,19 @@ impl OAuthBackend for HydraBackend {
             .map_err(|e| anyhow::anyhow!("hydra get_logout_request failed: {e}"))
     }
 
-    async fn accept_logout_request(&self, challenge: &str) -> Result<RedirectTo> {
+    /// Hydra renders its own front-channel logout, so no URLs come back.
+    async fn accept_logout_request(&self, challenge: &str) -> Result<LogoutAccepted> {
         let req = self
             .clients
             .hydra_admin
             .request(Method::PUT, "/admin/oauth2/auth/requests/logout/accept")
             .query(&[("logout_challenge", challenge)]);
-        send_json(req)
+        send_json::<RedirectTo>(req)
             .await
+            .map(|r| LogoutAccepted {
+                redirect_to: r.redirect_to,
+                frontchannel_logout_urls: Vec::new(),
+            })
             .map_err(|e| anyhow::anyhow!("hydra accept_logout_request failed: {e}"))
     }
 
@@ -703,13 +784,13 @@ impl OAuthBackend for HydraBackend {
         verify_id_token_with_jwks(id_token, &jwks, issuer, client_id, iat_window_secs)
     }
 
-    /// Paginated client list. `page_token` comes from the previous page's `Link: rel="next"` header.
-    async fn list_clients(
+    /// The next token comes from the `Link: rel="next"` header.
+    async fn list_clients_page(
         &self,
         page_size: i64,
         page_token: Option<&str>,
         client_name: Option<&str>,
-    ) -> Result<Vec<OAuthClient>> {
+    ) -> Result<(Vec<OAuthClient>, Option<String>)> {
         let mut req = self
             .clients
             .hydra_admin
@@ -721,10 +802,20 @@ impl OAuthBackend for HydraBackend {
         if let Some(name) = client_name {
             req = req.query(&[("client_name", name)]);
         }
-        send_json::<Vec<Value>>(req)
-            .await
-            .and_then(|list| list.into_iter().map(client_from_wire).collect())
-            .map_err(|e| anyhow::anyhow!("hydra list_clients failed: {e}"))
+        async {
+            let resp = send(req).await?;
+            let next = next_link(resp.url(), resp.headers());
+            let list: Vec<Value> = json_body(resp).await?;
+            let clients = list
+                .into_iter()
+                .map(client_from_wire)
+                .collect::<Result<Vec<_>, _>>()?;
+            // An empty page ends the walk even if a `next` link came with it.
+            let next = next.filter(|_| !clients.is_empty());
+            Ok((clients, next))
+        }
+        .await
+        .map_err(|e: CallError| anyhow::anyhow!("hydra list_clients failed: {e}"))
     }
 
     async fn get_client(&self, id: &str) -> Result<OAuthClient> {
@@ -895,7 +986,7 @@ impl OAuthBackend for HydraBackend {
     }
 
     /// One page of a subject's consent sessions granted under one Hydra login
-    /// session. Lists only consents Hydra remembered, never skipped ones.
+    /// session. Lists remembered and one-off consents, never skipped ones.
     async fn list_consent_sessions_by_login_session(
         &self,
         subject: &str,

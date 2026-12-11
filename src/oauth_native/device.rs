@@ -19,6 +19,7 @@ use super::jwt::Typ;
 use super::lifetimes::{GrantKind, TokenTtls};
 use super::token_endpoint::{
     self, REFRESH_TOKEN, authenticate_client, invalid_request, json_error, read_form, server_error,
+    throttled,
 };
 use super::tokens::{self, Invalid, Issued};
 use super::{NativeOAuth, parse_time, random_token, to_json, token_hash};
@@ -71,11 +72,12 @@ impl Refused {
                 "invalid_scope",
                 "a requested scope is not allowed for this client",
             ),
-            Self::TooManyPending => (
-                StatusCode::TOO_MANY_REQUESTS,
-                "temporarily_unavailable",
-                "the client has too many pending device authorizations",
-            ),
+            Self::TooManyPending => {
+                return throttled(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "the client has too many pending device authorizations",
+                );
+            }
         };
         json_error(status, error, description)
     }

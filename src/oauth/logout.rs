@@ -118,7 +118,7 @@ pub(crate) async fn oauth_logout_submit(
     state.identity.tear_down_session(&cookie).await;
 
     match state.oauth.accept_logout_request(&challenge).await {
-        Ok(redirect) => crate::oauth::continue_nav::continue_to(&redirect.redirect_to, &locale),
+        Ok(accepted) => crate::oauth::continue_nav::continue_after_logout(&accepted, &locale),
         Err(e) => {
             tracing::error!(error = ?e, "hydra accept_logout_request failed");
             Redirect::to("/error").into_response()

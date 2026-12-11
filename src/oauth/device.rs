@@ -69,14 +69,14 @@ pub async fn pam_client_is_public(oauth: &OAuthImpl, posix: &PosixConfig) -> Res
     }
 }
 
-/// Build the `forseti-linux-pam` client model. `secret` is the plaintext
-/// Hydra hashes on store. Scope is `openid` only: the device path needs just
-/// `sub`/`acr`/`amr` from the id_token.
-pub(crate) fn pam_client_model(client_id: &str, secret: &str) -> OAuthClient {
+/// Build the `forseti-linux-pam` client model. `secret` is the plaintext the
+/// backend hashes on store; `None` lets it generate one. Scope is `openid`
+/// only: the device path needs just `sub`/`acr`/`amr` from the id_token.
+pub(crate) fn pam_client_model(client_id: &str, secret: Option<&str>) -> OAuthClient {
     OAuthClient {
         client_id: Some(client_id.to_string()),
         client_name: Some("Forseti Linux PAM (device auth)".to_string()),
-        client_secret: Some(secret.to_string()),
+        client_secret: secret.map(str::to_string),
         grant_types: Some(vec![DEVICE_CODE_GRANT.to_string()]),
         // Hydra requires the `code` response type registered for the login/consent
         // leg the device flow drives internally.
@@ -110,34 +110,23 @@ pub async fn ensure_pam_client(oauth: &OAuthImpl, posix: &PosixConfig) -> Result
         return Ok(EnsureOutcome::AlreadyExists);
     }
 
-    let (secret, minted) = match posix.pam_client_secret.as_deref() {
-        Some(s) if !s.is_empty() => (s.to_string(), false),
-        _ => (generate_secret(), true),
-    };
+    let configured = posix.pam_client_secret.as_deref().filter(|s| !s.is_empty());
+    let created = oauth
+        .create_client(pam_client_model(client_id, configured))
+        .await?;
 
-    let model = pam_client_model(client_id, &secret);
-    oauth.create_client(model).await?;
-
-    // Reveal only a minted secret; an operator-supplied one is already in
+    // Reveal only a generated secret; an operator-supplied one is already in
     // their config.
-    if minted {
-        Ok(EnsureOutcome::Created { secret })
-    } else {
-        Ok(EnsureOutcome::Created {
-            secret: String::new(),
-        })
-    }
-}
-
-/// 40 alphanumerics ≈ 238 bits — same shape as Hydra's own client secrets.
-pub(crate) fn generate_secret() -> String {
-    use rand::RngExt;
-    use rand::distr::Alphanumeric;
-    rand::rng()
-        .sample_iter(&Alphanumeric)
-        .take(40)
-        .map(char::from)
-        .collect()
+    let secret = match configured {
+        Some(_) => String::new(),
+        None => created
+            .client_secret
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("created client '{client_id}' came back without a secret")
+            })?,
+    };
+    Ok(EnsureOutcome::Created { secret })
 }
 
 #[cfg(test)]
@@ -146,7 +135,7 @@ mod tests {
 
     #[test]
     fn client_model_is_confidential_device_grant() {
-        let c = pam_client_model("forseti-linux-pam", "s3cret");
+        let c = pam_client_model("forseti-linux-pam", Some("s3cret"));
         assert_eq!(c.client_id.as_deref(), Some("forseti-linux-pam"));
         assert_eq!(
             c.grant_types.as_deref(),
@@ -215,12 +204,5 @@ mod tests {
         dropped.unwrap();
         let err = pam_client_is_public(&oauth, &cfg.posix).await.unwrap_err();
         assert!(err.contains(&cfg.posix.pam_client_id), "{err}");
-    }
-
-    #[test]
-    fn generated_secret_has_expected_entropy() {
-        let s = generate_secret();
-        assert_eq!(s.len(), 40);
-        assert!(s.chars().all(|ch| ch.is_ascii_alphanumeric()));
     }
 }

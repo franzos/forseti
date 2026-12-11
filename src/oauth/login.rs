@@ -14,7 +14,7 @@ use crate::extractors::OptionalSession;
 use crate::signed_cookie::unix_seconds_now;
 use crate::state::AppState;
 
-use super::reauth::{self, ReauthDecision, ReauthMark};
+use super::reauth::{self, ReauthAsk, ReauthDecision, ReauthMark};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct OAuthLoginQuery {
@@ -50,7 +50,10 @@ pub(crate) async fn oauth_login(
     };
 
     // OIDC Core 3.1.2.1: `none` stands alone, and with it no page may be shown.
-    let prompts = reauth::parse_prompt(req.request_url.as_str());
+    let prompts = req
+        .oidc_context
+        .as_ref()
+        .map_or(&[][..], |c| c.prompt.as_slice());
     let prompt_none = prompts.iter().any(|p| p == "none");
     if prompt_none && prompts.len() > 1 {
         return reject(
@@ -203,12 +206,12 @@ pub(crate) async fn oauth_login(
         }
     };
 
-    // RP-driven re-authentication (OIDC Core 3.1.2.1). Hydra forwards `prompt`
-    // and `max_age` in `request_url` but acts on neither — it stamps
-    // `auth_time` when we accept, so without this an RP asking for a fresh
-    // authentication gets a "fresh" token off a days-old session.
+    // RP-driven re-authentication (OIDC Core 3.1.2.1). Hydra acts on neither
+    // `prompt=login` nor `max_age`: it stamps `auth_time` when we accept, so
+    // without this an RP asking for a fresh authentication gets a "fresh" token
+    // off a days-old session.
     let reauth_cookie = reauth::reauth_mark_cookie(state.cfg.self_.is_https());
-    let ask = reauth::parse_reauth_ask(req.request_url.as_str());
+    let ask = ReauthAsk::from_context(req.oidc_context.as_ref());
     let auth_time = reauth::session_auth_time(&session);
     let mut clear_reauth_mark = false;
     if !ask.is_empty() {

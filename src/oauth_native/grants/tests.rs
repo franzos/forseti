@@ -27,11 +27,11 @@ async fn finish_skipped(
 }
 
 #[tokio::test]
-async fn lists_only_remembered_unskipped_grants_in_the_hydra_shape() {
+async fn lists_unskipped_grants_remembered_or_not_in_the_hydra_shape() {
     let o = backend().await;
     register(&o, "app").await;
     register(&o, "other").await;
-    let (forgotten, _) = finish(&o, "app", "alice", false).await;
+    let (once, _) = finish(&o, "app", "alice", false).await;
     let (kept, _) = finish(&o, "app", "alice", true).await;
     let (skipped, _) = finish_skipped(&o, "app", "alice").await;
     let (second, _) = finish(&o, "other", "alice", true).await;
@@ -42,8 +42,10 @@ async fn lists_only_remembered_unskipped_grants_in_the_hydra_shape() {
         .iter()
         .map(|s| s.consent_request_id.as_deref().unwrap())
         .collect();
-    assert_eq!(ids, [second.as_str(), kept.as_str()]);
-    assert!(!ids.contains(&forgotten.as_str()) && !ids.contains(&skipped.as_str()));
+    assert_eq!(ids, [second.as_str(), kept.as_str(), once.as_str()]);
+    assert!(!ids.contains(&skipped.as_str()));
+    assert_eq!(listed[2].remember, Some(false));
+    assert_eq!(listed[2].remember_for, Some(0));
 
     let s = &listed[1];
     assert_eq!(s.grant_scope, Some(strings(&["openid", "email"])));
@@ -83,13 +85,46 @@ async fn lists_only_remembered_unskipped_grants_in_the_hydra_shape() {
             .unwrap()
             .is_empty()
     );
-    let forgotten_sid = sid_of(&o.db, &forgotten).await;
+    let once_sid = sid_of(&o.db, &once).await;
+    let by_sid = o
+        .list_consent_sessions_by_login_session("alice", &once_sid)
+        .await
+        .unwrap();
+    let ids: Vec<_> = by_sid
+        .iter()
+        .filter_map(|s| s.consent_request_id.clone())
+        .collect();
+    assert_eq!(ids, std::slice::from_ref(&once));
+    assert_eq!(by_sid[0].remember, Some(false));
+}
+
+#[tokio::test]
+async fn a_one_off_grant_is_notified_on_deletion_and_revocable_per_client() {
+    let o = backend().await;
+    let mut notified = client("notified");
+    notified.metadata = Some(json!({"forseti": {
+        "client_type": "web_app",
+        "account_deletion_url": "https://app.example/deleted",
+    }}));
+    o.create_client(notified).await.unwrap();
+    finish(&o, "notified", "alice", false).await;
+
+    let targets = crate::identity::delete::notified_clients(&o, "alice")
+        .await
+        .unwrap();
+    let ids: Vec<&str> = targets.iter().map(|t| t.client_id.as_str()).collect();
+    assert_eq!(ids, ["notified"]);
+
+    o.revoke_consent_sessions_for_client("alice", "notified")
+        .await
+        .unwrap();
     assert!(
-        o.list_consent_sessions_by_login_session("alice", &forgotten_sid)
+        o.list_consent_sessions_by_subject("alice")
             .await
             .unwrap()
             .is_empty()
     );
+    assert_eq!(grant_count(&o.db, "alice").await, 0);
 }
 
 #[tokio::test]

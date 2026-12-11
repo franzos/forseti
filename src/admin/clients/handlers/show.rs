@@ -21,7 +21,8 @@ use crate::render::render;
 use crate::state::AppState;
 
 use crate::admin::clients::form::{
-    ClientForm, ID_TOKEN_ALG, JWKS, JWKS_URI, REQUEST_URIS, lists_auth_method,
+    BadLifespanLine, ClientForm, ID_TOKEN_ALG, JWKS, JWKS_URI, REQUEST_URIS, lifespans_text,
+    lists_auth_method,
 };
 use crate::admin::clients::projection::{
     ClientRow, project_row, read_client_type, read_require_pkce,
@@ -78,7 +79,7 @@ struct ClientShowTemplate {
     backchannel_logout_session_required: bool,
     frontchannel_logout_uri: String,
     frontchannel_logout_session_required: bool,
-    /// Hides the front-channel fields, which the native store refuses.
+    /// Shows the fields only the native OAuth backend accepts.
     native_oauth: bool,
     token_endpoint_auth_method: String,
     /// Native OAuth only; empty selects RS256.
@@ -93,6 +94,8 @@ struct ClientShowTemplate {
     grant_types_selected: Vec<String>,
     /// Audience allow-list, newline-joined for the textarea.
     audience: String,
+    /// The token lifespans the client sets, one `field=value` per line.
+    token_lifespans: String,
     require_pkce: bool,
     /// Phase 1: `client.metadata.forseti.account_deletion_url`. Empty
     /// string when not configured. Forseti signs the SET fan-out
@@ -366,6 +369,7 @@ fn build_show_view(
         skip_consent,
         grant_types_selected,
         audience,
+        token_lifespans: lifespans_text(&client),
         require_pkce,
         account_deletion_url,
         missing_scope_descriptions,
@@ -410,7 +414,20 @@ pub async fn update(
         }
     };
     let existing_grants = existing.grant_types.clone();
-    let mut payload = form.to_oauth2_client(Some(existing));
+    let mut payload = match form.to_oauth2_client(Some(existing)) {
+        Ok(c) => c,
+        Err(BadLifespanLine(line)) => {
+            return render_admin_error(
+                &state,
+                "Client not saved",
+                &super::create::lookup_with_error(
+                    &ctx.locale,
+                    "flash-client-token-lifespans-rejected",
+                    &line,
+                ),
+            );
+        }
+    };
     if let Err(msg) =
         constrain_org_scoped_client(&state, &scope, &mut payload, existing_grants.as_deref()).await
     {

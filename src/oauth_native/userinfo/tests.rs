@@ -28,13 +28,23 @@ async fn send(app: &axum::Router, req: Request<Body>) -> Answer {
 /// The token response for a fresh code of `basic` with `scope`, and the grant id.
 async fn tokens(app: &axum::Router, state: &AppState, scope: &[&str]) -> (Value, String) {
     let (grant_id, code) = code_with(&state.oauth, "basic", "alice", scope, &[API], "").await;
-    let body = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs([
+    let body = token_request(
+        app,
+        &[
             ("grant_type", "authorization_code"),
             ("code", code.as_str()),
             ("redirect_uri", REDIRECT),
             ("client_id", "basic"),
-        ])
+        ],
+    )
+    .await;
+    (body, grant_id)
+}
+
+/// A successful token endpoint response for `pairs`, authenticated as `basic`.
+async fn token_request(app: &axum::Router, pairs: &[(&str, &str)]) -> Value {
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs)
         .finish();
     let req = Request::post("/oauth2/token")
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -52,7 +62,7 @@ async fn tokens(app: &axum::Router, state: &AppState, scope: &[&str]) -> (Value,
         .unwrap();
     let a = send(app, req).await;
     assert_eq!(a.status, StatusCode::OK, "{}", a.body);
-    (a.body, grant_id)
+    a.body
 }
 
 fn get_with(token: &str) -> Request<Body> {
@@ -77,6 +87,15 @@ fn assert_bearer_error(a: &Answer, status: StatusCode, challenge: &str) {
     assert_eq!(a.headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(a.headers[header::CONTENT_TYPE], "application/json");
     assert!(a.body["error"].is_string(), "{}", a.body);
+}
+
+/// RFC 6750 section 3.1: a bare challenge and no body.
+fn assert_missing_token(a: &Answer) {
+    assert_eq!(a.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(a.headers[header::WWW_AUTHENTICATE], "Bearer");
+    assert_eq!(a.headers[header::CACHE_CONTROL], "no-store");
+    assert!(!a.headers.contains_key(header::CONTENT_TYPE));
+    assert_eq!(a.body, Value::Null);
 }
 
 const INVALID_TOKEN: &str = "Bearer error=\"invalid_token\"";
@@ -106,6 +125,36 @@ async fn a_valid_token_returns_sub_and_the_snapshot() {
     assert_eq!(a.body, want);
     let a = send(&app, post_form(String::new(), Some(access))).await;
     assert_eq!(a.body, want);
+}
+
+#[tokio::test]
+async fn a_narrowed_token_gets_only_the_claims_of_its_scope() {
+    let (app, state) = token_app().await;
+    let (t, _) = tokens(&app, &state, OFFLINE).await;
+    let a = send(&app, get_with(t["access_token"].as_str().unwrap())).await;
+    assert_eq!(
+        a.body,
+        json!({"sub": "alice", "email": "alice@example.com"})
+    );
+
+    let refreshed = token_request(
+        &app,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", t["refresh_token"].as_str().unwrap()),
+            ("scope", "openid offline_access"),
+        ],
+    )
+    .await;
+    assert_eq!(refreshed["scope"], "openid offline_access");
+    let a = send(&app, get_with(refreshed["access_token"].as_str().unwrap())).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert_eq!(a.body, json!({"sub": "alice"}));
+
+    // The grant snapshot holds `email`; a code for `openid` alone still releases only `sub`.
+    let (t, _) = tokens(&app, &state, &["openid"]).await;
+    let a = send(&app, get_with(t["access_token"].as_str().unwrap())).await;
+    assert_eq!(a.body, json!({"sub": "alice"}));
 }
 
 #[tokio::test]
@@ -206,12 +255,11 @@ async fn the_query_string_is_never_read() {
     let req = Request::get(format!("{USERINFO_PATH}?access_token={access}"))
         .body(Body::empty())
         .unwrap();
-    let a = send(&app, req).await;
-    assert_bearer_error(&a, StatusCode::UNAUTHORIZED, "Bearer");
+    assert_missing_token(&send(&app, req).await);
     let req = Request::post(format!("{USERINFO_PATH}?access_token={access}"))
         .body(Body::empty())
         .unwrap();
-    assert_bearer_error(&send(&app, req).await, StatusCode::UNAUTHORIZED, "Bearer");
+    assert_missing_token(&send(&app, req).await);
 }
 
 #[tokio::test]

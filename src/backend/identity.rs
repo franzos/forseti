@@ -145,6 +145,20 @@ pub struct Identity {
     pub has_second_factor: Option<bool>,
 }
 
+/// What an admin second-factor reset deleted, per kind.
+#[derive(Debug, Default, PartialEq)]
+pub struct SecondFactorsReset {
+    pub totp: usize,
+    pub lookup_secret: usize,
+    pub security_keys: usize,
+}
+
+impl SecondFactorsReset {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// One-shot admin-minted recovery code and the link that redeems it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecoveryCode {

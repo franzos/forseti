@@ -235,7 +235,7 @@ pub async fn run_cli() -> anyhow::Result<()> {
             let cfg = config::AppConfig::load()?;
             let db = bootstrap_db(&cfg).await?;
             let oauth_backend = cli_oauth(&cfg, &db);
-            match reconcile_client_metadata(&db, &oauth_backend).await {
+            match reconcile_client_metadata(&db, &oauth_backend, 500).await {
                 Ok((stamped, seen)) => {
                     println!(
                         "reconcile-client-metadata: stamped {stamped} of {seen} Hydra client(s) as source=admin, verification=verified"
@@ -324,33 +324,62 @@ async fn bootstrap_db(cfg: &config::AppConfig) -> anyhow::Result<db::DbPool> {
 /// servers, so no migration can enumerate Hydra's clients; and a half-finished
 /// best-effort run at boot would transiently render legacy operator clients
 /// unverified on the consent screen. Returns `(stamped, seen)`.
-///
-/// One page, deliberately. `list_clients` doesn't return Hydra's `Link: rel="next"`
-/// cursor, so there is no honest way to follow the cursor from here — a full page means
-/// the caller is told to re-run rather than being handed a silently short
-/// answer.
 async fn reconcile_client_metadata(
     db: &db::DbPool,
     oauth: &backend::OAuthImpl,
+    page_size: i64,
 ) -> anyhow::Result<(usize, usize)> {
-    const PAGE: i64 = 500;
-    let clients = oauth.list_clients(PAGE, None, None).await?;
-    if clients.len() as i64 >= PAGE {
-        eprintln!(
-            "reconcile-client-metadata: WARNING — Hydra returned a full page of {PAGE} clients, \
-             so there may be more. Re-run after confirming; clients already stamped are skipped."
-        );
-    }
     let (mut stamped, mut seen) = (0usize, 0usize);
-    for client in &clients {
-        let Some(client_id) = client.client_id.as_deref().filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        seen += 1;
-        if oauth_client_metadata::backfill_legacy_admin(db, client_id).await? {
-            stamped += 1;
-            println!("  stamped {client_id}");
+    let mut page_token: Option<String> = None;
+    loop {
+        let (clients, next) = oauth
+            .list_clients_page(page_size, page_token.as_deref(), None)
+            .await?;
+        for client in &clients {
+            let Some(client_id) = client.client_id.as_deref().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            seen += 1;
+            if oauth_client_metadata::backfill_legacy_admin(db, client_id).await? {
+                stamped += 1;
+                println!("  stamped {client_id}");
+            }
+        }
+        match next {
+            Some(next) => page_token = Some(next),
+            None => return Ok((stamped, seen)),
         }
     }
-    Ok((stamped, seen))
+}
+
+#[cfg(all(test, feature = "oauth-native"))]
+mod tests {
+    use super::*;
+    use crate::backend::oauth::OAuthClient;
+
+    #[tokio::test]
+    async fn reconcile_client_metadata_walks_every_page() {
+        let cfg = config::AppConfig::test_fixture();
+        let db = db::test_pool().await;
+        let oauth = backend::build_oauth(&cfg, &db, &secrets::Secrets::single(&[0x42; 32]));
+        for id in ["a", "b", "c"] {
+            oauth
+                .create_client(OAuthClient {
+                    client_id: Some(id.to_string()),
+                    redirect_uris: Some(vec!["https://app.example/cb".to_string()]),
+                    token_endpoint_auth_method: Some("none".to_string()),
+                    ..OAuthClient::default()
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            reconcile_client_metadata(&db, &oauth, 2).await.unwrap(),
+            (3, 3)
+        );
+        assert_eq!(
+            reconcile_client_metadata(&db, &oauth, 2).await.unwrap(),
+            (0, 3)
+        );
+    }
 }

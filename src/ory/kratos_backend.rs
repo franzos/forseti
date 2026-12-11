@@ -10,8 +10,8 @@ use super::{KratosClients, Result, kratos};
 use crate::backend::IdentityBackend;
 use crate::backend::identity::{
     BrowserSession, CourierStatus, FlowFetch, FlowInit, FlowKind, FlowOutcome, Identity,
-    IdentityState, RecoveryCode, SelfServiceError, Session, SessionOrigin, WhoamiOutcome,
-    browser_init_url,
+    IdentityState, RecoveryCode, SecondFactorsReset, SelfServiceError, Session, SessionOrigin,
+    WhoamiOutcome, browser_init_url,
 };
 use crate::config::AppConfig;
 use crate::flow_view::Flow;
@@ -163,6 +163,10 @@ impl IdentityBackend for KratosBackend {
         kratos::admin_revoke_session(&self.clients, id).await
     }
 
+    async fn admin_revoke_identity_sessions(&self, id: &str) -> Result<()> {
+        kratos::admin_revoke_identity_sessions(&self.clients, id).await
+    }
+
     async fn admin_get_identity(&self, id: &str) -> Result<Identity> {
         kratos::admin_get_identity(&self.clients, id).await
     }
@@ -228,6 +232,10 @@ impl IdentityBackend for KratosBackend {
 
     async fn admin_delete_identity(&self, id: &str) -> Result<()> {
         kratos::admin_delete_identity(&self.clients, id).await
+    }
+
+    async fn admin_reset_second_factors(&self, id: &str) -> Result<SecondFactorsReset> {
+        kratos::admin_reset_second_factors(&self.clients, id).await
     }
 
     async fn admin_create_recovery_code(&self, identity_id: &str) -> Result<RecoveryCode> {

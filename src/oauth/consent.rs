@@ -248,9 +248,10 @@ pub(crate) async fn oauth_consent(
     }
 
     // Past the auto-grant, consent needs the user, which `prompt=none` rules out.
-    if super::reauth::parse_prompt(req.request_url.as_deref().unwrap_or_default())
-        .iter()
-        .any(|p| p == "none")
+    if req
+        .oidc_context
+        .as_ref()
+        .is_some_and(|c| c.prompt.iter().any(|p| p == "none"))
     {
         return reject_to_client(
             &state,
@@ -1640,11 +1641,61 @@ fn build_access_token_claims(
         .collect()
 }
 
-/// Fold identity traits into id_token claims, scoped by granted scope.
-/// `email` adds `email`/`email_verified`; `profile` adds
-/// `name`/`picture`/`website`/`locale`/`preferred_username`/`updated_at`;
-/// `extended_profile` adds `bio`/`pronouns`/`links`; `org` adds the active-org
-/// object; `orgs` adds the (capped) membership list; "groups" adds the active-org team slugs.
+/// The claims each scope releases, for the ID token and `/userinfo` alike.
+/// A claim missing here never leaves the server.
+pub(crate) const SCOPE_CLAIMS: &[(&str, &[&str])] = &[
+    ("email", &["email", "email_verified"]),
+    (
+        "profile",
+        &[
+            "name",
+            "given_name",
+            "family_name",
+            "picture",
+            "website",
+            "preferred_username",
+            "updated_at",
+            "locale",
+        ],
+    ),
+    ("extended_profile", &["bio", "pronouns", "links"]),
+    ("org", &["org"]),
+    ("orgs", &["orgs", "orgs_truncated"]),
+    ("groups", &["groups", "groups_truncated"]),
+];
+
+/// The entries of `claims` that a `scope` value releases per [`SCOPE_CLAIMS`].
+pub(crate) fn claims_for_scope<'a>(
+    mut claims: serde_json::Map<String, serde_json::Value>,
+    scope: impl IntoIterator<Item = &'a str>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let scope: std::collections::HashSet<&str> = scope.into_iter().collect();
+    let released: std::collections::HashSet<&str> = SCOPE_CLAIMS
+        .iter()
+        .filter(|(s, _)| scope.contains(s))
+        .flat_map(|(_, keys)| keys.iter().copied())
+        .collect();
+    claims.retain(|k, _| released.contains(k.as_str()));
+    claims
+}
+
+fn released_claims(
+    claims: serde_json::Map<String, serde_json::Value>,
+    scopes: std::collections::HashSet<&str>,
+) -> serde_json::Value {
+    let emitted = claims.len();
+    let claims = claims_for_scope(claims, scopes);
+    debug_assert_eq!(
+        claims.len(),
+        emitted,
+        "a claim is missing from SCOPE_CLAIMS"
+    );
+    serde_json::Value::Object(claims)
+}
+
+/// Fold identity traits into id_token claims, scoped by granted scope through
+/// [`SCOPE_CLAIMS`]. `org` adds the active-org object; `orgs` adds the (capped)
+/// membership list; `groups` adds the active-org team slugs.
 #[allow(clippy::too_many_arguments)]
 fn build_id_token_claims(
     identity: Option<&Identity>,
@@ -1730,7 +1781,7 @@ fn build_id_token_claims(
     }
 
     let Some(identity) = identity else {
-        return serde_json::Value::Object(claims);
+        return released_claims(claims, scopes);
     };
     let traits = identity.traits.as_ref();
 
@@ -1857,7 +1908,7 @@ fn build_id_token_claims(
         }
     }
 
-    serde_json::Value::Object(claims)
+    released_claims(claims, scopes)
 }
 
 #[cfg(test)]
@@ -3001,6 +3052,128 @@ mod tests {
             &de(),
         );
         assert_eq!(v.get("locale").unwrap().as_str().unwrap(), "de");
+    }
+
+    /// Claim keys for `scope` from an identity, profile and org fixture that fills every claim.
+    fn full_claim_keys(scope: &[&str]) -> std::collections::BTreeSet<String> {
+        let identity = Identity {
+            id: "id".to_string(),
+            traits: Some(serde_json::json!({
+                "email": "x@example.com",
+                "name": {"first": "Jo", "last": "Doe"},
+                "preferred_language": "de",
+            })),
+            verifiable_addresses: Some(vec![crate::backend::identity::VerifiableAddress {
+                value: "x@example.com".to_string(),
+                verified: true,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let profile = crate::profiles::Profile {
+            bio: Some("bio".to_string()),
+            pronouns: Some("they/them".to_string()),
+            website: Some("https://example.com".to_string()),
+            avatar_url: Some("https://cdn.example.com/me.png".to_string()),
+            links: vec![crate::profiles::ProfileLink {
+                label: "Home".to_string(),
+                url: "https://example.com".to_string(),
+            }],
+            updated_at: "2026-07-31T10:00:00+00:00".to_string(),
+            username: Some("j.doe".to_string()),
+            ..Default::default()
+        };
+        let memberships = sample_memberships(2);
+        let scope: Vec<String> = scope.iter().map(|s| (*s).to_string()).collect();
+        let v = build_id_token_claims(
+            Some(&identity),
+            &scope,
+            &memberships,
+            memberships.first(),
+            Some(&profile),
+            &["platform".to_string()],
+            true,
+            true,
+            &en(),
+        );
+        v.as_object().unwrap().keys().cloned().collect()
+    }
+
+    #[test]
+    fn every_emitted_claim_has_a_scope() {
+        let all: Vec<&str> = super::SCOPE_CLAIMS.iter().map(|(s, _)| *s).collect();
+        let mut sets: Vec<Vec<&str>> = all.iter().map(|s| vec!["openid", s]).collect();
+        sets.push([&["openid"][..], &all].concat());
+        for scope in sets {
+            let released: std::collections::BTreeSet<String> = super::SCOPE_CLAIMS
+                .iter()
+                .filter(|(s, _)| scope.contains(s))
+                .flat_map(|(_, keys)| keys.iter().map(|k| (*k).to_string()))
+                .collect();
+            assert_eq!(full_claim_keys(&scope), released, "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn id_token_claim_keys_per_scope() {
+        let keys = |k: &[&str]| -> std::collections::BTreeSet<String> {
+            k.iter().map(|s| (*s).to_string()).collect()
+        };
+        assert!(full_claim_keys(&["openid"]).is_empty());
+        assert_eq!(
+            full_claim_keys(&["openid", "email"]),
+            keys(&["email", "email_verified"])
+        );
+        assert_eq!(
+            full_claim_keys(&["openid", "profile"]),
+            keys(&[
+                "name",
+                "given_name",
+                "family_name",
+                "picture",
+                "website",
+                "preferred_username",
+                "updated_at",
+                "locale",
+            ])
+        );
+        assert_eq!(
+            full_claim_keys(&["openid", "extended_profile", "org", "groups"]),
+            keys(&[
+                "bio",
+                "pronouns",
+                "links",
+                "org",
+                "groups",
+                "groups_truncated"
+            ])
+        );
+        assert_eq!(
+            full_claim_keys(&["orgs", "unknown"]),
+            keys(&["orgs", "orgs_truncated"])
+        );
+    }
+
+    #[test]
+    fn claims_for_scope_keeps_only_released_keys() {
+        let snapshot = serde_json::json!({
+            "email": "x@example.com",
+            "email_verified": true,
+            "name": "Jo",
+            "org": {"id": "o"},
+            "custom": 1,
+        });
+        let serde_json::Value::Object(m) = snapshot else {
+            unreachable!()
+        };
+        assert_eq!(
+            serde_json::Value::Object(super::claims_for_scope(
+                m.clone(),
+                "openid email".split(' ')
+            )),
+            serde_json::json!({"email": "x@example.com", "email_verified": true})
+        );
+        assert!(super::claims_for_scope(m, ["openid"]).is_empty());
     }
 }
 

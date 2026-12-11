@@ -130,12 +130,18 @@ pub(super) fn server_error() -> Response {
     )
 }
 
+/// A 429 or 503 refusal. RFC 6749 section 5.2 has no error code for it, so the body has none.
+pub(super) fn throttled(status: StatusCode, description: &str) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        json!({ "error_description": description }).to_string(),
+    )
+        .into_response()
+}
+
 fn busy() -> Response {
-    let mut resp = json_error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "temporarily_unavailable",
-        "the server is busy",
-    );
+    let mut resp = throttled(StatusCode::SERVICE_UNAVAILABLE, "the server is busy");
     resp.headers_mut().insert(
         header::RETRY_AFTER,
         HeaderValue::from_static(BUSY_RETRY_AFTER_SECS),
@@ -150,11 +156,7 @@ pub(super) fn rate_limited(err: tower_governor::GovernorError) -> Response {
         _ => None,
     };
     tracing::trace!(error = ?err, "oauth endpoint rate limit triggered");
-    let mut resp = json_error(
-        StatusCode::TOO_MANY_REQUESTS,
-        "temporarily_unavailable",
-        "too many requests",
-    );
+    let mut resp = throttled(StatusCode::TOO_MANY_REQUESTS, "too many requests");
     let headers = resp.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Some(secs) = retry.and_then(|s| HeaderValue::from_str(&s.to_string()).ok()) {
@@ -263,7 +265,10 @@ pub(super) async fn authenticate_client(
     match clients::authenticate(&oauth.db, &oauth.hash_permits, presented.credentials()).await {
         Ok(client) => Ok(client),
         Err(ClientAuthError::InvalidClient) => {
-            tracing::info!("oauth client authentication failed");
+            tracing::warn!(
+                client_id = presented.client_id,
+                "oauth client authentication failed"
+            );
             Err(invalid_client(presented.basic))
         }
         Err(ClientAuthError::Busy) => Err(busy()),
@@ -294,20 +299,28 @@ async fn authenticate_assertion(
             "the client used more than one authentication method",
         ));
     }
-    match assertion::authenticate(oauth, assertion_type, assertion, form.get("client_id")).await {
-        Ok(client) => Ok(client),
-        Err(AssertionError::ClientIdMismatch) => Err(invalid_request(
-            "client_id does not name the client of the assertion",
-        )),
-        Err(AssertionError::Refused(reason)) => {
-            tracing::info!(reason, "oauth client assertion refused");
-            Err(invalid_client(false))
-        }
+    let reason = match assertion::authenticate(
+        oauth,
+        assertion_type,
+        assertion,
+        form.get("client_id"),
+    )
+    .await
+    {
+        Ok(client) => return Ok(client),
+        Err(AssertionError::ClientIdMismatch) => "client_id names another client",
+        Err(AssertionError::Refused(reason)) => reason,
         Err(AssertionError::Failed(e)) => {
             tracing::error!(error = ?e, "oauth client assertion check failed");
-            Err(server_error())
+            return Err(server_error());
         }
-    }
+    };
+    tracing::warn!(
+        client_id = assertion::unverified_client_id(assertion),
+        reason,
+        "oauth client assertion refused"
+    );
+    Err(invalid_client(false))
 }
 
 /// An empty or missing `grant_types` stands for `authorization_code` alone, as fosite defaults it.
@@ -334,7 +347,7 @@ pub(super) async fn token(
         Ok(form) => form,
         Err(why) => return invalid_request(why),
     };
-    if form.repeated(&["resource"]) {
+    if form.repeated(&["audience", "resource"]) {
         return invalid_request("a parameter is repeated");
     }
     let grant_type = match form.get("grant_type") {
@@ -373,12 +386,14 @@ pub(super) async fn token(
     let resource = form.all("resource");
     if matches!(grant_type, CLIENT_CREDENTIALS | JWT_BEARER) {
         let scope = form.get("scope").map(space_list).unwrap_or_default();
+        let mut audience = resource;
+        audience.extend(form.all("audience").iter().flat_map(|a| space_list(a)));
         let (grantless, kind) = if grant_type == JWT_BEARER {
             let Some(assertion) = form.get("assertion") else {
                 return invalid_request("assertion is missing");
             };
             let redeemed = trusted_issuers::redeem(
-                oauth, client_id, &client, assertion, &scope, &resource, now,
+                oauth, client_id, &client, assertion, &scope, &audience, now,
             )
             .await;
             match redeemed {
@@ -393,7 +408,7 @@ pub(super) async fn token(
                 }
             }
         } else {
-            match Grantless::client_credentials(client_id, &client, &scope, &resource) {
+            match Grantless::client_credentials(client_id, &client, &scope, &audience) {
                 Ok(g) => (g, GrantKind::ClientCredentials),
                 Err(t) => {
                     tracing::info!(client_id, grant_type, error = %t, "oauth token request refused");
@@ -503,8 +518,8 @@ async fn promoted_claims(db: &DbPool) -> Vec<String> {
     }
 }
 
-/// The token response for `issued` to `client`, signed in the client's algorithm; an ID token when
-/// this response's scope holds `openid`.
+/// The token response for `issued` to `client`: an RS256 access token (RFC 9068 section 2.1) and,
+/// when this response's scope holds `openid`, an ID token in the client's algorithm.
 pub(super) async fn mint(
     oauth: &NativeOAuth,
     client: &OAuthClient,
@@ -513,7 +528,6 @@ pub(super) async fn mint(
     now: DateTime<Utc>,
 ) -> Result<Value> {
     let keys = &oauth.keys()?;
-    let alg = Alg::of_client(&client.extra);
     let client_id = issued.grant.client_id.as_str();
     let promoted = promoted_claims(&oauth.db).await;
     let access_snapshot: Map<String, Value> = from_json(&issued.grant.access_token_claims)?;
@@ -535,7 +549,7 @@ pub(super) async fn mint(
         now,
         ttl_secs: ttls.access,
     });
-    let access_token = jwt::sign(keys, alg, Typ::AccessToken, &access_claims)?;
+    let access_token = jwt::sign(keys, Alg::Rs256, Typ::AccessToken, &access_claims)?;
     let mut body = json!({
         "access_token": access_token,
         "token_type": "bearer",
@@ -557,6 +571,7 @@ pub(super) async fn mint(
             now,
             ttl_secs: ttls.id,
         });
+        let alg = Alg::of_client(&client.extra);
         body["id_token"] = json!(jwt::sign(keys, alg, Typ::IdToken, &id_claims)?);
     }
     if let Some(refresh_token) = &issued.refresh_token {

@@ -19,7 +19,6 @@ use crate::argon2_pool::{self, HashError};
 use crate::backend::oauth::OAuthClient;
 use crate::db::{DbPool, now_rfc3339};
 use crate::db_interact;
-use crate::oauth::device::generate_secret;
 use crate::schema::oauth_clients;
 
 pub(crate) const AUTH_NONE: &str = "none";
@@ -143,6 +142,17 @@ pub fn hash_secret(secret: &str) -> Result<String> {
 
 async fn hash_argon2(permits: &Arc<Semaphore>, secret: &str) -> Result<String> {
     Ok(argon2_pool::hash(permits, secret.to_string()).await?)
+}
+
+/// 40 alphanumerics, about 238 bits, the shape of Hydra's own client secrets.
+fn generate_secret() -> String {
+    use rand::RngExt;
+    use rand::distr::Alphanumeric;
+    rand::rng()
+        .sample_iter(&Alphanumeric)
+        .take(40)
+        .map(char::from)
+        .collect()
 }
 
 /// Stored form of a generated secret. Its 40 random characters need no work factor, and a plain
@@ -296,13 +306,40 @@ pub(crate) fn acceptable_web_uri(raw: &str) -> bool {
         && url::Url::parse(raw).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
 }
 
+/// https, or http on a literal loopback host.
+pub(super) fn is_https_or_loopback_http(raw: &str) -> bool {
+    url::Url::parse(raw).is_ok_and(|u| match u.scheme() {
+        "https" => true,
+        "http" => matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        _ => false,
+    })
+}
+
+/// Front-Channel Logout 1.0 section 2: the scheme, host and port of a registered redirect URI.
+fn acceptable_frontchannel_uri(raw: &str, redirect_uris: Option<&[String]>) -> bool {
+    let Ok(origin) = url::Url::parse(raw).map(|u| u.origin()) else {
+        return false;
+    };
+    acceptable_web_uri(raw)
+        && is_https_or_loopback_http(raw)
+        && redirect_uris
+            .into_iter()
+            .flatten()
+            .filter_map(|r| url::Url::parse(r).ok())
+            .any(|r| r.origin() == origin)
+}
+
 fn check_uris(c: &OAuthClient, method: &str) -> Result<(), ClientError> {
-    if c.frontchannel_logout_uri
-        .as_ref()
-        .is_some_and(|u| !u.is_empty())
+    if let Some(uri) = c
+        .frontchannel_logout_uri
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        && !acceptable_frontchannel_uri(uri, c.redirect_uris.as_deref())
     {
         return Err(ClientError::Invalid(
-            "frontchannel_logout_uri is not supported",
+            "frontchannel_logout_uri must be an https URI, or http on localhost, 127.0.0.1 or \
+             [::1], without whitespace, fragment or userinfo, on the scheme, host and port of a \
+             redirect URI",
         ));
     }
     // Back-Channel Logout 1.0 section 2.2: http only for confidential clients.
@@ -665,21 +702,22 @@ pub(crate) async fn rotate_secret(db: &DbPool, id: &str) -> Result<OAuthClient> 
 }
 
 /// One page ordered by `client_id`, starting after `page_token` (the last `client_id` of the
-/// previous page). `client_name` matches exactly.
+/// previous page). `client_name` matches exactly. The next token is the last `client_id` when
+/// more rows follow.
 pub(crate) async fn list(
     db: &DbPool,
     page_size: i64,
     page_token: Option<&str>,
     client_name: Option<&str>,
-) -> Result<Vec<OAuthClient>> {
+) -> Result<(Vec<OAuthClient>, Option<String>)> {
     let limit = page_size.clamp(1, MAX_PAGE_SIZE);
     let after = page_token.map(str::to_string);
     let name = client_name.map(str::to_string);
-    let rows = db_interact!(db, |c| {
+    let mut rows = db_interact!(db, |c| {
         let mut q = oauth_clients::table
             .select(Row::as_select())
             .order(oauth_clients::client_id)
-            .limit(limit)
+            .limit(limit + 1)
             .into_boxed();
         if let Some(after) = after {
             q = q.filter(oauth_clients::client_id.gt(after));
@@ -690,7 +728,15 @@ pub(crate) async fn list(
         q.load::<Row>(c)
     })
     .context("list OAuth clients")?;
-    rows.into_iter().map(from_row).collect()
+    let keep = usize::try_from(limit)?;
+    let next = if rows.len() > keep {
+        rows.truncate(keep);
+        rows.last().map(|r| r.client_id.clone())
+    } else {
+        None
+    };
+    let clients = rows.into_iter().map(from_row).collect::<Result<_>>()?;
+    Ok((clients, next))
 }
 
 /// The client the credentials authenticate, by exactly its registered method. A presented secret
@@ -855,7 +901,7 @@ mod tests {
         assert_eq!(secret.len(), 40);
         assert!(stored_hash(&db, "conf").await.is_some());
         assert_eq!(get(&db, "conf").await.unwrap().unwrap().client_secret, None);
-        let listed = list(&db, 10, None, None).await.unwrap();
+        let (listed, _) = list(&db, 10, None, None).await.unwrap();
         assert_eq!(listed.len(), 3);
         assert!(listed.iter().all(|c| c.client_secret.is_none()));
 
@@ -1001,7 +1047,7 @@ mod tests {
     #[tokio::test]
     async fn grant_and_response_type_allowlist() {
         let db = test_pool().await;
-        let pam = crate::oauth::device::pam_client_model("forseti-linux-pam", "s3cret");
+        let pam = crate::oauth::device::pam_client_model("forseti-linux-pam", Some("s3cret"));
         // The model `cimd::upsert_client` builds from a document.
         let cimd = OAuthClient {
             client_id: Some("https://cimd.example/client".to_string()),
@@ -1427,11 +1473,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn frontchannel_uri_refused() {
+    async fn frontchannel_uri_on_a_redirect_origin() {
         let db = test_pool().await;
+        let redirects = vec![
+            "https://app.example/cb".to_string(),
+            "http://127.0.0.1:9999/cb".to_string(),
+            "http://localhost:8080/cb".to_string(),
+            "http://rp.example/cb".to_string(),
+        ];
         for method in [AUTH_NONE, AUTH_BASIC] {
-            for uri in ["https://rp.example/fcl", "http://127.0.0.1:9999/fcl"] {
+            for uri in [
+                "https://app.example/fcl",
+                "https://app.example:443/fcl?tenant=a",
+                "HTTPS://APP.example/fcl",
+                "http://127.0.0.1:9999/fcl",
+                "http://localhost:8080/fcl",
+            ] {
                 let mut c = client("fcl", method);
+                c.redirect_uris = Some(redirects.clone());
+                c.frontchannel_logout_uri = Some(uri.to_string());
+                assert!(store_accepts(&db, c).await, "{method} {uri}");
+            }
+            for uri in [
+                "http://rp.example/fcl",
+                "https://other.example/fcl",
+                "https://app.example:8443/fcl",
+                "http://127.0.0.1:9998/fcl",
+                "http://app.example/fcl",
+                "https://app.example/fcl#frag",
+                "https://user@app.example/fcl",
+                "https://app.example/f cl",
+                "https:app.example/fcl",
+                "javascript:alert(1)",
+                "/fcl",
+            ] {
+                let mut c = client("fcl", method);
+                c.redirect_uris = Some(redirects.clone());
                 c.frontchannel_logout_uri = Some(uri.to_string());
                 assert!(!store_accepts(&db, c).await, "{method} {uri}");
             }
@@ -1442,6 +1519,16 @@ mod tests {
                 assert!(store_accepts(&db, c).await, "{method}");
             }
         }
+        let mut c = client("kept", AUTH_BASIC);
+        c.frontchannel_logout_uri = Some("https://app.example/fcl".to_string());
+        c.frontchannel_logout_session_required = Some(true);
+        create(&db, &permits(), c).await.unwrap();
+        let stored = get(&db, "kept").await.unwrap().unwrap();
+        assert_eq!(
+            stored.frontchannel_logout_uri.as_deref(),
+            Some("https://app.example/fcl")
+        );
+        assert_eq!(stored.frontchannel_logout_session_required, Some(true));
     }
 
     #[tokio::test]
@@ -1586,43 +1673,52 @@ mod tests {
             create(&db, &p, c).await.unwrap();
         }
 
-        // The admin list's paging: the next token is the last id of a full page.
         let walk = |name: Option<&'static str>, size: i64| {
             let db = db.clone();
             async move {
                 let mut pages: Vec<Vec<String>> = Vec::new();
                 let mut token: Option<String> = None;
                 loop {
-                    let page = list(&db, size, token.as_deref(), name).await.unwrap();
+                    let (page, next) = list(&db, size, token.as_deref(), name).await.unwrap();
                     let page_ids: Vec<String> =
                         page.into_iter().map(|c| c.client_id.unwrap()).collect();
-                    let full = page_ids.len() as i64 == size;
-                    token = page_ids.last().cloned();
+                    if let Some(next) = &next {
+                        assert_eq!(page_ids.last(), Some(next));
+                    }
                     pages.push(page_ids);
-                    if !full {
-                        return pages;
+                    match next {
+                        Some(next) => token = Some(next),
+                        None => return pages,
                     }
                 }
             }
         };
 
-        let pages = walk(None, 3).await;
         assert_eq!(
-            pages,
+            walk(None, 3).await,
             [
                 vec!["b9", "c0", "c1"],
                 vec!["c2", "c3", "c35"],
                 vec!["c4", "c5", "c6"],
-                vec![]
             ]
         );
         assert_eq!(
-            walk(Some("Other"), 1).await,
-            [vec!["b9"], vec!["c35"], vec![]]
+            walk(None, 4).await,
+            [
+                vec!["b9", "c0", "c1", "c2"],
+                vec!["c3", "c35", "c4", "c5"],
+                vec!["c6"],
+            ]
         );
+        assert_eq!(walk(Some("Other"), 1).await, [vec!["b9"], vec!["c35"]]);
+        assert_eq!(walk(Some("Other"), 2).await, [vec!["b9", "c35"]]);
         assert_eq!(walk(Some("c2"), 3).await, [vec!["c2"]]);
-        assert_eq!(list(&db, 0, None, None).await.unwrap().len(), 1);
-        assert_eq!(list(&db, 10_000, None, None).await.unwrap().len(), 9);
+        let (one, next) = list(&db, 0, None, None).await.unwrap();
+        assert_eq!((one.len(), next.as_deref()), (1, Some("b9")));
+        let (all, next) = list(&db, 10_000, None, None).await.unwrap();
+        assert_eq!((all.len(), next), (9, None));
+        let (rest, next) = list(&db, 8, Some("b9"), None).await.unwrap();
+        assert_eq!((rest.len(), next), (8, None));
     }
 
     #[tokio::test]
@@ -1757,18 +1853,39 @@ mod tests {
         let stored = stored_hash(&db, "op").await.unwrap();
         assert!(is_argon2id(&stored), "{stored}");
         assert!(basic(&db, "op", "replaced-secret").await.is_ok());
+    }
 
+    #[tokio::test]
+    async fn pam_client_keeps_a_configured_secret_and_reveals_a_generated_one() {
+        use crate::oauth::device::{EnsureOutcome, ensure_pam_client};
+        let db = test_pool().await;
         let mut cfg = crate::config::AppConfig::test_fixture();
         let oauth = crate::backend::build_oauth(&cfg, &db, &crate::secrets::Secrets::single(&[]));
-        for (id, configured) in [("pam-configured", Some("pam-secret")), ("pam-minted", None)] {
-            cfg.posix.pam_client_id = id.to_string();
-            cfg.posix.pam_client_secret = configured.map(Into::into);
-            crate::oauth::device::ensure_pam_client(&oauth, &cfg.posix)
-                .await
-                .unwrap();
-            let stored = stored_hash(&db, id).await.unwrap();
-            assert!(is_argon2id(&stored), "{id}: {stored}");
-        }
+
+        cfg.posix.pam_client_id = "pam-configured".to_string();
+        cfg.posix.pam_client_secret = Some("pam-secret".into());
+        let outcome = ensure_pam_client(&oauth, &cfg.posix).await.unwrap();
+        assert!(matches!(outcome, EnsureOutcome::Created { secret } if secret.is_empty()));
+        let stored = stored_hash(&db, "pam-configured").await.unwrap();
+        assert!(is_argon2id(&stored), "{stored}");
+        assert!(basic(&db, "pam-configured", "pam-secret").await.is_ok());
+
+        cfg.posix.pam_client_id = "pam-generated".to_string();
+        cfg.posix.pam_client_secret = None;
+        let EnsureOutcome::Created { secret } =
+            ensure_pam_client(&oauth, &cfg.posix).await.unwrap()
+        else {
+            panic!("pam-generated already existed");
+        };
+        assert_eq!(secret.len(), 40);
+        assert!(secret.chars().all(|ch| ch.is_ascii_alphanumeric()));
+        let stored = stored_hash(&db, "pam-generated").await.unwrap();
+        assert!(is_sha256_form(&stored), "{stored}");
+        assert!(basic(&db, "pam-generated", &secret).await.is_ok());
+        assert!(matches!(
+            ensure_pam_client(&oauth, &cfg.posix).await.unwrap(),
+            EnsureOutcome::AlreadyExists
+        ));
     }
 
     #[tokio::test]
@@ -1898,11 +2015,10 @@ mod tests {
         let mut seen = Vec::new();
         let mut token: Option<String> = None;
         loop {
-            let page = list(&db, 2, token.as_deref(), Some(&run)).await.unwrap();
-            let full = page.len() == 2;
-            token = page.last().and_then(|c| c.client_id.clone());
+            let (page, next) = list(&db, 2, token.as_deref(), Some(&run)).await.unwrap();
             seen.extend(page.into_iter().map(|c| c.client_id.unwrap()));
-            if !full {
+            token = next;
+            if token.is_none() {
                 break;
             }
         }

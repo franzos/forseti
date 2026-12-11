@@ -4,12 +4,12 @@ use anyhow::Result;
 use axum::http::HeaderMap;
 
 use super::flows::Found;
-use super::{NativeBackend, SecondFactorsReset, errors, mail, session, store};
+use super::{NativeBackend, errors, mail, session, store};
 use crate::backend::IdentityBackend;
 use crate::backend::identity::{
     Aal, BrowserSession, CourierStatus, FlowFetch, FlowInit, FlowKind, FlowOutcome, Identity,
-    IdentityState, PrivilegedReason, RecoveryCode, SelfServiceError, Session, SessionOrigin,
-    WhoamiOutcome, browser_init_url,
+    IdentityState, PrivilegedReason, RecoveryCode, SecondFactorsReset, SelfServiceError, Session,
+    SessionOrigin, WhoamiOutcome, browser_init_url,
 };
 use crate::flow_view::Flow;
 
@@ -33,20 +33,6 @@ impl NativeBackend {
         let usable = self.upstream.ids().filter(|p| links.contains(*p)).count();
         identity.sole_sign_in_is_oidc = Some(!links.is_empty() && !other_way_in && usable <= 1);
         identity
-    }
-
-    /// Deletes the identity's TOTP, lookup codes and security keys and revokes its sessions below
-    /// AAL2; passkeys stay. The identity's address gets a notice when anything went.
-    pub(crate) async fn admin_reset_second_factors(&self, id: &str) -> Result<SecondFactorsReset> {
-        let row = store::row_by_id(&self.db, id).await?;
-        let reset = store::keys::reset_second_factors(&self.db, id).await?;
-        if let Some(row) = row
-            && !reset.is_empty()
-        {
-            self.queue_notice(&row, mail::Notice::SecondFactorRemoved)
-                .await;
-        }
-        Ok(reset)
     }
 }
 
@@ -191,6 +177,10 @@ impl IdentityBackend for NativeBackend {
         }
     }
 
+    async fn admin_revoke_identity_sessions(&self, id: &str) -> Result<()> {
+        session::revoke_all(&self.db, id, None).await.map(|_| ())
+    }
+
     async fn admin_get_identity(&self, id: &str) -> Result<Identity> {
         self.admin_get_identity_optional(id)
             .await?
@@ -292,6 +282,20 @@ impl IdentityBackend for NativeBackend {
         } else {
             Err(not_found(id))
         }
+    }
+
+    /// Also revokes the identity's sessions below AAL2. The identity's address gets a notice when
+    /// anything went.
+    async fn admin_reset_second_factors(&self, id: &str) -> Result<SecondFactorsReset> {
+        let row = store::row_by_id(&self.db, id).await?;
+        let reset = store::keys::reset_second_factors(&self.db, id).await?;
+        if let Some(row) = row
+            && !reset.is_empty()
+        {
+            self.queue_notice(&row, mail::Notice::SecondFactorRemoved)
+                .await;
+        }
+        Ok(reset)
     }
 
     async fn admin_create_recovery_code(&self, identity_id: &str) -> Result<RecoveryCode> {

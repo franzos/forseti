@@ -103,6 +103,37 @@ later specs keep it. The specs that submit a code themselves
 get it from `freshTotp()`, which waits for the next step when the current one
 is used.
 
+### Native OAuth backend
+
+```
+make e2e-native-oauth
+```
+
+Runs the unlicensed bucket against a Forseti built with
+`--no-default-features --features identity-native,oauth-native`. Bring it up
+with `make stack-up-native-oauth`, start the binary with
+`FORSETI_CONFIG_PATH=config.ci.native-oauth.toml`, then run
+`make seed-admin-native-oauth` (the admin plus the forseti-linux-pam client).
+
+The target is `make e2e-native` plus `FORSETI_OAUTH_BACKEND=native`.
+`helpers/oauth.ts` switches on that variable and exports `ISSUER`,
+`AUTHORIZE_URL`, `TOKEN_URL` and `LOGOUT_URL`: Forseti's own endpoints under
+`http://localhost:3000` on native, Hydra under
+`http://host.containers.internal:4444` when unset. The OAuth specs create
+their clients through the admin form (`helpers/clients.ts`), so no spec talks
+to Hydra's admin API.
+
+`e-rp-initiated-logout` asserts the front-channel logout iframe request (with
+`iss` and `sid`) on native OAuth only; on Hydra the client has no
+front-channel URI.
+
+### CI
+
+The `e2e` job runs the unlicensed bucket twice: Ory identity with Ory OAuth
+(`make e2e`) and native identity with native OAuth (`make e2e-native-oauth`).
+Each row uploads its report as `playwright-report-ory` or
+`playwright-report-native`.
+
 ## Add a new test
 
 1. Drop a `*.spec.ts` file in `tests/`. Use the existing scenarios as
@@ -128,7 +159,7 @@ is used.
   the host's network namespace entirely, so `localhost` and
   `host.containers.internal` both resolve via the host's `/etc/hosts`
   exactly as `cargo test` sees them.
-* **`host.containers.internal:4444` for Hydra.** Hydra's `issuer` is set
+* **`host.containers.internal:4444` for Hydra.** On Hydra builds, Hydra's `issuer` is set
   to `http://host.containers.internal:4444` (see
   `infra/hydra/hydra.yml`). Authorize URLs MUST use that hostname or
   Hydra's CSRF cookie gets dropped between hops and consent 403s with

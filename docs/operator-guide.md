@@ -332,6 +332,16 @@ Read only by the built-in OAuth server (`oauth-native`); the Hydra build ignores
 | `token_rate_per_minute` | u32  | `300`   | Max requests per minute. `0` disables this bucket.                          |
 | `token_rate_per_hour`   | u32  | `3000`  | Max requests per hour, in parallel with the per-minute bucket. `0` disables. |
 
+### `[oauth]` — built-in server assertions
+
+Read only by the built-in OAuth server (`oauth-native`); the Hydra build ignores it (see [Trusted issuers and the JWT bearer grant](./operator-guide-native-oauth.md#trusted-issuers-and-the-jwt-bearer-grant)).
+
+| Key                                 | Type | Default | Description                                                                                                                              |
+|-------------------------------------|------|---------|------------------------------------------------------------------------------------------------------------------------------------------|
+| `jwt_bearer_assertion_max_age_secs` | u32  | `300`   | How far ahead the `exp` of a JWT bearer grant assertion may be, in seconds. Boot refuses a value under 60. Client assertions stay at 300. |
+
+A `private_key_jwt` client assertion is accepted only with the issuer as its sole `aud` (RFC 10070 section 4); one whose `aud` is the token endpoint URL is refused (see [Clients](./operator-guide-native-oauth.md#clients)).
+
 ### `[oauth.cimd]` — CIMD shim knobs
 
 Settings for the CIMD authorization shim at `GET /oauth2/authorize` (see [CIMD](#cimd-zero-config-client-onboarding) for the full picture). Defaults are set in code; override per-deployment when needed.
@@ -724,7 +734,7 @@ Three sources feed the table:
 2. **Kratos flow webhooks** delivered to `POST /internal/audit/kratos` on the **internal listener**. Flow-completion events only: `identity.created` (registration), `auth.login` (login.{password,passkey} — AAL2 step-up methods intentionally don't fire so a single sign-in produces one row, not two), `password.changed` (settings.password), `password.recovered` (recovery), `verification.completed` (verification), `mfa.*` (settings.{totp,webauthn,lookup}). Kratos's admin API does not fire flow hooks, so admin-driven identity writes go through path 1.
 3. **Hydra consent decisions** emitted from Forseti's own `src/oauth/consent.rs` (Hydra has thin hook surface; scraping logs is fragile).
 
-The `password.changed` webhook does more than audit: Forseti revokes the user's other Kratos sessions through the Kratos admin API, ends the user's app sessions in their other browsers and revokes those sessions' grants, keeping the browser that made the change. A password reset counts too, since Kratos sets the new password through the same settings flow. A recovery abandoned before the new password is set fires only `password.recovered`, which is audit-only, so the user's other sessions stay signed in. A failed Kratos listing or revoke is logged as a warning and the app sessions are still ended. This needs the `settings.after.password` hook and the `kratos_session_id` field the reference `audit_event.jsonnet` reads from `ctx.session`; a deployment without them keeps working, but skips this step (and logs a warning when the session id is missing).
+The `password.changed` webhook does more than audit: Forseti revokes the user's other Kratos sessions through the Kratos admin API, ends the user's app sessions in their other browsers and revokes those sessions' grants, keeping the browser that made the change. A password reset counts too, since Kratos sets the new password through the same settings flow. `password.recovered` is audit-only. The `revoke_active_sessions` hook on `recovery.after` ends the identity's other Kratos sessions as soon as recovery completes, so a recovery abandoned before the new password is set still signs those out; app sessions in other browsers end only when the new password is set. A failed Kratos listing or revoke is logged as a warning and the app sessions are still ended. This needs the `settings.after.password` hook and the `kratos_session_id` field the reference `audit_event.jsonnet` reads from `ctx.session`; a deployment without them keeps working, but skips this step (and logs a warning when the session id is missing).
 
 The webhook receiver's bearer token, replay check and status counters are in the Kratos guide's [Audit logging](./operator-guide-kratos.md#audit-logging).
 

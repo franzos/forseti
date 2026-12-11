@@ -2,10 +2,11 @@ import { defineConfig } from '@playwright/test';
 
 // Playground stack lives on the host. From inside the Playwright container,
 // `host.containers.internal` (added via `--add-host …:host-gateway`)
-// resolves to the host's gateway IP. The OAuth scenarios MUST hit Hydra at
-// `host.containers.internal:4444` because Hydra's `issuer` is set there and
-// the CSRF cookie scopes on the issuer's hostname (see
-// `.claude/skills/e2e-review/SKILL.md`, "Known traps").
+// resolves to the host's gateway IP. The OAuth scenarios take their endpoints
+// from `helpers/oauth.ts`: Hydra at `host.containers.internal:4444`, where its
+// `issuer` is set and its CSRF cookie scopes (see
+// `.claude/skills/e2e-review/SKILL.md`, "Known traps"), or Forseti itself on
+// native OAuth.
 export default defineConfig({
   // Mirror the Rust suite's `--test-threads=1`: the playground (Kratos +
   // Hydra + portal DB) is shared state.

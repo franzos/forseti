@@ -593,7 +593,12 @@ async fn each_client_has_at_most_1000_undecided_authorizations() {
     // Another client has its own budget.
     create_at(o, DEV_PUB, now).await;
     let a = post(&app, DEVICE_AUTHORIZATION_PATH, &[], true).await;
-    assert_error(&a, StatusCode::TOO_MANY_REQUESTS, "temporarily_unavailable");
+    assert_eq!(a.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        a.body,
+        json!({ "error_description": "the client has too many pending device authorizations" })
+    );
+    assert_no_store(&a);
 }
 
 #[tokio::test]
@@ -872,7 +877,7 @@ async fn verify_id_token_checks_issuer_audience_and_iat() {
 async fn the_trait_methods_run_the_same_rules_in_process() {
     let (_, state) = app().await;
     let o = &state.oauth;
-    let pam = crate::oauth::device::pam_client_model("forseti-linux-pam", "pam-secret");
+    let pam = crate::oauth::device::pam_client_model("forseti-linux-pam", Some("pam-secret"));
     o.create_client(pam).await.unwrap();
     let pam_id = "forseti-linux-pam";
 

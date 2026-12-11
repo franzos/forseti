@@ -22,7 +22,7 @@ use crate::state::AppState;
 
 use super::list::ListQuery;
 use crate::admin::clients::app_templates::AppTemplate;
-use crate::admin::clients::form::{ClientForm, lists_auth_method};
+use crate::admin::clients::form::{BadLifespanLine, ClientForm, lists_auth_method};
 use crate::admin::clients::presets::{ClientTypeCard, Preset, picker_cards};
 use crate::admin::clients::scope::{constrain_org_scoped_client, resolve_create_target_org};
 
@@ -64,7 +64,7 @@ struct ClientFormTemplate {
     frontchannel_logout_uri: String,
     frontchannel_logout_uri_hint: String,
     frontchannel_logout_session_required: bool,
-    /// Hides the front-channel fields, which the native store refuses.
+    /// Shows the fields only the native OAuth backend accepts.
     native_oauth: bool,
     token_endpoint_auth_method: String,
     /// Native OAuth only; empty selects RS256.
@@ -82,6 +82,8 @@ struct ClientFormTemplate {
     /// `audience` allow-list — used by MCP and other resource-server
     /// flows where the client requests a specific `aud`.
     audience: String,
+    /// One `field=value` token lifespan per line, as posted.
+    token_lifespans: String,
     /// Informational Forseti-side flag: true → operator wants this client
     /// to require PKCE. Stored in `metadata.forseti.require_pkce`.
     /// Enforcement actually lives in Hydra config (`oauth2.pkce.enforced_for_public_clients`).
@@ -175,6 +177,7 @@ impl ClientFormTemplate {
                     .unwrap_or(true)
             },
             audience: form.audience.clone(),
+            token_lifespans: form.token_lifespans.clone(),
             require_pkce: form.require_pkce_flag(),
             account_deletion_url: form.account_deletion_url.clone(),
             preset_slug: form.client_type.clone(),
@@ -220,6 +223,7 @@ fn seed_form_from_preset(preset: Preset) -> ClientForm {
         jwks_uri: String::new(),
         request_uris: String::new(),
         audience: String::new(),
+        token_lifespans: String::new(),
         require_pkce: defaults.require_pkce.then(|| "on".to_string()),
         skip_consent: None,
         account_deletion_url: String::new(),
@@ -348,7 +352,16 @@ pub async fn create(
 
     let client_name = form.name.clone();
     let client_type = form.client_type.clone();
-    let mut payload = form.to_oauth2_client(None);
+    let mut payload = match form.to_oauth2_client(None) {
+        Ok(c) => c,
+        Err(BadLifespanLine(line)) => {
+            return rerender(lookup_with_error(
+                &ctx.locale,
+                "flash-client-token-lifespans-rejected",
+                &line,
+            ));
+        }
+    };
     if let Err(msg) = constrain_org_scoped_client(&state, &scope, &mut payload, None).await {
         return rerender(msg);
     }
@@ -364,13 +377,8 @@ pub async fn create(
             // only loses the convenience — never the client.
             let mut audience_set = false;
             if !id.is_empty() && template.is_some_and(|t| t.self_audience) {
-                let mut audience = new.audience.clone().unwrap_or_default();
-                if !audience.iter().any(|a| a == &id) {
-                    audience.push(id.clone());
-                }
-                new.audience = Some(audience);
-                match state.oauth.update_client(&id, new.clone()).await {
-                    Ok(_) => audience_set = true,
+                match add_self_audience(&state.oauth, &mut new, &id).await {
+                    Ok(()) => audience_set = true,
                     Err(e) => {
                         tracing::error!(
                             error = ?e,
@@ -493,9 +501,32 @@ pub async fn create(
     }
 }
 
-/// Look up `key` binding the developer error detail to `$error`. Kept local
-/// because both create failure paths interpolate an upstream error string.
-fn lookup_with_error(locale: &crate::locale::LanguageIdentifier, key: &str, error: &str) -> String {
+/// Add the client's own id to its audience allow-list.
+async fn add_self_audience(
+    oauth: &crate::backend::OAuthImpl,
+    client: &mut crate::backend::oauth::OAuthClient,
+    id: &str,
+) -> anyhow::Result<()> {
+    let mut audience = client.audience.clone().unwrap_or_default();
+    if !audience.iter().any(|a| a == id) {
+        audience.push(id.to_string());
+    }
+    client.audience = Some(audience);
+    // Sent back, the generated secret would be stored again as a supplied one.
+    let update = crate::backend::oauth::OAuthClient {
+        client_secret: None,
+        ..client.clone()
+    };
+    oauth.update_client(id, update).await?;
+    Ok(())
+}
+
+/// Look up `key` binding the error detail to `$error`.
+pub(super) fn lookup_with_error(
+    locale: &crate::locale::LanguageIdentifier,
+    key: &str,
+    error: &str,
+) -> String {
     let mut args: std::collections::HashMap<
         std::borrow::Cow<'static, str>,
         fluent_templates::fluent_bundle::FluentValue,
@@ -597,7 +628,7 @@ mod template_seed_tests {
         let mut form = seed_form_from_preset(Preset::M2M);
         form.name = "Billing worker".to_string();
         let created = oauth
-            .create_client(form.to_oauth2_client(None))
+            .create_client(form.to_oauth2_client(None).unwrap())
             .await
             .unwrap();
         assert_eq!(
@@ -605,5 +636,46 @@ mod template_seed_tests {
             Some(vec!["client_credentials".to_string()])
         );
         assert!(created.client_secret.is_some_and(|s| !s.is_empty()));
+    }
+
+    #[cfg(feature = "oauth-native")]
+    #[tokio::test]
+    async fn self_audience_update_keeps_the_generated_secret() {
+        use crate::backend::OAuthBackend as _;
+        use crate::schema::oauth_clients;
+        use diesel::prelude::*;
+        let cfg = crate::config::AppConfig::test_fixture();
+        let db = crate::db::test_pool().await;
+        let oauth =
+            crate::backend::build_oauth(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
+        async fn stored_hash(db: &crate::db::DbPool) -> anyhow::Result<Option<String>> {
+            Ok(crate::db_interact!(db, |c| {
+                oauth_clients::table
+                    .find("self-aud")
+                    .select(oauth_clients::secret_hash)
+                    .first::<Option<String>>(c)
+            })?)
+        }
+        let stored = || async { stored_hash(&db).await.unwrap().unwrap() };
+        let mut form = seed_form_from_preset(Preset::M2M);
+        form.name = "Formshive".to_string();
+        let mut payload = form.to_oauth2_client(None).unwrap();
+        payload.client_id = Some("self-aud".to_string());
+        let mut created = oauth.create_client(payload).await.unwrap();
+        let secret = created.client_secret.clone().unwrap();
+        let before = stored().await;
+        assert!(before.starts_with("sha256$"), "{before}");
+
+        add_self_audience(&oauth, &mut created, "self-aud")
+            .await
+            .unwrap();
+        assert_eq!(stored().await, before);
+        assert_eq!(created.client_secret.as_deref(), Some(secret.as_str()));
+        let fetched = oauth.get_client("self-aud").await.unwrap();
+        assert!(
+            fetched
+                .audience
+                .is_some_and(|a| a.iter().any(|x| x == "self-aud"))
+        );
     }
 }

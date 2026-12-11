@@ -684,6 +684,7 @@ fn fixture_oidc_context() -> OidcContext {
         acr_values: Some(strings(&["aal2"])),
         login_hint: Some("alice@example.com".into()),
         ui_locales: Some(strings(&["de", "en"])),
+        ..OidcContext::default()
     }
 }
 
@@ -1267,7 +1268,9 @@ async fn get_logout_request_sends_the_challenge_and_decodes() {
 #[tokio::test]
 async fn accept_logout_request_sends_no_body() {
     let stub = Stub::new(vec![ok(REDIRECT_TO)]).await;
-    stub.hydra.accept_logout_request("lo").await.unwrap();
+    let accepted = stub.hydra.accept_logout_request("lo").await.unwrap();
+    assert!(!accepted.redirect_to.is_empty());
+    assert!(accepted.frontchannel_logout_urls.is_empty());
     let seen = stub.only();
     seen.assert(
         "PUT",
@@ -1425,29 +1428,90 @@ async fn verify_id_token_fetches_the_public_jwks() {
 // --- clients -------------------------------------------------------------
 
 #[tokio::test]
-async fn list_clients_sends_paging_and_name_filter() {
+async fn list_clients_page_sends_paging_and_reads_the_next_link() {
     let list = format!("[{CLIENT}]");
-    let stub = Stub::new(vec![ok(&list), ok("[]")]).await;
-    let got = stub
+    let first = Reply {
+        link: Some(
+            "<http://hydra.test/admin/clients?page_size=50&page_token=tok%2F2>; rel=\"next\"",
+        ),
+        ..ok(&list)
+    };
+    let stub = Stub::new(vec![first, ok(&list), ok("[]")]).await;
+    let (got, next) = stub
         .hydra
-        .list_clients(50, Some("tok/1"), Some("Fixture App"))
+        .list_clients_page(50, Some("tok/1"), Some("Fixture App"))
         .await
         .unwrap();
     assert_eq!(got, [fixture_client()]);
-    assert!(
-        stub.hydra
-            .list_clients(10, None, None)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(next.as_deref(), Some("tok/2"));
+    let (got, next) = stub
+        .hydra
+        .list_clients_page(50, next.as_deref(), None)
+        .await
+        .unwrap();
+    assert_eq!((got, next), (vec![fixture_client()], None));
+    let (got, next) = stub.hydra.list_clients_page(10, None, None).await.unwrap();
+    assert!(got.is_empty());
+    assert_eq!(next, None);
     let seen = stub.seen();
     seen[0].assert(
         "GET",
         "/adm/admin/clients",
         Some("page_size=50&page_token=tok%2F1&client_name=Fixture+App"),
     );
-    seen[1].assert("GET", "/adm/admin/clients", Some("page_size=10"));
+    seen[1].assert(
+        "GET",
+        "/adm/admin/clients",
+        Some("page_size=50&page_token=tok%2F2"),
+    );
+    seen[2].assert("GET", "/adm/admin/clients", Some("page_size=10"));
+}
+
+#[tokio::test]
+async fn list_clients_page_rejects_a_non_json_body() {
+    let stub = Stub::new(vec![Reply {
+        content_type: Some("text/plain"),
+        link: Some("<http://hydra.test/admin/clients?page_token=p2>; rel=\"next\""),
+        ..ok("[]")
+    }])
+    .await;
+    let err = stub
+        .hydra
+        .list_clients_page(10, None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("hydra list_clients failed: error in serde: Received `text/plain`"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn ensure_pam_client_lets_hydra_generate_the_secret() {
+    use crate::oauth::device::{EnsureOutcome, ensure_pam_client};
+    let mut posix = crate::config::AppConfig::test_fixture().posix;
+    posix.pam_client_secret = None;
+    let stub = Stub::new(vec![not_found(), ok(CLIENT_CREATED)]).await;
+    let EnsureOutcome::Created { secret } = ensure_pam_client(&stub.hydra, &posix).await.unwrap()
+    else {
+        panic!("expected a create");
+    };
+    assert_eq!(secret, "fixture-client-secret");
+    let seen = stub.seen();
+    seen[1].assert("POST", "/adm/admin/clients", None);
+    let body: Value = serde_json::from_slice(&seen[1].body).unwrap();
+    assert!(body.get("client_secret").is_none(), "{body}");
+
+    posix.pam_client_secret = Some("pam-secret".into());
+    let stub = Stub::new(vec![not_found(), ok(CLIENT_CREATED)]).await;
+    let EnsureOutcome::Created { secret } = ensure_pam_client(&stub.hydra, &posix).await.unwrap()
+    else {
+        panic!("expected a create");
+    };
+    assert!(secret.is_empty());
+    let body: Value = serde_json::from_slice(&stub.seen()[1].body).unwrap();
+    assert_eq!(body["client_secret"], "pam-secret");
 }
 
 #[tokio::test]
@@ -1911,4 +1975,134 @@ fn capability_fields_default_when_missing() {
     assert!(d.subject_types_supported.is_empty());
     assert!(d.registration_endpoint.is_empty());
     assert!(!d.frontchannel_logout_supported);
+}
+
+// --- prompt, max_age, id_token_hint ------------------------------------
+
+const AUTH: &str = "https://h.example/oauth2/auth?client_id=x";
+
+fn lifted(query: &str) -> Option<OidcContext> {
+    let mut ctx = None;
+    lift_request_params(&mut ctx, &format!("{AUTH}{query}"));
+    ctx
+}
+
+/// An unsigned compact JWS carrying `claims`; the adapter does not verify it.
+fn request_object(claims: &Value) -> String {
+    use base64::Engine;
+    let b64 = |v: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
+    format!(
+        "{}.{}.sig",
+        b64(br#"{"alg":"RS256"}"#),
+        b64(claims.to_string().as_bytes())
+    )
+}
+
+fn ctx(prompt: &[&str], max_age: Option<i64>, hint: Option<&str>) -> Option<OidcContext> {
+    Some(OidcContext {
+        prompt: strings(prompt),
+        max_age,
+        id_token_hint: hint.map(Into::into),
+        ..OidcContext::default()
+    })
+}
+
+#[test]
+fn request_params_come_from_the_query() {
+    assert_eq!(lifted(""), None);
+    assert_eq!(
+        lifted("&prompt=consent%20login+consent&max_age=300&id_token_hint=h"),
+        ctx(&["consent", "login"], Some(300), Some("h"))
+    );
+    assert_eq!(lifted("&max_age=abc&id_token_hint="), None);
+    assert_eq!(lifted("&max_age=-5"), ctx(&[], Some(-5), None));
+    let mut none = None;
+    lift_request_params(&mut none, "not a url");
+    assert_eq!(none, None);
+}
+
+#[test]
+fn a_request_object_overrides_each_query_value() {
+    let query = "&prompt=consent&max_age=10&id_token_hint=q";
+    let with = |claims: Value| lifted(&format!("{query}&request={}", request_object(&claims)));
+    assert_eq!(
+        with(json!({ "prompt": "login none login" })),
+        ctx(&["login", "none"], Some(10), Some("q"))
+    );
+    assert_eq!(
+        with(json!({ "max_age": 300 })),
+        ctx(&["consent"], Some(300), Some("q"))
+    );
+    assert_eq!(
+        with(json!({ "max_age": "300" })),
+        ctx(&["consent"], Some(300), Some("q"))
+    );
+    assert_eq!(
+        with(json!({ "max_age": true })),
+        ctx(&["consent"], Some(10), Some("q"))
+    );
+    assert_eq!(
+        with(json!({ "id_token_hint": "o" })),
+        ctx(&["consent"], Some(10), Some("o"))
+    );
+    assert_eq!(
+        lifted(&format!(
+            "&request={}",
+            request_object(&json!({ "prompt": "login" }))
+        )),
+        ctx(&["login"], None, None)
+    );
+}
+
+#[test]
+fn a_malformed_request_object_falls_back_to_the_query() {
+    for bad in [
+        "junk",
+        "a.!!!.c",
+        "a.e30",
+        &format!("a.{}.c", "bm90IGpzb24"),
+    ] {
+        assert_eq!(
+            lifted(&format!("&prompt=login&request={bad}")),
+            ctx(&["login"], None, None),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn a_request_uri_object_is_not_read() {
+    assert_eq!(
+        lifted("&prompt=login&request_uri=https%3A%2F%2Frp.example%2Fobj"),
+        ctx(&["login"], None, None)
+    );
+}
+
+#[tokio::test]
+async fn login_and_consent_getters_carry_the_request_params() {
+    let with_params = |raw: &str| {
+        let mut v = fixture(raw);
+        let url = format!(
+            "{}&prompt=login&request={}",
+            request_url(&v),
+            request_object(&json!({ "max_age": 60, "id_token_hint": "h" }))
+        );
+        v["request_url"] = url.into();
+        v.to_string()
+    };
+    let stub = Stub::new(vec![
+        ok(&with_params(LOGIN_REQUEST)),
+        ok(&with_params(CONSENT_REQUEST)),
+    ])
+    .await;
+    let want = OidcContext {
+        prompt: strings(&["login"]),
+        max_age: Some(60),
+        id_token_hint: Some("h".into()),
+        ..fixture_oidc_context()
+    };
+    let login = stub.hydra.get_login_request("c").await.unwrap();
+    assert_eq!(login.oidc_context, Some(want.clone()));
+    let consent = stub.hydra.get_consent_request("c").await.unwrap();
+    assert_eq!(consent.oidc_context, Some(want));
 }

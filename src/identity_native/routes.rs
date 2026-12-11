@@ -4876,7 +4876,9 @@ mod tests {
         assert!(body(app.get(&show, &cookie).await).await.contains(&uri));
         let confirm = app.get(&uri, &cookie).await;
         assert_eq!(confirm.status(), StatusCode::OK);
-        assert!(body(confirm).await.contains(&format!("action=\"{uri}\"")));
+        let dialog = body(confirm).await;
+        assert!(dialog.contains(&format!("action=\"{uri}\"")));
+        assert!(dialog.contains("so do browser sessions that passed a second factor"));
 
         let forged = app.post(&uri, &cookie, "confirm=yes").await;
         assert_eq!(forged.status(), StatusCode::FORBIDDEN);

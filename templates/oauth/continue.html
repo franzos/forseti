@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<meta http-equiv="refresh" content="0; url={{ target }}">
+<meta http-equiv="refresh" content="{{ delay }}; url={{ target }}">
 <title>{{ heading }}</title>
 <style>
   :root { color-scheme: light dark; }
@@ -29,5 +29,8 @@
 <body>
 <p>{{ heading }}</p>
 <p><a href="{{ target }}">{{ continue_label }}</a></p>
+{%- for frame in frames %}
+<iframe src="{{ frame }}" hidden></iframe>
+{%- endfor %}
 </body>
 </html>

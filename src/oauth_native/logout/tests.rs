@@ -624,6 +624,77 @@ async fn a_hint_whose_session_is_gone_still_confirms_and_redirects() {
     assert_eq!(sink.tokens().len(), 1, "nothing is announced twice");
 }
 
+async fn register_frontchannel(o: &NativeOAuth, id: &str, uri: Option<&str>, with_sid: bool) {
+    o.create_client(OAuthClient {
+        frontchannel_logout_uri: uri.map(str::to_string),
+        frontchannel_logout_session_required: Some(with_sid),
+        ..client(id)
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn frontchannel_urls_append_iss_and_sid_only_when_required() {
+    let iss = "https://id.example.com";
+    assert_eq!(
+        frontchannel_url("https://app.example/fcl", true, iss, "s 1&").as_deref(),
+        Some("https://app.example/fcl?iss=https%3A%2F%2Fid.example.com&sid=s+1%26")
+    );
+    assert_eq!(
+        frontchannel_url("https://app.example/fcl?tenant=a", true, iss, "s1").as_deref(),
+        Some("https://app.example/fcl?tenant=a&iss=https%3A%2F%2Fid.example.com&sid=s1")
+    );
+    assert_eq!(
+        frontchannel_url("https://app.example/fcl?tenant=a", false, iss, "s1").as_deref(),
+        Some("https://app.example/fcl?tenant=a")
+    );
+    assert_eq!(frontchannel_url("/fcl", true, iss, "s1"), None);
+}
+
+#[tokio::test]
+async fn accept_returns_the_frontchannel_urls_of_both_sessions_once_each() {
+    let o = hatched().await;
+    register_frontchannel(&o, "a", Some("https://app.example/fcl?t=a"), true).await;
+    register_frontchannel(&o, "b", Some("https://app.example/fcl-b"), false).await;
+    register_frontchannel(&o, "c", None, true).await;
+    let hinted = signed_in(&o, "alice", &["a", "b"]).await;
+    let browser = signed_in(&o, "alice", &["a", "b", "c"]).await;
+    let hint = with_hint(&id_token(&o, "a", "alice", &hinted, 3600));
+    let challenge = opened(&o, &hint, Some(&browser)).await;
+
+    let r = o.accept_logout_request(&challenge).await.unwrap();
+    let with_sid = |sid: &str| {
+        let mut u = url::Url::parse("https://app.example/fcl?t=a").unwrap();
+        u.query_pairs_mut()
+            .append_pair("iss", &o.issuer)
+            .append_pair("sid", sid);
+        String::from(u)
+    };
+    assert_eq!(
+        r.frontchannel_logout_urls,
+        [
+            with_sid(&hinted),
+            "https://app.example/fcl-b".to_string(),
+            with_sid(&browser),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_session_that_is_already_gone_gives_no_frontchannel_urls() {
+    let o = hatched().await;
+    register_frontchannel(&o, "app", Some("https://app.example/fcl"), true).await;
+    let sid = signed_in(&o, "alice", &["app"]).await;
+    let hint = id_token(&o, "app", "alice", &sid, 3600);
+    let challenge = opened(&o, &with_hint(&hint), None).await;
+    o.revoke_login_session_by_sid(&sid).await.unwrap();
+
+    let r = o.accept_logout_request(&challenge).await.unwrap();
+    assert!(r.frontchannel_logout_urls.is_empty());
+    assert!(end_session(&o, &sid).await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn accept_ends_the_session_keeps_grants_and_consumes_the_request_once() {
     let o = hatched().await;
@@ -1132,13 +1203,15 @@ async fn issued_and_logout_tokens(o: &NativeOAuth, client_id: &str, sink: &Sink)
     ]
 }
 
-/// Every token is signed by the active key of `alg` and verifies as its `typ`.
+/// The access token is signed by the active RS256 key, the ID and logout tokens by that of `alg`,
+/// and each verifies as its `typ`.
 async fn assert_signed_with(o: &NativeOAuth, tokens: &[String; 3], alg: keys::Alg) {
-    let kid = o.keys().unwrap().signing_for(alg).kid.clone();
-    for (token, typ) in tokens
+    for ((token, typ), alg) in tokens
         .iter()
         .zip([Typ::AccessToken, Typ::IdToken, Typ::Logout])
+        .zip([keys::Alg::Rs256, alg, alg])
     {
+        let kid = o.keys().unwrap().signing_for(alg).kid.clone();
         let header = jsonwebtoken::decode_header(token).unwrap();
         assert_eq!(header.alg, alg.jwt(), "{typ:?}");
         assert_eq!(header.kid.as_deref(), Some(kid.as_str()), "{typ:?}");
@@ -1147,7 +1220,7 @@ async fn assert_signed_with(o: &NativeOAuth, tokens: &[String; 3], alg: keys::Al
 }
 
 #[tokio::test]
-async fn client_with_es256_gets_es256_access_id_and_logout_tokens() {
+async fn client_with_es256_gets_rs256_access_and_es256_id_and_logout_tokens() {
     let o = hatched().await;
     let sink = Sink::start(Answer::Status(200)).await;
     let mut extra = serde_json::Map::new();

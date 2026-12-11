@@ -241,6 +241,17 @@ pub(super) fn narrowed_audience(
     Ok(out)
 }
 
+/// The audience of a grantless token: only what is requested, narrowed to `granted`.
+pub(super) fn requested_audience(
+    granted: &[String],
+    requested: &[String],
+) -> Result<Vec<String>, Invalid> {
+    if requested.is_empty() {
+        return Ok(Vec::new());
+    }
+    narrowed_audience(granted, requested)
+}
+
 fn offline_granted(scope: &[String]) -> bool {
     scope.iter().any(|s| OFFLINE_SCOPES.contains(&s.as_str()))
 }
