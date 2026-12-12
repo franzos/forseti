@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.2.42] - 2026-12-12
+
+### Added
+- `forseti remove-oauth-key <kid>` deletes a retired signing key
+- Native identity: sign in to link a provider to an existing account
+- Native identity: notice mail for provider link, unlink and backup codes
+- Admin client form: `private_key_jwt` and inline `jwks` on Hydra builds
+- Built-in OAuth: introspection answers carry `token_use`
+- CIMD: `token_endpoint_auth_methods_supported` is read
+
+### Changed
+- Kratos: recovery no longer ends the account's other sessions
+- `forseti-config check` warns about the `revoke_active_sessions` recovery hook
+- Native identity: a password change asks for the current password
+- Native identity: backup codes are 24 characters
+- Native identity: re-authentication renews the session and rotates its token
+- Native identity: a mailed recovery keeps second-factor failure counts
+- Built-in OAuth: revoking an access token ends the grant's refresh tokens
+- Built-in OAuth: a JWT bearer request without `scope` gets none
+- Built-in OAuth: `backchannel_logout_uri` must be a public `https` URI
+- Built-in OAuth: plain request objects may omit `client_id` and `response_type`
+- CIMD: `response_types` only needs to contain `code`
+- CIMD: invalid documents are never cached
+- Logout with a stale hint no longer ends the browser's session
+- `return_to` may be up to 8192 bytes
+
+### Fixed
+- `prompt=login` with an `id_token_hint` lost the re-auth cookie
+- Admin session list paging on Kratos
+- `/oauth/register` with a handled challenge ended on the error page
+- lettre and p521 advisories
+
 ## [0.2.41] - 2026-12-11
 
 ### Added
