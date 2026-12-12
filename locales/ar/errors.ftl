@@ -59,6 +59,10 @@ error-boundary-sso-failed-title = فشل الدخول الموحّد
 error-boundary-sso-validation-failed-body = تعذّر التحقق من محاولة تسجيل الدخول هذه. ابدأ من جديد من رابط الدخول الموحّد لمؤسستك.
 error-boundary-sso-upstream-failed-body = خدمة تسجيل الدخول غير متاحة مؤقتًا. يُرجى المحاولة مرة أخرى.
 error-boundary-sso-no-email-body = لم يوفّر مزوّد الهوية عنوان بريد إلكتروني. اطلب من مسؤولك ربط سمة البريد الإلكتروني في اتصال SAML.
+error-boundary-provider-link-title = لم يتم ربط المزوّد
+error-boundary-provider-link-not-confirmed-body = لم يُربط أي شيء: تسجيل الدخول هذا لا يطابق الحساب الذي أشار إليه المزوّد، أو أنه لم يكن تسجيل دخول جديدًا. سجّل الدخول عبر المزوّد مرة أخرى للبدء من جديد.
+error-boundary-provider-link-elsewhere-body = حساب المزوّد هذا مرتبط بالفعل بحساب آخر، لذلك لم يُربط أي شيء.
+error-boundary-provider-link-has-other-body = حسابك مرتبط بالفعل بحساب آخر لدى هذا المزوّد. ألغِ ربطه من الإعدادات أولًا، ثم سجّل الدخول عبر المزوّد مرة أخرى.
 
 # صفحة خطأ الخدمة الذاتية في Kratos (error.html)، القيم البديلة مضبوطة في Rust.
 error-page-generic-title = حدث خطأ ما

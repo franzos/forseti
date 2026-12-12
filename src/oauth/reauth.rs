@@ -7,18 +7,21 @@
 //! `refresh=true`.
 //!
 //! The bounce needs a terminator, or `prompt=login` re-fires on the way back
-//! and loops. [`ReauthMark`] is a signed cookie carrying the challenge, the
-//! session's `auth_time` as it stood when we bounced, and the moment we
-//! bounced. The ask counts as satisfied only once `auth_time` has moved past
+//! and loops. [`ReauthMark`] is a signed cookie carrying a hash of the
+//! challenge, the session's `auth_time` as it stood when we bounced, and the
+//! moment we bounced. The ask counts as satisfied only once `auth_time` has moved past
 //! the recorded value AND lands at or after the bounce — so the credential was
 //! proven in response to this redirect, not before it. Replaying an old mark
 //! buys nothing, and a mark cannot be transplanted onto another challenge.
 
+use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::backend::identity::Session;
 use crate::backend::oauth::OidcContext;
+use crate::secrets::Secrets;
 use crate::signed_cookie::SignedCookie;
 
 /// Longer than a Kratos login flow's 10m lifespan, so a user who takes their
@@ -43,16 +46,61 @@ pub(crate) fn reauth_mark_cookie<'a>(secure: bool) -> SignedCookie<'a> {
 /// Signed-cookie payload proving we already bounced this exact login
 /// challenge, and what the session's `auth_time` was before we did.
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct ReauthMark {
-    /// Hydra login challenge, so a mark minted for one flow can't satisfy
-    /// another.
-    pub(crate) c: String,
+struct ReauthMark {
+    /// [`challenge_hash`] of the login challenge, so a mark minted for one
+    /// flow can't satisfy another. A challenge can outgrow a cookie.
+    h: String,
     /// RFC 3339 `auth_time` at bounce time; empty when the session had none.
-    pub(crate) t: String,
+    t: String,
     /// RFC 3339 moment of the bounce. An authentication older than this
     /// happened before we asked for one and does not satisfy the ask.
     #[serde(default)]
-    pub(crate) b: String,
+    b: String,
+}
+
+/// Lowercase hex SHA-256 of a login challenge.
+fn challenge_hash(challenge: &str) -> String {
+    hex::encode(Sha256::digest(challenge.as_bytes()))
+}
+
+/// The `Set-Cookie` recording a bounce for `challenge` at `now`, with the
+/// session's `auth_time` as it stood.
+pub(crate) fn mark_set_cookie(
+    secrets: &Secrets,
+    secure: bool,
+    challenge: &str,
+    auth_time: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    now_secs: u64,
+) -> String {
+    // Cookie payload, not a DB timestamp; parsed back by parse_rfc3339.
+    #[allow(clippy::disallowed_methods)]
+    let payload = serde_json::to_vec(&ReauthMark {
+        h: challenge_hash(challenge),
+        t: auth_time.map(|t| t.to_rfc3339()).unwrap_or_default(),
+        b: now.to_rfc3339(),
+    })
+    .unwrap_or_default();
+    let cookie = reauth_mark_cookie(secure);
+    cookie.set_header(&cookie.encode(secrets, &payload, now_secs))
+}
+
+/// The browser's mark for `challenge`, if it holds a valid one.
+pub(crate) fn read_mark(
+    secrets: &Secrets,
+    headers: &HeaderMap,
+    secure: bool,
+    challenge: &str,
+    now_secs: u64,
+) -> Option<Mark> {
+    reauth_mark_cookie(secure)
+        .decode(secrets, headers, now_secs)
+        .and_then(|b| serde_json::from_slice::<ReauthMark>(&b).ok())
+        .filter(|m| m.h == challenge_hash(challenge))
+        .map(|m| Mark {
+            prior_auth_time: parse_rfc3339(&m.t),
+            bounced_at: parse_rfc3339(&m.b),
+        })
 }
 
 /// A decoded [`ReauthMark`] for this challenge.
@@ -469,6 +517,41 @@ mod tests {
             Some(t("2026-01-01T11:30:00Z")),
             "a later second-factor completion is the real auth_time"
         );
+    }
+
+    fn browser_with(set_cookie: &str) -> HeaderMap {
+        let pair = set_cookie.split(';').next().unwrap_or_default();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            pair.parse().expect("cookie header"),
+        );
+        headers
+    }
+
+    #[test]
+    fn a_mark_is_read_back_only_for_its_own_challenge() {
+        let secrets = Secrets::single(b"operator-secret-32-bytes-of-key!");
+        let prior = t("2026-01-01T11:00:00Z");
+        let now = t("2026-01-01T12:00:00Z");
+        let set = mark_set_cookie(&secrets, false, "challenge-a", Some(prior), now, 1_000);
+        let headers = browser_with(&set);
+        let read = read_mark(&secrets, &headers, false, "challenge-a", 1_001).expect("own mark");
+        assert_eq!(read.prior_auth_time, Some(prior));
+        assert_eq!(read.bounced_at, Some(now));
+        assert!(read_mark(&secrets, &headers, false, "challenge-b", 1_001).is_none());
+    }
+
+    #[test]
+    fn a_long_challenge_yields_a_small_mark_cookie() {
+        let secrets = Secrets::single(b"operator-secret-32-bytes-of-key!");
+        let challenge = "c".repeat(10 * 1024);
+        let now = Utc::now();
+        let set = mark_set_cookie(&secrets, true, &challenge, Some(now), now, 1_000);
+        let short = mark_set_cookie(&secrets, true, "c", Some(now), now, 1_000);
+        assert!(set.len() < 512, "{} bytes", set.len());
+        assert_eq!(set.len(), short.len());
+        assert!(read_mark(&secrets, &browser_with(&set), true, &challenge, 1_001).is_some());
     }
 
     #[test]

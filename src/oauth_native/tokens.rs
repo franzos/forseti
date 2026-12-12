@@ -310,6 +310,20 @@ async fn revoke_family(
     Ok(())
 }
 
+/// Deletes every refresh token of the grant, the successor of a rotation committed before
+/// included. The grant's `tokens_revoked_at` stays unset, so its access tokens stay in force.
+pub(super) async fn revoke_grant_refresh(db: &DbPool, grant_id: &str) -> Result<()> {
+    let grant_id = grant_id.to_string();
+    serialized_txn!(db, usize, DieselError, |c| {
+        c.lock_grant(&grant_id)?;
+        diesel::delete(
+            oauth_refresh_tokens::table.filter(oauth_refresh_tokens::grant_id.eq(&grant_id)),
+        )
+        .execute(c)
+    })?;
+    Ok(())
+}
+
 async fn delete_family(db: &DbPool, grant_id: &str, family_id: &str) -> Result<()> {
     let (grant_id, family_id) = (grant_id.to_string(), family_id.to_string());
     serialized_txn!(db, usize, DieselError, |c| {

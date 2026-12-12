@@ -171,6 +171,7 @@ admin-client-token-auth-private-key-jwt-hint = (JWT موقّع، بلا سر)
 admin-client-field-jwks = المفاتيح العامة (JWK Set)
 admin-client-field-jwks-uri = عنوان URL لمجموعة JWK
 admin-client-field-jwks-hint = لـ private_key_jwt: الصق مجموعة JWK العامة للعميل أو أدخل عنوان https الذي يقدّمها، وليس كليهما. مفاتيح RSA بطول 2048 بت أو أكثر، أو مفاتيح EC P-256.
+admin-client-field-jwks-hint-hydra = لـ private_key_jwt: الصق مجموعة JWK العامة للعميل. مفاتيح RSA بطول 2048 بت أو أكثر، أو مفاتيح EC P-256. يتحقق Hydra من التأكيدات بخوارزمية RS256 ما لم تُضبط خوارزمية توقيع العميل عبر واجهة الإدارة في Hydra. العميل الذي ضُبط له عنوان مجموعة JWK هناك يحتفظ به ولا يمكنه أن يحمل مفاتيح هنا أيضًا.
 admin-client-field-request-uris = عناوين URI لكائنات الطلب
 admin-client-field-request-uris-hint = عنوان https واحد في كل سطر. لا يرسل العميل request_uri إلا بأحد هذه العناوين، ويوقّع كائنات الطلب بالمفاتيح أعلاه.
 admin-client-field-token-lifespans = مدد صلاحية الرموز

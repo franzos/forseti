@@ -311,11 +311,12 @@ async fn revoking_a_used_refresh_token_also_ends_the_family() {
 }
 
 #[tokio::test]
-async fn revoking_an_access_token_denies_its_jti_until_exp_plus_the_leeway() {
+async fn revoking_an_access_token_denies_its_jti_and_ends_the_grants_refresh_tokens() {
     let a = apps().await;
     let db = &a.state.db;
     let t = tokens_for(&a, "basic", BASIC).await;
     let claims = claims_of(&a, &t.access);
+    let (sibling, newest) = rotated(&a, BASIC, &t.refresh).await;
 
     assert_ok_empty(&revoke_by(&a, BASIC, &t.access).await);
     assert_ok_empty(&revoke_by(&a, BASIC, &t.access).await);
@@ -334,12 +335,20 @@ async fn revoking_an_access_token_denies_its_jti_until_exp_plus_the_leeway() {
         StatusCode::UNAUTHORIZED
     );
 
-    // The grant and its refresh token stay.
+    // The refresh tokens of the grant end; its other access tokens stay.
+    assert_eq!(refresh_rows_of(db, &t.grant_id).await, 0);
+    assert!(!active(&a, &newest).await);
+    let r = post(
+        &a.public,
+        "/oauth2/token",
+        BASIC,
+        &[("grant_type", "refresh_token"), ("refresh_token", &newest)],
+    )
+    .await;
+    assert_error(&r, StatusCode::BAD_REQUEST, "invalid_grant");
     assert!(revoked_at(db, &t.grant_id).await.is_none());
-    assert!(active(&a, &t.refresh).await);
-    let (next, _) = rotated(&a, BASIC, &t.refresh).await;
-    assert!(active(&a, &next).await);
-    assert_eq!(userinfo_status(&a, &next).await, StatusCode::OK);
+    assert!(active(&a, &sibling).await);
+    assert_eq!(userinfo_status(&a, &sibling).await, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -490,6 +499,7 @@ async fn introspection_of_an_access_token() {
         "iss": ISSUER,
         "jti": claims["jti"],
         "token_type": "bearer",
+        "token_use": "access_token",
     });
     assert_eq!(introspect_by(&a, POST, &t.access).await, want);
     assert_eq!(introspect_by(&a, BASIC, &t.access).await, want);
@@ -520,10 +530,12 @@ async fn introspection_of_a_refresh_token() {
             "iat",
             "iss",
             "scope",
-            "sub"
+            "sub",
+            "token_use"
         ]
     );
     assert_eq!(got["active"], true);
+    assert_eq!(got["token_use"], "refresh_token");
     assert_eq!(got["scope"], "openid email offline_access");
     assert_eq!(got["client_id"], "basic");
     assert_eq!(got["sub"], "alice");
@@ -610,6 +622,7 @@ async fn grantless_token_introspects_active_until_the_jti_is_denied() {
         "iss": ISSUER,
         "jti": claims["jti"],
         "token_type": "bearer",
+        "token_use": "access_token",
     });
     assert_eq!(introspect_by(&a, POST, &token).await, want);
     assert_eq!(

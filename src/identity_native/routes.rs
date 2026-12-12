@@ -13,14 +13,15 @@ use serde::Deserialize;
 
 use super::errors;
 use super::flows::{
-    AfterEffect, CallbackQuery, Dispatch, Form, InitOutcome, InitParams, Logout, SubmitOutcome,
-    clear_state_cookie, kind_from_segment, page_url,
+    AfterEffect, CallbackQuery, Dispatch, Form, InitOutcome, InitParams, LINK_PATH, Landing,
+    LinkRefusal, Logout, SubmitOutcome, clear_link_cookie, clear_state_cookie, kind_from_segment,
+    page_url,
 };
 use super::session::{self, Device};
 use crate::audit::AuditCtx;
 use crate::backend::identity::FlowKind;
 use crate::config::AppConfig;
-use crate::extractors::Csrf;
+use crate::extractors::{Csrf, RequireSession};
 use crate::page_chrome::ReqLocale;
 use crate::rate_limit;
 use crate::state::AppState;
@@ -38,8 +39,10 @@ const CODE_IP_RATE_PER_HOUR: u32 = 30;
 const SETTINGS_IP_RATE_PER_MINUTE: u32 = 30;
 const SETTINGS_IP_RATE_PER_HOUR: u32 = 300;
 
-/// Longest `return_to` a flow keeps; a longer one is dropped.
-const RETURN_TO_MAX_BYTES: usize = 2048;
+/// Longest `return_to` a flow keeps; a longer one is dropped. Fits an
+/// `/oauth/login` URL carrying a Hydra login challenge for a request with an
+/// `id_token_hint`.
+pub(super) const RETURN_TO_MAX_BYTES: usize = 8192;
 
 pub(crate) fn router(cfg: &AppConfig) -> Router<AppState> {
     let per_ip = |r: Router<AppState>, per_minute: u32, per_hour: u32, context: &'static str| {
@@ -83,7 +86,8 @@ pub(crate) fn router(cfg: &AppConfig) -> Router<AppState> {
                 .route("/self-service/recovery/browser", get(init))
                 .route("/self-service/verification/browser", get(init))
                 .route("/self-service/settings/browser", get(init))
-                .route("/self-service/verification", get(link)),
+                .route("/self-service/verification", get(link))
+                .route(LINK_PATH, get(provider_link)),
             INIT_IP_RATE_PER_MINUTE,
             INIT_IP_RATE_PER_HOUR,
             "flow init",
@@ -165,6 +169,12 @@ fn failure(
     resp
 }
 
+/// `return_to` when it is same-origin and within [`RETURN_TO_MAX_BYTES`].
+fn kept_return_to<'a>(cfg: &AppConfig, return_to: Option<&'a str>) -> Option<&'a str> {
+    return_to
+        .filter(|rt| rt.len() <= RETURN_TO_MAX_BYTES && crate::web::safe_return_to(cfg, rt) == *rt)
+}
+
 /// `GET /self-service/{kind}/browser`: create a flow bound to this browser and send it to the page.
 async fn init(
     State(state): State<AppState>,
@@ -178,9 +188,7 @@ async fn init(
         return StatusCode::NOT_FOUND.into_response();
     };
     // An off-site or oversized target is dropped rather than replaced, so the flow keeps no `return_to`.
-    let return_to = query.return_to.as_deref().filter(|rt| {
-        rt.len() <= RETURN_TO_MAX_BYTES && crate::web::safe_return_to(&state.cfg, rt) == *rt
-    });
+    let return_to = kept_return_to(&state.cfg, query.return_to.as_deref());
     let params = InitParams {
         return_to,
         aal2: query.aal.as_deref() == Some("aal2"),
@@ -348,6 +356,71 @@ async fn callback(
         &mut resp,
         Some(clear_state_cookie(state.cfg.self_.is_https())),
     );
+    resp
+}
+
+#[derive(Deserialize)]
+struct LandingQuery {
+    return_to: Option<String>,
+}
+
+/// `GET /self-service/methods/oidc/link`: the return leg of sign-in-to-link. [`RequireSession`]
+/// sends a browser without a session to sign in and an AAL1 session that needs a second factor
+/// to the step-up, each back here. The pending-link cookie is cleared on every answer.
+async fn provider_link(
+    State(state): State<AppState>,
+    Query(query): Query<LandingQuery>,
+    headers: HeaderMap,
+    ReqLocale(locale): ReqLocale,
+    audit: AuditCtx,
+    signed_in: RequireSession,
+) -> Response {
+    let landed = state
+        .identity
+        .provider_link_landing(&headers, &signed_in.session)
+        .await;
+    let mut resp = match landed {
+        Ok((landing, events)) => {
+            for event in events {
+                let _ = crate::audit::log(&state.db, event.with_ctx(&audit)).await;
+            }
+            match landing {
+                Landing::Continue => {
+                    let target = kept_return_to(&state.cfg, query.return_to.as_deref());
+                    Redirect::to(target.unwrap_or("/")).into_response()
+                }
+                Landing::Refused(refusal) => link_refused(&state, &locale, refusal),
+            }
+        }
+        Err(e) => failure(&state, &locale, &e),
+    };
+    crate::web::append_set_cookie(
+        &mut resp,
+        Some(clear_link_cookie(state.cfg.self_.is_https())),
+    );
+    resp
+}
+
+/// The `409` page for a link the landing refused.
+fn link_refused(
+    state: &AppState,
+    locale: &crate::locale::LanguageIdentifier,
+    refusal: LinkRefusal,
+) -> Response {
+    let body = match refusal {
+        LinkRefusal::NotConfirmed => "error-boundary-provider-link-not-confirmed-body",
+        LinkRefusal::LinkedElsewhere => "error-boundary-provider-link-elsewhere-body",
+        LinkRefusal::HasOther => "error-boundary-provider-link-has-other-body",
+    };
+    let mut resp = crate::web::render_error_boundary(
+        state,
+        locale,
+        &crate::i18n::lookup(locale, "error-boundary-provider-link-title"),
+        &crate::i18n::lookup(locale, body),
+        "/settings/linked-providers",
+        crate::i18n::lookup(locale, "error-boundary-cta-back-to-settings"),
+    );
+    *resp.status_mut() = StatusCode::CONFLICT;
     resp
 }
 
@@ -977,11 +1050,16 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let session::StepUp::Rotated(session) =
-            session::step_up(&app.db, &held, "totp", None, Aal::Aal2)
-                .await
-                .unwrap()
-        else {
+        let session::StepUp::Rotated(session) = session::step_up(
+            &app.db,
+            &held,
+            "totp",
+            None,
+            Aal::Aal2,
+            app.backend.session_lifespan(),
+        )
+        .await
+        .unwrap() else {
             panic!("live session rotates");
         };
         (
@@ -1013,6 +1091,7 @@ mod tests {
         let WhoamiOutcome::Ok(session) = app.backend.whoami(Some(&cookie)).await.unwrap() else {
             panic!("live");
         };
+        let session_id = session.id.clone();
         crate::identity_native::test_support::sql(&app.db, move |c| {
             use crate::schema::identity_sessions;
             diesel::update(identity_sessions::table.find(&session.id))
@@ -1048,6 +1127,33 @@ mod tests {
             row.return_to.as_deref(),
             Some("http://localhost:3000/settings/password")
         );
+
+        let password = crate::web::urlencode(crate::identity_native::test_support::PASSWORD);
+        let resp = app
+            .post(
+                &format!("/self-service/login?flow={login}"),
+                &cookie,
+                &format!("csrf_token={token}&method=password&password={password}"),
+            )
+            .await;
+        assert_eq!(location(&resp), "http://localhost:3000/settings/password");
+        let rotated = session_cookie(&resp).expect("the session moves to a new token");
+        let set = set_cookies(&resp);
+        assert!(
+            set.iter()
+                .any(|c| c.starts_with("forseti_session=") && c.ends_with("; Max-Age=86400")),
+            "{set:?}"
+        );
+        assert!(matches!(
+            app.backend.whoami(Some(&cookie)).await.unwrap(),
+            WhoamiOutcome::None
+        ));
+        let renewed = format!("forseti_session={rotated}; forseti_csrf={token}");
+        let WhoamiOutcome::Ok(after) = app.backend.whoami(Some(&renewed)).await.unwrap() else {
+            panic!("the new token is live");
+        };
+        assert_eq!(after.id, session_id);
+        assert!(after.authenticated_at.as_deref().unwrap() > "2026-01-01T00:00:00.000000+00:00");
     }
 
     #[cfg(feature = "oauth-ory")]
@@ -1210,11 +1316,16 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let session::StepUp::Rotated(aal2) =
-            session::step_up(&app.db, &held, "totp", None, Aal::Aal2)
-                .await
-                .unwrap()
-        else {
+        let session::StepUp::Rotated(aal2) = session::step_up(
+            &app.db,
+            &held,
+            "totp",
+            None,
+            Aal::Aal2,
+            app.backend.session_lifespan(),
+        )
+        .await
+        .unwrap() else {
             panic!("a live session rotates");
         };
         let aal2_cookie = format!("forseti_session={aal2}; forseti_csrf={token}");
@@ -1303,11 +1414,15 @@ mod tests {
             .await
             .unwrap();
         let id = settings_flow(&app, &cookie, "/settings/password").await;
+        let current_password =
+            crate::web::urlencode(crate::identity_native::test_support::PASSWORD);
         let resp = app
             .post(
                 &format!("/self-service/settings?flow={id}"),
                 &cookie,
-                &format!("csrf_token={token}&method=password&password=violet+staircase+42"),
+                &format!(
+                    "csrf_token={token}&method=password&current_password={current_password}&password=violet+staircase+42"
+                ),
             )
             .await;
         assert_eq!(location(&resp), "http://localhost:3000/settings/password");
@@ -1646,11 +1761,16 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let session::StepUp::Rotated(token) =
-            session::step_up(&app.db, &held, "totp", None, Aal::Aal2)
-                .await
-                .unwrap()
-        else {
+        let session::StepUp::Rotated(token) = session::step_up(
+            &app.db,
+            &held,
+            "totp",
+            None,
+            Aal::Aal2,
+            app.backend.session_lifespan(),
+        )
+        .await
+        .unwrap() else {
             panic!("live session rotates");
         };
         let csrf = cookie.split("forseti_csrf=").nth(1).unwrap();
@@ -1977,11 +2097,12 @@ mod tests {
     #[tokio::test]
     async fn init_drops_an_oversized_return_to() {
         let app = app().await;
-        let path = format!("/settings/{}", "a".repeat(RETURN_TO_MAX_BYTES));
+        let path = format!("/settings/{}", "a".repeat(9 * 1024));
         let query = format!("?return_to={}", crate::web::urlencode(&path));
         let (id, _, _) = app.start("login", &query).await;
         assert_eq!(app.row(&id).await.return_to, None);
-        let fits = format!("/settings/{}", "a".repeat(RETURN_TO_MAX_BYTES - 10));
+        let fits = format!("/settings/{}", "a".repeat(8 * 1024 - "/settings/".len()));
+        assert_eq!(fits.len(), 8 * 1024);
         let query = format!("?return_to={}", crate::web::urlencode(&fits));
         let (id, _, _) = app.start("login", &query).await;
         assert_eq!(app.row(&id).await.return_to, Some(fits));
@@ -3395,8 +3516,107 @@ mod tests {
         assert_eq!(identity_and_link_counts(&app.db).await, (1, 1));
     }
 
+    const LINK_COOKIE: &str = "forseti_provider_link";
+
+    /// The pending-link cookie a response sets, as a `name=value` pair.
+    fn link_cookie_pair(resp: &Response) -> Option<String> {
+        set_cookies(resp)
+            .into_iter()
+            .find(|c| c.starts_with(&format!("{LINK_COOKIE}=")) && !c.contains("Expires=Thu, 01"))
+            .map(|c| c.split(';').next().unwrap().to_string())
+    }
+
+    fn clears_link_cookie(resp: &Response) -> bool {
+        set_cookies(resp).iter().any(|c| {
+            c.starts_with(&format!("{LINK_COOKIE}=;"))
+                && c.contains("Path=/")
+                && c.contains("Expires=Thu, 01 Jan 1970")
+        })
+    }
+
+    /// The login flow a callback sent the browser to.
+    fn login_flow(resp: &Response) -> String {
+        location(resp)
+            .strip_prefix("/login?flow=")
+            .expect("a new login flow")
+            .to_string()
+    }
+
+    /// A provider sign-in for `claims` from a fresh `kind` flow that sign-in-to-link answered:
+    /// (login flow id, the browser's cookie header with the pending-link cookie, CSRF token).
+    async fn link_started(
+        app: &App,
+        stub: &OidcStub,
+        kind: &str,
+        query: &str,
+        claims: serde_json::Value,
+    ) -> (String, String, String) {
+        let hop = start_hop(app, kind, query, "stub").await;
+        let resp = stub_callback(app, stub, &hop, claims).await;
+        let pair = link_cookie_pair(&resp).expect("the pending-link cookie");
+        let browser = hop.cookie.split("; forseti_upstream").next().unwrap();
+        (
+            login_flow(&resp),
+            format!("{browser}; {pair}"),
+            hop.csrf().to_string(),
+        )
+    }
+
+    /// A password sign-in on the login flow `id`; the browser's cookie header with the session.
+    async fn password_sign_in(
+        app: &App,
+        id: &str,
+        cookie: &str,
+        token: &str,
+        email: &str,
+    ) -> (Response, String) {
+        use crate::identity_native::test_support::PASSWORD;
+        let resp = app
+            .post(
+                &format!("/self-service/login?flow={id}"),
+                cookie,
+                &password_body(token, email, PASSWORD),
+            )
+            .await;
+        let session = session_cookie(&resp).expect("signed in");
+        (resp, format!("{cookie}; forseti_session={session}"))
+    }
+
+    /// Move the session's only first factor, and its sign-in, `secs` seconds into the past.
+    async fn first_factor_ago(app: &App, session_id: &str, secs: i64) {
+        let id = session_id.to_string();
+        let at = crate::db::rfc3339(chrono::Utc::now() - chrono::Duration::seconds(secs));
+        crate::identity_native::test_support::sql(&app.db, move |c| {
+            use crate::schema::identity_sessions;
+            let methods =
+                format!(r#"[{{"method":"password","aal":"aal1","completed_at":"{at}"}}]"#);
+            diesel::update(identity_sessions::table.find(&id))
+                .set((
+                    identity_sessions::authenticated_at.eq(&at),
+                    identity_sessions::methods.eq(methods),
+                ))
+                .execute(c)
+        })
+        .await;
+    }
+
+    /// The pending-link cookie pair in a cookie header.
+    fn pending_of(cookie: &str) -> String {
+        cookie
+            .split("; ")
+            .find(|c| c.starts_with(LINK_COOKIE))
+            .unwrap()
+            .to_string()
+    }
+
+    fn oidc_link_rows(rows: &[crate::audit::AuditRow]) -> Vec<&crate::audit::AuditRow> {
+        rows.iter()
+            .filter(|r| r.action == "identity.oidc.linked")
+            .collect()
+    }
+
     #[tokio::test]
-    async fn a_taken_provider_address_is_refused_on_a_new_registration_flow() {
+    async fn a_taken_verified_provider_address_starts_sign_in_to_link() {
         use crate::identity_native::test_support::identity_with_password;
         let stub = OidcStub::start().await;
         let app = stub_app(&stub, false).await;
@@ -3407,21 +3627,59 @@ mod tests {
             let resp = stub_callback(&app, &stub, &hop, verified("TAKEN@x.test")).await;
             assert!(session_cookie(&resp).is_none(), "{kind}");
             assert!(clears_state_cookie(&resp));
-            let next = registration_flow(&resp);
+            let next = login_flow(&resp);
             assert_ne!(next, hop.flow);
-            assert_eq!(flow_messages(&app, &next).await, [4_000_007], "{kind}");
+            let set = set_cookies(&resp)
+                .into_iter()
+                .find(|c| c.starts_with(&format!("{LINK_COOKIE}=")))
+                .expect("the pending-link cookie");
+            for attr in ["Path=/;", "HttpOnly", "SameSite=Lax", "Max-Age=900"] {
+                assert!(set.contains(attr), "{attr}: {set}");
+            }
+            assert!(!set.contains("Secure"), "http self URL");
+            assert!(set.len() < 1024, "{set}");
             let (old, new) = (app.row(&hop.flow).await, app.row(&next).await);
             assert_eq!(old.state, "passed_challenge", "the original flow is spent");
+            assert_eq!(new.kind, "login");
             assert_eq!(new.binding, old.binding);
-            assert_eq!(new.return_to.as_deref(), Some("/settings"));
-            assert_eq!(new.identity_id, None);
+            assert_eq!(
+                new.return_to.as_deref(),
+                Some("/self-service/methods/oidc/link?return_to=%2Fsettings")
+            );
+            assert_eq!(
+                (new.identity_id, new.requested_aal.as_deref(), new.refresh),
+                (None, Some("aal1"), 0)
+            );
             let ctx = app.backend.load_flow(&next).await.unwrap().unwrap().ctx;
             assert_eq!(
-                (ctx.email_needed, ctx.upstream, ctx.traits),
-                (None, None, None)
+                ctx.link_hint,
+                Some(super::super::flows::LinkHint {
+                    provider: "stub".into(),
+                    address: "TAKEN@x.test".into(),
+                })
             );
-            let flow = app.flow(FlowKind::Registration, &next, &hop.cookie).await;
-            assert_eq!(flow.messages[0].id, 4_000_007);
+            assert_eq!(ctx.identifier.as_deref(), Some("TAKEN@x.test"));
+            assert!(ctx.messages.is_empty(), "the message is built on render");
+            for _ in 0..2 {
+                let flow = app.flow(FlowKind::Login, &next, &hop.cookie).await;
+                assert_eq!(flow.messages.len(), 1);
+                assert_eq!(flow.messages[0].id, 1_010_016);
+                let context = &flow.messages[0].context;
+                assert_eq!(context["duplicateIdentifier"], "TAKEN@x.test");
+                assert_eq!(context["provider"], "Stub");
+            }
+            let resp = app
+                .post(
+                    &format!("/self-service/{kind}?flow={}", hop.flow),
+                    &hop.cookie,
+                    &format!("csrf_token={}&provider=stub", hop.csrf()),
+                )
+                .await;
+            assert_eq!(
+                location(&resp),
+                "/error?id=self_service_flow_expired",
+                "the spent flow takes no submit"
+            );
         }
         assert_eq!(identity_and_link_counts(&app.db).await, (1, 0));
         assert!(
@@ -3435,11 +3693,525 @@ mod tests {
             (after.email, after.first_name, after.updated_at),
             (before.email, before.first_name, before.updated_at)
         );
-        let rows = audit_rows(&app.db).await.unwrap();
-        assert!(
-            rows.iter()
-                .all(|r| r.action == "auth.login_failed" && r.actor_id.is_none())
+        assert!(audit_rows(&app.db).await.unwrap().is_empty());
+        assert!(app.backend.notices("taken@x.test").await.is_empty());
+
+        let hop = start_hop(&app, "login", "", "stub").await;
+        let resp = stub_callback(&app, &stub, &hop, verified("taken@x.test")).await;
+        let next = app.row(&login_flow(&resp)).await;
+        assert_eq!(
+            next.return_to.as_deref(),
+            Some("/self-service/methods/oidc/link"),
+            "no return_to, no parameter"
         );
+        let long = format!("/{}", "a".repeat(RETURN_TO_MAX_BYTES - 20));
+        let query = format!("?return_to={}", crate::web::urlencode(&long));
+        let hop = start_hop(&app, "login", &query, "stub").await;
+        assert_eq!(
+            app.row(&hop.flow).await.return_to.as_deref(),
+            Some(long.as_str())
+        );
+        let resp = stub_callback(&app, &stub, &hop, verified("taken@x.test")).await;
+        let next = app.row(&login_flow(&resp)).await;
+        assert_eq!(
+            next.return_to.as_deref(),
+            Some("/self-service/methods/oidc/link"),
+            "a landing URL over the limit drops the parameter"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unverified_inactive_or_oversized_provider_account_is_still_refused() {
+        use crate::identity_native::test_support::identity_with_password;
+        let stub = OidcStub::start().await;
+        let app = stub_app(&stub, false).await;
+        identity_with_password(&app.db, "unverified@x.test", false).await;
+        let inactive = identity_with_password(&app.db, "inactive@x.test", true).await;
+        store::set_state(
+            &app.db,
+            &inactive,
+            crate::backend::identity::IdentityState::Inactive,
+        )
+        .await
+        .unwrap();
+        identity_with_password(&app.db, "big@x.test", true).await;
+        let big = serde_json::json!({
+            "sub": "\u{1}".repeat(200),
+            "email": "big@x.test",
+            "email_verified": true,
+        });
+        for claims in [
+            verified("unverified@x.test"),
+            verified("inactive@x.test"),
+            big,
+        ] {
+            let hop = start_hop(&app, "login", "", "stub").await;
+            let resp = stub_callback(&app, &stub, &hop, claims.clone()).await;
+            assert!(session_cookie(&resp).is_none());
+            assert!(link_cookie_pair(&resp).is_none(), "{claims}");
+            assert_eq!(
+                flow_messages(&app, &registration_flow(&resp)).await,
+                [4_000_007],
+                "{claims}"
+            );
+        }
+        assert_eq!(identity_and_link_counts(&app.db).await, (3, 0));
+        let rows = audit_rows(&app.db).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r.action == "auth.login_failed"
+            && r.actor_id.is_none()
+            && r.metadata.contains("account_exists")));
+    }
+
+    #[tokio::test]
+    async fn a_password_sign_in_after_the_provider_links_it_once_with_one_notice() {
+        use crate::identity_native::test_support::identity_with_password;
+        let stub = OidcStub::start().await;
+        let app = stub_app(&stub, false).await;
+        let identity = identity_with_password(&app.db, "ann@x.test", true).await;
+        let (flow, cookie, token) = link_started(
+            &app,
+            &stub,
+            "login",
+            "?return_to=%2Fsettings",
+            verified("ANN@x.test"),
+        )
+        .await;
+
+        let wrong = app
+            .post(
+                &format!("/self-service/login?flow={flow}"),
+                &cookie,
+                &password_body(&token, "ann@x.test", "wrong horse battery"),
+            )
+            .await;
+        assert_eq!(location(&wrong), format!("/login?flow={flow}"));
+        let page = app.flow(FlowKind::Login, &flow, &cookie).await;
+        assert_eq!(
+            page.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [1_010_016, 4_000_006],
+            "the hint stays after a failed submit"
+        );
+
+        let (resp, browser) = password_sign_in(&app, &flow, &cookie, &token, "ann@x.test").await;
+        let landing = location(&resp);
+        assert_eq!(
+            landing,
+            "/self-service/methods/oidc/link?return_to=%2Fsettings"
+        );
+        assert!(provider_links(&app, &identity).await.is_empty());
+
+        let (first, second) =
+            tokio::join!(app.get(&landing, &browser), app.get(&landing, &browser));
+        for resp in [first, second] {
+            assert_eq!(
+                location(&resp),
+                "/settings",
+                "two concurrent first landings"
+            );
+            assert!(clears_link_cookie(&resp));
+        }
+        assert_eq!(
+            provider_links(&app, &identity).await,
+            [pair("stub", "stub-subject")]
+        );
+        assert_eq!(
+            app.backend.notices("ann@x.test").await,
+            [crate::identity_native::mail::Notice::ProviderLinked]
+        );
+        let rows = audit_rows(&app.db).await.unwrap();
+        let linked = oidc_link_rows(&rows);
+        assert_eq!(linked.len(), 1);
+        assert!(linked[0].succeeded());
+        assert_eq!(linked[0].actor_id.as_deref(), Some(identity.as_str()));
+        let meta: serde_json::Value = serde_json::from_str(&linked[0].metadata).unwrap();
+        assert_eq!(meta["provider"], "stub");
+        assert!(!format!("{:?}", linked[0]).contains("stub-subject"));
+
+        let again = app.get(&landing, &browser).await;
+        assert_eq!(location(&again), "/settings", "a replay of the cookie");
+        assert!(clears_link_cookie(&again));
+        let without = browser
+            .split("; ")
+            .filter(|c| !c.starts_with(LINK_COOKIE))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let resp = app.get(&landing, &without).await;
+        assert_eq!(location(&resp), "/settings", "no cookie, nothing to do");
+        assert_eq!(
+            provider_links(&app, &identity).await,
+            [pair("stub", "stub-subject")]
+        );
+        assert_eq!(app.backend.notices("ann@x.test").await.len(), 1);
+        assert_eq!(audit_rows(&app.db).await.unwrap().len(), rows.len());
+
+        let resp = app
+            .get(
+                "/self-service/methods/oidc/link?return_to=https%3A%2F%2Fevil.example%2F",
+                &browser,
+            )
+            .await;
+        assert_eq!(location(&resp), "/", "an off-site return_to lands on /");
+    }
+
+    #[tokio::test]
+    async fn a_totp_identity_links_only_after_the_step_up() {
+        use crate::identity_native::test_support::{identity_with_password, plant_totp, totp_code};
+        let stub = OidcStub::start().await;
+        let app = stub_app(&stub, false).await;
+        let identity = identity_with_password(&app.db, "totp@x.test", true).await;
+        let secret = plant_totp(&app.backend, &identity).await;
+        let (flow, cookie, token) = link_started(
+            &app,
+            &stub,
+            "login",
+            "?return_to=%2Fsettings",
+            verified("totp@x.test"),
+        )
+        .await;
+        let (resp, aal1) = password_sign_in(&app, &flow, &cookie, &token, "totp@x.test").await;
+        let landing = location(&resp);
+        assert_eq!(
+            landing,
+            "/self-service/methods/oidc/link?return_to=%2Fsettings"
+        );
+        let nested = crate::web::urlencode(&landing);
+
+        let resp = app.get(&landing, &aal1).await;
+        assert_eq!(
+            location(&resp),
+            format!("/login?aal=aal2&return_to={nested}")
+        );
+        assert!(
+            !clears_link_cookie(&resp),
+            "the cookie survives the step-up"
+        );
+        assert!(provider_links(&app, &identity).await.is_empty());
+
+        let resp = app
+            .get(
+                &format!("/self-service/login/browser?aal=aal2&return_to={nested}"),
+                &aal1,
+            )
+            .await;
+        let second = location(&resp)
+            .strip_prefix("/login?flow=")
+            .expect("a second-factor flow")
+            .to_string();
+        let page = app.flow(FlowKind::Login, &second, &aal1).await;
+        assert!(
+            page.messages.iter().all(|m| m.id != 1_010_016),
+            "the second factor shows no hint"
+        );
+        let code = totp_code(&secret, crate::identity_native::totp::unix_now());
+        let resp = app
+            .post(
+                &format!("/self-service/login?flow={second}"),
+                &aal1,
+                &format!("csrf_token={token}&method=totp&totp_code={code}"),
+            )
+            .await;
+        assert_eq!(location(&resp), landing, "the nested return_to survives");
+        let aal2 = format!(
+            "{cookie}; forseti_session={}",
+            session_cookie(&resp).unwrap()
+        );
+        let resp = app.get(&landing, &aal2).await;
+        assert_eq!(location(&resp), "/settings");
+        assert_eq!(
+            provider_links(&app, &identity).await,
+            [pair("stub", "stub-subject")]
+        );
+        assert_eq!(
+            app.backend.notices("totp@x.test").await,
+            [crate::identity_native::mail::Notice::ProviderLinked]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_landing_links_nothing_without_a_fresh_sign_in_of_the_address_holder() {
+        use crate::identity_native::test_support::identity_with_password;
+        let stub = OidcStub::start().await;
+        let app = stub_app(&stub, false).await;
+        let holder = identity_with_password(&app.db, "holder@x.test", true).await;
+        let other = identity_with_password(&app.db, "other@x.test", true).await;
+        let (_, cookie, _) =
+            link_started(&app, &stub, "login", "", verified("holder@x.test")).await;
+        let pending = cookie
+            .split("; ")
+            .find(|c| c.starts_with(LINK_COOKIE))
+            .unwrap()
+            .to_string();
+        let landing = "/self-service/methods/oidc/link";
+        let refused = |resp: &Response| {
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "{:?}", resp.headers());
+            assert!(clears_link_cookie(resp));
+        };
+
+        let (_, other_browser, _) = app.signed_in(&other).await;
+        let resp = app
+            .get(landing, &format!("{other_browser}; {pending}"))
+            .await;
+        refused(&resp);
+        let html = body(resp).await;
+        assert!(html.contains("Provider not linked"), "{html}");
+        assert!(html.contains("Nothing was linked: this sign-in"), "{html}");
+
+        let (session, holder_browser, _) = app.signed_in(&holder).await;
+        first_factor_ago(&app, &session, 30).await;
+        let resp = app
+            .get(landing, &format!("{holder_browser}; {pending}"))
+            .await;
+        refused(&resp);
+        assert!(
+            provider_links(&app, &holder).await.is_empty(),
+            "a first factor 30 s before the mint links nothing"
+        );
+
+        let expired = super::super::flows::link_cookie(false);
+        let payload =
+            serde_json::json!({"p": "stub", "s": "stub-subject", "a": "holder@x.test"}).to_string();
+        let minted = crate::signed_cookie::unix_seconds_now() - 901;
+        let value = expired.encode(
+            &crate::secrets::Secrets::single(SECRET),
+            payload.as_bytes(),
+            minted,
+        );
+        let (_, fresh, _) = app.signed_in(&holder).await;
+        let before = audit_rows(&app.db).await.unwrap().len();
+        let resp = app
+            .get(landing, &format!("{fresh}; {LINK_COOKIE}={value}"))
+            .await;
+        assert_eq!(location(&resp), "/", "an expired cookie is no pending link");
+        assert!(clears_link_cookie(&resp));
+        assert_eq!(audit_rows(&app.db).await.unwrap().len(), before);
+
+        let id = holder.clone();
+        crate::identity_native::test_support::sql(&app.db, move |c| {
+            use crate::schema::identities;
+            diesel::update(identities::table.find(&id))
+                .set((
+                    identities::email.eq("moved@x.test"),
+                    identities::email_norm.eq("moved@x.test"),
+                ))
+                .execute(c)
+        })
+        .await;
+        let resp = app.get(landing, &format!("{fresh}; {pending}")).await;
+        refused(&resp);
+
+        assert!(provider_links(&app, &holder).await.is_empty());
+        assert!(provider_links(&app, &other).await.is_empty());
+        let rows = audit_rows(&app.db).await.unwrap();
+        let failed = oidc_link_rows(&rows);
+        let reasons: Vec<bool> = [
+            "address_mismatch",
+            "stale_authentication",
+            "address_mismatch",
+        ]
+        .iter()
+        .zip(&failed)
+        .map(|(reason, row)| row.metadata.contains(reason) && !row.succeeded())
+        .collect();
+        assert_eq!(reasons, [true, true, true], "{failed:?}");
+        for row in failed {
+            assert!(!row.metadata.contains("stub-subject"), "{}", row.metadata);
+            assert!(!row.metadata.contains("holder@x.test"), "{}", row.metadata);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_step_up_of_a_session_from_before_the_provider_sign_in_links_nothing() {
+        use crate::identity_native::test_support::{identity_with_password, plant_totp, totp_code};
+        let stub = OidcStub::start().await;
+        let app = stub_app(&stub, false).await;
+        let identity = identity_with_password(&app.db, "early@x.test", true).await;
+        let secret = plant_totp(&app.backend, &identity).await;
+        let (session, browser, token) = app.signed_in(&identity).await;
+        first_factor_ago(&app, &session, 30).await;
+        let (_, cookie, _) = link_started(&app, &stub, "login", "", verified("early@x.test")).await;
+        let pending = pending_of(&cookie);
+        let aal1 = format!("{browser}; {pending}");
+        let landing = "/self-service/methods/oidc/link";
+
+        let resp = app.get(landing, &aal1).await;
+        assert!(location(&resp).starts_with("/login?aal=aal2"));
+        let resp = app
+            .get(
+                &format!(
+                    "/self-service/login/browser?aal=aal2&return_to={}",
+                    crate::web::urlencode(landing)
+                ),
+                &aal1,
+            )
+            .await;
+        let second = location(&resp)
+            .strip_prefix("/login?flow=")
+            .expect("a second-factor flow")
+            .to_string();
+        let code = totp_code(&secret, crate::identity_native::totp::unix_now());
+        let resp = app
+            .post(
+                &format!("/self-service/login?flow={second}"),
+                &aal1,
+                &format!("csrf_token={token}&method=totp&totp_code={code}"),
+            )
+            .await;
+        assert_eq!(location(&resp), landing);
+        let aal2 = format!(
+            "forseti_session={}; forseti_csrf={token}; {pending}",
+            session_cookie(&resp).unwrap()
+        );
+        let resp = app.get(landing, &aal2).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "{:?}", resp.headers());
+        assert!(clears_link_cookie(&resp));
+        assert!(provider_links(&app, &identity).await.is_empty());
+        let rows = audit_rows(&app.db).await.unwrap();
+        let failed = oidc_link_rows(&rows);
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].metadata.contains("stale_authentication") && !failed[0].succeeded());
+    }
+
+    #[tokio::test]
+    async fn a_re_authentication_after_the_provider_sign_in_links() {
+        use crate::identity_native::test_support::{PASSWORD, identity_with_password};
+        let stub = OidcStub::start().await;
+        let app = stub_app(&stub, false).await;
+        let identity = identity_with_password(&app.db, "again@x.test", true).await;
+        let (session, browser, token) = app.signed_in(&identity).await;
+        first_factor_ago(&app, &session, 30).await;
+        let (_, cookie, _) = link_started(&app, &stub, "login", "", verified("again@x.test")).await;
+        let pending = pending_of(&cookie);
+        let held = format!("{browser}; {pending}");
+        let landing = "/self-service/methods/oidc/link";
+
+        let resp = app
+            .get(
+                &format!(
+                    "/self-service/login/browser?refresh=true&return_to={}",
+                    crate::web::urlencode(landing)
+                ),
+                &held,
+            )
+            .await;
+        let refresh = location(&resp)
+            .strip_prefix("/login?flow=")
+            .expect("a refresh flow")
+            .to_string();
+        let resp = app
+            .post(
+                &format!("/self-service/login?flow={refresh}"),
+                &held,
+                &password_body(&token, "again@x.test", PASSWORD),
+            )
+            .await;
+        assert_eq!(location(&resp), landing);
+        let renewed = format!(
+            "forseti_session={}; forseti_csrf={token}; {pending}",
+            session_cookie(&resp).expect("a re-authentication renews the cookie")
+        );
+        let resp = app.get(landing, &renewed).await;
+        assert_eq!(location(&resp), "/");
+        assert_eq!(
+            provider_links(&app, &identity).await,
+            [pair("stub", "stub-subject")]
+        );
+        assert_eq!(app.backend.notices("again@x.test").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_landing_refuses_a_holder_made_inactive_or_unverified_after_the_provider_sign_in() {
+        use crate::identity_native::test_support::identity_with_password;
+        let stub = OidcStub::start().await;
+        let app = stub_app(&stub, false).await;
+        let landing = "/self-service/methods/oidc/link";
+
+        let inactive = identity_with_password(&app.db, "gone@x.test", true).await;
+        let (flow, cookie, token) =
+            link_started(&app, &stub, "login", "", verified("gone@x.test")).await;
+        let (_, browser) = password_sign_in(&app, &flow, &cookie, &token, "gone@x.test").await;
+        store::set_state(
+            &app.db,
+            &inactive,
+            crate::backend::identity::IdentityState::Inactive,
+        )
+        .await
+        .unwrap();
+        let resp = app.get(landing, &browser).await;
+        assert!(
+            location(&resp).starts_with("/login?return_to="),
+            "an inactive identity's session is no session"
+        );
+        assert!(provider_links(&app, &inactive).await.is_empty());
+
+        let unverified = identity_with_password(&app.db, "lapsed@x.test", true).await;
+        let (flow, cookie, token) =
+            link_started(&app, &stub, "login", "", verified("lapsed@x.test")).await;
+        let (_, browser) = password_sign_in(&app, &flow, &cookie, &token, "lapsed@x.test").await;
+        let id = unverified.clone();
+        crate::identity_native::test_support::sql(&app.db, move |c| {
+            use crate::schema::identities;
+            diesel::update(identities::table.find(&id))
+                .set(identities::email_verified_at.eq(None::<String>))
+                .execute(c)
+        })
+        .await;
+        let resp = app.get(landing, &browser).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "{:?}", resp.headers());
+        assert!(clears_link_cookie(&resp));
+        assert!(provider_links(&app, &unverified).await.is_empty());
+        let rows = audit_rows(&app.db).await.unwrap();
+        let failed = oidc_link_rows(&rows);
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].metadata.contains("email_unverified") && !failed[0].succeeded());
+    }
+
+    #[tokio::test]
+    async fn the_landing_tells_an_account_linked_elsewhere_from_a_second_link_to_the_provider() {
+        use crate::identity_native::test_support::identity_with_password;
+        let stub = OidcStub::start().await;
+        let app = stub_app(&stub, false).await;
+        let holder = identity_with_password(&app.db, "holder@x.test", true).await;
+        let owner = identity_with_password(&app.db, "owner@x.test", true).await;
+        let landing = "/self-service/methods/oidc/link";
+
+        let (flow, cookie, token) =
+            link_started(&app, &stub, "login", "", verified("holder@x.test")).await;
+        store::insert_link(&app.db, &owner, "stub", "stub-subject")
+            .await
+            .unwrap();
+        let (_, browser) = password_sign_in(&app, &flow, &cookie, &token, "holder@x.test").await;
+        let resp = app.get(landing, &browser).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(clears_link_cookie(&resp));
+        assert!(
+            body(resp)
+                .await
+                .contains("already linked to another account, so nothing")
+        );
+
+        store::insert_link(&app.db, &holder, "stub", "mine")
+            .await
+            .unwrap();
+        let claims =
+            serde_json::json!({"sub": "another", "email": "holder@x.test", "email_verified": true});
+        let (flow, cookie, token) = link_started(&app, &stub, "login", "", claims).await;
+        let (_, browser) = password_sign_in(&app, &flow, &cookie, &token, "holder@x.test").await;
+        let resp = app.get(landing, &browser).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(body(resp).await.contains("Unlink it in settings first"));
+
+        assert_eq!(provider_links(&app, &holder).await, [pair("stub", "mine")]);
+        assert_eq!(
+            store::link_owner(&app.db, "stub", "another").await.unwrap(),
+            None
+        );
+        assert!(app.backend.notices("holder@x.test").await.is_empty());
+        let rows = audit_rows(&app.db).await.unwrap();
+        let failed = oidc_link_rows(&rows);
+        assert_eq!(failed.len(), 2);
+        assert!(failed[0].metadata.contains("link_taken") && !failed[0].succeeded());
+        assert!(failed[1].metadata.contains("provider_already_linked") && !failed[1].succeeded());
     }
 
     #[tokio::test]
@@ -3458,13 +4230,28 @@ mod tests {
             [4_000_007]
         );
         assert_eq!(identity_and_link_counts(&app.db).await, (0, 0));
-        let rows = audit_rows(&app.db).await.unwrap();
-        assert_eq!(rows.len(), 1);
+        crate::identity_native::test_support::identity_with_password(&app.db, "root@x.test", true)
+            .await;
+        let hop = start_hop(&app, "login", "", "stub").await;
+        let resp = stub_callback(&app, &stub, &hop, verified("root@x.TEST")).await;
         assert!(
-            rows[0].metadata.contains("admin_allowlisted_email"),
-            "{}",
-            rows[0].metadata
+            link_cookie_pair(&resp).is_none(),
+            "an allowlisted holder is not offered a link"
         );
+        assert_eq!(
+            flow_messages(&app, &registration_flow(&resp)).await,
+            [4_000_007]
+        );
+        assert_eq!(identity_and_link_counts(&app.db).await, (1, 0));
+        let rows = audit_rows(&app.db).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert!(
+                row.metadata.contains("admin_allowlisted_email"),
+                "{}",
+                row.metadata
+            );
+        }
     }
 
     #[tokio::test]
@@ -3739,10 +4526,13 @@ mod tests {
         };
         assert!(session_cookie(&won).is_some());
         assert!(session_cookie(&lost).is_none(), "one sign-up only");
+        let next = app.row(&login_flow(&lost)).await;
         assert_eq!(
-            flow_messages(&app, &registration_flow(&lost)).await,
-            [4_000_007]
+            next.return_to.as_deref(),
+            Some("/self-service/methods/oidc/link"),
+            "the other account is offered sign-in-to-link"
         );
+        assert!(link_cookie_pair(&lost).is_some());
         assert_eq!(identity_and_link_counts(&app.db).await, (1, 1));
     }
 
@@ -4208,6 +4998,10 @@ mod tests {
             page.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
             [1_050_001]
         );
+        assert_eq!(
+            app.backend.notices("link@x.test").await,
+            [crate::identity_native::mail::Notice::ProviderLinked]
+        );
 
         let rows = audit_rows(&app.db).await.unwrap();
         assert_eq!(rows.len(), 1);
@@ -4319,6 +5113,7 @@ mod tests {
             None
         );
         assert!(audit_rows(&app.db).await.unwrap().is_empty());
+        assert!(app.backend.notices("me@x.test").await.is_empty());
     }
 
     #[tokio::test]
@@ -4461,6 +5256,10 @@ mod tests {
             page.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
             [1_050_001]
         );
+        assert_eq!(
+            app.backend.notices("unlink@x.test").await,
+            [crate::identity_native::mail::Notice::ProviderUnlinked]
+        );
 
         let rows = audit_rows(&app.db).await.unwrap();
         assert_eq!(rows.len(), 1);
@@ -4557,11 +5356,16 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let session::StepUp::Rotated(raised) =
-                session::step_up(&app.db, &held, "totp", None, Aal::Aal2)
-                    .await
-                    .unwrap()
-            else {
+            let session::StepUp::Rotated(raised) = session::step_up(
+                &app.db,
+                &held,
+                "totp",
+                None,
+                Aal::Aal2,
+                app.backend.session_lifespan(),
+            )
+            .await
+            .unwrap() else {
                 panic!("a live session rotates");
             };
             cookie = format!("forseti_session={raised}; forseti_csrf={token}");
@@ -4629,13 +5433,23 @@ mod tests {
                 stub_callback(&app, &stub, &hop, serde_json::json!({"auth_time": started})).await;
             assert_eq!(location(&resp), "/settings");
             assert!(clears_state_cookie(&resp));
-            assert!(
-                session_cookie(&resp).is_none(),
-                "the session keeps its token"
-            );
+            let rotated = session_cookie(&resp).expect("the session moves to a new token");
             let after = session_state(&app, &session).await;
             assert_eq!(after.0, if aal2 { "aal2" } else { "aal1" });
-            assert_eq!(after.3, before.3);
+            assert_ne!(after.3, before.3);
+            assert!(matches!(
+                app.backend.whoami(Some(&cookie)).await.unwrap(),
+                WhoamiOutcome::None
+            ));
+            let WhoamiOutcome::Ok(now) = app
+                .backend
+                .whoami(Some(&format!("forseti_session={rotated}")))
+                .await
+                .unwrap()
+            else {
+                panic!("the new token is live");
+            };
+            assert_eq!(now.id, session);
             assert!(after.1 > before.1, "{} > {}", after.1, before.1);
             assert_eq!(oidc_method(&after.2)["provider"], "stub");
             assert_eq!(app.row(&hop.flow).await.state, "passed_challenge");

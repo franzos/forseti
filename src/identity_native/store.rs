@@ -201,6 +201,7 @@ pub(super) struct CredentialRow {
     pub id: String,
     pub config: String,
     pub version: i32,
+    pub updated_at: String,
 }
 
 /// Kratos's identity schema caps the address at 320 characters.
@@ -1558,8 +1559,8 @@ pub(super) struct Reset {
 /// whose address was never verified before loses its live sessions, every credential and
 /// WebAuthn key, every provider link, its offline passphrase, its outstanding codes and its
 /// pending address changes, in the same transaction; `end_sessions`, set by a completed recovery,
-/// revokes the live sessions of any identity, clears its failure counts and bumps its password
-/// credential's version. The row afterwards and the reset, if one happened; `None`
+/// revokes the live sessions of any identity, clears its password failure count and bumps its
+/// password credential's version. The row afterwards and the reset, if one happened; `None`
 /// when the identity is gone or holds another address now.
 pub(super) async fn verify_recovered(
     db: &DbPool,
@@ -1586,7 +1587,8 @@ pub(super) async fn verify_recovered(
             }
             let first: Option<String> = target.select(identities::first_verified_at).first(c)?;
             if end_sessions {
-                failures::clear_in(c, &id, &Factor::ALL)?;
+                // A disabled second factor needs an admin to come back (NIST SP 800-63B-4 3.2.2).
+                failures::clear_in(c, &id, &[Factor::Password])?;
                 // A password sign-in that verified the hash before this commits issues no session.
                 diesel::update(
                     identity_credentials::table

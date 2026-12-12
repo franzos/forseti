@@ -82,8 +82,8 @@ pub struct NativeOAuth {
     key_loads: Arc<std::sync::atomic::AtomicUsize>,
     /// Bounds concurrent Argon2 runs on operator-supplied client secrets.
     hash_permits: Arc<Semaphore>,
-    /// `[oauth.cimd].allow_private_targets`, which back-channel logout delivery and `jwks_uri`
-    /// fetches share.
+    /// `[oauth.cimd].allow_private_targets`, which back-channel logout delivery, `jwks_uri`
+    /// fetches and client registration share.
     allow_private_targets: bool,
     /// Key sets fetched from client `jwks_uri`s.
     assertion_keys: assertion::KeyCache,
@@ -256,6 +256,11 @@ impl NativeOAuth {
     /// the new key after their next reload.
     pub(crate) async fn rotate_key(&self, alg: Alg) -> anyhow::Result<keys::Rotated> {
         keys::rotate(&self.db, &self.seal, alg).await
+    }
+
+    /// Deletes the retired signing key `kid`. Running instances drop it at their next reload.
+    pub(crate) async fn remove_key(&self, kid: &str) -> anyhow::Result<()> {
+        keys::remove(&self.db, kid).await
     }
 }
 

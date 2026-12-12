@@ -1035,20 +1035,6 @@ mod request_object {
 
 // --- OP logout ends the Hydra sessions (C5) -------------------------------
 
-/// Start an `/oauth2/auth` chain on the redirect-less client and return the
-/// first `login_challenge` Hydra hands out.
-async fn fresh_login_challenge(client: &reqwest::Client, auth_url: &str) -> String {
-    let mut resp = client.get(auth_url).send().await.expect("authorize");
-    for _ in 0..10 {
-        let next = next_hop(resp).await.expect("authorize chain continues");
-        if let Some(c) = extract_query_param(next.as_str(), "login_challenge") {
-            return c;
-        }
-        resp = client.get(next).send().await.expect("follow hop");
-    }
-    panic!("no login_challenge in the authorize chain");
-}
-
 async fn access_token_active(token: &str) -> bool {
     oauth_introspect(token).await["active"]
         .as_bool()

@@ -148,6 +148,7 @@ Run these first. If any of them fail, stop and triage before touching the browse
 
 - [ ] Page renders empty state when no OIDC providers configured (the playground enables `playground` through `infra/kratos/kratos.idp-test.yml`, so this needs that overlay dropped)
 - [ ] (If a provider is enabled in `kratos.yml`) link/unlink round-trip
+- [ ] Native build: sign in with the `playground` provider (mock on `:8092`, claims `{"email": "<address of a password account>", "email_verified": true}`) → `/login` shows "<address> already has an account. Sign in to it below to link Playground..." with the address filled in, still after a wrong password; the password sign-in lands on `return_to`, the provider shows as linked here and Mailcrab has "A sign-in provider was linked to your account"
 
 ### 4.6 Authorized apps (`/settings/authorized-apps`) — NEW
 

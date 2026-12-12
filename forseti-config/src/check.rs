@@ -774,12 +774,11 @@ fn check_mapper_url(provider: &Value, id: &str, base: &str, config_dir: &Path) -
 }
 
 // ---------------------------------------------------------------------------
-// Post-oidc-login hooks.
+// Recovery and post-oidc-login hooks.
 // ---------------------------------------------------------------------------
 
-/// When `oidc` is enabled, both `login` and `registration` need an
-/// `after.oidc` hook (at minimum `session`) or a successful upstream
-/// sign-in never establishes a Kratos session.
+/// Kratos runs `recovery.after` hooks for the admin recovery link the SAML
+/// bridge redeems, so `revoke_active_sessions` there fires on every SAML sign-in.
 pub(crate) fn check_recovery_hooks(root: &Value) -> Vec<Finding> {
     if dig_bool(root, &["selfservice", "flows", "recovery", "enabled"]) != Some(true) {
         return Vec::new();
@@ -796,17 +795,20 @@ pub(crate) fn check_recovery_hooks(root: &Value) -> Vec<Finding> {
             .any(|h| h.get("hook").and_then(Value::as_str) == Some("revoke_active_sessions"))
     });
     if present {
-        vec![Finding::ok(key, "present")]
-    } else {
-        vec![Finding::fail(
+        vec![Finding::warn(
             key,
+            "present",
             "<absent>",
-            "revoke_active_sessions",
-            "a completed recovery leaves the identity's other sessions alive; whoever held the account before the reset stays signed in.",
+            "Kratos also runs this hook for the SAML bridge's recovery link, so every SAML sign-in ends the user's other sessions; the password.changed audit webhook, when configured, revokes them once the new password is set.",
         )]
+    } else {
+        Vec::new()
     }
 }
 
+/// When `oidc` is enabled, both `login` and `registration` need an
+/// `after.oidc` hook (at minimum `session`) or a successful upstream
+/// sign-in never establishes a Kratos session.
 pub(crate) fn check_flow_hooks(root: &Value) -> Vec<Finding> {
     let mut findings = Vec::new();
     if dig_bool(root, &["selfservice", "methods", "oidc", "enabled"]) != Some(true) {
@@ -1574,17 +1576,14 @@ selfservice:
         let findings = check_kratos(&v);
         assert_eq!(severity_of(&findings, PW_HOOK_KEY), Some(Severity::Ok));
         assert_eq!(severity_of(&findings, PK_HOOK_KEY), Some(Severity::Ok));
-        assert_eq!(
-            severity_of(&findings, RECOVERY_HOOK_KEY),
-            Some(Severity::Ok)
-        );
+        assert_eq!(severity_of(&findings, RECOVERY_HOOK_KEY), None);
     }
 
     const RECOVERY_HOOK_KEY: &str =
         "selfservice.flows.recovery.after.hooks[revoke_active_sessions]";
 
     #[test]
-    fn recovery_with_revoke_active_sessions_is_ok() {
+    fn recovery_with_revoke_active_sessions_is_warn() {
         let v = parse(
             r#"
 selfservice:
@@ -1599,12 +1598,12 @@ selfservice:
         let findings = check_kratos(&v);
         assert_eq!(
             severity_of(&findings, RECOVERY_HOOK_KEY),
-            Some(Severity::Ok)
+            Some(Severity::Warn)
         );
     }
 
     #[test]
-    fn recovery_without_revoke_active_sessions_is_fail() {
+    fn recovery_without_revoke_active_sessions_has_no_finding() {
         let v = parse(
             r#"
 selfservice:
@@ -1617,10 +1616,7 @@ selfservice:
 "#,
         );
         let findings = check_kratos(&v);
-        assert_eq!(
-            severity_of(&findings, RECOVERY_HOOK_KEY),
-            Some(Severity::Fail)
-        );
+        assert_eq!(severity_of(&findings, RECOVERY_HOOK_KEY), None);
     }
 
     #[test]
@@ -2064,9 +2060,6 @@ selfservice:
       required_aal: highest_available
     recovery:
       enabled: true
-      after:
-        hooks:
-          - hook: revoke_active_sessions
     login:
       after:
         password:

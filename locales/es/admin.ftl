@@ -171,6 +171,7 @@ admin-client-token-auth-private-key-jwt-hint = (JWT firmado, sin secreto)
 admin-client-field-jwks = Claves públicas (JWK Set)
 admin-client-field-jwks-uri = URL del JWK Set
 admin-client-field-jwks-hint = Para private_key_jwt: pega el JWK Set público del cliente o indica la URL https que lo sirve, no ambos. Claves RSA de 2048 bits o más, o claves EC P-256.
+admin-client-field-jwks-hint-hydra = Para private_key_jwt: pega el JWK Set público del cliente. Claves RSA de 2048 bits o más, o claves EC P-256. Hydra comprueba las aserciones como RS256 salvo que el algoritmo de firma del cliente se haya fijado mediante la API de administración de Hydra. Un cliente cuya URL de JWK Set se fijó allí la conserva y no puede tener además claves aquí.
 admin-client-field-request-uris = URI de request objects
 admin-client-field-request-uris-hint = Una URL https por línea. El cliente solo puede enviar request_uri con una de ellas y firma sus request objects con las claves de arriba.
 admin-client-field-token-lifespans = Duración de los tokens

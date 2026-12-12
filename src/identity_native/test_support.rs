@@ -65,17 +65,36 @@ pub(super) async fn plant_totp(backend: &NativeBackend, identity_id: &str) -> Ve
     secret
 }
 
-/// Fresh lookup codes, stored as MACs; returns them in display form.
+/// Fresh lookup codes, stored hashed; returns them in display form.
 pub(super) async fn plant_lookup_codes(backend: &NativeBackend, identity_id: &str) -> Vec<String> {
     let codes = lookup::generate();
-    let config = lookup::config_for(&backend.keys.lookup_mac, identity_id, &codes);
-    let config = serde_json::to_string(&config).unwrap();
+    store_lookup(
+        backend,
+        identity_id,
+        &lookup::config_for(identity_id, &codes),
+    )
+    .await;
+    codes
+}
+
+/// Twelve-character lookup codes stored as MACs under `cookie_secret`; returns them.
+pub(super) async fn plant_mac_lookup_codes(
+    backend: &NativeBackend,
+    identity_id: &str,
+) -> Vec<String> {
+    let codes = vec!["abcd-efgh-ijkl".to_string(), "mnop-qrst-uvwx".to_string()];
+    let config = lookup::mac_config_for(&backend.keys.lookup_mac, identity_id, &codes);
+    store_lookup(backend, identity_id, &config).await;
+    codes
+}
+
+async fn store_lookup(backend: &NativeBackend, identity_id: &str, config: &lookup::LookupConfig) {
+    let config = serde_json::to_string(config).unwrap();
     assert!(
         store::insert_credential(&backend.db, identity_id, "lookup_secret", &config)
             .await
             .unwrap()
     );
-    codes
 }
 
 /// The TOTP code for `secret` at `unix` seconds, computed by `totp-lite`.

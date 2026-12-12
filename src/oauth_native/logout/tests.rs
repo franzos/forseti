@@ -726,6 +726,67 @@ async fn accept_ends_the_session_keeps_grants_and_consumes_the_request_once() {
 }
 
 #[tokio::test]
+async fn the_request_carries_state_only_with_its_redirect_uri() {
+    let o = hatched().await;
+    register_with(&o, "app", None).await;
+    let sid = signed_in(&o, "alice", &["app"]).await;
+    let hint = id_token(&o, "app", "alice", &sid, 3600);
+    let with_uri = Params {
+        post_logout_redirect_uri: Some(POST_LOGOUT.to_string()),
+        state: Some("xyz".to_string()),
+        ..with_hint(&hint)
+    };
+    let challenge = opened(&o, &with_uri, None).await;
+    let req = o.get_logout_request(&challenge).await.unwrap();
+    assert_eq!(req.post_logout_redirect_uri.as_deref(), Some(POST_LOGOUT));
+    assert_eq!(req.state.as_deref(), Some("xyz"));
+
+    let without_uri = Params {
+        state: Some("xyz".to_string()),
+        ..with_hint(&hint)
+    };
+    let challenge = opened(&o, &without_uri, None).await;
+    assert_eq!(o.get_logout_request(&challenge).await.unwrap().state, None);
+}
+
+#[tokio::test]
+async fn reject_consumes_the_request_and_ends_no_session() {
+    let o = hatched().await;
+    let sink = Sink::start(Answer::Status(200)).await;
+    register_with(&o, "app", Some(&sink.url)).await;
+    register_frontchannel(&o, "fc", Some("https://app.example/fcl"), true).await;
+    let hinted = signed_in(&o, "alice", &["app", "fc"]).await;
+    let browser = signed_in(&o, "alice", &["app", "fc"]).await;
+    let hint = id_token(&o, "app", "alice", &hinted, 3600);
+    let challenge = opened(&o, &with_hint(&hint), Some(&browser)).await;
+    assert_eq!(
+        browser_sid(&o, &challenge).await.as_deref(),
+        Some(&*browser)
+    );
+
+    o.reject_logout_request(&challenge).await.unwrap();
+    for sid in [&hinted, &browser] {
+        assert!(sessions::find(&o.db, sid).await.unwrap().is_some());
+    }
+    assert!(o.drain_deliveries(DELIVERY_DRAIN).await);
+    assert!(sink.tokens().is_empty());
+
+    for e in [
+        o.reject_logout_request(&challenge).await.unwrap_err(),
+        o.accept_logout_request(&challenge).await.unwrap_err(),
+        o.get_logout_request(&challenge).await.unwrap_err(),
+    ] {
+        assert_eq!(refusal(&e), Some(ChallengeError::Used));
+    }
+    assert!(sessions::find(&o.db, &hinted).await.unwrap().is_some());
+    let e = o
+        .reject_logout_request("no-such-challenge")
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(&e), Some(ChallengeError::Unknown));
+}
+
+#[tokio::test]
 async fn an_expired_request_can_neither_be_read_nor_accepted() {
     let o = hatched().await;
     register_with(&o, "app", None).await;
@@ -748,6 +809,7 @@ async fn an_expired_request_can_neither_be_read_nor_accepted() {
     for e in [
         o.get_logout_request(&challenge).await.unwrap_err(),
         o.accept_logout_request(&challenge).await.unwrap_err(),
+        o.reject_logout_request(&challenge).await.unwrap_err(),
     ] {
         assert_eq!(refusal(&e), Some(ChallengeError::Unknown));
     }
@@ -1329,11 +1391,14 @@ async fn the_subject_wide_revoke_sends_none() {
 
 #[tokio::test]
 async fn a_private_target_is_refused_without_the_hatch() {
-    let o = backend_with(&crate::db::test_pool().await, false).await;
+    let db = crate::db::test_pool().await;
     let sink = Sink::start(Answer::Status(200)).await;
     let https = sink.url.replacen("http://", "https://", 1);
-    register_with(&o, "plain", Some(&sink.url)).await;
-    register_with(&o, "loopback", Some(&https)).await;
+    // Registered while the hatch was open; delivery checks the target again.
+    let hatched = backend_with(&db, true).await;
+    register_with(&hatched, "plain", Some(&sink.url)).await;
+    register_with(&hatched, "loopback", Some(&https)).await;
+    let o = backend_with(&db, false).await;
     let sid = signed_in(&o, "alice", &["plain", "loopback"]).await;
     o.revoke_login_session_by_sid(&sid).await.unwrap();
     assert!(o.drain_deliveries(DELIVERY_DRAIN).await);

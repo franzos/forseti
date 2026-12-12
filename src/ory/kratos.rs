@@ -15,8 +15,8 @@ use super::kratos_wire as wire;
 use super::*;
 
 use crate::backend::identity::{
-    CourierStatus, Credential, FlowFetch, FlowKind, FlowOutcome, Identity, IdentityState,
-    PrivilegedReason, RecoveryCode, SecondFactorsReset, SelfServiceError, Session, WhoamiOutcome,
+    CourierStatus, Credential, FlowFetch, FlowKind, Identity, IdentityState, PrivilegedReason,
+    RecoveryCode, SecondFactorsReset, SelfServiceError, Session, WhoamiOutcome,
 };
 use crate::flow_view::Flow;
 use crate::web::urlencode;
@@ -152,26 +152,6 @@ pub async fn probe_oidc_provider_ids(clients: &KratosClients) -> Result<Vec<Stri
         .await
         .map_err(|e| anyhow::anyhow!("kratos provider probe body decode failed: {e}"))?;
     Ok(crate::flow_json::project(&flow).oidc_provider_ids())
-}
-
-/// Resolve the `?flow=` id into a [`FlowOutcome`]: `None` short-circuits to
-/// [`FlowOutcome::Init`]; otherwise [`get_flow`] runs and its [`FlowFetch`]
-/// (or transport error) is mapped to the matching variant.
-pub async fn resolve_flow(
-    clients: &KratosClients,
-    kind: FlowKind,
-    flow_id: Option<&str>,
-    cookie: &str,
-) -> FlowOutcome {
-    let Some(flow_id) = flow_id else {
-        return FlowOutcome::Init;
-    };
-    match get_flow(clients, kind, flow_id, cookie).await {
-        Ok(FlowFetch::Ok(flow)) => FlowOutcome::Ready(flow),
-        Ok(FlowFetch::Gone) => FlowOutcome::Reinit,
-        Ok(FlowFetch::PrivilegedRequired(reason)) => FlowOutcome::Privileged(reason),
-        Err(e) => FlowOutcome::Error(e),
-    }
 }
 
 /// Submit `method=code&email=…` to a verification flow's form action, so the
@@ -986,12 +966,13 @@ pub async fn admin_find_identity_by_email(
 
 /// List every session across all identities (admin view). Passes `expand=identity` so each row carries its
 /// owner (otherwise `session.identity = None` and the admin UI can't show who owns each session).
+/// The next token comes from the `Link: rel="next"` header.
 pub async fn admin_list_all_sessions(
     clients: &KratosClients,
     page_size: i64,
     page_token: Option<&str>,
     active: Option<bool>,
-) -> Result<Vec<Session>> {
+) -> Result<(Vec<Session>, Option<String>)> {
     let mut req = clients
         .kratos_admin
         .request(Method::GET, "/admin/sessions")
@@ -1003,10 +984,16 @@ pub async fn admin_list_all_sessions(
         req = req.query(&[("active", active.to_string())]);
     }
     let req = req.query(&[("expand", "identity"), ("expand", "devices")]);
-    send_json(req)
-        .await
-        .map(sessions)
-        .map_err(|e| anyhow::anyhow!("kratos admin list_sessions failed: {e}"))
+    async {
+        let resp = send(req).await?;
+        let next = next_link(resp.url(), resp.headers());
+        let page = sessions(json_body(resp).await?);
+        // An empty page ends the walk even if a `next` link came with it.
+        let next = next.filter(|_| !page.is_empty());
+        Ok((page, next))
+    }
+    .await
+    .map_err(|e: CallError| anyhow::anyhow!("kratos admin list_sessions failed: {e}"))
 }
 
 /// Revoke a single session by ID via the admin API. Unlike the public

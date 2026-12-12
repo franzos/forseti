@@ -171,6 +171,7 @@ admin-client-token-auth-private-key-jwt-hint = (подписанный JWT, бе
 admin-client-field-jwks = Открытые ключи (JWK Set)
 admin-client-field-jwks-uri = URL JWK Set
 admin-client-field-jwks-hint = Для private_key_jwt: вставьте открытый JWK Set клиента или укажите https-URL, по которому он доступен, но не оба. Ключи RSA от 2048 бит или ключи EC P-256.
+admin-client-field-jwks-hint-hydra = Для private_key_jwt: вставьте открытый JWK Set клиента. Ключи RSA от 2048 бит или ключи EC P-256. Hydra проверяет утверждения как RS256, если алгоритм подписи клиента не задан через административный API Hydra. Клиент, у которого там задан URL JWK Set, сохраняет его и не может дополнительно хранить ключи здесь.
 admin-client-field-request-uris = URI объектов запроса
 admin-client-field-request-uris-hint = Один https-URL на строку. Клиент может передавать request_uri только с одним из них и подписывает объекты запроса ключами выше.
 admin-client-field-token-lifespans = Время жизни токенов

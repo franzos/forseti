@@ -9,9 +9,9 @@ use axum_extra::extract::cookie::{Cookie, SameSite};
 use super::{KratosClients, Result, kratos};
 use crate::backend::IdentityBackend;
 use crate::backend::identity::{
-    BrowserSession, CourierStatus, FlowFetch, FlowInit, FlowKind, FlowOutcome, Identity,
-    IdentityState, RecoveryCode, SecondFactorsReset, SelfServiceError, Session, SessionOrigin,
-    WhoamiOutcome, browser_init_url,
+    BrowserSession, CourierStatus, FlowFetch, FlowInit, FlowKind, Identity, IdentityState,
+    RecoveryCode, SecondFactorsReset, SelfServiceError, Session, SessionOrigin, WhoamiOutcome,
+    browser_init_url,
 };
 use crate::config::AppConfig;
 use crate::flow_view::Flow;
@@ -97,15 +97,6 @@ impl IdentityBackend for KratosBackend {
         kratos::get_flow(&self.clients, kind, flow_id, cookie).await
     }
 
-    async fn resolve_flow(
-        &self,
-        kind: FlowKind,
-        flow_id: Option<&str>,
-        cookie: &str,
-    ) -> FlowOutcome {
-        kratos::resolve_flow(&self.clients, kind, flow_id, cookie).await
-    }
-
     async fn verify_known_email(&self, flow: &Flow, email: &str, cookie: &str) -> Result<()> {
         kratos::verify_known_email(&self.clients, flow, email, cookie).await
     }
@@ -155,7 +146,7 @@ impl IdentityBackend for KratosBackend {
         page_size: i64,
         page_token: Option<&str>,
         active: Option<bool>,
-    ) -> Result<Vec<Session>> {
+    ) -> Result<(Vec<Session>, Option<String>)> {
         kratos::admin_list_all_sessions(&self.clients, page_size, page_token, active).await
     }
 

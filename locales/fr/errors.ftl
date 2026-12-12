@@ -59,6 +59,10 @@ error-boundary-sso-failed-title = Échec de l'authentification unique
 error-boundary-sso-validation-failed-body = Cette tentative d'authentification n'a pas pu être validée. Recommencez à partir du lien SSO de votre organisation.
 error-boundary-sso-upstream-failed-body = Le service d'authentification est temporairement indisponible. Veuillez réessayer.
 error-boundary-sso-no-email-body = Le fournisseur d'identité n'a pas fourni d'adresse e-mail. Demandez à votre administrateur de mapper l'attribut e-mail sur la connexion SAML.
+error-boundary-provider-link-title = Fournisseur non associé
+error-boundary-provider-link-not-confirmed-body = Rien n'a été associé : cette connexion ne correspond pas au compte indiqué par le fournisseur, ou il ne s'agit pas d'une nouvelle connexion. Reconnectez-vous avec le fournisseur pour recommencer.
+error-boundary-provider-link-elsewhere-body = Ce compte du fournisseur est déjà associé à un autre compte, rien n'a donc été associé.
+error-boundary-provider-link-has-other-body = Votre compte est déjà associé à un autre compte chez ce fournisseur. Dissociez-le d'abord dans les paramètres, puis reconnectez-vous avec le fournisseur.
 
 # Page d'erreur en libre-service de Kratos (error.html), valeurs de repli définies dans Rust.
 error-page-generic-title = Une erreur s'est produite

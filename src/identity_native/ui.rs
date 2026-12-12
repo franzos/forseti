@@ -167,6 +167,8 @@ pub(super) struct Settings<'a> {
     pub(super) saved: bool,
     /// Settings flow handed over by a completed recovery.
     pub(super) handoff: Option<Handoff>,
+    /// A password change asks for the current password.
+    pub(super) current_password: bool,
     /// Configured upstream providers, each with whether the identity is linked to it.
     pub(super) providers: &'a [(&'a str, bool)],
     /// A password or a passkey: then any link may be removed; without, all but the last.
@@ -544,6 +546,14 @@ fn settings_nodes(settings: &Settings<'_>, nodes: &mut Vec<Node>, messages: &mut
 
     trait_nodes("profile", &settings.traits, false, nodes);
     nodes.push(method("profile", 1_070_003, "Save"));
+    if settings.current_password {
+        nodes.push(
+            input("password", "current_password", "password")
+                .required()
+                .attr("autocomplete", "current-password")
+                .label(label(9_000_004, "Current password")),
+        );
+    }
     nodes.push(password("new-password"));
     nodes.push(method("password", 1_070_003, "Save"));
     for &(id, linked) in settings.providers {
@@ -1140,6 +1150,7 @@ mod tests {
                 lookup,
                 saved,
                 handoff,
+                current_password: false,
                 providers: &[("playground", false)],
                 other_sign_in: true,
                 keys: Some(keys()),
@@ -1470,6 +1481,7 @@ mod tests {
                 lookup: Lookup::Offer,
                 saved: false,
                 handoff: Some(handoff()),
+                current_password: false,
                 providers: &[],
                 other_sign_in: true,
                 keys: None,
@@ -1603,6 +1615,7 @@ mod tests {
                     lookup: Lookup::Offer,
                     saved: false,
                     handoff: None,
+                    current_password: false,
                     providers,
                     other_sign_in,
                     keys: None,
@@ -1710,6 +1723,7 @@ mod tests {
                 lookup: Lookup::Offer,
                 saved: false,
                 handoff: None,
+                current_password: false,
                 providers: &[],
                 other_sign_in: true,
                 keys: None,
@@ -1725,6 +1739,52 @@ mod tests {
                 .collect();
             assert!(groups.is_empty(), "{groups:?}");
         }
+    }
+
+    #[test]
+    fn the_current_password_input_comes_before_the_new_one() {
+        let screen = |current_password| {
+            Screen::Settings(super::Settings {
+                traits: TRAITS,
+                totp: Totp::Enrolled,
+                lookup: Lookup::Offer,
+                saved: false,
+                handoff: None,
+                current_password,
+                providers: &[],
+                other_sign_in: true,
+                keys: None,
+            })
+        };
+        let names = |doc: &Value| -> Vec<String> {
+            doc["ui"]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|n| n["group"] == "password")
+                .map(|n| n["attributes"]["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let settings = case("settings_fresh", FlowKind::Settings);
+        let doc = native(&settings, &screen(true));
+        assert_eq!(names(&doc), ["current_password", "password", "method"]);
+        let nodes = doc["ui"]["nodes"].as_array().unwrap();
+        let current = nodes
+            .iter()
+            .find(|n| n["attributes"]["name"] == "current_password")
+            .unwrap();
+        assert_eq!(current["attributes"]["type"], "password");
+        assert_eq!(current["attributes"]["autocomplete"], "current-password");
+        assert_eq!(current["attributes"]["required"], true);
+        assert_eq!(current["meta"]["label"]["id"], 9_000_004);
+        let new = nodes
+            .iter()
+            .find(|n| n["attributes"]["name"] == "password")
+            .unwrap();
+        assert_eq!(new["attributes"]["autocomplete"], "new-password");
+
+        let doc = native(&settings, &screen(false));
+        assert_eq!(names(&doc), ["password", "method"]);
     }
 
     #[test]
@@ -1829,6 +1889,7 @@ mod tests {
                     lookup: Lookup::Offer,
                     saved: false,
                     handoff: None,
+                    current_password: false,
                     providers: &[],
                     other_sign_in: true,
                     keys: Some(Keys {

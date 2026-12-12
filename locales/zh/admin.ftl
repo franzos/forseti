@@ -171,6 +171,7 @@ admin-client-token-auth-private-key-jwt-hint = （签名 JWT，无密钥）
 admin-client-field-jwks = 公钥（JWK Set）
 admin-client-field-jwks-uri = JWK Set URL
 admin-client-field-jwks-hint = 用于 private_key_jwt：粘贴客户端的公开 JWK Set，或填写提供它的 https URL，二者只能选一。仅限 2048 位及以上的 RSA 密钥或 EC P-256 密钥。
+admin-client-field-jwks-hint-hydra = 用于 private_key_jwt：粘贴客户端的公开 JWK Set。仅限 2048 位及以上的 RSA 密钥或 EC P-256 密钥。除非通过 Hydra 管理 API 设置了客户端的签名算法，Hydra 按 RS256 校验断言。已在 Hydra 中设置 JWK Set URL 的客户端会保留该 URL，且不能在此再添加密钥。
 admin-client-field-request-uris = 请求对象 URI
 admin-client-field-request-uris-hint = 每行一个 https URL。客户端只能使用其中之一发送 request_uri，并用上方的密钥签名请求对象。
 admin-client-field-token-lifespans = 令牌有效期

@@ -29,7 +29,11 @@ mod settings;
 mod upstream;
 mod verification;
 
-pub(super) use upstream::{CallbackQuery, clear_state_cookie};
+#[cfg(test)]
+pub(super) use upstream::link_cookie;
+pub(super) use upstream::{
+    CallbackQuery, LINK_PATH, Landing, LinkRefusal, clear_link_cookie, clear_state_cookie,
+};
 
 /// Seal purposes for secrets kept in a flow's context; each is bound to the flow id.
 const SEAL_PENDING_TOTP: &str = "flow-pending-totp";
@@ -173,6 +177,17 @@ pub(super) struct Context {
     /// Sealed security-key ceremony: second factor or registration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) key_ceremony: Option<String>,
+    /// Login flow a provider sign-in started because an account holds the address the provider
+    /// verified; its page shows 1010016.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) link_hint: Option<LinkHint>,
+}
+
+/// The provider and address of a sign-in-to-link login flow.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct LinkHint {
+    pub(super) provider: String,
+    pub(super) address: String,
 }
 
 /// A flow row with its parsed context. Submit functions change `state` and `ctx`, then [`save`].
@@ -1103,6 +1118,13 @@ impl NativeBackend {
             password: false,
             links: std::collections::BTreeSet::new(),
         });
+        let current_password = match (kind, &rec.row.identity_id) {
+            (FlowKind::Settings, Some(id)) => {
+                let written_at = settings::password_written_at(self, id).await?;
+                settings::asks_current_password(rec, written_at.as_deref())
+            }
+            _ => false,
+        };
         let configured: Vec<&str> = self.upstream.ids().collect();
         let refreshable: Vec<&str> = configured
             .iter()
@@ -1259,6 +1281,7 @@ impl NativeBackend {
                     totp,
                     lookup,
                     saved: row.state == "success",
+                    current_password,
                     handoff,
                     providers: &link_states,
                     other_sign_in: person.password || person.passkey,
@@ -1277,8 +1300,19 @@ impl NativeBackend {
             requested_aal: row.requested_aal.as_deref(),
             refresh: row.refresh != 0,
         };
+        let hint = match kind {
+            FlowKind::Login if row.refresh == 0 && row.requested_aal.as_deref() != Some("aal2") => {
+                ctx.link_hint.as_ref()
+            }
+            _ => None,
+        };
+        let flow_messages: Vec<Message> = hint
+            .map(upstream::link_message)
+            .into_iter()
+            .chain(ctx.messages.iter().cloned())
+            .collect();
         let notes = ui::Notes {
-            flow: &ctx.messages,
+            flow: &flow_messages,
             nodes: &ctx.node_messages,
         };
         Ok(ui::document(&meta, &screen, notes))

@@ -66,6 +66,8 @@ pub(super) enum Notice {
     PasskeyRemoved,
     RecoveryCompleted,
     AddressChanged,
+    ProviderLinked,
+    ProviderUnlinked,
 }
 
 /// The sealed payload of a notice.
@@ -168,6 +170,14 @@ fn notice_mail(
         Notice::AddressChanged => (
             "Your email address was changed",
             format!("The email address of your {site} account was changed from this address"),
+        ),
+        Notice::ProviderLinked => (
+            "A sign-in provider was linked to your account",
+            format!("A sign-in provider was linked to your {site} account"),
+        ),
+        Notice::ProviderUnlinked => (
+            "A sign-in provider was unlinked from your account",
+            format!("A sign-in provider was unlinked from your {site} account"),
         ),
     };
     let at = DateTime::parse_from_rfc3339(created_at).map_or_else(
@@ -1027,7 +1037,7 @@ mod tests {
         );
     }
 
-    const EVERY_NOTICE: [Notice; 7] = [
+    const EVERY_NOTICE: [Notice; 9] = [
         Notice::PasswordChanged,
         Notice::SecondFactorAdded,
         Notice::SecondFactorRemoved,
@@ -1035,6 +1045,8 @@ mod tests {
         Notice::PasskeyRemoved,
         Notice::RecoveryCompleted,
         Notice::AddressChanged,
+        Notice::ProviderLinked,
+        Notice::ProviderUnlinked,
     ];
 
     async fn verified_row(backend: &NativeBackend, email: &str) -> IdentityRow {
@@ -1110,6 +1122,18 @@ mod tests {
         assert_eq!(
             body,
             "The password of your Test account was changed at 2026-12-09 14:03 UTC.\n\nIf this was not you, recover your account at http://localhost:3000/recovery\n"
+        );
+        let (subject, body) = notice_mail(
+            Notice::ProviderLinked,
+            "Test",
+            "http://localhost:3000",
+            None,
+            "2026-12-09T14:03:27.123456+00:00",
+        );
+        assert_eq!(subject, "A sign-in provider was linked to your account");
+        assert_eq!(
+            body,
+            "A sign-in provider was linked to your Test account at 2026-12-09 14:03 UTC.\n\nIf this was not you, recover your account at http://localhost:3000/recovery\n"
         );
     }
 

@@ -200,3 +200,131 @@ async fn rp_initiated_logout_renders_the_frontchannel_iframe() {
     oauth_delete_client(&id).await;
     user.cleanup().await;
 }
+
+/// Opens an RP-initiated logout for `id_token` in `user`'s browser and confirms it; the
+/// challenge and the confirmation POST's response.
+async fn confirm_logout(
+    user: &RegisteredUser,
+    id_token: &str,
+    post_logout: &str,
+    state: &str,
+) -> (String, reqwest::Response) {
+    let res = user
+        .manual_client
+        .get(format!("{}/oauth2/sessions/logout", oauth_public()))
+        .query(&[
+            ("id_token_hint", id_token),
+            ("post_logout_redirect_uri", post_logout),
+            ("state", state),
+        ])
+        .send()
+        .await
+        .expect("GET /oauth2/sessions/logout");
+    assert!(res.status().is_redirection(), "status {}", res.status());
+    let confirm = res.headers()[reqwest::header::LOCATION]
+        .to_str()
+        .expect("ascii Location")
+        .to_string();
+    assert!(
+        confirm.contains("/oauth/logout?logout_challenge="),
+        "{confirm}"
+    );
+    let body = user
+        .client
+        .get(&confirm)
+        .send()
+        .await
+        .expect("GET /oauth/logout")
+        .text()
+        .await
+        .expect("confirmation body");
+    let csrf = extract_input_value(&body, "_csrf").expect("_csrf on the confirmation page");
+    let challenge =
+        extract_input_value(&body, "logout_challenge").expect("logout_challenge on the page");
+    let res = user
+        .manual_client
+        .post(format!("{PORTAL}/oauth/logout"))
+        .form(&[
+            ("_csrf", csrf.as_str()),
+            ("logout_challenge", challenge.as_str()),
+        ])
+        .send()
+        .await
+        .expect("POST /oauth/logout");
+    (challenge, res)
+}
+
+/// Signs `user` in to the client through consent; the ID token.
+async fn id_token_of(
+    user: &RegisteredUser,
+    (id, secret, redirect): (&str, &str, &str),
+    auth_url: &str,
+) -> String {
+    let (consent, csrf, _) = drive_to_consent(&user.client, auth_url).await;
+    let code = consent_accept_chase_code(&user.manual_client, &csrf, &consent, &["openid"], true)
+        .await
+        .expect("authorization code");
+    exchange_code_for_tokens(id, secret, redirect, &code).await["id_token"]
+        .as_str()
+        .expect("id_token")
+        .to_string()
+}
+
+/// A logout hinting at a user who is still signed in is refused in another user's browser. Once
+/// that user's session is gone, the same logout ends nothing in that browser and continues to
+/// the client's registered `post_logout_redirect_uri` with `state`.
+#[tokio::test]
+async fn a_stale_hint_in_another_users_browser_continues_without_signing_them_out() {
+    assert!(
+        portal_reachable().await,
+        "portal not reachable at {PORTAL}: bring up the playground first"
+    );
+    let (id, secret, redirect) = oauth_create_test_client(&["openid"]).await;
+    let post_logout = "http://127.0.0.1:5555/logged-out";
+    oauth_set_client_post_logout_redirect_uris(&id, &[post_logout]).await;
+    let auth_url = oauth_auth_url(&id, &redirect, "openid", "");
+    let client = (id.as_str(), secret.as_str(), redirect.as_str());
+
+    let alice = register_test_user("stale-hint-a").await;
+    let bob = register_test_user("stale-hint-b").await;
+    let hint = id_token_of(&alice, client, &auth_url).await;
+    id_token_of(&bob, client, &auth_url).await;
+
+    let (_, res) = confirm_logout(&bob, &hint, post_logout, "st4te").await;
+    assert_eq!(res.status().as_u16(), 303);
+    assert_eq!(res.headers()[reqwest::header::LOCATION], "/error");
+    assert!(whoami_is_active(&alice.client).await);
+
+    kratos_admin_end_sessions(&alice.identity_id).await;
+    let (challenge, res) = confirm_logout(&bob, &hint, post_logout, "st4te").await;
+    assert!(res.status().is_success(), "status {}", res.status());
+    // Hydra answers 410 for an accepted request and 404 for a rejected one.
+    #[cfg(feature = "oauth-ory")]
+    assert_eq!(oauth_logout_request_status(&challenge).await.as_u16(), 404);
+    let reopened = bob
+        .manual_client
+        .get(format!("{PORTAL}/oauth/logout"))
+        .query(&[("logout_challenge", challenge.as_str())])
+        .send()
+        .await
+        .expect("GET /oauth/logout again");
+    assert_eq!(reopened.headers()[reqwest::header::LOCATION], "/error");
+    let base = res.url().clone();
+    let page = res.text().await.expect("continue page");
+    assert!(!page.contains("<iframe"), "{page}");
+    assert_eq!(
+        continue_target(&page, &base).map(String::from).as_deref(),
+        Some("http://127.0.0.1:5555/logged-out?state=st4te")
+    );
+
+    assert!(whoami_is_active(&bob.client).await);
+    let challenge = fresh_login_challenge(&bob.manual_client, &auth_url).await;
+    assert!(
+        oauth_login_request_skip(&challenge).await,
+        "the OP still remembers this browser's login"
+    );
+
+    oauth_delete_client(&id).await;
+    alice.cleanup().await;
+    bob.cleanup().await;
+}

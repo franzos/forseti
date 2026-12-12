@@ -92,7 +92,7 @@
         <span></span>
       {% endif %}
       {% if !next_page_token.is_empty() %}
-        <a href="/admin/sessions?page_token={{ next_page_token }}{% if active_only %}&active_only=1{% endif %}"
+        <a href="/admin/sessions?page_token={{ next_page_token|urlencode_strict }}{% if active_only %}&active_only=1{% endif %}"
            class="font-label-md text-label-md text-primary border border-outline-variant rounded-lg px-4 py-2 hover:bg-surface-container-high transition-colors">{{ chrome.t("admin-sessions-next") }} <span class="dir-flip">&rarr;</span></a>
       {% endif %}
     </div>

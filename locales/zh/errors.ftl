@@ -59,6 +59,10 @@ error-boundary-sso-failed-title = 单点登录失败
 error-boundary-sso-validation-failed-body = 本次登录尝试无法通过校验。请从你所在组织的 SSO 链接重新开始。
 error-boundary-sso-upstream-failed-body = 登录服务暂时不可用。请重试。
 error-boundary-sso-no-email-body = 身份提供方未提供邮箱地址。请让管理员在 SAML 连接上映射邮箱属性。
+error-boundary-provider-link-title = 未关联提供方
+error-boundary-provider-link-not-confirmed-body = 未关联任何内容：此次登录与提供方指向的账户不符，或这不是一次新的登录。请重新通过提供方登录以重新开始。
+error-boundary-provider-link-elsewhere-body = 此提供方账户已关联到另一个账户，因此未关联任何内容。
+error-boundary-provider-link-has-other-body = 您的账户已关联到此提供方的另一个账户。请先在设置中解除关联，然后再次通过提供方登录。
 
 # Kratos self-service error page (error.html), fallbacks set in Rust.
 error-page-generic-title = 出错了

@@ -1082,4 +1082,31 @@ mod tests {
             rows[0]
         );
     }
+
+    #[test]
+    fn next_link_encodes_the_page_token() {
+        use askama::Template as _;
+
+        let brand = crate::config::AppConfig::test_fixture().brand;
+        let html = super::IdentitiesListTemplate {
+            chrome: super::PageChrome::from_brand_with_admin(
+                brand,
+                String::new(),
+                String::new(),
+                true,
+                "en".parse().unwrap(),
+            ),
+            admin_active: super::AdminSection::Identities,
+            rows: Vec::new(),
+            filter_q: "x".into(),
+            next_page_token: "a+b/c=".into(),
+            has_prev: false,
+        }
+        .render()
+        .unwrap();
+        assert!(
+            html.contains(r#"href="/admin/identities?page_token=a%2Bb%2Fc%3D&q=x""#),
+            "{html}"
+        );
+    }
 }

@@ -14,7 +14,7 @@ use crate::extractors::OptionalSession;
 use crate::signed_cookie::unix_seconds_now;
 use crate::state::AppState;
 
-use super::reauth::{self, ReauthAsk, ReauthDecision, ReauthMark};
+use super::reauth::{self, ReauthAsk, ReauthDecision};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct OAuthLoginQuery {
@@ -217,14 +217,14 @@ pub(crate) async fn oauth_login(
     if !ask.is_empty() {
         let now_secs = unix_seconds_now();
         let now = chrono::Utc::now();
-        let mark = reauth_cookie
-            .decode(&state.cookie_secret, &headers_for_reauth, now_secs)
-            .and_then(|b| serde_json::from_slice::<ReauthMark>(&b).ok())
-            .filter(|m| m.c == challenge)
-            .map(|m| reauth::Mark {
-                prior_auth_time: reauth::parse_rfc3339(&m.t),
-                bounced_at: reauth::parse_rfc3339(&m.b),
-            });
+        let secure = state.cfg.self_.is_https();
+        let mark = reauth::read_mark(
+            &state.cookie_secret,
+            &headers_for_reauth,
+            secure,
+            &challenge,
+            now_secs,
+        );
         match reauth::decide(&ask, auth_time, now, mark) {
             ReauthDecision::Reauthenticate if prompt_none => {
                 return reject(
@@ -236,22 +236,21 @@ pub(crate) async fn oauth_login(
                 .await;
             }
             ReauthDecision::Reauthenticate => {
-                // Cookie payload, not a DB timestamp; parsed back by reauth::parse_rfc3339.
-                #[allow(clippy::disallowed_methods)]
-                let payload = serde_json::to_vec(&ReauthMark {
-                    c: challenge.clone(),
-                    t: auth_time.map(|t| t.to_rfc3339()).unwrap_or_default(),
-                    b: now.to_rfc3339(),
-                })
-                .unwrap_or_default();
-                let encoded = reauth_cookie.encode(&state.cookie_secret, &payload, now_secs);
+                let set_mark = reauth::mark_set_cookie(
+                    &state.cookie_secret,
+                    secure,
+                    &challenge,
+                    auth_time,
+                    now,
+                    now_secs,
+                );
                 let url = format!(
                     "/login?refresh=true&return_to={}&lang={}",
                     crate::web::urlencode(&self_login_url),
                     login_locale.language.as_str(),
                 );
                 let mut resp = Redirect::to(&url).into_response();
-                crate::web::append_set_cookie(&mut resp, Some(reauth_cookie.set_header(&encoded)));
+                crate::web::append_set_cookie(&mut resp, Some(set_mark));
                 return resp;
             }
             // The ask is satisfied; drop the mark once this flow finishes so
@@ -597,6 +596,9 @@ pub(crate) async fn oauth_register(
     let req = match state.oauth.get_login_request(&challenge).await {
         Ok(r) => r,
         Err(e) => {
+            if let Some(gone) = e.downcast_ref::<crate::backend::oauth::ChallengeGone>() {
+                return Redirect::to(&gone.redirect_to).into_response();
+            }
             tracing::error!(error = ?e, "hydra get_login_request failed");
             return Redirect::to("/error").into_response();
         }
@@ -1046,5 +1048,77 @@ mod pin_tests {
             resolve_pin_action(&db, "ident-5", "ghost", false).await,
             PinAction::Ignore
         ));
+    }
+}
+
+#[cfg(all(test, feature = "oauth-ory"))]
+mod handled_challenge_tests {
+    use axum::extract::{Query, State};
+    use axum::http::{HeaderMap, StatusCode, Uri, header};
+    use axum::response::{IntoResponse, Response};
+
+    use super::{OAuthLoginQuery, OAuthRegisterQuery, oauth_login, oauth_register};
+    use crate::extractors::OptionalSession;
+    use crate::state::AppState;
+
+    const GONE_URL: &str = "https://hydra.test/oauth2/auth?client_id=c&state=s";
+
+    /// State whose Hydra admin answers every request with a 410 for a handled challenge.
+    async fn state() -> AppState {
+        let app = axum::Router::new().fallback(|| async {
+            (
+                StatusCode::GONE,
+                axum::Json(serde_json::json!({ "redirect_to": GONE_URL })),
+            )
+                .into_response()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.hydra.admin_url = base;
+        let db = crate::db::test_pool().await;
+        let identity = crate::backend::build_identity(
+            &cfg,
+            &db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        );
+        AppState::for_test(cfg, db, identity, &[0x42; 32])
+    }
+
+    fn location(resp: &Response) -> &str {
+        resp.headers()[header::LOCATION].to_str().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_handled_challenge_sends_login_and_register_back_to_the_request_url() {
+        let state = state().await;
+        let resp = oauth_login(
+            State(state.clone()),
+            Query(OAuthLoginQuery {
+                login_challenge: "used".into(),
+                skip_org_join: None,
+                skip_username: None,
+            }),
+            Uri::from_static("/oauth/login?login_challenge=used"),
+            HeaderMap::new(),
+            OptionalSession::None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), GONE_URL);
+
+        let resp = oauth_register(
+            State(state),
+            Query(OAuthRegisterQuery {
+                login_challenge: "used".into(),
+            }),
+            Uri::from_static("/oauth/register?login_challenge=used"),
+            HeaderMap::new(),
+            OptionalSession::None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), GONE_URL);
     }
 }

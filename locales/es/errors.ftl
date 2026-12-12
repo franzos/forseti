@@ -59,6 +59,10 @@ error-boundary-sso-failed-title = Error en el inicio de sesión único
 error-boundary-sso-validation-failed-body = No se pudo validar este intento de inicio de sesión. Comience de nuevo desde el enlace de SSO de su organización.
 error-boundary-sso-upstream-failed-body = El servicio de inicio de sesión no está disponible temporalmente. Vuelva a intentarlo.
 error-boundary-sso-no-email-body = El proveedor de identidad no proporcionó una dirección de correo electrónico. Pida a su administrador que asigne el atributo de correo electrónico en la conexión SAML.
+error-boundary-provider-link-title = Proveedor no vinculado
+error-boundary-provider-link-not-confirmed-body = No se vinculó nada: este inicio de sesión no coincide con la cuenta que indicó el proveedor o no fue un inicio de sesión nuevo. Inicie sesión de nuevo con el proveedor para empezar otra vez.
+error-boundary-provider-link-elsewhere-body = Esta cuenta del proveedor ya está vinculada a otra cuenta, así que no se vinculó nada.
+error-boundary-provider-link-has-other-body = Su cuenta ya está vinculada a otra cuenta de este proveedor. Desvincúlela primero en la configuración y luego inicie sesión de nuevo con el proveedor.
 
 # Página de error de autoservicio de Kratos (error.html), alternativas establecidas en Rust.
 error-page-generic-title = Algo salió mal

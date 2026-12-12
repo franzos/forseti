@@ -329,7 +329,7 @@ fn acceptable_frontchannel_uri(raw: &str, redirect_uris: Option<&[String]>) -> b
             .any(|r| r.origin() == origin)
 }
 
-fn check_uris(c: &OAuthClient, method: &str) -> Result<(), ClientError> {
+fn check_uris(c: &OAuthClient, method: &str, allow_private: bool) -> Result<(), ClientError> {
     if let Some(uri) = c
         .frontchannel_logout_uri
         .as_deref()
@@ -351,6 +351,18 @@ fn check_uris(c: &OAuthClient, method: &str) -> Result<(), ClientError> {
     if http_backchannel && method == AUTH_NONE {
         return Err(ClientError::Invalid(
             "an http backchannel_logout_uri needs a confidential client",
+        ));
+    }
+    // Delivery refuses any other target, so the logout token would never arrive.
+    if let Some(uri) = c
+        .backchannel_logout_uri
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        && !assertion::is_fetchable_uri(uri, allow_private)
+    {
+        return Err(ClientError::Invalid(
+            "backchannel_logout_uri must be an absolute https URI without whitespace or \
+             fragment, and not a loopback or private address",
         ));
     }
     let uris = c.redirect_uris.iter().chain(&c.post_logout_redirect_uris);
@@ -570,7 +582,7 @@ fn uses_secret(method: &str) -> bool {
 
 /// Every registration rule; `allow_private` is `[oauth.cimd].allow_private_targets`.
 fn check(c: &OAuthClient, method: &str, allow_private: bool) -> Result<(), ClientError> {
-    check_uris(c, method)?;
+    check_uris(c, method, allow_private)?;
     check_types(c, method)?;
     check_signing_alg(c)?;
     check_keys(c, method, allow_private)?;
@@ -857,14 +869,17 @@ mod tests {
             Value::Null
         );
 
-        let created = create(&db, &p, input.clone()).await.unwrap();
+        // The fixture's backchannel_logout_uri is on 127.0.0.1.
+        let created = super::create(&db, &p, input.clone(), true).await.unwrap();
         assert_eq!(created.client_secret.as_deref().map(str::len), Some(40));
         let fetched = get(&db, FIXTURE_ID).await.unwrap().unwrap();
         assert_eq!(fetched.client_secret, None);
         assert_ne!(fetched.created_at, input.created_at);
         assert_ne!(fetched.extra["updated_at"], input.extra["updated_at"]);
 
-        let put = update(&db, &p, FIXTURE_ID, fetched.clone()).await.unwrap();
+        let put = super::update(&db, &p, FIXTURE_ID, fetched.clone(), true)
+            .await
+            .unwrap();
         assert_eq!(put.client_secret, None);
         let after = get(&db, FIXTURE_ID).await.unwrap().unwrap();
         assert_eq!(after.created_at, fetched.created_at);
@@ -1003,13 +1018,13 @@ mod tests {
             let mut c = client("x", AUTH_NONE);
             c.redirect_uris = Some(vec![uri.to_string()]);
             assert!(matches!(
-                check_uris(&c, AUTH_NONE),
+                check_uris(&c, AUTH_NONE, false),
                 Err(ClientError::Invalid(_))
             ));
             let mut c = client("x", AUTH_NONE);
             c.post_logout_redirect_uris = Some(vec![uri.to_string()]);
             assert!(matches!(
-                check_uris(&c, AUTH_NONE),
+                check_uris(&c, AUTH_NONE, false),
                 Err(ClientError::Invalid(_))
             ));
         }
@@ -1021,14 +1036,18 @@ mod tests {
 
     /// Whether create accepts `c`; an update of a stored client to `c` must agree.
     async fn store_accepts(db: &DbPool, c: OAuthClient) -> bool {
+        store_accepts_with(db, c, false).await
+    }
+
+    async fn store_accepts_with(db: &DbPool, c: OAuthClient, allow_private: bool) -> bool {
         let p = permits();
         let id = c.client_id.clone().unwrap();
-        let created = create(db, &p, c.clone()).await;
+        let created = super::create(db, &p, c.clone(), allow_private).await;
         let updated = match &created {
-            Ok(_) => update(db, &p, &id, c).await,
+            Ok(_) => super::update(db, &p, &id, c, allow_private).await,
             Err(_) => {
                 create(db, &p, client(&id, AUTH_BASIC)).await.unwrap();
-                update(db, &p, &id, c).await
+                super::update(db, &p, &id, c, allow_private).await
             }
         };
         delete(db, &id).await.unwrap();
@@ -1097,7 +1116,7 @@ mod tests {
             ),
         ];
         for (name, c) in accepted {
-            assert!(store_accepts(&db, c).await, "{name}");
+            assert!(store_accepts_with(&db, c, true).await, "{name}");
         }
         let refused = [
             (
@@ -1441,7 +1460,7 @@ mod tests {
         ] {
             let mut c = client("pub", AUTH_NONE);
             c.backchannel_logout_uri = Some(uri.to_string());
-            assert!(!store_accepts(&db, c).await, "{uri}");
+            assert!(!store_accepts_with(&db, c, true).await, "{uri}");
         }
         let mut c = client("pub", AUTH_NONE);
         c.backchannel_logout_uri = Some("https://rp.example/bcl".to_string());
@@ -1450,26 +1469,40 @@ mod tests {
         // A confidential client holding an http URI cannot switch to `none`.
         let mut conf = client("conf", AUTH_BASIC);
         conf.backchannel_logout_uri = Some("http://rp.example/bcl".to_string());
-        create(&db, &p, conf).await.unwrap();
+        super::create(&db, &p, conf, true).await.unwrap();
         let mut edit = get(&db, "conf").await.unwrap().unwrap();
         edit.token_endpoint_auth_method = Some(AUTH_NONE.to_string());
-        let err = update(&db, &p, "conf", edit).await.unwrap_err();
+        let err = super::update(&db, &p, "conf", edit, true)
+            .await
+            .unwrap_err();
         assert!(matches!(client_error(&err), Some(ClientError::Invalid(_))));
     }
 
     #[tokio::test]
-    async fn http_backchannel_allowed_for_confidential_clients() {
+    async fn backchannel_uri_must_be_fetchable() {
         let db = test_pool().await;
-        for method in [AUTH_BASIC, AUTH_POST] {
-            for uri in ["http://rp.example/bcl", "http://127.0.0.1:9999/bcl"] {
+        let private = [
+            "http://rp.example/bcl",
+            "http://127.0.0.1:9999/bcl",
+            "https://127.0.0.1/bcl",
+            "https://localhost/bcl",
+            "https://10.0.0.1/bcl",
+            "https://[::1]/bcl",
+        ];
+        for method in [AUTH_BASIC, AUTH_POST, ""] {
+            for uri in private {
                 let mut c = client("conf", method);
                 c.backchannel_logout_uri = Some(uri.to_string());
-                assert!(store_accepts(&db, c).await, "{method} {uri}");
+                assert!(!store_accepts(&db, c.clone()).await, "{method} {uri}");
+                assert!(store_accepts_with(&db, c, true).await, "{method} {uri}");
             }
+            let mut c = client("conf", method);
+            c.backchannel_logout_uri = Some("https://rp.example/bcl".to_string());
+            assert!(store_accepts(&db, c).await, "{method}");
+            let mut c = client("conf", method);
+            c.backchannel_logout_uri = Some(String::new());
+            assert!(store_accepts(&db, c).await, "{method} unset");
         }
-        let mut c = client("default-method", "");
-        c.backchannel_logout_uri = Some("http://rp.example/bcl".to_string());
-        assert!(store_accepts(&db, c).await);
     }
 
     #[tokio::test]
@@ -1568,7 +1601,11 @@ mod tests {
             {
                 let mut c = client("uris", AUTH_BASIC);
                 *field(&mut c) = Some((*uri).to_string());
-                assert_eq!(store_accepts(&db, c).await, want, "{name} {uri:?}");
+                assert_eq!(
+                    store_accepts_with(&db, c, true).await,
+                    want,
+                    "{name} {uri:?}"
+                );
             }
             let mut c = client("uris", AUTH_BASIC);
             *field(&mut c) = None;

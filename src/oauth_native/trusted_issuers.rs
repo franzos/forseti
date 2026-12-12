@@ -371,9 +371,9 @@ pub(super) async fn redeem(
     })
 }
 
-/// The requested scope within the row's and the client's, or all of both when nothing is
-/// requested. `openid` and the offline scopes are `invalid_scope`, and so is an empty row and
-/// client intersection or a request none of which is allowed.
+/// The requested scope within the row's and the client's, none when nothing is requested.
+/// `openid` and the offline scopes are `invalid_scope`, and so is an empty row and client
+/// intersection or a request none of which is allowed.
 fn granted_scope(
     row: &[String],
     client: &OAuthClient,
@@ -391,7 +391,7 @@ fn granted_scope(
         return Err(Invalid::Scope);
     }
     if requested.is_empty() {
-        return Ok(allowed.into_iter().cloned().collect());
+        return Ok(Vec::new());
     }
     let mut out: Vec<String> = Vec::new();
     for r in requested {

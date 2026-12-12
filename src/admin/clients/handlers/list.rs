@@ -198,3 +198,38 @@ pub async fn list(
         has_prev,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use askama::Template as _;
+
+    use super::*;
+
+    #[test]
+    fn next_link_encodes_the_page_token() {
+        let brand = crate::config::AppConfig::test_fixture().brand;
+        let html = ClientsListTemplate {
+            chrome: PageChrome::from_brand_with_admin(
+                brand,
+                String::new(),
+                String::new(),
+                true,
+                "en".parse().unwrap(),
+            ),
+            admin_active: AdminSection::Clients,
+            rows: Vec::new(),
+            filter_q: "app".into(),
+            filter_type: String::new(),
+            filter_verification: String::new(),
+            type_options: Vec::new(),
+            next_page_token: "a+b/c=".into(),
+            has_prev: false,
+        }
+        .render()
+        .unwrap();
+        assert!(
+            html.contains(r#"href="/admin/clients?page_token=a%2Bb%2Fc%3D&q=app""#),
+            "{html}"
+        );
+    }
+}

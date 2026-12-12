@@ -549,6 +549,29 @@ fn a_plain_object_keeps_the_query_and_the_openid_guard() {
 }
 
 #[test]
+fn a_plain_object_compares_client_id_and_response_type_only_when_present() {
+    let query = AuthorizeQuery::parse(&raw(&[("request", "x")]));
+    let claims = serde_json::json!({ "nonce": "from-object" });
+    let merged = merge(&query, &claims, false, "https://id.example.com", 0).unwrap();
+    assert_eq!(merged.get("client_id"), Some("app"));
+    assert_eq!(merged.get("response_type"), Some("code"));
+    assert_eq!(merged.get("nonce"), Some("from-object"));
+    for claims in [
+        serde_json::json!({ "client_id": "other" }),
+        serde_json::json!({ "response_type": "token" }),
+    ] {
+        assert_eq!(
+            merge(&query, &claims, false, "https://id.example.com", 0)
+                .unwrap_err()
+                .0,
+            ErrorCode::InvalidRequestObject
+        );
+    }
+    let claims = serde_json::json!({ "response_type": "code" });
+    assert!(merge(&query, &claims, true, "https://id.example.com", 0).is_err());
+}
+
+#[test]
 fn an_object_exp_at_i64_max_does_not_overflow() {
     let query = AuthorizeQuery::parse(&raw(&[("request", "x")]));
     let claims =

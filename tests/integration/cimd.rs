@@ -387,6 +387,33 @@ async fn cimd_confidential_doc_rejected() {
     );
 }
 
+/// No auth method property means `none`, and `response_types` only needs to
+/// contain `code`; the client is registered public with `["code"]` alone.
+#[tokio::test]
+async fn cimd_doc_without_auth_method_registers_a_public_code_client() {
+    assert!(portal_reachable().await);
+
+    let url = serve_cimd_doc(|d| {
+        d.as_object_mut()
+            .expect("doc object")
+            .remove("token_endpoint_auth_method");
+        d["response_types"] = serde_json::json!(["code", "token"]);
+    })
+    .await;
+    let (status, location, body) = shim_authorize(&url, "http://127.0.0.1:43211/callback").await;
+    assert_eq!(status, proceeds_status(), "body: {body}");
+    assert!(location.starts_with(&proceeds_location()), "got {location}");
+
+    let client = oauth_get_client_json(&url).await;
+    assert_eq!(client["token_endpoint_auth_method"], "none", "{client}");
+    assert_eq!(
+        client["response_types"],
+        serde_json::json!(["code"]),
+        "{client}"
+    );
+    cleanup_cimd_client(&url).await;
+}
+
 /// A conventional (non-URL) client_id passes straight through to Hydra with
 /// the query untouched — pre-registered clients never hit the CIMD machinery.
 #[tokio::test]

@@ -8,11 +8,13 @@
 use serde::Deserialize;
 
 use crate::backend::oauth::{LIFESPAN_FIELDS, OAuthClient};
+use crate::oauth::client_keys;
 
 /// The client field that picks the signing algorithm of the client's tokens on native OAuth.
 pub(super) const ID_TOKEN_ALG: &str = "id_token_signed_response_alg";
-/// The client's public JWK Set and its URL, on native OAuth.
+/// The client's public JWK Set.
 pub(super) const JWKS: &str = "jwks";
+/// The URL of the client's JWK Set, on native OAuth.
 pub(super) const JWKS_URI: &str = "jwks_uri";
 /// The client's registered request object URIs, on native OAuth.
 pub(super) const REQUEST_URIS: &str = "request_uris";
@@ -36,8 +38,8 @@ fn renders_grant(grant: &str) -> bool {
 
 const PRIVATE_KEY_JWT: &str = "private_key_jwt";
 
-/// The token endpoint auth methods the client forms list; `private_key_jwt` is listed on native
-/// OAuth builds only. Any other stored method renders as an extra option of its own.
+/// The token endpoint auth methods the client forms list. Any other stored method renders as an
+/// extra option of its own.
 const FORM_AUTH_METHODS: &[&str] = &[
     "client_secret_post",
     "client_secret_basic",
@@ -45,10 +47,41 @@ const FORM_AUTH_METHODS: &[&str] = &[
     PRIVATE_KEY_JWT,
 ];
 
-/// Whether this build lists `method` in the token endpoint auth method select.
+/// Whether the client forms list `method` in the token endpoint auth method select.
 pub(super) fn lists_auth_method(method: &str) -> bool {
     FORM_AUTH_METHODS.contains(&method)
-        && (cfg!(feature = "oauth-native") || method != PRIVATE_KEY_JWT)
+}
+
+/// The key rules the native store applies to a client, but the `jwks_uri` target check, for
+/// Hydra builds: at most one of `jwks` and `jwks_uri`, exactly one for `private_key_jwt`, and an
+/// inline set other than `stored`, the client's current one, under [`client_keys::check_set`].
+pub(super) fn check_keys(
+    c: &OAuthClient,
+    stored: Option<&serde_json::Value>,
+) -> Result<(), &'static str> {
+    // Hydra reports an unset set as `{}`.
+    let inline = c
+        .extra
+        .get(JWKS)
+        .filter(|v| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty()));
+    let remote = c
+        .extra
+        .get(JWKS_URI)
+        .filter(|v| !v.is_null() && v.as_str() != Some(""));
+    if inline.is_some() && remote.is_some() {
+        return Err("jwks and jwks_uri must not both be set");
+    }
+    if c.token_endpoint_auth_method.as_deref() == Some(PRIVATE_KEY_JWT)
+        && inline.is_none()
+        && remote.is_none()
+    {
+        return Err("private_key_jwt needs one of jwks and jwks_uri");
+    }
+    // A set stored through Hydra's API may break these rules; the edit form posts it back as is.
+    match inline {
+        Some(set) if Some(set) != stored => client_keys::check_set(set),
+        _ => Ok(()),
+    }
 }
 
 /// A token lifespans line that is not `field=value` with a known field, or repeats a field.
@@ -119,7 +152,7 @@ pub(crate) struct ClientForm {
     /// RS256 or ES256; rendered on native OAuth builds only.
     #[serde(default)]
     pub(super) id_token_signed_response_alg: String,
-    /// The client's public JWK Set as JSON; rendered on native OAuth builds only.
+    /// The client's public JWK Set as JSON.
     #[serde(default)]
     pub(super) jwks: String,
     /// URL of the client's JWK Set; rendered on native OAuth builds only.
@@ -283,16 +316,16 @@ impl ClientForm {
         }
         // The key and request URI fields are rendered with the stored values, so an empty one
         // clears it.
+        c.extra.remove(JWKS);
+        let jwks = self.jwks.trim();
+        if !jwks.is_empty() {
+            // Text that isn't JSON is kept as a string, which `check_keys` and the store refuse.
+            let set = serde_json::from_str(jwks)
+                .unwrap_or_else(|_| serde_json::Value::String(jwks.to_string()));
+            c.extra.insert(JWKS.to_string(), set);
+        }
         if cfg!(feature = "oauth-native") {
-            c.extra.remove(JWKS);
             c.extra.remove(JWKS_URI);
-            let jwks = self.jwks.trim();
-            if !jwks.is_empty() {
-                // Text that isn't JSON goes to the store as a string, which refuses it.
-                let set = serde_json::from_str(jwks)
-                    .unwrap_or_else(|_| serde_json::Value::String(jwks.to_string()));
-                c.extra.insert(JWKS.to_string(), set);
-            }
             let uri = self.jwks_uri.trim();
             if !uri.is_empty() {
                 c.extra.insert(
@@ -372,6 +405,8 @@ impl ClientForm {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+
     use super::*;
 
     fn form(frontchannel: &str) -> ClientForm {
@@ -643,9 +678,7 @@ mod tests {
             };
             assert_eq!(
                 lists_auth_method(method),
-                method != "client_secret_jwt"
-                    && method != "tls_client_auth"
-                    && (cfg!(feature = "oauth-native") || method != "private_key_jwt"),
+                method != "client_secret_jwt" && method != "tls_client_auth",
                 "{method}"
             );
             // The browser posts the selected option, listed or the stored value's own.
@@ -699,12 +732,11 @@ mod tests {
     }
 
     #[test]
-    fn saving_round_trips_the_client_keys_on_native() {
+    fn saving_round_trips_the_client_keys() {
         let set =
             serde_json::json!({ "keys": [{ "kty": "EC", "crv": "P-256", "x": "x", "y": "y" }] });
         let mut extra = serde_json::Map::new();
         extra.insert(JWKS.to_string(), set.clone());
-        extra.insert(JWKS_URI.to_string(), "https://rp.example/jwks".into());
         let stored = OAuthClient {
             extra,
             ..OAuthClient::default()
@@ -712,32 +744,225 @@ mod tests {
         // The edit form renders the stored values, so an unchanged save posts them back.
         let mut posted = form("");
         posted.jwks = serde_json::to_string_pretty(&set).unwrap();
-        posted.jwks_uri = "https://rp.example/jwks".to_string();
         let saved = posted.to_oauth2_client(Some(stored.clone())).unwrap();
         assert_eq!(saved.extra.get(JWKS), Some(&set));
-        assert_eq!(
-            saved.extra.get(JWKS_URI),
-            Some(&"https://rp.example/jwks".into())
-        );
 
-        let cleared = form("").to_oauth2_client(Some(stored.clone())).unwrap();
+        let cleared = form("").to_oauth2_client(Some(stored)).unwrap();
+        assert!(!cleared.extra.contains_key(JWKS));
         let not_json = ClientForm {
             jwks: "-----BEGIN PUBLIC KEY-----".to_string(),
             ..form("")
         }
         .to_oauth2_client(None)
         .unwrap();
+        assert_eq!(
+            not_json.extra.get(JWKS),
+            Some(&"-----BEGIN PUBLIC KEY-----".into())
+        );
+    }
+
+    #[test]
+    fn saving_round_trips_the_jwks_uri_on_native_only() {
+        let mut extra = serde_json::Map::new();
+        extra.insert(JWKS_URI.to_string(), "https://rp.example/jwks".into());
+        let stored = OAuthClient {
+            extra,
+            ..OAuthClient::default()
+        };
+        let mut posted = form("");
+        posted.jwks_uri = "https://rp.example/jwks".to_string();
+        let saved = posted.to_oauth2_client(Some(stored.clone())).unwrap();
+        assert_eq!(
+            saved.extra.get(JWKS_URI),
+            Some(&"https://rp.example/jwks".into())
+        );
+        let cleared = form("").to_oauth2_client(Some(stored.clone())).unwrap();
         if cfg!(feature = "oauth-native") {
-            assert!(!cleared.extra.contains_key(JWKS));
             assert!(!cleared.extra.contains_key(JWKS_URI));
-            assert_eq!(
-                not_json.extra.get(JWKS),
-                Some(&"-----BEGIN PUBLIC KEY-----".into())
-            );
         } else {
             assert_eq!(cleared.extra, stored.extra);
-            assert!(!not_json.extra.contains_key(JWKS));
+            let created = posted.to_oauth2_client(None).unwrap();
+            assert!(!created.extra.contains_key(JWKS_URI));
         }
+    }
+
+    #[test]
+    fn a_hydra_save_keeps_the_stored_jwks_uri_and_request_uris() {
+        let mut extra = serde_json::Map::new();
+        extra.insert(JWKS_URI.to_string(), "https://rp.example/jwks".into());
+        extra.insert(
+            REQUEST_URIS.to_string(),
+            serde_json::json!(["https://rp.example/r"]),
+        );
+        let stored = OAuthClient {
+            extra,
+            ..OAuthClient::default()
+        };
+        let mut posted = form("");
+        posted.token_endpoint_auth_method = PRIVATE_KEY_JWT.to_string();
+        posted.jwks = r#"{"keys":[{"kty":"RSA","n":"n","e":"AQAB"}]}"#.to_string();
+        let saved = posted.to_oauth2_client(Some(stored.clone())).unwrap();
+        if cfg!(feature = "oauth-ory") {
+            assert_eq!(saved.extra.get(JWKS_URI), stored.extra.get(JWKS_URI));
+            assert_eq!(
+                saved.extra.get(REQUEST_URIS),
+                stored.extra.get(REQUEST_URIS)
+            );
+        } else {
+            assert!(!saved.extra.contains_key(JWKS_URI));
+            assert!(!saved.extra.contains_key(REQUEST_URIS));
+        }
+    }
+
+    fn rsa_set() -> serde_json::Value {
+        let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0xC5; 256]);
+        serde_json::json!({ "keys": [{ "kty": "RSA", "kid": "k1", "n": n, "e": "AQAB" }] })
+    }
+
+    fn keyed(method: &str, jwks: Option<serde_json::Value>, jwks_uri: Option<&str>) -> OAuthClient {
+        let mut c = OAuthClient {
+            token_endpoint_auth_method: Some(method.to_string()),
+            ..OAuthClient::default()
+        };
+        if let Some(set) = jwks {
+            c.extra.insert(JWKS.to_string(), set);
+        }
+        if let Some(uri) = jwks_uri {
+            c.extra.insert(JWKS_URI.to_string(), uri.into());
+        }
+        c
+    }
+
+    #[test]
+    fn hydra_keys_follow_the_native_inline_rules() {
+        let check_keys = |c: &OAuthClient| check_keys(c, None);
+        let uri = Some("https://rp.example/jwks");
+        assert_eq!(
+            check_keys(&keyed(PRIVATE_KEY_JWT, Some(rsa_set()), None)),
+            Ok(())
+        );
+        assert_eq!(check_keys(&keyed(PRIVATE_KEY_JWT, None, uri)), Ok(()));
+        assert_eq!(
+            check_keys(&keyed("client_secret_basic", None, None)),
+            Ok(())
+        );
+        // Hydra reports an unset set as `{}`.
+        assert_eq!(
+            check_keys(&keyed(
+                "client_secret_basic",
+                Some(serde_json::json!({})),
+                uri
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            check_keys(&keyed(PRIVATE_KEY_JWT, Some(serde_json::json!({})), None)),
+            Err("private_key_jwt needs one of jwks and jwks_uri")
+        );
+        assert_eq!(
+            check_keys(&keyed(PRIVATE_KEY_JWT, Some(rsa_set()), uri)),
+            Err("jwks and jwks_uri must not both be set")
+        );
+        let mut private = rsa_set();
+        private["keys"][0]["d"] = "AQAB".into();
+        for set in [
+            private,
+            serde_json::json!("-----BEGIN PUBLIC KEY-----"),
+            serde_json::json!({ "keys": [{ "kty": "RSA", "n": "AQAB", "e": "AQAB" }] }),
+            serde_json::json!({ "keys": [{ "kty": "oct", "k": "c2VjcmV0" }] }),
+            serde_json::json!({ "keys": [] }),
+        ] {
+            assert!(
+                check_keys(&keyed(PRIVATE_KEY_JWT, Some(set.clone()), None)).is_err(),
+                "{set}"
+            );
+        }
+    }
+
+    /// What the Hydra-build create and update handlers send, and what `check_keys` says of it.
+    fn hydra_save(
+        posted: &ClientForm,
+        stored: Option<&OAuthClient>,
+    ) -> (OAuthClient, Result<(), &'static str>) {
+        let payload = posted.to_oauth2_client(stored.cloned()).unwrap();
+        let checked = check_keys(&payload, stored.and_then(|s| s.extra.get(JWKS)));
+        (payload, checked)
+    }
+
+    fn posting_keys(set: &serde_json::Value) -> ClientForm {
+        ClientForm {
+            token_endpoint_auth_method: PRIVATE_KEY_JWT.to_string(),
+            jwks: serde_json::to_string_pretty(set).unwrap(),
+            ..form("")
+        }
+    }
+
+    fn p384_set() -> serde_json::Value {
+        serde_json::json!({ "keys": [{ "kty": "EC", "crv": "P-384", "kid": "h", "x": "x", "y": "y" }] })
+    }
+
+    #[test]
+    fn a_stored_set_the_native_rules_refuse_saves_unchanged_only() {
+        let mut stored = keyed(PRIVATE_KEY_JWT, Some(p384_set()), None);
+        stored.client_name = Some("App".to_string());
+        let mut renamed = posting_keys(&p384_set());
+        renamed.name = "Renamed".to_string();
+        let (payload, checked) = hydra_save(&renamed, Some(&stored));
+        assert_eq!(checked, Ok(()));
+        assert_eq!(payload.client_name.as_deref(), Some("Renamed"));
+        assert_eq!(payload.extra.get(JWKS), Some(&p384_set()));
+
+        let mut changed = p384_set();
+        changed["keys"][0]["kid"] = "h2".into();
+        let (_, checked) = hydra_save(&posting_keys(&changed), Some(&stored));
+        assert_eq!(checked, Err("jwks keys must be RSA or EC P-256 keys"));
+
+        let (_, checked) = hydra_save(&posting_keys(&p384_set()), None);
+        assert_eq!(checked, Err("jwks keys must be RSA or EC P-256 keys"));
+    }
+
+    #[test]
+    fn adding_keys_to_a_client_with_a_stored_jwks_uri_is_refused_on_hydra() {
+        // Hydra reports the unset inline set as `{}`.
+        let mut stored = keyed(
+            PRIVATE_KEY_JWT,
+            Some(serde_json::json!({})),
+            Some("https://rp.example/jwks"),
+        );
+        stored.extra.insert(
+            REQUEST_URIS.to_string(),
+            serde_json::json!(["https://rp.example/r"]),
+        );
+        let (payload, checked) = hydra_save(&posting_keys(&rsa_set()), Some(&stored));
+        if cfg!(feature = "oauth-ory") {
+            assert_eq!(checked, Err("jwks and jwks_uri must not both be set"));
+            assert_eq!(payload.extra.get(JWKS_URI), stored.extra.get(JWKS_URI));
+            assert_eq!(
+                payload.extra.get(REQUEST_URIS),
+                stored.extra.get(REQUEST_URIS)
+            );
+        } else {
+            assert_eq!(checked, Ok(()));
+            assert!(!payload.extra.contains_key(JWKS_URI));
+        }
+    }
+
+    #[test]
+    fn a_new_set_with_a_shared_kid_or_too_large_is_refused() {
+        let mut shared = rsa_set();
+        let key = shared["keys"][0].clone();
+        shared["keys"].as_array_mut().unwrap().push(key);
+        let (_, checked) = hydra_save(&posting_keys(&shared), None);
+        assert_eq!(
+            checked,
+            Err("jwks holds two keys of one type with the same kid, or without a kid")
+        );
+
+        let mut large = rsa_set();
+        large["keys"][0]["x5u"] = "a".repeat(64 * 1024).into();
+        let stored = keyed(PRIVATE_KEY_JWT, Some(rsa_set()), None);
+        let (_, checked) = hydra_save(&posting_keys(&large), Some(&stored));
+        assert_eq!(checked, Err("jwks is larger than 64 KiB"));
     }
 
     #[test]

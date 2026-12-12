@@ -6,8 +6,9 @@ use axum::http::Uri;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::backend::IdentityBackend;
 use crate::backend::identity::{
-    Aal, AuthMethod, Credential, RecoveryAddress, SessionDevice, VerifiableAddress,
+    Aal, AuthMethod, Credential, FlowOutcome, RecoveryAddress, SessionDevice, VerifiableAddress,
 };
 
 const IDENTITY: &str = include_str!("../fixtures/kratos/identity.json");
@@ -676,13 +677,18 @@ async fn get_flow_maps_statuses_per_kind() {
         reply(500, "boom"),
     ])
     .await;
-    let c = &stub.clients;
+    let c = crate::ory::KratosBackend {
+        clients: Arc::new(KratosClients::new(
+            &stub.clients.kratos_public.base,
+            &stub.clients.kratos_admin.base,
+        )),
+        https: false,
+    };
     assert!(matches!(
-        resolve_flow(c, FlowKind::Login, None, "c=1").await,
+        c.resolve_flow(FlowKind::Login, None, "c=1").await,
         FlowOutcome::Init
     ));
-    let FlowOutcome::Ready(flow) = resolve_flow(c, FlowKind::Login, Some("f 1"), "c=1").await
-    else {
+    let FlowOutcome::Ready(flow) = c.resolve_flow(FlowKind::Login, Some("f 1"), "c=1").await else {
         panic!("a flow");
     };
     assert_eq!(
@@ -690,26 +696,26 @@ async fn get_flow_maps_statuses_per_kind() {
         "http://localhost:4433/self-service/login?flow=2ccf97f7-9c86-4349-bb57-c7b380bcca84"
     );
     assert!(matches!(
-        resolve_flow(c, FlowKind::Login, Some("f"), "").await,
+        c.resolve_flow(FlowKind::Login, Some("f"), "").await,
         FlowOutcome::Reinit
     ));
     assert!(matches!(
-        resolve_flow(c, FlowKind::Recovery, Some("f"), "").await,
+        c.resolve_flow(FlowKind::Recovery, Some("f"), "").await,
         FlowOutcome::Reinit
     ));
     assert!(matches!(
-        resolve_flow(c, FlowKind::Settings, Some("f"), "").await,
+        c.resolve_flow(FlowKind::Settings, Some("f"), "").await,
         FlowOutcome::Privileged(PrivilegedReason::Aal2Required)
     ));
     assert!(matches!(
-        resolve_flow(c, FlowKind::Settings, Some("f"), "").await,
+        c.resolve_flow(FlowKind::Settings, Some("f"), "").await,
         FlowOutcome::Privileged(PrivilegedReason::SessionRefresh)
     ));
     assert!(matches!(
-        resolve_flow(c, FlowKind::Login, Some("f"), "").await,
+        c.resolve_flow(FlowKind::Login, Some("f"), "").await,
         FlowOutcome::Reinit
     ));
-    let FlowOutcome::Error(e) = resolve_flow(c, FlowKind::Verification, Some("f"), "").await else {
+    let FlowOutcome::Error(e) = c.resolve_flow(FlowKind::Verification, Some("f"), "").await else {
         panic!("an error");
     };
     assert_eq!(
@@ -1060,7 +1066,8 @@ async fn admin_sessions_get_list_and_revoke() {
         err.to_string(),
         "kratos admin get_session failed: error in response: status code 404 Not Found"
     );
-    let page = admin_list_all_sessions(c, 2, None, None).await.unwrap();
+    let (page, next) = admin_list_all_sessions(c, 2, None, None).await.unwrap();
+    assert_eq!(next, None);
     assert_eq!(
         page.iter()
             .map(|s| (s.email(), s.devices.as_ref().map(Vec::len)))
@@ -1101,6 +1108,36 @@ async fn admin_sessions_get_list_and_revoke() {
     );
     seen[5].assert("DELETE", "/adm/admin/sessions/s+b", None);
     seen[5].assert_no_body();
+}
+
+#[tokio::test]
+async fn admin_list_all_sessions_reads_the_next_link() {
+    let first = Reply {
+        link: Some("</admin/sessions?page_size=2&page_token=t%2B1%2F2>; rel=\"next\""),
+        ..ok(SESSIONS_PAGE)
+    };
+    let empty_with_next = Reply {
+        link: Some("</admin/sessions?page_size=2&page_token=t3>; rel=\"next\""),
+        ..ok("[]")
+    };
+    let stub = Stub::new(vec![first, ok(SESSIONS_PAGE), empty_with_next]).await;
+    let c = &stub.clients;
+    let (page, next) = admin_list_all_sessions(c, 2, None, None).await.unwrap();
+    assert_eq!(page.len(), 2);
+    assert_eq!(next.as_deref(), Some("t+1/2"));
+    let (page, next) = admin_list_all_sessions(c, 2, next.as_deref(), None)
+        .await
+        .unwrap();
+    assert_eq!((page.len(), next), (2, None));
+    let (page, next) = admin_list_all_sessions(c, 2, None, None).await.unwrap();
+    assert!(page.is_empty());
+    assert_eq!(next, None, "an empty page ends the walk");
+    let seen = stub.seen();
+    seen[1].assert(
+        "GET",
+        "/adm/admin/sessions",
+        Some("page_size=2&page_token=t%2B1%2F2&expand=identity&expand=devices"),
+    );
 }
 
 // --- identities -----------------------------------------------------------------

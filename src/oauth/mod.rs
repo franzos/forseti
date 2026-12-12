@@ -13,6 +13,7 @@ pub(crate) mod cimd;
 pub(crate) mod cimd_fetch;
 #[cfg(feature = "oauth-ory")]
 pub(crate) mod cimd_shim;
+pub(crate) mod client_keys;
 pub(crate) mod consent;
 pub(crate) mod continue_nav;
 pub(crate) mod device;

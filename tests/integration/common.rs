@@ -2566,6 +2566,20 @@ pub async fn next_hop(resp: reqwest::Response) -> Option<reqwest::Url> {
     continue_target(&resp.text().await.ok()?, &base)
 }
 
+/// Start an `/oauth2/auth` chain on the redirect-less client and return the
+/// first `login_challenge` Hydra hands out.
+pub async fn fresh_login_challenge(client: &reqwest::Client, auth_url: &str) -> String {
+    let mut resp = client.get(auth_url).send().await.expect("authorize");
+    for _ in 0..10 {
+        let next = next_hop(resp).await.expect("authorize chain continues");
+        if let Some(c) = extract_query_param(next.as_str(), "login_challenge") {
+            return c;
+        }
+        resp = client.get(next).send().await.expect("follow hop");
+    }
+    panic!("no login_challenge in the authorize chain");
+}
+
 /// The declarative-refresh target of an `oauth/continue.html` body, or `None`
 /// if this isn't a handoff document. For callers that already hold the body,
 /// or that drive a redirect-following client and only need the one extra hop.
@@ -3213,9 +3227,10 @@ pub async fn refresh_tokens(
 }
 
 /// Change the signed-in user's password through a Kratos settings flow in
-/// `client`'s browser.
+/// `client`'s browser. Kratos asks for no current password, so `_current` is
+/// not sent.
 #[cfg(feature = "identity-ory")]
-pub async fn kratos_change_password(client: &Client, new_password: &str) {
+pub async fn kratos_change_password(client: &Client, _current: &str, new_password: &str) {
     let res = client
         .get(format!("{KRATOS_PUBLIC}/self-service/settings/browser"))
         .header("Accept", "application/json")

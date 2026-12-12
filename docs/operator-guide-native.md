@@ -16,7 +16,7 @@ For the build without Hydra, use `--features identity-native,oauth-native` and `
 
 ## What it replaces and what it leaves out
 
-There is no Kratos container, no Kratos config file, no Kratos courier and no audit webhook. Forseti serves `/self-service/*` itself, sends verification and recovery codes and [notice mail](#notice-mail) through `[email]`, and writes the flow audit rows (`identity.created`, `auth.login`, `password.changed`, `password.recovered`, `verification.completed`, `profile.updated`, `mfa.*`, `identity.oidc.linked`, `identity.oidc.unlinked`) directly, with the request's IP and user agent. A password change revokes the identity's other sessions and ends the OP sessions and grants of its other browsers in-process, as the `password.changed` webhook does on the Ory build.
+There is no Kratos container, no Kratos config file, no Kratos courier and no audit webhook. Forseti serves `/self-service/*` itself, sends verification and recovery codes and [notice mail](#notice-mail) through `[email]`, and writes the flow audit rows (`identity.created`, `auth.login`, `password.changed`, `password.recovered`, `verification.completed`, `profile.updated`, `mfa.*`, `identity.oidc.linked`, `identity.oidc.unlinked`) directly, with the request's IP and user agent. A password change revokes the identity's other sessions and ends the OP sessions and grants of its other browsers in-process, as the `password.changed` webhook does on the Ory build. A grant whose login session had already ended, for example by signing out, stays until the user revokes the app at `/settings/authorized-apps` or its refresh tokens expire.
 
 Upstream sign-in runs against the providers listed in `[[identity.oidc_providers]]` (see [Upstream sign-in providers](#upstream-sign-in-providers)), and Enterprise SAML SSO works as on the Ory build (see [SAML SSO](#saml-sso)).
 
@@ -26,6 +26,14 @@ Not available on the native build:
 - Passwordless sign-in by emailed code. Passwordless sign-in is by passkey (see [Passkeys and security keys](#passkeys-and-security-keys)).
 - `forseti-config`: there are no Kratos or Hydra files to lint or edit.
 - Moving existing Kratos identities over. The native build is for fresh installs.
+
+### Differs from the Kratos build
+
+- Backup codes are shown once, when they are generated, and only an account with TOTP or a security key gets them. A code is 24 characters (see [Sessions](#sessions)).
+- Settings, recovery and verification flows expire after 15 minutes; on the Kratos build they last Kratos's default of an hour. Login and registration flows last 10 minutes on both.
+- A password change asks for the current password (see [Sessions](#sessions)).
+- Entering a mailed recovery code ends every session of the identity. On the Kratos build the other sessions end when the new password is set, through the `password.changed` webhook.
+- A TOTP, backup code set or security key disabled after 100 consecutive failures stays disabled through a mailed recovery; without another working second factor, the way back is an admin (see [Consecutive failures](#consecutive-failures)).
 
 ## Configuration
 
@@ -58,7 +66,7 @@ client_secret_env = "FORSETI_GOOGLE_CLIENT_SECRET"
 # scopes = ["openid", "email", "profile"]
 ```
 
-- `session_lifespan_hours`: native build only. A sign-in session and its cookie end this many hours after sign-in, whether or not the session is in use. Default `24`; Forseti refuses to boot with `0` or with more than `8760` (one year).
+- `session_lifespan_hours`: native build only. A sign-in session and its cookie end this many hours after the last sign-in, re-authentication or second-factor step, whether or not the session is in use. Default `24`; Forseti refuses to boot with `0` or with more than `8760` (one year).
 - `password_min_length`: native build only. Shortest accepted password, in characters after NFC normalisation. Default `15`, the NIST SP 800-63B-4 3.1.1.2 minimum for a password used as the only factor; values down to `8` fit only where accounts have a second factor. An install without the key requires 15 characters for new passwords; the minimum applies at registration and password change, so stored passwords shorter than it still sign in. Forseti refuses to boot with a value below `8` or above `256`, the maximum password length. Passwords are normalised to Unicode NFC (NIST SP 800-63B-4 3.1.1.2) before the length check, the breach lookup, hashing and verification, so a composed `é` and an `e` followed by a combining accent are the same password.
 - `password_breach_check`: native build only. When `true`, a new password is checked against the HaveIBeenPwned range API: Forseti sends the first five hex characters of the password's SHA-1 (with the `Add-Padding` header) and rejects the password if the rest of the hash is in the answer. The lookup times out after 2 s and a failed lookup lets the password through. Default `true`; set `false` for an install that must not reach `api.pwnedpasswords.com`.
 - `login_ip_rate_per_minute`, `login_ip_rate_per_hour`: native build only. Sign-in form submits per client IP (resolved through `[proxy]`); past either bucket the answer is a plain `429` with `Retry-After`. Defaults `20` and `200`, clamped to `1000` and `10000`; `0` turns a bucket off.
@@ -74,13 +82,13 @@ client_secret_env = "FORSETI_GOOGLE_CLIENT_SECRET"
 
 ## `cookie_secret` is key material
 
-On the native build every identity key is derived from `[security].cookie_secret`: the AES-256-GCM key that encrypts stored TOTP secrets, pending enrolment secrets, pending WebAuthn challenges and queued mail payloads, and the HMAC keys for verification and recovery codes, backup codes and logout links. Losing the secret, or replacing it without the rotation below, means:
+On the native build every identity key is derived from `[security].cookie_secret`: the AES-256-GCM key that encrypts stored TOTP secrets, pending enrolment secrets, pending WebAuthn challenges and queued mail payloads, and the HMAC keys for verification and recovery codes, MAC-stored backup codes and logout links. Losing the secret, or replacing it without the rotation below, means:
 
 - every enrolled authenticator stops working (the stored TOTP secrets no longer decrypt), so every TOTP user needs an admin recovery code and a fresh enrolment;
-- outstanding verification and recovery codes, backup codes and logout links stop matching;
+- outstanding verification and recovery codes, MAC-stored backup codes and logout links stop matching;
 - queued mail no longer decrypts and is abandoned unsent.
 
-Passwords, sessions, passkeys and security keys survive: password hashes are Argon2id PHC strings, session tokens are stored as plain SHA-256 hashes, and a WebAuthn key is stored as its public key. Back the secret up with the database, and treat losing it like losing the database. With the built-in OAuth server the token signing key is sealed under the same secret, and a secret it no longer opens under stops Forseti at boot; see [`cookie_secret` and the signing key](./operator-guide-native-oauth.md#cookie_secret-and-the-signing-key).
+Passwords, sessions, passkeys, security keys and hashed backup codes survive: password hashes are Argon2id PHC strings, session tokens are stored as plain SHA-256 hashes, a WebAuthn key is stored as its public key, and a backup code set is stored as SHA-256 hashes over the identity id and each code. Back the secret up with the database, and treat losing it like losing the database. With the built-in OAuth server the token signing key is sealed under the same secret, and a secret it no longer opens under stops Forseti at boot; see [`cookie_secret` and the signing key](./operator-guide-native-oauth.md#cookie_secret-and-the-signing-key).
 
 ### Rotating the secret
 
@@ -89,14 +97,14 @@ Passwords, sessions, passkeys and security keys survive: password hashes are Arg
 1. Set `cookie_secret = ["<old>", "<new>"]` on every instance and restart it. Nothing is made under `new` yet, but every instance can now verify it.
 2. Set `cookie_secret = ["<new>", "<old>"]` on every instance and restart it. Every instance now seals, signs and MACs under `new`.
 3. Run `forseti reseal` with the same config. It rewrites the stored TOTP secrets and the payloads of queued mail under `new`, and with the built-in OAuth server the sealed signing keys.
-4. Ask users with backup codes to regenerate them in their settings.
+4. Ask users with MAC-stored backup codes to regenerate them in their settings.
 5. Set `cookie_secret = ["<new>"]` on every instance and restart it.
 
 `forseti reseal` prints one line per store, `reseal: <store>: <n> resealed, <n> unchanged, <n> unreadable, <n> changed concurrently`, and exits 0. A row already sealed under the first entry is not written, so running it again is safe. A row that opens under no entry is counted as unreadable and left as it is; the verb walks every store, then exits 1. Each row is written only if it still holds the value that was read; a row a running instance rewrote in between (a TOTP sign-in during the run, for example) is counted as changed concurrently and may still be sealed under `old`, and the verb exits 1. Run it again until it exits 0 before step 5. Run it after every instance has restarted in step 2: an instance still on `["<old>", "<new>"]` keeps sealing under `old`.
 
 What step 5 ends:
 
-- Backup codes are MACs and can't be rewritten. Codes made before step 2 verify while `old` is in the list and stop working when it is dropped, hence step 4.
+- Backup codes come in two stored formats. Forseti generates 24-character codes stored as SHA-256 hashes, which survive the rotation. Sets of 12-character codes generated before that format are stored as MACs, which can't be rewritten: their codes verify while `old` is in the list and stop working when it is dropped, hence step 4. Such a set keeps working until its codes are used up or the user regenerates it. `identity_credentials.config` of kind `lookup_secret` shows the format: hashed entries start with `sha256:`.
 - Verification and recovery codes made before step 2 stop matching, and so does the logout link of a page rendered before it. Codes are short-lived, and every page renders its logout link again.
 - Signed cookies are not signed again when they are read, so a cookie signed under `old` and not set since stops verifying: the browser forgets its remembered accounts (`forseti_known_accounts`) and its active organization, and a form opened before step 2 fails its CSRF check once. The session cookie is not signed, so sessions survive.
 - Pending flow state (enrolment secrets, WebAuthn challenges, upstream sign-in state) is not resealed; it expires with its flow.
@@ -109,28 +117,31 @@ Mail is a hard requirement, and it shapes the bootstrap. There is no admin seedi
 
 ### Notice mail
 
-Besides codes, the native build mails a plain-text notice with no code and no sign-in link when an account changes: a password change, a TOTP or security key added or removed (including an admin [second-factor reset](#second-factor-reset)), a passkey added or removed, a completed recovery (mailed or admin code), and an address change. The notice goes to the account's address at the time of the change; for an address change it goes to the old address, once the new one is confirmed. The text is English and names the change, `[brand].name`, the time in UTC and `<[self].url>/recovery` for an owner who did not make the change. The address-change notice, which goes to the old address while recovery mails the new one, names `[brand].support_email` instead, or the administrator of `[brand].name` when that is not set.
+Besides codes, the native build mails a plain-text notice with no code and no sign-in link when an account changes: a password change, a TOTP, security key or backup code set added or removed (including an admin [second-factor reset](#second-factor-reset)), a passkey added or removed, a sign-in provider linked or unlinked at `/settings/linked-providers` or linked by [signing in to link](#upstream-sign-in-providers), a completed recovery (mailed or admin code), and an address change. The notice goes to the account's address at the time of the change; for an address change it goes to the old address, once the new one is confirmed. The text is English and names the change, `[brand].name`, the time in UTC and `<[self].url>/recovery` for an owner who did not make the change. The address-change notice, which goes to the old address while recovery mails the new one, names `[brand].support_email` instead, or the administrator of `[brand].name` when that is not set.
 
 | Change | Subject |
 |---|---|
 | Password | Your password was changed |
-| TOTP or security key added | A second factor was added to your account |
-| TOTP or security key removed | A second factor was removed from your account |
+| TOTP, security key or backup codes added | A second factor was added to your account |
+| TOTP, security key or backup codes removed | A second factor was removed from your account |
 | Passkey added | A passkey was added to your account |
 | Passkey removed | A passkey was removed from your account |
+| Provider linked | A sign-in provider was linked to your account |
+| Provider unlinked | A sign-in provider was unlinked from your account |
 | Recovery completed | Your account was recovered |
 | Address changed | Your email address was changed |
 
-No notice goes to an address that is not verified, and none for backup codes, a never-verified account reset by recovery, or an account deletion. A password set on the recovery handoff page sends no second notice after the recovery one. A notice is queued after the change is stored; when queueing fails, the change stands and the failure is logged at `warn`. Notices go through the same outbox and retries as codes but do not expire.
+A new backup code set that replaces an earlier one sends one "added" notice. Removing the last TOTP or security key also deletes the backup codes and sends one "removed" notice. The provider notices do not name the provider. No notice goes to an address that is not verified, and none for a never-verified account reset by recovery, or an account deletion. A password set on the recovery handoff page sends no second notice after the recovery one. A notice is queued after the change is stored; when queueing fails, the change stands and the failure is logged at `warn`. Notices go through the same outbox and retries as codes but do not expire.
 
 ## Sessions
 
 | Property | Value |
 |---|---|
 | Cookie | `forseti_session`, or `__Host-forseti_session` when `[self].url` is https; `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` on https, no `Domain` |
-| Lifespan | `[identity].session_lifespan_hours` (default 24), absolute: counted from sign-in, not extended by use |
+| Lifespan | `[identity].session_lifespan_hours` (default 24), absolute: counted from the last authentication (sign-in, re-authentication or second-factor step), not extended by use |
 | Privileged window | `[identity].privileged_session_minutes` (default 15). Changing the email address, password, TOTP or backup codes, adding or removing a passkey or security key, or linking or unlinking a provider, after it lapses sends the browser to a re-authentication first, with the password, a passkey or a linked `oidc` provider; a name change does not need it |
-| Second factor | An identity with TOTP or a security key gets AAL2 only after a TOTP code, a security key or a backup code; until then pages that need a session send it to the step-up. A passkey sign-in is AAL1 and does not replace it. Stepping up moves the session to a new token |
+| Current password | A password change on an account that has a password also asks for the current password (ASVS 5.0 6.2.3), inside the privileged window. A missing or wrong one answers as a wrong password at re-authentication does (message `4000006`, on the field) and counts against the same per-address limit and [consecutive-failure](#consecutive-failures) count; the audit row is `password.changed`, marked failed, with the reason. An account without a password sets its first one without it, and so does the recovery handoff page until a password is saved on it. The Ory build does not ask for it |
+| Second factor | An identity with TOTP or a security key gets AAL2 only after a TOTP code, a security key or a backup code; until then pages that need a session send it to the step-up. A passkey sign-in is AAL1 and does not replace it. Stepping up, and a re-authentication, move the session to a new token; the session id stays. A backup code set is ten single-use codes of 24 characters (120 bits), shown as six groups of four; case, spaces and dashes are ignored when one is entered |
 
 The session token is 32 random bytes; the database keeps its SHA-256 hash. Each session records its AAL, the methods used with their times, and the client IP (resolved through `[proxy]`) and user agent seen at sign-in. Revoking a session at `/settings/sessions` or `/admin/sessions` takes effect on the next request. Disabling an identity at `/admin/identities/{id}` revokes its sessions in the same step, and enabling it again restores none of them.
 
@@ -199,17 +210,17 @@ The per-address code-guess limit has the same property: anyone who can start a v
 
 ### Consecutive failures
 
-The database also counts consecutive failed attempts per account and authenticator: password (sign-in and re-authentication), TOTP, backup codes, and WebAuthn (security keys and passkey re-authentication). These counts are shared by every instance.
+The database also counts consecutive failed attempts per account and authenticator: password (sign-in, re-authentication and the current password at a password change), TOTP, backup codes, and WebAuthn (security keys and passkey re-authentication). These counts are shared by every instance.
 
 - From the 10th failure in a row each further attempt waits: 1 minute, doubling to at most 1 hour. At the 100th the authenticator is disabled.
 - An attempt is counted as it starts, so parallel attempts cannot get past a wait. A successful attempt resets the count, and one that never gets checked (hashing at capacity, an error) is taken back.
 - An attempt refused while waiting or disabled is not counted, and refused even with the right password or code.
 - An attempt with an authenticator the account does not have is not counted. Setting a password, enrolling or removing TOTP, generating or deleting backup codes, and adding or removing a passkey or security key start that authenticator's count afresh.
 - A refused password attempt runs the same Argon2 verify as a wrong password and gets the same answer (message `4000006`), so it does not tell whether the account exists. A refused second factor or passkey re-authentication answers with message `9000001` while waiting and `9000003` ("This sign-in method is disabled after too many failed attempts...") once disabled.
-- The audit row is `auth.login_failed` with reason `throttled` (waiting) or `disabled`.
+- The audit row is `auth.login_failed`, or `password.changed` marked failed for the current password at a password change, with reason `throttled` (waiting) or `disabled`.
 - Addresses without an account are not counted here, only by the per-address limit above. A passkey sign-in is not counted either: its assertion names an account only once the signature verifies.
 
-A completed recovery, by mailed code or [admin recovery code](#admin-recovery-codes), clears every count of the identity; that is the way back from a disabled password. A [second-factor reset](#second-factor-reset) clears the TOTP, backup-code and WebAuthn counts. Anyone who knows an address can run its password count to 100 and keep password sign-in disabled until the owner recovers; passkeys and provider sign-in keep working meanwhile.
+A recovery by mailed code clears the password count only; that is the way back from a disabled password. A disabled TOTP, backup code set or WebAuthn count stays disabled through it (NIST SP 800-63B-4 3.2.2): the user signs in with another second factor of the account, or an admin issues an [admin recovery code](#admin-recovery-codes), which clears every count of the identity, or runs a [second-factor reset](#second-factor-reset), which clears the TOTP, backup-code and WebAuthn counts. Anyone who knows an address can run its password count to 100 and keep password sign-in disabled until the owner recovers; passkeys and provider sign-in keep working meanwhile.
 
 ## Background workers and `/readyz`
 
@@ -226,11 +237,11 @@ The native backend owns nine tables in Forseti's database: `identities`, `identi
 
 ## Admin recovery codes
 
-On `/admin/identities/{id}`, an admin can mint a recovery code (`POST /admin/identities/{id}/recovery`). On the native build this creates a recovery flow that no browser holds yet and an 8-character code for it; nothing is mailed, and the identity's earlier recovery codes stop working. A disabled identity gets no code: enable it first. The admin hands over the link (`<self>/self-service/recovery?flow=<id>`) and the code out of band. Opening the link takes nothing, so a chat preview or mail scanner that fetches it leaves it usable, and the page shows no account data. The first browser to submit on the page takes the flow; any other browser gets the expired-flow page. Entering the code (5 guesses, 15 minutes; the per-address code-guess limit does not apply) signs the user in at AAL1 and opens the password page within the privileged window. An identity with a second factor still steps up before settings open, with TOTP, a security key or a backup code, so a recovery code does not get a user past a lost authenticator without backup codes. That case needs a second-factor reset (below).
+On `/admin/identities/{id}`, an admin can mint a recovery code (`POST /admin/identities/{id}/recovery`). On the native build this creates a recovery flow that no browser holds yet and an 8-character code for it; nothing is mailed, and the identity's earlier recovery codes stop working. A disabled identity gets no code: enable it first. The admin hands over the link (`<self>/self-service/recovery?flow=<id>`) and the code out of band. Opening the link takes nothing, so a chat preview or mail scanner that fetches it leaves it usable, and the page shows no account data. The first browser to submit on the page takes the flow; any other browser gets the expired-flow page. Entering the code (5 guesses, 15 minutes; the per-address code-guess limit does not apply) signs the user in at AAL1 and opens the password page within the privileged window. An identity with a second factor still steps up before settings open, with TOTP, a security key or a backup code, so a recovery code does not get a user past a lost authenticator without backup codes. That case needs a second-factor reset (below). Entering the code clears every [consecutive-failure](#consecutive-failures) count of the identity, so a second factor disabled after 100 failures works again; a mailed recovery code clears only the password count.
 
 ## Second-factor reset
 
-A user who lost their authenticator and their backup codes cannot pass the step-up, and a recovery code does not help. On `/admin/identities/{id}`, "Reset 2FA" shows for an identity with TOTP or a security key. After a confirm page it deletes the identity's TOTP secret, security keys and backup codes and revokes the identity's AAL1 sessions; passkeys, the password and AAL2 sessions stay. The audit row is `admin.identity.second_factors_reset` (critical) with the kinds removed and the number of security keys; a reset that fails writes the same row marked failed, with the error. On the Kratos build the same button ends every session of the identity instead (see [Break-glass and recovery](./operator-guide-kratos.md#break-glass-and-recovery)).
+A user who lost their authenticator and their backup codes cannot pass the step-up, and a recovery code does not help. On `/admin/identities/{id}`, "Reset 2FA" shows for an identity with TOTP or a security key. After a confirm page it deletes the identity's TOTP secret, security keys and backup codes, clears their [consecutive-failure](#consecutive-failures) counts and revokes the identity's AAL1 sessions; passkeys, the password and AAL2 sessions stay. A user whose second factor was disabled after 100 failures enrols a new one after the reset. The audit row is `admin.identity.second_factors_reset` (critical) with the kinds removed and the number of security keys; a reset that fails writes the same row marked failed, with the error. On the Kratos build the same button ends every session of the identity instead (see [Break-glass and recovery](./operator-guide-kratos.md#break-glass-and-recovery)).
 
 A session that was waiting at the step-up is revoked rather than becoming a full session. Whoever knows the password can still sign in afterwards and enrol a factor of their own, so check who is asking before you reset. An admin can reset their own second factors; `/admin` stays open for that AAL2 session and needs a newly enrolled factor after the next sign-in.
 
@@ -253,7 +264,7 @@ It is the path Kratos uses, so an install moving from the Ory build re-registers
 
 **What an upstream address is worth.** When the provider asserts the address verified (an ID token with `email_verified: true`, or GitHub's primary verified address), a sign-up through that provider stores it verified and sends no mail. This holds for every configured provider, so configure only providers whose verification you trust. Microsoft Entra sends no `email_verified`, so its users always take the email-needed path. Without a verified address, the registration page asks for one: Forseti mails a code to it, and the account, its provider link and the session are created only when that code is entered in the browser that started the sign-up. An address that already has an account is refused with "An account with the same identifier (email, phone, username, ...) exists already." when it is typed, as password registration refuses it. An address on `[admin].allowed_emails` gets the same message when its code is entered, or right away when the provider asserted it verified; no account is created for it either way. Addresses over 254 characters, or ones a mail provider could read as another recipient, count as absent.
 
-**No automatic linking.** A provider sign-in whose address belongs to an existing account does not sign in to that account: the user sees the registration page with the "account exists" message, signs in with what they have, and links the provider under Settings, Linked providers. A provider sign-up never creates an account for an address on `[admin].allowed_emails`; an admin registers with a password and links the provider afterwards. A provider account links to one Forseti account at most, and an account links to each provider once.
+**Sign in to link.** A provider sign-in whose verified address belongs to an existing account does not sign in to that account. When the account is active and its address verified, the user lands on the sign-in page with the address filled in and "<address> already has an account. Sign in to it below to link <provider>, and you can use either to sign in from then on." (message `1010016`), shown until that sign-in ends. A first factor for that account (a password, a passkey, a linked provider, or a re-authentication) completed after the provider sign-in and within 15 minutes, plus the second factor where the account has one, links the provider account, sends the "provider linked" notice and writes `identity.oidc.linked`. Nothing is linked when the browser signs in to another account, keeps a session from before the provider sign-in (a second-factor step-up on that session alone does not count), or the account's address changed or became unverified in between; the user sees "Provider not linked" and a failed `identity.oidc.linked` row records the reason. An account disabled in between has no session left and is sent to sign in, and nothing is linked. A provider account already linked to another account, or an account that already links that provider under another provider account, gets its own message. The pending link is a signed `forseti_provider_link` cookie (`Path=/`, 15 minutes) holding the provider, the provider's subject and the address. An inactive account, or one whose address is not verified, gets the registration page with the "account exists" message instead, and so does an address typed on the email-needed screen; that user signs in with what they have and links the provider under Settings, Linked providers. A provider sign-up never creates or links an account for an address on `[admin].allowed_emails`; an admin registers with a password and links the provider afterwards. A provider account links to one Forseti account at most, and an account links to each provider once.
 
 **Linking and unlinking.** Both need the privileged window; past it the browser goes to the re-authentication page first. An account whose address was never verified cannot link a provider (see below). Unlink is offered, and accepted, only while the account keeps another way to sign in: a password, a passkey, or a link to another configured provider.
 

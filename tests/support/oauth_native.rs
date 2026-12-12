@@ -324,6 +324,21 @@ pub async fn oauth_set_client_frontchannel(client_id: &str, uri: &str, session_r
     );
 }
 
+/// Set a client's `post_logout_redirect_uris`.
+pub async fn oauth_set_client_post_logout_redirect_uris(client_id: &str, uris: &[&str]) {
+    let changed = conn()
+        .execute(
+            "UPDATE oauth_clients SET post_logout_redirect_uris = ?2, updated_at = ?3 \
+             WHERE client_id = ?1",
+            params![client_id, strings(uris), now()],
+        )
+        .expect("set post_logout_redirect_uris");
+    assert_eq!(
+        changed, 1,
+        "set post_logout_redirect_uris: no client {client_id}"
+    );
+}
+
 /// A public (`token_endpoint_auth_method: none`) client with a self-declared `audience` and no
 /// Forseti involvement. Returns its client_id.
 pub async fn oauth_admin_create_public_client(

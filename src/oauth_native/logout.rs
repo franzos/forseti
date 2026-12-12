@@ -306,7 +306,33 @@ pub(super) async fn get_logout_request(db: &DbPool, challenge: &str) -> Result<L
         sid: Some(row.sid),
         subject: Some(row.subject),
         post_logout_redirect_uri: row.post_logout_redirect_uri,
+        state: row.oauth_state,
     })
+}
+
+/// Consumes the request without ending a session.
+pub(super) async fn reject_logout_request(db: &DbPool, challenge: &str) -> Result<()> {
+    let row = pending(db, challenge).await?;
+    consume(db, row.id).await
+}
+
+/// Marks request `id` accepted; of two concurrent calls one succeeds.
+async fn consume(db: &DbPool, id: String) -> Result<()> {
+    let now = rfc3339(Utc::now());
+    let consumed = db_interact!(db, |c| {
+        diesel::update(
+            oauth_logout_requests::table
+                .filter(oauth_logout_requests::id.eq(id))
+                .filter(oauth_logout_requests::accepted_at.is_null())
+                .filter(oauth_logout_requests::expires_at.gt(&now)),
+        )
+        .set(oauth_logout_requests::accepted_at.eq(Some(&now)))
+        .execute(c)
+    })?;
+    if consumed == 0 {
+        return Err(ChallengeError::Used.into());
+    }
+    Ok(())
 }
 
 /// Ends the request's login session, and the browser's session while it still belongs to the
@@ -331,20 +357,7 @@ pub(super) async fn accept_logout_request(
             }
         }
     }
-    let (id, now) = (row.id.clone(), rfc3339(Utc::now()));
-    let consumed = db_interact!(oauth.db, |c| {
-        diesel::update(
-            oauth_logout_requests::table
-                .filter(oauth_logout_requests::id.eq(id))
-                .filter(oauth_logout_requests::accepted_at.is_null())
-                .filter(oauth_logout_requests::expires_at.gt(&now)),
-        )
-        .set(oauth_logout_requests::accepted_at.eq(Some(&now)))
-        .execute(c)
-    })?;
-    if consumed == 0 {
-        return Err(ChallengeError::Used.into());
-    }
+    consume(&oauth.db, row.id.clone()).await?;
     let redirect_to = match honoured_redirect(&oauth.db, &row).await {
         Ok(Some(uri)) => uri,
         Ok(None) => format!("{}/signed-out", oauth.issuer),

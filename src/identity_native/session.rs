@@ -247,23 +247,30 @@ struct Rotation {
     to: String,
 }
 
-/// Record `method` (through `provider`) on a live session, advance `authenticated_at` and raise the AAL to `aal` if it
-/// is higher; the AAL never drops. The method list keeps the newest entry per method name, oldest
-/// first. With `rotation` the session moves to a new token.
+/// Record `method` (through `provider`) on a live session, advance `authenticated_at`, restart
+/// `lifespan` from now and raise the AAL to `aal` if it is higher; the AAL never drops. The method
+/// list keeps the newest entry per method name, oldest first. The session moves to the new token
+/// of `rotation`.
 async fn record_method(
     db: &DbPool,
     id: &str,
     method: &str,
     provider: Option<&str>,
     aal: Aal,
-    rotation: Option<Rotation>,
+    lifespan: chrono::Duration,
+    rotation: Rotation,
 ) -> Result<Recorded> {
     let aal = storable(aal)?;
     let (id, method) = (id.to_string(), method.to_string());
     let provider = provider.map(str::to_string);
     db_interact!(db, |c| {
         for _ in 0..APPEND_ATTEMPTS {
-            let now = crate::db::now_rfc3339();
+            let at = chrono::Utc::now();
+            let now = crate::db::rfc3339(at);
+            let expires = at
+                .checked_add_signed(lifespan)
+                .map(crate::db::rfc3339)
+                .ok_or_else(|| anyhow!("session lifespan {lifespan} is out of range"))?;
             let row: Option<SessionRow> = identity_sessions::table
                 .find(&id)
                 .select(SessionRow::as_select())
@@ -272,7 +279,7 @@ async fn record_method(
             let Some(row) = row.filter(|r| is_live(r, &now)) else {
                 return Ok(Recorded::NotLive);
             };
-            if rotation.as_ref().is_some_and(|r| r.from != row.token_hash) {
+            if rotation.from != row.token_hash {
                 return Ok(Recorded::Superseded);
             }
             let mut methods = parse_methods(&row.methods)?;
@@ -284,19 +291,21 @@ async fn record_method(
                 completed_at: now.clone(),
             });
             let raised = parse_aal(&row.aal)?.max(aal);
-            let token_hash = rotation.as_ref().map_or(&row.token_hash, |r| &r.to);
+            // The expiry filter keeps a session that lapsed after the read from being renewed.
             let updated = diesel::update(
                 identity_sessions::table
                     .find(&id)
                     .filter(identity_sessions::token_hash.eq(&row.token_hash))
                     .filter(identity_sessions::methods.eq(&row.methods))
-                    .filter(identity_sessions::revoked_at.is_null()),
+                    .filter(identity_sessions::revoked_at.is_null())
+                    .filter(identity_sessions::expires_at.gt(&now)),
             )
             .set((
                 identity_sessions::aal.eq(raised.as_str()),
                 identity_sessions::methods.eq(methods_json(&methods)),
                 identity_sessions::authenticated_at.eq(&now),
-                identity_sessions::token_hash.eq(token_hash),
+                identity_sessions::expires_at.eq(&expires),
+                identity_sessions::token_hash.eq(&rotation.to),
             ))
             .execute(c)?;
             if updated > 0 {
@@ -309,24 +318,27 @@ async fn record_method(
     })
 }
 
-/// What a step-up did.
+/// What a step-up or re-authentication did.
 #[derive(Debug, PartialEq)]
 pub(super) enum StepUp {
     /// The new cookie value; the old one stops working.
     Rotated(String),
-    /// A concurrent step-up moved the session to another token first; nothing was changed.
+    /// A concurrent step-up or re-authentication moved the session to another token first;
+    /// nothing was changed.
     Superseded,
     NotLive,
 }
 
-/// A further authentication step on the live `session`: records `method`, raises the AAL, and
-/// moves the session from the token the caller holds to a new one.
+/// A further authentication step on the live `session`: records `method`, raises the AAL,
+/// restarts `lifespan` from now, and moves the session from the token the caller holds to a new
+/// one.
 pub(super) async fn step_up(
     db: &DbPool,
     session: &SessionRow,
     method: &str,
     provider: Option<&str>,
     aal: Aal,
+    lifespan: chrono::Duration,
 ) -> Result<StepUp> {
     let token = codes::new_session_token();
     let rotation = Rotation {
@@ -334,7 +346,7 @@ pub(super) async fn step_up(
         to: codes::session_token_hash(&token),
     };
     Ok(
-        match record_method(db, &session.id, method, provider, aal, Some(rotation)).await? {
+        match record_method(db, &session.id, method, provider, aal, lifespan, rotation).await? {
             Recorded::Done => StepUp::Rotated(token),
             Recorded::Superseded => StepUp::Superseded,
             Recorded::NotLive => StepUp::NotLive,
@@ -342,16 +354,16 @@ pub(super) async fn step_up(
     )
 }
 
-/// Re-authentication on a live session: records `method` and advances `authenticated_at`, keeping
-/// the token and an AAL already reached. `false` when the session is not live.
+/// Re-authentication on the live `session` with an AAL1 `method`: a [`step_up`] that keeps an AAL
+/// already reached.
 pub(super) async fn refresh(
     db: &DbPool,
-    id: &str,
+    session: &SessionRow,
     method: &str,
     provider: Option<&str>,
-    aal: Aal,
-) -> Result<bool> {
-    Ok(record_method(db, id, method, provider, aal, None).await? == Recorded::Done)
+    lifespan: chrono::Duration,
+) -> Result<StepUp> {
+    step_up(db, session, method, provider, Aal::Aal1, lifespan).await
 }
 
 /// The live session with this id.
@@ -400,10 +412,11 @@ pub(super) async fn find_live_by_token(db: &DbPool, token: &str) -> Result<Optio
     Ok(row.filter(|r| is_live(r, &now)))
 }
 
-/// Sessions with their identities, and those identities' credential summaries.
+/// Sessions with their identities, those identities' credential summaries, and whether more rows follow.
 type SessionPage = (
     Vec<(SessionRow, IdentityRow)>,
     HashMap<String, Vec<CredentialSummary>>,
+    bool,
 );
 
 enum By {
@@ -558,15 +571,16 @@ pub(super) async fn live_for_identity(
     })))
 }
 
-/// One page of every session, ordered `issued_at DESC, id DESC`, each with its identity. `after`
-/// is the id of the last row of the previous page; an unknown id gives an empty page. `active`
-/// keeps only live sessions of active identities (`Some(true)`) or only the rest (`Some(false)`).
+/// One page of every session, ordered `issued_at DESC, id DESC`, each with its identity, and the
+/// id of its last row when more rows follow. `after` is that id from the previous page; an unknown
+/// id gives an empty page. `active` keeps only live sessions of active identities (`Some(true)`)
+/// or only the rest (`Some(false)`).
 pub(super) async fn list_all(
     db: &DbPool,
     page_size: i64,
     after: Option<&str>,
     active: Option<bool>,
-) -> Result<Vec<Session>> {
+) -> Result<(Vec<Session>, Option<String>)> {
     let limit = page_size.clamp(1, MAX_PAGE_SIZE);
     let after = after.map(str::to_string);
     let now = crate::db::now_rfc3339();
@@ -593,7 +607,7 @@ pub(super) async fn list_all(
                 identity_sessions::issued_at.desc(),
                 identity_sessions::id.desc(),
             ))
-            .limit(limit)
+            .limit(limit + 1)
             .into_boxed();
         if let Some((issued, id)) = cursor {
             query = query.filter(
@@ -623,21 +637,27 @@ pub(super) async fn list_all(
             }
             None => {}
         }
-        let rows: Vec<(SessionRow, IdentityRow)> = query.load(c)?;
+        let mut rows: Vec<(SessionRow, IdentityRow)> = query.load(c)?;
+        let keep = limit as usize;
+        let more = rows.len() > keep;
+        rows.truncate(keep);
         let ids: Vec<String> = rows.iter().map(|(_, i)| i.id.clone()).collect();
         let creds = store::credential_summaries(c, &ids)?;
-        Ok(Some((rows, creds)))
+        Ok(Some((rows, creds, more)))
     })?;
-    let Some((rows, creds)) = loaded else {
-        return Ok(Vec::new());
+    let Some((rows, creds, more)) = loaded else {
+        return Ok((Vec::new(), None));
     };
-    Ok(readable(rows.into_iter().map(|(session, identity)| {
+    // Taken before `readable`, which drops unreadable rows the cursor must still pass.
+    let next = rows.last().filter(|_| more).map(|(s, _)| s.id.clone());
+    let page = readable(rows.into_iter().map(|(session, identity)| {
         let own = creds.get(&identity.id).cloned().unwrap_or_default();
         (
             session.id.clone(),
             to_session(session, Some(identity), own, &now),
         )
-    })))
+    }));
+    Ok((page, next))
 }
 
 /// Revoke a session, only when it belongs to `owner` if one is given. `true` when the session
@@ -957,6 +977,114 @@ mod tests {
         (db, backend)
     }
 
+    const LIFESPAN: chrono::Duration = chrono::Duration::hours(24);
+
+    async fn step_up(
+        db: &DbPool,
+        session: &SessionRow,
+        method: &str,
+        provider: Option<&str>,
+        aal: Aal,
+    ) -> Result<StepUp> {
+        super::step_up(db, session, method, provider, aal, LIFESPAN).await
+    }
+
+    async fn refresh(db: &DbPool, session: &SessionRow, method: &str) -> Result<StepUp> {
+        super::refresh(db, session, method, None, LIFESPAN).await
+    }
+
+    /// A session one hour from its end, as if signed in 23 hours ago.
+    async fn near_its_end(db: &DbPool, id: &str) -> SessionRow {
+        let soon = crate::db::rfc3339(chrono::Utc::now() + chrono::Duration::hours(1));
+        set_column(db, id, "expires_at", &soon).await;
+        find_live(db, id).await.unwrap().unwrap()
+    }
+
+    /// Whether `expires_at` lies a full lifespan from now, within a minute.
+    fn renewed(expires_at: &str) -> bool {
+        let at = crate::oauth::reauth::parse_rfc3339(expires_at).unwrap();
+        (at - (chrono::Utc::now() + LIFESPAN)).num_seconds().abs() < 60
+    }
+
+    #[tokio::test]
+    async fn refresh_rotates_the_token_and_restarts_the_lifespan() {
+        let (db, backend) = setup().await;
+        let id = identity(&db, "rot@x.test").await;
+        let issued = sign_in(&backend, &id).await;
+        let held = near_its_end(&db, &issued.id).await;
+
+        let StepUp::Rotated(token) = refresh(&db, &held, "password").await.unwrap() else {
+            panic!("a live session rotates");
+        };
+        assert_ne!(token, issued.token);
+        assert!(matches!(
+            whoami(&backend, &issued.token).await,
+            WhoamiOutcome::None
+        ));
+        let s = session_of(whoami(&backend, &token).await);
+        assert_eq!(s.id, issued.id, "the session id stays");
+        assert!(renewed(s.expires_at.as_deref().unwrap()));
+        assert!(s.authenticated_at.as_deref().unwrap() > held.authenticated_at.as_str());
+
+        assert_eq!(
+            refresh(&db, &held, "password").await.unwrap(),
+            StepUp::Superseded,
+            "the old token re-authenticates nothing"
+        );
+        assert_eq!(
+            find_live(&db, &issued.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .token_hash,
+            codes::session_token_hash(&token)
+        );
+    }
+
+    #[tokio::test]
+    async fn step_up_restarts_the_lifespan() {
+        let (db, backend) = setup().await;
+        let id = identity(&db, "life@x.test").await;
+        let issued = sign_in(&backend, &id).await;
+        let held = near_its_end(&db, &issued.id).await;
+        let StepUp::Rotated(token) = step_up(&db, &held, "totp", None, Aal::Aal2).await.unwrap()
+        else {
+            panic!("a live session rotates");
+        };
+        let s = session_of(whoami(&backend, &token).await);
+        assert!(renewed(s.expires_at.as_deref().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_revoked_or_lapsed_session_is_not_renewed() {
+        let (db, backend) = setup().await;
+        let id = identity(&db, "dead@x.test").await;
+        let revoked = sign_in(&backend, &id).await;
+        let held = find_live(&db, &revoked.id).await.unwrap().unwrap();
+        assert!(revoke(&db, &revoked.id, None).await.unwrap());
+        assert_eq!(
+            refresh(&db, &held, "password").await.unwrap(),
+            StepUp::NotLive
+        );
+
+        let lapsed = sign_in(&backend, &id).await;
+        let held = find_live(&db, &lapsed.id).await.unwrap().unwrap();
+        set_column(
+            &db,
+            &lapsed.id,
+            "expires_at",
+            "2020-01-01T00:00:00.000000+00:00",
+        )
+        .await;
+        assert_eq!(
+            refresh(&db, &held, "password").await.unwrap(),
+            StepUp::NotLive
+        );
+        for gone in [&revoked.token, &lapsed.token] {
+            assert!(matches!(whoami(&backend, gone).await, WhoamiOutcome::None));
+        }
+    }
+
     #[tokio::test]
     async fn whoami_returns_the_session_populated_like_kratos() {
         let (db, backend) = setup().await;
@@ -1187,8 +1315,9 @@ mod tests {
             );
         }
         let issued = sign_in(&backend, &id).await;
+        let held = find_live(&db, &issued.id).await.unwrap().unwrap();
         assert!(
-            refresh(&db, &issued.id, "password", None, Aal::Aal3)
+            step_up(&db, &held, "password", None, Aal::Aal3)
                 .await
                 .is_err()
         );
@@ -1224,7 +1353,7 @@ mod tests {
         let only = std::slice::from_ref(&healthy.id);
         assert_eq!(ids(list_for_identity(&db, &id, None).await.unwrap()), only);
         assert_eq!(ids(live_for_identity(&db, &id, None).await.unwrap()), only);
-        assert_eq!(ids(list_all(&db, 10, None, None).await.unwrap()), only);
+        assert_eq!(ids(list_all(&db, 10, None, None).await.unwrap().0), only);
     }
 
     #[tokio::test]
@@ -1270,11 +1399,17 @@ mod tests {
         let old = "2026-01-01T00:00:00.000000+00:00";
         set_column(&db, &issued.id, "authenticated_at", old).await;
 
-        assert!(
-            refresh(&db, &issued.id, "password", None, Aal::Aal1)
-                .await
-                .unwrap()
-        );
+        let again = |token: String| {
+            let db = db.clone();
+            async move {
+                let held = find_live_by_token(&db, &token).await.unwrap().unwrap();
+                let StepUp::Rotated(token) = refresh(&db, &held, "password").await.unwrap() else {
+                    panic!("a live session rotates");
+                };
+                token
+            }
+        };
+        let token = again(token).await;
         let s = session_of(whoami(&backend, &token).await);
         assert_eq!(s.authenticator_assurance_level, Some(Aal::Aal2));
         assert!(s.authenticated_at.as_deref().unwrap() > old);
@@ -1291,12 +1426,9 @@ mod tests {
             .clone();
         assert_eq!(newest, s.authenticated_at);
 
+        let mut token = token;
         for _ in 0..20 {
-            assert!(
-                refresh(&db, &issued.id, "password", None, Aal::Aal1)
-                    .await
-                    .unwrap()
-            );
+            token = again(token).await;
         }
         let s = session_of(whoami(&backend, &token).await);
         assert_eq!(s.authentication_methods.as_ref().unwrap().len(), 2);
@@ -1304,19 +1436,6 @@ mod tests {
         assert_eq!(
             auth_time.map(crate::db::rfc3339),
             s.authenticated_at.clone()
-        );
-
-        set_column(
-            &db,
-            &issued.id,
-            "expires_at",
-            "2020-01-01T00:00:00.000000+00:00",
-        )
-        .await;
-        assert!(
-            !refresh(&db, &issued.id, "password", None, Aal::Aal1)
-                .await
-                .unwrap()
         );
     }
 
@@ -1336,12 +1455,11 @@ mod tests {
             .issue_session(&id, "oidc", Some("acme"), Aal::Aal1, DEVICE)
             .await
             .unwrap();
-        assert!(
-            refresh(&db, &issued.id, "password", None, Aal::Aal1)
-                .await
-                .unwrap()
-        );
-        let s = session_of(whoami(&backend, &issued.token).await);
+        let held = find_live(&db, &issued.id).await.unwrap().unwrap();
+        let StepUp::Rotated(token) = refresh(&db, &held, "password").await.unwrap() else {
+            panic!("a live session rotates");
+        };
+        let s = session_of(whoami(&backend, &token).await);
         assert_eq!(
             methods_with_provider(&s),
             [
@@ -1532,9 +1650,9 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        let live = ids(list_all(&db, 10, None, Some(true)).await.unwrap());
+        let live = ids(list_all(&db, 10, None, Some(true)).await.unwrap().0);
         assert_eq!(live, std::slice::from_ref(&elsewhere.id));
-        let rest = list_all(&db, 10, None, Some(false)).await.unwrap();
+        let rest = list_all(&db, 10, None, Some(false)).await.unwrap().0;
         assert_eq!(rest.len(), 2);
         assert!(rest.iter().all(|s| s.active == Some(false)));
         assert_eq!(
@@ -1564,7 +1682,7 @@ mod tests {
             WhoamiOutcome::None
         ));
         assert_eq!(
-            ids(list_all(&db, 10, None, Some(true)).await.unwrap()),
+            ids(list_all(&db, 10, None, Some(true)).await.unwrap().0),
             [elsewhere.id]
         );
     }
@@ -1611,15 +1729,14 @@ mod tests {
         expected.extend(tied.clone());
 
         let mut seen = Vec::new();
+        let mut pages = 0;
         let mut token: Option<String> = None;
         loop {
-            let page = backend
+            let (page, next) = backend
                 .admin_list_all_sessions(2, token.as_deref(), None)
                 .await
                 .unwrap();
-            if page.is_empty() {
-                break;
-            }
+            pages += 1;
             for s in &page {
                 let identity = s.identity.as_ref().expect("identity expanded");
                 let creds = identity.credentials.as_ref();
@@ -1629,33 +1746,67 @@ mod tests {
                 );
             }
             seen.extend(page.iter().map(|s| s.id.clone()));
-            token = page.last().map(|s| s.id.clone());
+            let Some(next) = next else { break };
+            assert_eq!(page.last().map(|s| s.id.as_str()), Some(next.as_str()));
+            token = Some(next);
         }
         assert_eq!(seen, expected);
+        assert_eq!(pages, 2, "a full last page carries no cursor");
 
-        let active: Vec<String> = backend
+        let (active, next) = backend
             .admin_list_all_sessions(10, None, Some(true))
             .await
-            .unwrap()
-            .into_iter()
-            .map(|s| s.id)
-            .collect();
-        assert_eq!(active, tied);
-        let inactive: Vec<String> = backend
+            .unwrap();
+        assert_eq!(active.into_iter().map(|s| s.id).collect::<Vec<_>>(), tied);
+        assert_eq!(next, None);
+        let (inactive, next) = backend
             .admin_list_all_sessions(10, None, Some(false))
             .await
-            .unwrap()
-            .into_iter()
-            .map(|s| s.id)
-            .collect();
-        assert_eq!(inactive, [newest.id]);
-        assert!(
-            backend
-                .admin_list_all_sessions(10, Some("missing"), None)
-                .await
-                .unwrap()
-                .is_empty()
+            .unwrap();
+        assert_eq!(
+            inactive.into_iter().map(|s| s.id).collect::<Vec<_>>(),
+            [newest.id]
         );
+        assert_eq!(next, None);
+        let (page, next) = backend
+            .admin_list_all_sessions(10, Some("missing"), None)
+            .await
+            .unwrap();
+        assert!(page.is_empty());
+        assert_eq!(next, None);
+    }
+
+    #[tokio::test]
+    async fn admin_list_cursor_passes_an_unreadable_last_row() {
+        let (db, backend) = setup().await;
+        let owner = identity(&db, "u1@x.test").await;
+        let mut ids = Vec::new();
+        for day in ["03", "02", "01"] {
+            let s = sign_in(&backend, &owner).await;
+            let issued = format!("2026-01-{day}T00:00:00.000000+00:00");
+            set_column(&db, &s.id, "issued_at", &issued).await;
+            ids.push(s.id);
+        }
+        set_column(&db, &ids[1], "aal", "bogus").await;
+
+        let (page, next) = backend
+            .admin_list_all_sessions(2, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.into_iter().map(|s| s.id).collect::<Vec<_>>(),
+            [ids[0].clone()]
+        );
+        assert_eq!(next.as_deref(), Some(ids[1].as_str()));
+        let (page, next) = backend
+            .admin_list_all_sessions(2, next.as_deref(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.into_iter().map(|s| s.id).collect::<Vec<_>>(),
+            [ids[2].clone()]
+        );
+        assert_eq!(next, None);
     }
 
     #[tokio::test]

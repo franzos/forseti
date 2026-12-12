@@ -204,6 +204,10 @@ mod tests {
         // (id, context) pairs captured from the pinned Kratos version.
         let fixtures: &[(u64, serde_json::Value)] = &[
             (1010002, serde_json::json!({ "provider": "Google" })),
+            (
+                1010016,
+                serde_json::json!({ "duplicateIdentifier": "ada@example.com", "provider": "GitHub" }),
+            ),
             (1040002, serde_json::json!({ "provider": "GitHub" })),
             (1050002, serde_json::json!({ "provider": "GitLab" })),
             (1050003, serde_json::json!({ "provider": "GitLab" })),
@@ -226,6 +230,7 @@ mod tests {
                 4000032,
                 serde_json::json!({ "min_length": 8, "actual_length": 3 }),
             ),
+            (9000004, serde_json::json!({})),
         ];
         for locale_tag in ["en", "de"] {
             let locale: LanguageIdentifier = locale_tag.parse().unwrap();

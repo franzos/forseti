@@ -179,7 +179,6 @@ selfservice:
       after:
         default_browser_return_url: http://localhost:3000/
         hooks:
-          - hook: revoke_active_sessions
           - hook: web_hook
             config:
               url: http://host.docker.internal:8081/internal/audit/kratos?action=password.recovered

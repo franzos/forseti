@@ -39,6 +39,12 @@ pub enum Cmd {
         #[arg(long, default_value = "RS256", value_parser = ["RS256", "ES256"])]
         alg: String,
     },
+    /// Delete a retired OAuth signing key; refuses an active or unknown kid. Running instances drop it at their next key reload
+    #[cfg(feature = "oauth-native")]
+    RemoveOauthKey {
+        /// kid of the retired key
+        kid: String,
+    },
     /// Reseal stored secrets under the first [security].cookie_secret entry; exits 1 when a row opens under no entry
     #[cfg(any(feature = "identity-native", feature = "oauth-native"))]
     Reseal,
@@ -82,6 +88,23 @@ mod tests {
             alg(&["forseti", "rotate-oauth-key", "--alg", "HS256"]),
             None
         );
+    }
+
+    #[test]
+    fn remove_oauth_key_exists_only_on_the_native_oauth_build() {
+        let parsed = Cli::try_parse_from(["forseti", "remove-oauth-key", "some-kid"]);
+        assert_eq!(parsed.is_ok(), cfg!(feature = "oauth-native"));
+    }
+
+    #[cfg(feature = "oauth-native")]
+    #[test]
+    fn remove_oauth_key_requires_a_kid() {
+        assert!(Cli::try_parse_from(["forseti", "remove-oauth-key"]).is_err());
+        let kid = match Cli::try_parse_from(["forseti", "remove-oauth-key", "k1"]).map(|c| c.cmd) {
+            Ok(Some(Cmd::RemoveOauthKey { kid })) => Some(kid),
+            _ => None,
+        };
+        assert_eq!(kid.as_deref(), Some("k1"));
     }
 
     #[test]

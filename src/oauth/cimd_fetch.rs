@@ -1,8 +1,7 @@
 //! CIMD document fetcher: SSRF-guarded HTTP GET of a client_id metadata URL,
-//! parsed into [`CimdDocument`] and cached (bounded, per-entry TTL,
-//! single-flight, serve-stale-on-error). Policy validation of the parsed
-//! document (client_id equality, auth method, redirect matching) stays in
-//! `oauth::cimd`.
+//! parsed into [`CimdDocument`], validated by `cimd::validate_doc` and only
+//! then cached (bounded, per-entry TTL, single-flight, stale copy served on
+//! transport and status errors). Redirect matching stays in `oauth::cimd`.
 
 use std::net::IpAddr;
 use std::sync::{Arc, LazyLock};
@@ -26,9 +25,8 @@ const TTL_DEFAULT: Duration = Duration::from_secs(300);
 /// How long past freshness a last-good document may still serve on fetch failure.
 const STALE_GRACE: Duration = Duration::from_secs(60 * 60);
 
-/// Parsed client metadata document. Absent `grant_types`/`response_types`/
-/// `token_endpoint_auth_method` take their RFC 7591 defaults at parse time so
-/// `cimd::validate_doc` semantics match the pre-cache spike behavior.
+/// Parsed client metadata document. Absent `grant_types`/`response_types` take
+/// their RFC 7591 defaults at parse time.
 #[derive(Debug)]
 pub struct CimdDocument {
     /// SHA-256 of the raw response body; drives the shim's warm-path skip.
@@ -40,6 +38,10 @@ pub struct CimdDocument {
     pub redirect_uris: Vec<String>,
     pub grant_types: Vec<String>,
     pub response_types: Vec<String>,
+    /// The one method resolved from `token_endpoint_auth_method` and
+    /// `token_endpoint_auth_methods_supported` (draft section 5): the singular
+    /// value when present, else `none` when listed, else the list's first
+    /// entry; `none` when the document has neither.
     pub token_endpoint_auth_method: String,
     /// Unioned into the Hydra row's scope ceiling at upsert time.
     pub scope: Option<String>,
@@ -102,14 +104,17 @@ static FRESH: LazyLock<DocCache> = LazyLock::new(new_cache);
 /// TTL = fresh TTL + grace — simpler than fetched_at bookkeeping per entry.
 static LAST_GOOD: LazyLock<DocCache> = LazyLock::new(new_cache);
 
-/// Fetch (or serve from cache) the client metadata document at `url`.
+/// Fetch (or serve from cache) the client metadata document at `url`, the
+/// parsed form of the request's `client_id`.
 pub async fn fetch_document(
     state: &AppState,
+    client_id: &str,
     url: &Url,
 ) -> Result<Arc<CimdDocument>, CimdFetchError> {
     fetch_with(
         &FRESH,
         &LAST_GOOD,
+        client_id,
         url,
         state.cfg.oauth.cimd.allow_private_targets,
         FETCH_TIMEOUT,
@@ -123,14 +128,18 @@ pub async fn fetch_document(
 async fn fetch_with(
     fresh: &DocCache,
     last_good: &DocCache,
+    client_id: &str,
     url: &Url,
     allow_private: bool,
     timeout: Duration,
 ) -> Result<Arc<CimdDocument>, CimdFetchError> {
-    let key = url.as_str().to_string();
+    // Keyed by the raw client_id: `Url` lowercases the host, and a cached
+    // document must never vouch for a client_id it was not validated against.
+    let key = client_id.to_string();
     let loaded = fresh
         .try_get_with(key.clone(), async {
             let (doc, ttl) = fetch_once(url, allow_private, timeout).await?;
+            super::cimd::validate_doc(&doc, client_id).map_err(CimdFetchError::Invalid)?;
             last_good
                 .insert(
                     key.clone(),
@@ -145,13 +154,16 @@ async fn fetch_with(
         .await;
     match loaded {
         Ok(cached) => Ok(cached.doc),
-        Err(e) => match last_good.get(url.as_str()).await {
-            Some(stale) => {
-                tracing::warn!(url = %url, error = %e, "cimd: serving stale document after fetch failure");
-                Ok(stale.doc)
+        Err(e) if matches!(*e, CimdFetchError::Transport(_) | CimdFetchError::Status(_)) => {
+            match last_good.get(&key).await {
+                Some(stale) => {
+                    tracing::warn!(url = %url, error = %e, "cimd: serving stale document after fetch failure");
+                    Ok(stale.doc)
+                }
+                None => Err(Arc::unwrap_or_clone(e)),
             }
-            None => Err(Arc::unwrap_or_clone(e)),
-        },
+        }
+        Err(e) => Err(Arc::unwrap_or_clone(e)),
     }
 }
 
@@ -256,10 +268,25 @@ fn parse_document(raw: &[u8]) -> Result<CimdDocument, CimdFetchError> {
         grant_types: Option<Vec<String>>,
         response_types: Option<Vec<String>>,
         token_endpoint_auth_method: Option<String>,
+        // Read only without the singular, so a malformed one never fails a document that has it.
+        token_endpoint_auth_methods_supported: Option<serde_json::Value>,
         scope: Option<String>,
     }
     let doc: RawDoc =
         serde_json::from_slice(raw).map_err(|e| CimdFetchError::Invalid(e.to_string()))?;
+    let token_endpoint_auth_method = match (
+        doc.token_endpoint_auth_method,
+        doc.token_endpoint_auth_methods_supported,
+    ) {
+        (Some(method), _) => method,
+        (None, None) => "none".to_string(),
+        // Not an array of strings, or empty: no method, which validation refuses.
+        (None, Some(plural)) => match serde_json::from_value::<Vec<String>>(plural) {
+            Ok(methods) if methods.iter().any(|m| m == "none") => "none".to_string(),
+            Ok(methods) => methods.into_iter().next().unwrap_or_default(),
+            Err(_) => String::new(),
+        },
+    };
     Ok(CimdDocument {
         raw_hash: sha2::Sha256::digest(raw).into(),
         client_id: doc.client_id,
@@ -273,9 +300,7 @@ fn parse_document(raw: &[u8]) -> Result<CimdDocument, CimdFetchError> {
         response_types: doc
             .response_types
             .unwrap_or_else(|| vec!["code".to_string()]),
-        token_endpoint_auth_method: doc
-            .token_endpoint_auth_method
-            .unwrap_or_else(|| "client_secret_basic".to_string()),
+        token_endpoint_auth_method,
         scope: doc.scope,
     })
 }
@@ -286,24 +311,41 @@ mod tests {
 
     use super::*;
 
-    fn doc_json() -> Vec<u8> {
-        br#"{"client_id":"https://client.example/doc","token_endpoint_auth_method":"none","redirect_uris":["http://localhost/cb"]}"#
-            .to_vec()
+    fn doc_json(client_id: &str) -> Vec<u8> {
+        format!(r#"{{"client_id":"{client_id}","token_endpoint_auth_method":"none","redirect_uris":["http://localhost/cb"]}}"#)
+            .into_bytes()
     }
 
-    /// Loopback fixture server counting hits; `chunked` streams the body in
-    /// 1 KiB frames (no Content-Length) to exercise the streaming cap.
+    struct Fixture {
+        url: Url,
+        hits: Arc<AtomicUsize>,
+        /// Status and body of the next response.
+        response: Arc<std::sync::Mutex<(u16, Vec<u8>)>>,
+    }
+
+    impl Fixture {
+        fn respond(&self, status: u16, body: Vec<u8>) {
+            *self.response.lock().unwrap() = (status, body);
+        }
+    }
+
+    /// Loopback fixture server counting hits; `body` gets the fixture URL.
+    /// `chunked` streams the body in 1 KiB frames (no Content-Length) to
+    /// exercise the streaming cap.
     async fn serve_fixture(
-        body: Vec<u8>,
+        body: impl FnOnce(&str) -> Vec<u8>,
         chunked: bool,
         delay: Duration,
         cache_control: Option<&'static str>,
-    ) -> (Url, Arc<AtomicUsize>) {
+    ) -> Fixture {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/doc", listener.local_addr().unwrap())).unwrap();
+        let response = Arc::new(std::sync::Mutex::new((200, body(url.as_str()))));
         let hits = Arc::new(AtomicUsize::new(0));
-        let h = Arc::clone(&hits);
+        let (h, r) = (Arc::clone(&hits), Arc::clone(&response));
         let handler = move || {
             let h = Arc::clone(&h);
-            let body = body.clone();
+            let (status, body) = r.lock().unwrap().clone();
             async move {
                 h.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(delay).await;
@@ -315,6 +357,7 @@ mod tests {
                     axum::body::Body::from(body)
                 };
                 let mut resp = axum::http::Response::new(axum_body);
+                *resp.status_mut() = axum::http::StatusCode::from_u16(status).unwrap();
                 resp.headers_mut().insert(
                     axum::http::header::CONTENT_TYPE,
                     axum::http::HeaderValue::from_static("application/json"),
@@ -329,35 +372,47 @@ mod tests {
             }
         };
         let app = axum::Router::new().route("/doc", axum::routing::get(handler));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        (Url::parse(&format!("http://{addr}/doc")).unwrap(), hits)
+        Fixture {
+            url,
+            hits,
+            response,
+        }
     }
+
+    /// [`fetch_with`] for a loopback `client_id` with the given caches.
+    async fn get(
+        caches: &(DocCache, DocCache),
+        client_id: &str,
+        timeout: Duration,
+    ) -> Result<Arc<CimdDocument>, CimdFetchError> {
+        let url = Url::parse(client_id).unwrap();
+        fetch_with(&caches.0, &caches.1, client_id, &url, true, timeout).await
+    }
+
+    const FIVE_SECS: Duration = Duration::from_secs(5);
 
     #[tokio::test]
     async fn oversized_doc_rejected() {
-        let (url, _hits) = serve_fixture(
-            vec![b'a'; DOC_LIMIT_BYTES + 1024],
+        let fx = serve_fixture(
+            |_| vec![b'a'; DOC_LIMIT_BYTES + 1024],
             true,
             Duration::ZERO,
             None,
         )
         .await;
-        let (fresh, stale) = (new_cache(), new_cache());
-        let err = fetch_with(&fresh, &stale, &url, true, Duration::from_secs(5))
-            .await
-            .unwrap_err();
+        let caches = (new_cache(), new_cache());
+        let err = get(&caches, fx.url.as_str(), FIVE_SECS).await.unwrap_err();
         assert!(matches!(err, CimdFetchError::TooLarge), "got: {err}");
     }
 
     #[tokio::test]
     async fn slow_doc_times_out() {
-        let (url, _hits) = serve_fixture(doc_json(), false, Duration::from_secs(2), None).await;
-        let (fresh, stale) = (new_cache(), new_cache());
-        let err = fetch_with(&fresh, &stale, &url, true, Duration::from_millis(150))
+        let fx = serve_fixture(doc_json, false, Duration::from_secs(2), None).await;
+        let caches = (new_cache(), new_cache());
+        let err = get(&caches, fx.url.as_str(), Duration::from_millis(150))
             .await
             .unwrap_err();
         assert!(matches!(err, CimdFetchError::Transport(_)), "got: {err}");
@@ -365,29 +420,204 @@ mod tests {
 
     #[tokio::test]
     async fn cache_hit_skips_second_fetch() {
-        let (url, hits) = serve_fixture(doc_json(), false, Duration::ZERO, None).await;
-        let (fresh, stale) = (new_cache(), new_cache());
-        let first = fetch_with(&fresh, &stale, &url, true, Duration::from_secs(5))
-            .await
-            .unwrap();
-        let second = fetch_with(&fresh, &stale, &url, true, Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert_eq!(first.client_id, "https://client.example/doc");
+        let fx = serve_fixture(doc_json, false, Duration::ZERO, None).await;
+        let caches = (new_cache(), new_cache());
+        let first = get(&caches, fx.url.as_str(), FIVE_SECS).await.unwrap();
+        let second = get(&caches, fx.url.as_str(), FIVE_SECS).await.unwrap();
+        assert_eq!(first.client_id, fx.url.as_str());
         assert_eq!(first.raw_hash, second.raw_hash);
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fx.hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn concurrent_calls_coalesce_to_one_fetch() {
-        let (url, hits) = serve_fixture(doc_json(), false, Duration::from_millis(100), None).await;
-        let (fresh, stale) = (new_cache(), new_cache());
+        let fx = serve_fixture(doc_json, false, Duration::from_millis(100), None).await;
+        let caches = (new_cache(), new_cache());
         let results = futures_util::future::join_all(
-            (0..5).map(|_| fetch_with(&fresh, &stale, &url, true, Duration::from_secs(5))),
+            (0..5).map(|_| get(&caches, fx.url.as_str(), FIVE_SECS)),
         )
         .await;
         assert!(results.iter().all(Result::is_ok));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fx.hits.load(Ordering::SeqCst), 1);
+    }
+
+    fn confidential_doc_json(client_id: &str) -> Vec<u8> {
+        format!(r#"{{"client_id":"{client_id}","token_endpoint_auth_method":"client_secret_basic","redirect_uris":["http://localhost/cb"]}}"#)
+            .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn invalid_doc_is_refetched_on_each_request() {
+        let fx = serve_fixture(confidential_doc_json, false, Duration::ZERO, None).await;
+        let caches = (new_cache(), new_cache());
+        for _ in 0..2 {
+            let err = get(&caches, fx.url.as_str(), FIVE_SECS).await.unwrap_err();
+            assert!(matches!(err, CimdFetchError::Invalid(_)), "got: {err}");
+        }
+        assert_eq!(fx.hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_cached_doc_never_vouches_for_a_host_case_variant() {
+        let fx = serve_fixture(|_| Vec::new(), false, Duration::ZERO, None).await;
+        let port = fx.url.port().unwrap();
+        let lower = format!("http://localhost:{port}/doc");
+        fx.respond(200, doc_json(&lower));
+        let caches = (new_cache(), new_cache());
+        get(&caches, &lower, FIVE_SECS).await.unwrap();
+        let upper = format!("http://LOCALHOST:{port}/doc");
+        match get(&caches, &upper, FIVE_SECS).await {
+            Err(CimdFetchError::Invalid(m)) => assert!(m.contains("client_id"), "got: {m}"),
+            other => panic!("expected a client_id refusal, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_copy_covers_status_errors_but_not_invalid_docs() {
+        let fx = serve_fixture(doc_json, false, Duration::ZERO, None).await;
+        let caches = (new_cache(), new_cache());
+        let good = get(&caches, fx.url.as_str(), FIVE_SECS).await.unwrap();
+        caches.0.invalidate(fx.url.as_str()).await;
+
+        fx.respond(503, Vec::new());
+        let stale = get(&caches, fx.url.as_str(), FIVE_SECS).await.unwrap();
+        assert_eq!(stale.raw_hash, good.raw_hash);
+
+        fx.respond(200, confidential_doc_json(fx.url.as_str()));
+        let err = get(&caches, fx.url.as_str(), FIVE_SECS).await.unwrap_err();
+        assert!(matches!(err, CimdFetchError::Invalid(_)), "got: {err}");
+
+        fx.respond(503, Vec::new());
+        let stale = get(&caches, fx.url.as_str(), FIVE_SECS).await.unwrap();
+        assert_eq!(
+            stale.raw_hash, good.raw_hash,
+            "the invalid doc became the stale copy"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_doc_is_never_the_stale_copy() {
+        let fx = serve_fixture(confidential_doc_json, false, Duration::ZERO, None).await;
+        let caches = (new_cache(), new_cache());
+        let err = get(&caches, fx.url.as_str(), FIVE_SECS).await.unwrap_err();
+        assert!(matches!(err, CimdFetchError::Invalid(_)), "got: {err}");
+
+        fx.respond(503, Vec::new());
+        match get(&caches, fx.url.as_str(), FIVE_SECS).await {
+            Err(CimdFetchError::Status(503)) => {}
+            other => panic!("expected Status(503), got: {other:?}"),
+        }
+    }
+
+    const DOC_URL: &str = "https://client.example/doc";
+
+    /// Parse and validate a minimal valid document with `extra` merged in.
+    fn accept(extra: serde_json::Value) -> Result<CimdDocument, String> {
+        let mut doc =
+            serde_json::json!({"client_id": DOC_URL, "redirect_uris": ["http://localhost/cb"]});
+        doc.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let parsed = parse_document(doc.to_string().as_bytes()).map_err(|e| e.to_string())?;
+        crate::oauth::cimd::validate_doc(&parsed, DOC_URL)?;
+        Ok(parsed)
+    }
+
+    fn method(extra: serde_json::Value) -> Result<String, String> {
+        accept(extra).map(|d| d.token_endpoint_auth_method)
+    }
+
+    #[test]
+    fn no_auth_method_property_means_none() {
+        assert_eq!(method(serde_json::json!({})), Ok("none".to_string()));
+    }
+
+    #[test]
+    fn plural_auth_methods_resolve_to_none_when_listed() {
+        for list in [
+            serde_json::json!(["none"]),
+            serde_json::json!(["private_key_jwt", "none"]),
+        ] {
+            assert_eq!(
+                method(serde_json::json!({
+                    "token_endpoint_auth_methods_supported": list,
+                    "jwks_uri": "https://client.example/jwks.json",
+                })),
+                Ok("none".to_string()),
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_plural_is_ignored_next_to_a_singular() {
+        for plural in [serde_json::json!("none"), serde_json::json!([1])] {
+            assert_eq!(
+                method(serde_json::json!({
+                    "token_endpoint_auth_method": "none",
+                    "token_endpoint_auth_methods_supported": plural,
+                })),
+                Ok("none".to_string()),
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_plural_alone_is_refused() {
+        for plural in [
+            serde_json::json!("none"),
+            serde_json::json!([1]),
+            serde_json::json!({"none": true}),
+        ] {
+            let extra = serde_json::json!({"token_endpoint_auth_methods_supported": plural});
+            let err = method(extra.clone()).unwrap_err();
+            assert!(err.contains("token_endpoint_auth_method"), "{extra}: {err}");
+        }
+    }
+
+    #[test]
+    fn auth_methods_without_none_are_refused() {
+        for extra in [
+            serde_json::json!({
+                "token_endpoint_auth_methods_supported": ["private_key_jwt"],
+                "jwks_uri": "https://client.example/jwks.json",
+            }),
+            serde_json::json!({"token_endpoint_auth_methods_supported": []}),
+            serde_json::json!({"token_endpoint_auth_method": "client_secret_basic"}),
+            serde_json::json!({
+                "token_endpoint_auth_method": "private_key_jwt",
+                "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
+                "jwks_uri": "https://client.example/jwks.json",
+            }),
+        ] {
+            let err = method(extra.clone()).unwrap_err();
+            assert!(err.contains("token_endpoint_auth_method"), "{extra}: {err}");
+        }
+    }
+
+    #[test]
+    fn response_types_need_code_among_them() {
+        assert!(accept(serde_json::json!({"response_types": ["code", "token"]})).is_ok());
+        assert!(accept(serde_json::json!({"response_types": ["token"]})).is_err());
+        assert!(accept(serde_json::json!({"response_types": []})).is_err());
+    }
+
+    #[test]
+    fn claude_code_document_is_accepted_as_published() {
+        let raw = include_bytes!("../../tests/fixtures/cimd/claude-code-client-metadata.json");
+        let doc = parse_document(raw).unwrap();
+        crate::oauth::cimd::validate_doc(
+            &doc,
+            "https://claude.ai/oauth/claude-code-client-metadata",
+        )
+        .unwrap();
+        assert_eq!(doc.token_endpoint_auth_method, "none");
+        assert_eq!(doc.response_types, ["code"]);
+        assert_eq!(doc.grant_types, ["authorization_code", "refresh_token"]);
+        assert_eq!(
+            doc.redirect_uris,
+            ["http://localhost/callback", "http://127.0.0.1/callback"]
+        );
+        assert_eq!(doc.client_name.as_deref(), Some("Claude Code"));
     }
 
     #[tokio::test]
@@ -399,7 +629,7 @@ mod tests {
             "https://[::1]/doc",
         ] {
             let url = Url::parse(raw).unwrap();
-            let err = fetch_with(&fresh, &stale, &url, false, Duration::from_secs(1))
+            let err = fetch_with(&fresh, &stale, raw, &url, false, Duration::from_secs(1))
                 .await
                 .unwrap_err();
             assert!(
@@ -412,8 +642,9 @@ mod tests {
     #[tokio::test]
     async fn http_url_rejected_when_disallowed() {
         let (fresh, stale) = (new_cache(), new_cache());
-        let url = Url::parse("http://client.example/doc").unwrap();
-        let err = fetch_with(&fresh, &stale, &url, false, Duration::from_secs(1))
+        let raw = "http://client.example/doc";
+        let url = Url::parse(raw).unwrap();
+        let err = fetch_with(&fresh, &stale, raw, &url, false, Duration::from_secs(1))
             .await
             .unwrap_err();
         match err {
@@ -461,14 +692,12 @@ mod tests {
 
     #[test]
     fn parse_document_applies_rfc7591_defaults() {
-        let doc = parse_document(&doc_json()).unwrap();
+        let raw = doc_json(DOC_URL);
+        let doc = parse_document(&raw).unwrap();
         assert_eq!(doc.grant_types, vec!["authorization_code"]);
         assert_eq!(doc.response_types, vec!["code"]);
         assert_eq!(doc.token_endpoint_auth_method, "none");
-        assert_eq!(
-            doc.raw_hash,
-            <[u8; 32]>::from(sha2::Sha256::digest(doc_json()))
-        );
+        assert_eq!(doc.raw_hash, <[u8; 32]>::from(sha2::Sha256::digest(&raw)));
         assert!(parse_document(b"[]").is_err());
         assert!(parse_document(b"{\"redirect_uris\":[]}").is_err());
     }

@@ -22,7 +22,7 @@ use crate::state::AppState;
 
 use super::list::ListQuery;
 use crate::admin::clients::app_templates::AppTemplate;
-use crate::admin::clients::form::{BadLifespanLine, ClientForm, lists_auth_method};
+use crate::admin::clients::form::{BadLifespanLine, ClientForm, check_keys, lists_auth_method};
 use crate::admin::clients::presets::{ClientTypeCard, Preset, picker_cards};
 use crate::admin::clients::scope::{constrain_org_scoped_client, resolve_create_target_org};
 
@@ -69,8 +69,9 @@ struct ClientFormTemplate {
     token_endpoint_auth_method: String,
     /// Native OAuth only; empty selects RS256.
     id_token_signed_response_alg: String,
-    /// Native OAuth only: the client's public JWK Set as posted, and its URL.
+    /// The client's public JWK Set as posted.
     jwks: String,
+    /// Native OAuth only: the URL of the client's JWK Set, as posted.
     jwks_uri: String,
     /// Native OAuth only: one `request_uri` per line, as posted.
     request_uris: String,
@@ -365,6 +366,16 @@ pub async fn create(
     if let Err(msg) = constrain_org_scoped_client(&state, &scope, &mut payload, None).await {
         return rerender(msg);
     }
+    // The native store checks the keys itself.
+    if cfg!(feature = "oauth-ory")
+        && let Err(e) = check_keys(&payload, None)
+    {
+        return rerender(lookup_with_error(
+            &ctx.locale,
+            "flash-client-create-failed",
+            e,
+        ));
+    }
     match state.oauth.create_client(payload).await {
         Ok(mut new) => {
             let id = new.client_id.clone().unwrap_or_default();
@@ -436,8 +447,15 @@ pub async fn create(
             // Stash the secret + token server-side; redirect with only a
             // UUID-shaped token, so the secret never lands in browser history,
             // logs, or a proxy/CDN in the redirect chain.
+            // Hydra generates a secret for a `private_key_jwt` client too; it can't be used.
+            let unused_secret =
+                new.token_endpoint_auth_method.as_deref() == Some("private_key_jwt");
             let reveal = SecretReveal::ClientCreated {
-                secret: new.client_secret.clone().unwrap_or_default(),
+                secret: new
+                    .client_secret
+                    .clone()
+                    .filter(|_| !unused_secret)
+                    .unwrap_or_default(),
                 registration_access_token: new
                     .registration_access_token
                     .clone()

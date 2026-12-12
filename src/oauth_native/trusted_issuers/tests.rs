@@ -228,7 +228,13 @@ async fn trusted_issuer_assertion_mints_a_grantless_token() {
     .await;
     bearer_client(&state, Map::new()).await;
 
-    let answer = grant(&app, &sign(&issuer, Alg::Rs256, &claims("user-1"))).await;
+    let read_write = [("scope", "read write")];
+    let answer = grant_with(
+        &app,
+        &sign(&issuer, Alg::Rs256, &claims("user-1")),
+        &read_write,
+    )
+    .await;
     assert_ok(&answer);
     let body = answer.1.as_object().unwrap();
     let mut fields: Vec<&str> = body.keys().map(String::as_str).collect();
@@ -370,7 +376,8 @@ async fn subject_is_matched_unless_any() {
     .await;
     let keys = state.oauth.keys().unwrap();
     for (sub, row, scope) in [("user-3", &one, "read"), ("user-4", &any, "read write")] {
-        let answer = grant(&app, &sign(&both, Alg::Rs256, &claims(sub))).await;
+        let a = sign(&both, Alg::Rs256, &claims(sub));
+        let answer = grant_with(&app, &a, &[("scope", "read write")]).await;
         assert_eq!(answer.1["scope"], scope);
         let at = jwt::verify(
             &keys,
@@ -412,7 +419,7 @@ async fn scope_is_the_intersection() {
             }
         }
     };
-    assert_eq!(ask("").await.1["scope"], "read write");
+    assert_eq!(ask("").await.1["scope"], "");
     assert_eq!(ask("read admin").await.1["scope"], "read");
     assert_eq!(ask("write read write").await.1["scope"], "write read");
     for refused in [

@@ -250,18 +250,20 @@ fn request_object_claims(jws: &str) -> Option<Map<String, Value>> {
 }
 
 /// Hydra carries the logout parameters only inside `request_url`.
-fn lift_post_logout_uri(mut v: Value) -> Value {
-    let uri = v
+fn lift_logout_params(mut v: Value) -> Value {
+    let query = v
         .get("request_url")
         .and_then(Value::as_str)
         .and_then(|u| u.split_once('?'))
-        .and_then(|(_, query)| {
-            url::form_urlencoded::parse(query.as_bytes())
-                .find(|(k, _)| k == "post_logout_redirect_uri")
-        })
-        .map(|(_, uri)| uri.into_owned());
-    if let (Some(uri), Some(obj)) = (uri, v.as_object_mut()) {
-        obj.insert("post_logout_redirect_uri".into(), uri.into());
+        .map(|(_, query)| query.to_string())
+        .unwrap_or_default();
+    for key in ["post_logout_redirect_uri", "state"] {
+        let found = url::form_urlencoded::parse(query.as_bytes())
+            .find(|(k, _)| k == key)
+            .map(|(_, value)| value.into_owned());
+        if let (Some(value), Some(obj)) = (found, v.as_object_mut()) {
+            obj.insert(key.into(), value.into());
+        }
     }
     v
 }
@@ -630,7 +632,7 @@ impl OAuthBackend for HydraBackend {
             .query(&[("logout_challenge", challenge)]);
         send_json(req)
             .await
-            .map(lift_post_logout_uri)
+            .map(lift_logout_params)
             .and_then(with_nested_clients)
             .map_err(|e| anyhow::anyhow!("hydra get_logout_request failed: {e}"))
     }
@@ -649,6 +651,20 @@ impl OAuthBackend for HydraBackend {
                 frontchannel_logout_urls: Vec::new(),
             })
             .map_err(|e| anyhow::anyhow!("hydra accept_logout_request failed: {e}"))
+    }
+
+    /// The browser never visits Hydra's `logout_verifier`, so Hydra clears no cookie and ends
+    /// no login session.
+    async fn reject_logout_request(&self, challenge: &str) -> Result<()> {
+        let req = self
+            .clients
+            .hydra_admin
+            .request(Method::PUT, "/admin/oauth2/auth/requests/logout/reject")
+            .query(&[("logout_challenge", challenge)]);
+        send(req)
+            .await
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("hydra reject_logout_request failed: {e}"))
     }
 
     /// Start the device grant against Hydra's public `/oauth2/device/auth` with HTTP Basic client auth:

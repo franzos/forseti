@@ -100,6 +100,42 @@ pub async fn oauth_patch_client_audience(client_id: &str, audience: &[&str]) {
     );
 }
 
+/// Write `post_logout_redirect_uris` onto a client's Hydra record via the admin API.
+pub async fn oauth_set_client_post_logout_redirect_uris(client_id: &str, uris: &[&str]) {
+    let patch = serde_json::json!([
+        { "op": "add", "path": "/post_logout_redirect_uris", "value": uris }
+    ]);
+    let res = browser_client()
+        .patch(format!(
+            "{HYDRA_ADMIN}/admin/clients/{}",
+            form_urlencode(client_id)
+        ))
+        .header("content-type", "application/json")
+        .json(&patch)
+        .send()
+        .await
+        .expect("hydra patch post_logout_redirect_uris transport");
+    assert!(
+        res.status().is_success(),
+        "hydra PATCH /post_logout_redirect_uris: status {} body {}",
+        res.status(),
+        res.text().await.unwrap_or_default()
+    );
+}
+
+/// Whether Hydra still serves logout request `challenge`; a rejected one answers 404.
+pub async fn oauth_logout_request_status(challenge: &str) -> StatusCode {
+    browser_client()
+        .get(format!(
+            "{HYDRA_ADMIN}/admin/oauth2/auth/requests/logout?logout_challenge={}",
+            form_urlencode(challenge)
+        ))
+        .send()
+        .await
+        .expect("hydra get logout request transport")
+        .status()
+}
+
 /// RFC 7662 introspection of an access token via Hydra admin. Returns the raw
 /// JSON so callers can assert on `active`, `aud`, `scope`, …
 pub async fn oauth_introspect(token: &str) -> Value {

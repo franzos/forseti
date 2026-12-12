@@ -117,3 +117,4 @@ kratos-4070006 = Le code de vérification est invalide ou a déjà été utilis�
 kratos-9000001 = Trop de tentatives de connexion pour le moment. Veuillez réessayer dans quelques minutes.
 kratos-9000002 = La connexion via le fournisseur n'a pas abouti. Veuillez réessayer.
 kratos-9000003 = Cette méthode de connexion est désactivée après trop de tentatives échouées. Récupérez votre compte ou demandez à un administrateur de réinitialiser votre second facteur.
+kratos-9000004 = Mot de passe actuel

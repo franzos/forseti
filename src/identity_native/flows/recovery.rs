@@ -166,7 +166,8 @@ pub(super) fn recovered_event(
 /// and the reset done to it. A mailed code proved that mailbox, so the address is marked
 /// verified, as Kratos does for self-service recovery codes, a never-verified identity loses
 /// whatever was set up on it before, and `end_sessions` revokes the identity's sessions and clears
-/// its failure counts; an admin-minted code proved nothing and changes nothing but those counts.
+/// its password failure count; an admin-minted code proved nothing and changes nothing but the
+/// failure counts, all of which it clears.
 pub(super) async fn recovered_identity(
     backend: &NativeBackend,
     flow: &FlowRecord,
@@ -822,9 +823,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let StepUp::Rotated(token) = session::step_up(&db, &held, "totp", None, Aal::Aal2)
-            .await
-            .unwrap()
+        let lifespan = backend.session_lifespan();
+        let StepUp::Rotated(token) =
+            session::step_up(&db, &held, "totp", None, Aal::Aal2, lifespan)
+                .await
+                .unwrap()
         else {
             panic!("a live session rotates");
         };
@@ -1228,35 +1231,84 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_clears_every_counter() {
+    async fn a_mailed_recovery_clears_only_the_password_counter() {
         let (db, backend) = setup().await;
-        let mailed = identity_with_password(&db, "mailed@x.test", true).await;
-        let minted = identity_with_password(&db, "minted@x.test", true).await;
-        for identity in [&mailed, &minted] {
-            for factor in Factor::ALL {
-                failures::plant(&db, identity, factor, 100).await;
-            }
+        let identity = identity_with_password(&db, "mailed@x.test", true).await;
+        let secret = plant_totp(&backend, &identity).await;
+        plant_lookup_codes(&backend, &identity).await;
+        let planted = [
+            (Factor::Password, 100),
+            (Factor::Totp, 100),
+            (Factor::Lookup, 3),
+            (Factor::Webauthn, 2),
+        ];
+        for (factor, times) in planted {
+            failures::plant(&db, &identity, factor, times).await;
         }
         assert_eq!(
             login(&backend, "mailed@x.test", PASSWORD).await.1,
             [4_000_006]
         );
 
-        let (_, _, done) = recover(&backend, "mailed@x.test").await;
+        let (browser, _, done) = recover(&backend, "mailed@x.test").await;
         handoff_id(&done);
+        let counts = [
+            (Factor::Password, 0),
+            (Factor::Totp, 100),
+            (Factor::Lookup, 3),
+            (Factor::Webauthn, 2),
+        ];
+        for (factor, count) in counts {
+            assert_eq!(
+                failures::count_of(&db, &identity, factor).await,
+                count,
+                "{factor:?}"
+            );
+        }
+
+        // The disabled TOTP still refuses the right code at the step-up.
+        let recovered = signed_in(&browser, &done);
+        let params = InitParams {
+            aal2: true,
+            ..InitParams::default()
+        };
+        let step = start(&backend, &recovered, FlowKind::Login, params).await;
+        let code = crate::identity_native::test_support::totp_code(
+            &secret,
+            crate::identity_native::totp::unix_now(),
+        );
+        let refused = submit(
+            &backend,
+            &recovered,
+            FlowKind::Login,
+            &step,
+            &[("method", "totp"), ("totp_code", &code)],
+        )
+        .await;
+        assert_eq!(messages(&backend, &step).await.0, [9_000_003]);
+        assert!(audit_lines(&refused)[0].contains("disabled"));
+        assert!(session_cookie(&refused).is_none());
+        assert_eq!(failures::count_of(&db, &identity, Factor::Totp).await, 100);
+    }
+
+    #[tokio::test]
+    async fn an_admin_code_clears_every_counter() {
+        let (db, backend) = setup().await;
+        let minted = identity_with_password(&db, "minted@x.test", true).await;
+        for factor in Factor::ALL {
+            failures::plant(&db, &minted, factor, 100).await;
+        }
         let code = backend.admin_create_recovery_code(&minted).await.unwrap();
         let id = code.recovery_link.rsplit("flow=").next().unwrap();
         handoff_id(&enter(&backend, &Browser::new(), id, &code.recovery_code).await);
-        for identity in [&mailed, &minted] {
-            for factor in Factor::ALL {
-                assert_eq!(
-                    failures::count_of(&db, identity, factor).await,
-                    0,
-                    "{factor:?}"
-                );
-            }
+        for factor in Factor::ALL {
+            assert_eq!(
+                failures::count_of(&db, &minted, factor).await,
+                0,
+                "{factor:?}"
+            );
         }
-        assert!(login(&backend, "mailed@x.test", PASSWORD).await.0);
+        assert!(login(&backend, "minted@x.test", PASSWORD).await.0);
     }
 
     #[tokio::test]

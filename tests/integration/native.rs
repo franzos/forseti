@@ -497,13 +497,17 @@ async fn try_totp_step_up(client: &Client, totp_code: &str) -> bool {
         .is_some_and(|s| s.live && s.aal == "aal2")
 }
 
-/// Change the signed-in user's password through `/settings/password`.
-pub async fn kratos_change_password(client: &Client, new_password: &str) {
+/// Change the signed-in user's password from `current` through `/settings/password`.
+pub async fn kratos_change_password(client: &Client, current: &str, new_password: &str) {
     let (_, form) = page_form(client, &format!("{PORTAL}/settings/password"), "password").await;
     let (at, html) = submit(
         client,
         &form,
-        &[("password", new_password), ("method", "password")],
+        &[
+            ("current_password", current),
+            ("password", new_password),
+            ("method", "password"),
+        ],
     )
     .await;
     let errors = page_errors(&html);

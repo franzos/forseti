@@ -419,7 +419,12 @@ async fn password_change_signs_out_other_browsers_and_kills_grants() {
     #[cfg(feature = "oauth-native")]
     assert!(oauth_login_session_exists(&sid_b).await);
 
-    kratos_change_password(&a.client, &format!("{}-changed", user.password)).await;
+    kratos_change_password(
+        &a.client,
+        &user.password,
+        &format!("{}-changed", user.password),
+    )
+    .await;
 
     assert_eq!(sink.sids_after(1, 15).await, vec![sid_b.clone()]);
     #[cfg(feature = "oauth-native")]

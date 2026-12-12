@@ -130,6 +130,41 @@ fn signed_in(location: String, set_cookies: Vec<String>, audit: Vec<AuditEvent>)
     )
 }
 
+/// Record a re-authentication with `method` (through `provider`) on `session` and send the browser
+/// to `location` with the session's new token. `started` is the instant the attempt began, read
+/// before its credential was checked. When a concurrent step-up or re-authentication moved the
+/// token first, this one succeeds without a cookie only if that session was authenticated at or
+/// after `started`.
+pub(super) async fn reauthenticated(
+    backend: &NativeBackend,
+    session: &SessionRow,
+    method: &str,
+    provider: Option<&str>,
+    started: &str,
+    location: String,
+    audit: Vec<AuditEvent>,
+) -> Result<Submitted> {
+    let lifespan = backend.session_lifespan();
+    Ok(
+        match session::refresh(&backend.db, session, method, provider, lifespan).await? {
+            StepUp::Rotated(token) => {
+                signed_in(location, vec![backend.session_set_cookie(&token)], audit)
+            }
+            StepUp::Superseded => {
+                let fresh = session::find_live(&backend.db, &session.id)
+                    .await?
+                    .is_some_and(|now| now.authenticated_at.as_str() >= started);
+                if fresh {
+                    signed_in(location, Vec::new(), audit)
+                } else {
+                    expired()
+                }
+            }
+            StepUp::NotLive => expired(),
+        },
+    )
+}
+
 fn login_event(
     flow: &FlowRecord,
     identity: &IdentityRow,
@@ -483,41 +518,85 @@ async fn passkey_login(
     ))
 }
 
-/// The password of the session's identity again. Success advances `authenticated_at` on the same
-/// session and keeps its token and AAL; a wrong password changes nothing.
+/// How [`verify_current_password`] ended.
+#[derive(Debug, PartialEq)]
+pub(super) enum PasswordCheck {
+    Matched,
+    /// Wrong, or the identity has no password; the attempt stays counted.
+    Mismatch,
+    /// The per-address limiter refused the attempt before any verify.
+    Limited,
+    /// The failure count refused the attempt with this reason, after the dummy verify.
+    Refused(&'static str),
+    /// Hashing is at capacity; nothing stays counted.
+    Busy,
+}
+
+/// Check `password` against `row`'s password, charged as a password sign-in: the per-address
+/// limiter, the failure count and one Argon2 verify. A match clears the failure count.
+pub(super) async fn verify_current_password(
+    backend: &NativeBackend,
+    row: &IdentityRow,
+    password: &str,
+) -> Result<PasswordCheck> {
+    if !backend
+        .limiters
+        .password
+        .admit(&store::address_key(&row.email))
+    {
+        return Ok(PasswordCheck::Limited);
+    }
+    let config = store::credential(&backend.db, &row.id, "password").await?;
+    let phc = phc_of(config.as_ref().map(|c| c.config.as_str()))?;
+    let charge = if phc.is_some() {
+        match failures::charge(&backend.db, &row.id, Factor::Password).await? {
+            Ok(charge) => Some(charge),
+            Err(reason) => {
+                return Ok(match password_matches(backend, password, None).await? {
+                    None => PasswordCheck::Busy,
+                    Some(_) => PasswordCheck::Refused(reason),
+                });
+            }
+        }
+    } else {
+        None
+    };
+    let matched = password_matches(backend, password, phc).await;
+    Ok(match settle(backend, charge, matched, |m| *m).await? {
+        None => PasswordCheck::Busy,
+        Some(true) => PasswordCheck::Matched,
+        Some(false) => PasswordCheck::Mismatch,
+    })
+}
+
+/// The password of the session's identity again. Success advances `authenticated_at`, restarts
+/// the lifespan and moves the same session to a new token, keeping its AAL; a wrong password
+/// changes nothing.
 async fn refresh(
     backend: &NativeBackend,
     s: Submission<'_>,
     session: SessionRow,
 ) -> Result<Submitted> {
+    let started = crate::db::now_rfc3339();
     if s.form.get("method") != Some("password") {
         return reject(backend, s.flow, NO_STRATEGY, Vec::new()).await;
     }
     let Some(row) = store::row_by_id(&backend.db, &session.identity_id).await? else {
         return Ok(expired());
     };
-    if !backend
-        .limiters
-        .password
-        .admit(&store::address_key(&row.email))
-    {
-        let event = failed_event(&s.flow, Some(&row), "password", "throttled");
-        return reject(backend, s.flow, THROTTLED, vec![event]).await;
-    }
-    let config = store::credential(&backend.db, &row.id, "password").await?;
-    let phc = phc_of(config.as_ref().map(|c| c.config.as_str()))?;
     let password = s.form.get("password").unwrap_or_default();
-    let charge = if phc.is_some() {
-        match failures::charge(&backend.db, &row.id, Factor::Password).await? {
-            Ok(charge) => Some(charge),
-            Err(reason) => return refuse_password(backend, s.flow, &row, password, reason).await,
+    let matches = match verify_current_password(backend, &row, password).await? {
+        PasswordCheck::Matched => true,
+        PasswordCheck::Mismatch => false,
+        PasswordCheck::Limited => {
+            let event = failed_event(&s.flow, Some(&row), "password", "throttled");
+            return reject(backend, s.flow, THROTTLED, vec![event]).await;
         }
-    } else {
-        None
-    };
-    let matched = password_matches(backend, password, phc).await;
-    let Some(matches) = settle(backend, charge, matched, |m| *m).await? else {
-        return reject(backend, s.flow, THROTTLED, Vec::new()).await;
+        PasswordCheck::Refused(reason) => {
+            let event = failed_event(&s.flow, Some(&row), "password", reason);
+            return reject(backend, s.flow, INVALID_CREDENTIALS, vec![event]).await;
+        }
+        PasswordCheck::Busy => return reject(backend, s.flow, THROTTLED, Vec::new()).await,
     };
     if !matches || !store::is_active(&row) {
         let event = failed_event(&s.flow, Some(&row), "password", "invalid_credentials");
@@ -528,13 +607,20 @@ async fn refresh(
         return reject(backend, s.flow, NOT_VERIFIED, vec![event]).await;
     }
     let mut flow = s.flow;
-    if !flow.finish(&backend.db).await?
-        || !session::refresh(&backend.db, &session.id, "password", None, Aal::Aal1).await?
-    {
+    if !flow.finish(&backend.db).await? {
         return Ok(expired());
     }
     let event = login_event(&flow, &row, &session.id, "password");
-    Ok(signed_in(return_to(&flow), Vec::new(), vec![event]))
+    reauthenticated(
+        backend,
+        &session,
+        "password",
+        None,
+        &started,
+        return_to(&flow),
+        vec![event],
+    )
+    .await
 }
 
 /// One of the session identity's passkeys, as [`refresh`] takes its password.
@@ -544,6 +630,7 @@ async fn refresh_passkey(
     session: SessionRow,
     response: &str,
 ) -> Result<Submitted> {
+    let started = crate::db::now_rfc3339();
     let Some(row) = store::row_by_id(&backend.db, &session.identity_id).await? else {
         return Ok(expired());
     };
@@ -589,13 +676,20 @@ async fn refresh_passkey(
         return reject(backend, s.flow, NOT_VERIFIED, vec![event]).await;
     }
     let mut flow = s.flow;
-    if !flow.finish(&backend.db).await?
-        || !session::refresh(&backend.db, &session.id, "passkey", None, Aal::Aal1).await?
-    {
+    if !flow.finish(&backend.db).await? {
         return Ok(expired());
     }
     let event = login_event(&flow, &row, &session.id, "passkey");
-    Ok(signed_in(return_to(&flow), Vec::new(), vec![event]))
+    reauthenticated(
+        backend,
+        &session,
+        "passkey",
+        None,
+        &started,
+        return_to(&flow),
+        vec![event],
+    )
+    .await
 }
 
 /// For an identity with TOTP or a security key, a TOTP code, an unused lookup code or one of its
@@ -668,7 +762,8 @@ async fn second_factor(
     if !s.flow.finish(&backend.db).await? {
         return Ok(expired());
     }
-    match session::step_up(&backend.db, &session, method, None, Aal::Aal2).await? {
+    let lifespan = backend.session_lifespan();
+    match session::step_up(&backend.db, &session, method, None, Aal::Aal2, lifespan).await? {
         StepUp::Rotated(token) => Ok(signed_in(
             return_to(&s.flow),
             vec![backend.session_set_cookie(&token)],
@@ -796,7 +891,8 @@ mod tests {
     use crate::db::DbPool;
     use crate::identity_native::session::Device;
     use crate::identity_native::test_support::{
-        PASSWORD, identity_with_password, plant_lookup_codes, plant_totp, totp_code,
+        PASSWORD, identity_with_password, plant_lookup_codes, plant_mac_lookup_codes, plant_totp,
+        totp_code,
     };
 
     const DEVICE: Device<'static> = Device {
@@ -1374,6 +1470,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mac_stored_lookup_code_works_once() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "m@x.test", true).await;
+        plant_totp(&backend, &identity).await;
+        let codes = plant_mac_lookup_codes(&backend, &identity).await;
+        let use_code = |code: &str| {
+            let backend = backend.clone();
+            let code = code.to_string();
+            async move {
+                let browser = sign_in(&backend, "m@x.test").await;
+                let id = start(&backend, &browser, aal2()).await;
+                let done = submit(
+                    &backend,
+                    &browser,
+                    &id,
+                    &[("method", "lookup_secret"), ("lookup_secret", &code)],
+                )
+                .await;
+                session_cookie(&done).is_some()
+            }
+        };
+        assert!(use_code(&codes[0].to_uppercase()).await);
+        assert!(!use_code(&codes[0]).await, "used up");
+        assert!(use_code(&codes[1]).await);
+    }
+
+    #[tokio::test]
     async fn a_second_factor_needs_the_session_the_flow_was_made_for() {
         let (db, backend) = setup().await;
         let identity = identity_with_password(&db, "own@x.test", true).await;
@@ -1514,16 +1637,60 @@ mod tests {
             location(&done),
             "http://localhost:3000/oauth/login?login_challenge=c"
         );
-        assert!(session_cookie(&done).is_none(), "the token stays");
+        let rotated = session_cookie(&done).expect("the session moves to a new token");
+        assert_ne!(rotated, token);
         assert!(actions(&done)[0].contains("auth.login"));
-        let WhoamiOutcome::Ok(after) = whoami(&backend, &token).await else {
+        assert!(matches!(
+            whoami(&backend, &token).await,
+            WhoamiOutcome::None
+        ));
+        let WhoamiOutcome::Ok(after) = whoami(&backend, &rotated).await else {
             panic!("live");
         };
         assert_eq!(after.id, before.id);
         assert_eq!(after.authenticator_assurance_level, Some(Aal::Aal2));
         assert!(after.authenticated_at.as_deref().unwrap() > old);
+        assert!(
+            after.expires_at > before.expires_at,
+            "the lifespan restarts"
+        );
         let auth_time = crate::oauth::reauth::session_auth_time(&after).unwrap();
         assert!(auth_time > chrono::Utc::now() - chrono::Duration::minutes(1));
+    }
+
+    #[tokio::test]
+    async fn a_superseded_reauthentication_needs_the_session_authenticated_since_it_began() {
+        let (db, backend) = setup().await;
+        identity_with_password(&db, "race@x.test", true).await;
+        let browser = sign_in(&backend, "race@x.test").await;
+        let held = session::find_live_by_token(&db, browser.session.as_deref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let started = crate::db::now_rfc3339();
+        let lifespan = backend.session_lifespan();
+        let first = session::refresh(&db, &held, "password", None, lifespan).await;
+        assert!(matches!(first.unwrap(), StepUp::Rotated(_)));
+        let finish = || {
+            let (backend, held, started) = (backend.clone(), held.clone(), started.clone());
+            async move {
+                let to = "/settings".to_string();
+                reauthenticated(&backend, &held, "password", None, &started, to, Vec::new())
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let done = finish().await;
+        assert_eq!(location(&done), "/settings");
+        assert!(session_cookie(&done).is_none(), "the winner set the cookie");
+
+        backdate(&db, &held.id, "2026-01-01T00:00:00.000000+00:00")
+            .await
+            .unwrap();
+        let done = finish().await;
+        assert_eq!(location(&done), errors::url(errors::FLOW_EXPIRED));
+        assert!(session_cookie(&done).is_none());
     }
 
     #[tokio::test]
@@ -2499,14 +2666,22 @@ mod tests {
         let version = key_row(&db, &identity).await.version;
         let done = use_passkey(&backend, &browser, &id, &mut token).await;
         assert_eq!(location(&done), "http://localhost:3000/settings");
-        assert!(session_cookie(&done).is_none(), "the token stays");
+        let rotated = session_cookie(&done).expect("the session moves to a new token");
         let audit = actions(&done);
         assert!(audit[0].contains("action: \"auth.login\""), "{}", audit[0]);
         assert!(audit[0].contains(r#"String("passkey")"#), "{}", audit[0]);
         assert!(audit[0].contains("Bool(true)"), "{}", audit[0]);
-        let WhoamiOutcome::Ok(after) = whoami(&backend, &cookie).await else {
+        assert!(matches!(
+            whoami(&backend, &cookie).await,
+            WhoamiOutcome::None
+        ));
+        let WhoamiOutcome::Ok(after) = whoami(&backend, &rotated).await else {
             panic!("live");
         };
+        assert!(
+            after.expires_at > before.expires_at,
+            "the lifespan restarts"
+        );
         assert_eq!(after.id, before.id);
         assert_eq!(after.authenticator_assurance_level, Some(Aal::Aal1));
         assert!(after.authenticated_at.as_deref().unwrap() > old);

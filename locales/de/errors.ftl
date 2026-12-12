@@ -59,6 +59,10 @@ error-boundary-sso-failed-title = Single Sign-on fehlgeschlagen
 error-boundary-sso-validation-failed-body = Dieser Anmeldeversuch konnte nicht validiert werden. Beginnen Sie erneut über den SSO-Link Ihrer Organisation.
 error-boundary-sso-upstream-failed-body = Der Anmeldedienst ist vorübergehend nicht verfügbar. Bitte versuchen Sie es erneut.
 error-boundary-sso-no-email-body = Der Identitätsanbieter hat keine E-Mail-Adresse übermittelt. Bitten Sie Ihren Administrator, das E-Mail-Attribut der SAML-Verbindung zuzuordnen.
+error-boundary-provider-link-title = Anbieter nicht verknüpft
+error-boundary-provider-link-not-confirmed-body = Es wurde nichts verknüpft: Diese Anmeldung passt nicht zu dem Konto, auf das der Anbieter verwiesen hat, oder es war keine neue Anmeldung. Melden Sie sich erneut über den Anbieter an, um neu zu beginnen.
+error-boundary-provider-link-elsewhere-body = Dieses Anbieterkonto ist bereits mit einem anderen Konto verknüpft, daher wurde nichts verknüpft.
+error-boundary-provider-link-has-other-body = Ihr Konto ist bereits mit einem anderen Konto bei diesem Anbieter verknüpft. Heben Sie diese Verknüpfung zuerst in den Einstellungen auf und melden Sie sich dann erneut über den Anbieter an.
 
 # Kratos-Fehlerseite (error.html), Fallbacks in Rust gesetzt.
 error-page-generic-title = Etwas ist schiefgelaufen

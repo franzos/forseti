@@ -1261,8 +1261,28 @@ async fn get_logout_request_sends_the_challenge_and_decodes() {
             sid: Some(SID.into()),
             subject: Some(SUBJECT.into()),
             post_logout_redirect_uri: Some("http://127.0.0.1:9999/bye".into()),
+            state: Some("bye123".into()),
         }
     );
+}
+
+#[tokio::test]
+async fn reject_logout_request_sends_no_body() {
+    let stub = Stub::new(vec![no_content()]).await;
+    stub.hydra.reject_logout_request("lo").await.unwrap();
+    let seen = stub.only();
+    seen.assert(
+        "PUT",
+        "/adm/admin/oauth2/auth/requests/logout/reject",
+        Some("logout_challenge=lo"),
+    );
+    seen.assert_no_body();
+}
+
+#[tokio::test]
+async fn reject_logout_request_fails_on_an_unknown_challenge() {
+    let stub = Stub::new(vec![not_found()]).await;
+    assert!(stub.hydra.reject_logout_request("lo").await.is_err());
 }
 
 #[tokio::test]
@@ -1278,6 +1298,46 @@ async fn accept_logout_request_sends_no_body() {
         Some("logout_challenge=lo"),
     );
     seen.assert_no_body();
+}
+
+/// `post_logout_redirect_uri` and `state` lifted from `request_url`.
+fn logout_params(request_url: &str) -> (Option<String>, Option<String>) {
+    let v = lift_logout_params(json!({ "request_url": request_url }));
+    let field = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    (field("post_logout_redirect_uri"), field("state"))
+}
+
+#[test]
+fn logout_params_lift_from_the_query_only_by_their_exact_names() {
+    let some = |s: &str| Some(s.to_string());
+    assert_eq!(
+        logout_params(
+            "/oauth2/sessions/logout?post_logout_redirect_uri=https%3A%2F%2Fa.example%2F&state=s1"
+        ),
+        (some("https://a.example/"), some("s1"))
+    );
+    assert_eq!(
+        logout_params(
+            "/l?state=first&state=second&post_logout_redirect_uri=u1&post_logout_redirect_uri=u2"
+        ),
+        (some("u1"), some("first"))
+    );
+    assert_eq!(
+        logout_params("/l?post%5Flogout%5Fredirect%5Furi=u&%73tate=s"),
+        (some("u"), some("s")),
+        "percent-encoded names decode before the match"
+    );
+    assert_eq!(
+        logout_params("/l?Post_Logout_Redirect_Uri=u&STATE=s"),
+        (None, None)
+    );
+    assert_eq!(logout_params("/oauth2/sessions/logout"), (None, None));
+    assert_eq!(logout_params("/l?state="), (None, some("")));
+    assert_eq!(
+        lift_logout_params(json!({})),
+        json!({}),
+        "no request_url leaves the request as it is"
+    );
 }
 
 // --- device grant ------------------------------------------------------

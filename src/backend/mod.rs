@@ -110,12 +110,23 @@ pub trait IdentityBackend: Send + Sync + 'static {
 
     fn flow_init_url(&self, kind: FlowKind, init: FlowInit<'_>) -> String;
     async fn get_flow(&self, kind: FlowKind, flow_id: &str, cookie: &str) -> Result<FlowFetch>;
+    /// Resolve the `?flow=` id: `None` is [`FlowOutcome::Init`], otherwise [`Self::get_flow`] decides.
     async fn resolve_flow(
         &self,
         kind: FlowKind,
         flow_id: Option<&str>,
         cookie: &str,
-    ) -> FlowOutcome;
+    ) -> FlowOutcome {
+        let Some(flow_id) = flow_id else {
+            return FlowOutcome::Init;
+        };
+        match self.get_flow(kind, flow_id, cookie).await {
+            Ok(FlowFetch::Ok(flow)) => FlowOutcome::Ready(flow),
+            Ok(FlowFetch::Gone) => FlowOutcome::Reinit,
+            Ok(FlowFetch::PrivilegedRequired(reason)) => FlowOutcome::Privileged(reason),
+            Err(e) => FlowOutcome::Error(e),
+        }
+    }
     async fn verify_known_email(&self, flow: &Flow, email: &str, cookie: &str) -> Result<()>;
     async fn get_self_service_error(&self, error_id: &str) -> Result<Option<SelfServiceError>>;
     async fn probe_oidc_provider_ids(&self) -> Result<Vec<String>>;
@@ -128,12 +139,13 @@ pub trait IdentityBackend: Send + Sync + 'static {
     async fn active_session_ids(&self, identity_id: &str) -> Result<HashSet<String>>;
     async fn is_session_active(&self, identity_id: &str, kratos_session_id: &str) -> Result<bool>;
     async fn admin_get_session(&self, id: &str) -> Result<Session>;
+    /// One page and the token of the next, `None` on the last page.
     async fn admin_list_all_sessions(
         &self,
         page_size: i64,
         page_token: Option<&str>,
         active: Option<bool>,
-    ) -> Result<Vec<Session>>;
+    ) -> Result<(Vec<Session>, Option<String>)>;
     async fn admin_revoke_session(&self, id: &str) -> Result<()>;
     /// Revoke every session of the identity; none left counts as done.
     async fn admin_revoke_identity_sessions(&self, id: &str) -> Result<()>;
@@ -215,6 +227,8 @@ pub trait OAuthBackend: Send + Sync + 'static {
     ) -> Result<RedirectTo>;
     async fn get_logout_request(&self, challenge: &str) -> Result<LogoutRequest>;
     async fn accept_logout_request(&self, challenge: &str) -> Result<LogoutAccepted>;
+    /// Resolves the request without ending any session or notifying any client.
+    async fn reject_logout_request(&self, challenge: &str) -> Result<()>;
 
     async fn device_authorization(
         &self,

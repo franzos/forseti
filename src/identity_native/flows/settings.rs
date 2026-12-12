@@ -4,7 +4,7 @@
 
 use anyhow::{Result, anyhow};
 
-use super::login::NOT_VERIFIED;
+use super::login::{self, INVALID_CREDENTIALS, NOT_VERIFIED, PasswordCheck};
 use super::registration::{check_traits, traits_of};
 use super::upstream::LAST_METHOD;
 use super::verification::too_long;
@@ -303,14 +303,71 @@ async fn profile(mut c: Change<'_>) -> Result<Submitted> {
     c.saved(|_| {}, event, Vec::new(), None).await
 }
 
-/// A new password: policy, optional breach check, hash, then the credential is replaced and the
-/// identity's other sessions are revoked. The route ends the OP sessions of every other browser.
+/// When the identity's password credential was last written; `None` without one.
+pub(super) async fn password_written_at(
+    backend: &NativeBackend,
+    identity_id: &str,
+) -> Result<Option<String>> {
+    Ok(store::credential(&backend.db, identity_id, "password")
+        .await?
+        .map(|c| c.updated_at))
+}
+
+/// Whether `flow` is a recovery handoff on which no password has been written yet.
+pub(super) fn handoff_exempt(flow: &FlowRecord, password_written_at: Option<&str>) -> bool {
+    // The write time ends the exemption even when clearing the flag was not saved.
+    flow.ctx.recovery_handoff
+        && password_written_at.is_none_or(|at| at < flow.row.issued_at.as_str())
+}
+
+/// Whether a password change on `flow` must give the current password.
+pub(super) fn asks_current_password(flow: &FlowRecord, password_written_at: Option<&str>) -> bool {
+    password_written_at.is_some() && !handoff_exempt(flow, password_written_at)
+}
+
+/// The `current_password` gate; `None` lets the change go ahead.
+async fn current_password_refusal(c: &mut Change<'_>) -> Result<Option<&'static str>> {
+    let given = c.form.get("current_password").unwrap_or_default();
+    let check = login::verify_current_password(c.backend, &c.row, given).await?;
+    let (reason, message) = match check {
+        PasswordCheck::Matched => return Ok(None),
+        PasswordCheck::Mismatch if given.is_empty() => ("missing_credentials", None),
+        PasswordCheck::Mismatch => ("invalid_credentials", None),
+        PasswordCheck::Refused(reason) => (reason, None),
+        PasswordCheck::Limited => ("throttled", Some(BUSY)),
+        PasswordCheck::Busy => ("busy", Some(BUSY)),
+    };
+    match message {
+        Some((id, text)) => c.flow.add_message(Message::error(id, text)),
+        None => {
+            let (id, text) = INVALID_CREDENTIALS;
+            c.flow
+                .add_node_message("current_password", Message::error(id, text));
+        }
+    }
+    Ok(Some(reason))
+}
+
+/// A new password: the current one when the identity has one, policy, optional breach check,
+/// hash, then the credential is replaced and the identity's other sessions are revoked. The route
+/// ends the OP sessions of every other browser.
 async fn change_password(mut c: Change<'_>) -> Result<Submitted> {
     if !c.privileged() {
         return Ok(c.refresh_required());
     }
     if !c.admit_change() {
         return c.reject(BUSY).await;
+    }
+    let written_at = password_written_at(c.backend, &c.row.id).await?;
+    let exempt = handoff_exempt(&c.flow, written_at.as_deref());
+    if asks_current_password(&c.flow, written_at.as_deref())
+        && let Some(reason) = current_password_refusal(&mut c).await?
+    {
+        let event = c
+            .event(action::PASSWORD_CHANGED, &c.row.email)
+            .failed(reason);
+        let _ = c.flow.save(&c.backend.db).await?;
+        return Ok(Submitted::new(SubmitOutcome::Page, vec![event]));
     }
     let password = c.form.get("password").unwrap_or_default().to_string();
     let min = c.backend.settings.password_min_length;
@@ -341,7 +398,7 @@ async fn change_password(mut c: Change<'_>) -> Result<Submitted> {
         return Ok(signed_out());
     }
     // The recovery that opened a handoff flow already sent its notice.
-    if !c.flow.ctx.recovery_handoff {
+    if !exempt {
         c.backend
             .queue_notice(&c.row, Notice::PasswordChanged)
             .await;
@@ -351,7 +408,13 @@ async fn change_password(mut c: Change<'_>) -> Result<Submitted> {
         identity_id: c.row.id.clone(),
         session_id: c.session.id.clone(),
     };
-    c.saved(|_| {}, event, Vec::new(), Some(after)).await
+    c.saved(
+        |ctx| ctx.recovery_handoff = false,
+        event,
+        Vec::new(),
+        Some(after),
+    )
+    .await
 }
 
 /// `totp_unlink` removes TOTP, and the lookup codes with it unless a security key remains;
@@ -407,7 +470,9 @@ async fn totp_method(mut c: Change<'_>) -> Result<Submitted> {
         .queue_notice(&c.row, Notice::SecondFactorAdded)
         .await;
     let event = c.event(action::MFA_TOTP_ENROLLED, &c.row.email);
-    let set_cookies = match session::step_up(db, &c.session, "totp", None, Aal::Aal2).await? {
+    let lifespan = c.backend.session_lifespan();
+    let stepped = session::step_up(db, &c.session, "totp", None, Aal::Aal2, lifespan).await?;
+    let set_cookies = match stepped {
         StepUp::Rotated(token) => vec![c.backend.session_set_cookie(&token)],
         // A concurrent step-up already moved this browser to a new token.
         StepUp::Superseded => Vec::new(),
@@ -453,7 +518,7 @@ async fn lookup_method(mut c: Change<'_>) -> Result<Submitted> {
         if c.flow.save(db).await? == Saved::Changed {
             return c.reject(NO_STRATEGY).await;
         }
-        let config = lookup::config_for(&c.backend.keys.lookup_mac, &c.row.id, &codes);
+        let config = lookup::config_for(&c.row.id, &codes);
         let config = serde_json::to_string(&config)?;
         match store::write_credential(db, c.writer(true), "lookup_secret", &config, true).await? {
             Ok(true) => {}
@@ -461,11 +526,18 @@ async fn lookup_method(mut c: Change<'_>) -> Result<Submitted> {
             Err(Refused::NotVerified) => return c.reject(NOT_VERIFIED).await,
             Err(Refused::SignedOut) => return Ok(signed_out()),
         }
+        backend
+            .queue_notice(&c.row, Notice::SecondFactorAdded)
+            .await;
         let event = c.event(action::MFA_LOOKUP_REGENERATED, &c.row.email);
         return c.saved(clear, event, Vec::new(), None).await;
     }
     if c.flag("lookup_secret_disable") {
-        store::delete_credentials(db, &c.row.id, &["lookup_secret"]).await?;
+        if store::delete_credentials(db, &c.row.id, &["lookup_secret"]).await? > 0 {
+            backend
+                .queue_notice(&c.row, Notice::SecondFactorRemoved)
+                .await;
+        }
         let event = c.event(action::MFA_LOOKUP_DISABLED, &c.row.email);
         return c.saved(clear, event, Vec::new(), None).await;
     }
@@ -577,7 +649,8 @@ async fn add_key(mut c: Change<'_>, kind: KeyKind, response: &str) -> Result<Sub
     let mut set_cookies = Vec::new();
     // An AAL1 session here means the identity had no second factor before this key.
     if kind == KeyKind::Webauthn && c.session.aal != "aal2" {
-        match session::step_up(db, &c.session, "webauthn", None, Aal::Aal2).await? {
+        let lifespan = backend.session_lifespan();
+        match session::step_up(db, &c.session, "webauthn", None, Aal::Aal2, lifespan).await? {
             StepUp::Rotated(token) => set_cookies.push(backend.session_set_cookie(&token)),
             StepUp::Superseded => {}
             StepUp::NotLive => {
@@ -677,9 +750,11 @@ mod tests {
     /// Raise the browser's session to AAL2, as a TOTP step-up at login does.
     async fn stepped_up(backend: &NativeBackend, mut browser: Browser) -> Browser {
         let row = held(backend, &browser).await;
-        let StepUp::Rotated(token) = session::step_up(&backend.db, &row, "totp", None, Aal::Aal2)
-            .await
-            .unwrap()
+        let lifespan = backend.session_lifespan();
+        let StepUp::Rotated(token) =
+            session::step_up(&backend.db, &row, "totp", None, Aal::Aal2, lifespan)
+                .await
+                .unwrap()
         else {
             panic!("a live session rotates");
         };
@@ -964,7 +1039,11 @@ mod tests {
                 &backend,
                 &browser,
                 &id,
-                &[("method", "password"), ("password", password)],
+                &[
+                    ("method", "password"),
+                    ("current_password", PASSWORD),
+                    ("password", password),
+                ],
             )
             .await;
             assert_eq!(done.outcome, SubmitOutcome::Page, "{password}");
@@ -985,7 +1064,11 @@ mod tests {
             &backend,
             &browser,
             &id,
-            &[("method", "password"), ("password", STRONG)],
+            &[
+                ("method", "password"),
+                ("current_password", PASSWORD),
+                ("password", STRONG),
+            ],
         )
         .await;
         assert_eq!(location(&done), PASSWORD_PAGE);
@@ -1012,6 +1095,334 @@ mod tests {
             whoami(&backend, &browser).await,
             WhoamiOutcome::Ok(_)
         ));
+    }
+
+    /// Password attempts the limiter still admits for `email`; spends them all.
+    fn password_attempts_left(backend: &NativeBackend, email: &str) -> usize {
+        let key = store::address_key(email);
+        let mut left = 0;
+        while backend.limiters.password.admit(&key) {
+            left += 1;
+        }
+        left
+    }
+
+    #[tokio::test]
+    async fn a_password_change_is_charged_like_a_sign_in_for_its_current_password() {
+        use crate::argon2_pool::argon2_runs;
+        use crate::identity_native::failures::{self, Factor};
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "cur@x.test", true).await;
+        let browser = signed_in(&backend, &identity).await;
+        let elsewhere = signed_in(&backend, &identity).await;
+        let id = open(&backend, &browser, PASSWORD_PAGE).await;
+        assert!(
+            page(&backend, &browser, &id)
+                .await
+                .has_node("password", "current_password")
+        );
+        let before = store::credential(&db, &identity, "password")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let refused = [
+            (None, "missing_credentials"),
+            (Some("wrong horse battery"), "invalid_credentials"),
+        ];
+        for (failures_so_far, (current, reason)) in (1..).zip(refused) {
+            let mut fields = vec![("method", "password"), ("password", STRONG)];
+            fields.extend(current.map(|c| ("current_password", c)));
+            let runs = argon2_runs::count(&backend.hash_permits);
+            let done = change(&backend, &browser, &id, &fields).await;
+            assert_eq!(
+                argon2_runs::count(&backend.hash_permits) - runs,
+                1,
+                "{reason}"
+            );
+            assert_eq!(done.outcome, SubmitOutcome::Page, "{reason}");
+            assert!(done.after.is_none());
+            assert_eq!(
+                messages(&backend, &id).await,
+                (vec![], vec![("current_password".to_string(), 4_000_006)])
+            );
+            let audit = audit_lines(&done);
+            assert_eq!(audit.len(), 1);
+            assert!(
+                audit[0].contains("password.changed") && audit[0].contains(reason),
+                "{}",
+                audit[0]
+            );
+            assert!(!audit[0].contains(STRONG) && !audit[0].contains("wrong horse"));
+            assert_eq!(
+                failures::count_of(&db, &identity, Factor::Password).await,
+                failures_so_far
+            );
+        }
+        let unchanged = store::credential(&db, &identity, "password")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.version, before.version);
+        assert!(matches!(
+            whoami(&backend, &elsewhere).await,
+            WhoamiOutcome::Ok(_)
+        ));
+
+        let done = change(
+            &backend,
+            &browser,
+            &id,
+            &[
+                ("method", "password"),
+                ("current_password", PASSWORD),
+                ("password", STRONG),
+            ],
+        )
+        .await;
+        assert_eq!(location(&done), PASSWORD_PAGE);
+        assert_eq!(
+            failures::count_of(&db, &identity, Factor::Password).await,
+            0
+        );
+        assert_eq!(
+            backend.notices("cur@x.test").await,
+            [Notice::PasswordChanged]
+        );
+        assert!(!matches!(
+            whoami(&backend, &elsewhere).await,
+            WhoamiOutcome::Ok(_)
+        ));
+        let shown = page(&backend, &browser, &id).await;
+        assert!(shown.messages.iter().any(|m| m.id == 1_050_001));
+        assert!(shown.has_node("password", "current_password"));
+
+        let limit = backend.settings.login_identifier_rate_per_15m as usize;
+        assert_eq!(password_attempts_left(&backend, "cur@x.test"), limit - 3);
+        let done = change(
+            &backend,
+            &browser,
+            &id,
+            &[
+                ("method", "password"),
+                ("current_password", STRONG),
+                ("password", "violet staircase 43"),
+            ],
+        )
+        .await;
+        assert_eq!(done.outcome, SubmitOutcome::Page);
+        assert_eq!(messages(&backend, &id).await, (vec![9_000_001], vec![]));
+        let audit = audit_lines(&done);
+        assert!(
+            audit.len() == 1 && audit[0].contains("throttled"),
+            "{audit:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_counted_out_password_refuses_the_correct_current_password() {
+        use crate::argon2_pool::argon2_runs;
+        use crate::identity_native::failures::{self, Factor};
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "out@x.test", true).await;
+        let browser = signed_in(&backend, &identity).await;
+        let id = open(&backend, &browser, PASSWORD_PAGE).await;
+        failures::plant(&db, &identity, Factor::Password, 10).await;
+        for (more, reason) in [(0, "throttled"), (90, "disabled")] {
+            failures::plant(&db, &identity, Factor::Password, more).await;
+            let runs = argon2_runs::count(&backend.hash_permits);
+            let done = change(
+                &backend,
+                &browser,
+                &id,
+                &[
+                    ("method", "password"),
+                    ("current_password", PASSWORD),
+                    ("password", STRONG),
+                ],
+            )
+            .await;
+            assert_eq!(argon2_runs::count(&backend.hash_permits) - runs, 1);
+            assert_eq!(done.outcome, SubmitOutcome::Page);
+            assert_eq!(
+                messages(&backend, &id).await,
+                (vec![], vec![("current_password".to_string(), 4_000_006)])
+            );
+            let audit = audit_lines(&done);
+            assert!(audit.len() == 1 && audit[0].contains(reason), "{audit:?}");
+        }
+        let stored = store::credential(&db, &identity, "password")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.version, 0);
+    }
+
+    #[tokio::test]
+    async fn the_privileged_window_is_checked_before_the_current_password() {
+        use crate::identity_native::failures::{self, Factor};
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "lap@x.test", true).await;
+        let browser = signed_in(&backend, &identity).await;
+        let id = open(&backend, &browser, PASSWORD_PAGE).await;
+        lapse(&backend, &browser).await;
+        let done = change(
+            &backend,
+            &browser,
+            &id,
+            &[
+                ("method", "password"),
+                ("current_password", "wrong horse battery"),
+                ("password", STRONG),
+            ],
+        )
+        .await;
+        assert_eq!(location(&done), refresh_login(PASSWORD_PAGE));
+        assert!(done.audit.is_empty());
+        assert_eq!(
+            failures::count_of(&db, &identity, Factor::Password).await,
+            0
+        );
+        let limit = backend.settings.login_identifier_rate_per_15m as usize;
+        assert_eq!(password_attempts_left(&backend, "lap@x.test"), limit);
+    }
+
+    #[tokio::test]
+    async fn an_identity_without_a_password_sets_one_without_the_current_field() {
+        let (db, backend) = setup().await;
+        let identity = store::create(&db, "nopw@x.test", None, None, true)
+            .await
+            .unwrap()
+            .expect("address is free")
+            .id;
+        let browser = signed_in(&backend, &identity).await;
+        let id = open(&backend, &browser, PASSWORD_PAGE).await;
+        let shown = page(&backend, &browser, &id).await;
+        assert!(shown.has_node("password", "password"));
+        assert!(!shown.has_node("password", "current_password"));
+        let done = change(
+            &backend,
+            &browser,
+            &id,
+            &[("method", "password"), ("password", STRONG)],
+        )
+        .await;
+        assert_eq!(location(&done), PASSWORD_PAGE);
+        assert!(
+            page(&backend, &browser, &id)
+                .await
+                .has_node("password", "current_password")
+        );
+
+        let done = change(
+            &backend,
+            &browser,
+            &id,
+            &[("method", "password"), ("password", "violet staircase 43")],
+        )
+        .await;
+        assert_eq!(done.outcome, SubmitOutcome::Page);
+        assert_eq!(
+            messages(&backend, &id).await.1,
+            [("current_password".to_string(), 4_000_006)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recovery_handoff_skips_the_current_password_once() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "rec@x.test", true).await;
+        let browser = signed_in(&backend, &identity).await;
+        let session = held(&backend, &browser).await;
+        let request_url = format!("{}/self-service/recovery?flow=r", backend.self_url);
+        let id = backend
+            .create_settings_flow(&session, None, request_url, true)
+            .await
+            .unwrap()
+            .row
+            .id;
+        let shown = page(&backend, &browser, &id).await;
+        assert!(shown.recovery_handoff);
+        assert!(!shown.has_node("password", "current_password"));
+
+        let done = change(
+            &backend,
+            &browser,
+            &id,
+            &[("method", "password"), ("password", STRONG)],
+        )
+        .await;
+        assert_eq!(location(&done), format!("/settings?flow={id}"));
+        assert!(done.after.is_some());
+        let shown = page(&backend, &browser, &id).await;
+        assert!(shown.messages.iter().any(|m| m.id == 1_050_001));
+        assert!(!shown.messages.iter().any(|m| m.id == 1_060_001));
+        assert!(shown.has_node("password", "current_password"));
+        assert!(backend.notices("rec@x.test").await.is_empty());
+
+        let mut rec = backend.load_flow(&id).await.unwrap().unwrap();
+        assert!(!rec.ctx.recovery_handoff);
+        // A flag that stayed set does not extend the exemption past the write.
+        rec.ctx.recovery_handoff = true;
+        assert_eq!(rec.save(&db).await.unwrap(), Saved::Done);
+        assert!(
+            page(&backend, &browser, &id)
+                .await
+                .has_node("password", "current_password")
+        );
+        let next = [("method", "password"), ("password", "violet staircase 43")];
+        let done = change(&backend, &browser, &id, &next).await;
+        assert_eq!(done.outcome, SubmitOutcome::Page);
+        assert_eq!(
+            messages(&backend, &id).await.1,
+            [("current_password".to_string(), 4_000_006)]
+        );
+        let done = change(
+            &backend,
+            &browser,
+            &id,
+            &[
+                ("method", "password"),
+                ("current_password", STRONG),
+                ("password", "violet staircase 43"),
+            ],
+        )
+        .await;
+        assert!(done.after.is_some(), "{done:?}");
+        assert_eq!(
+            backend.notices("rec@x.test").await,
+            [Notice::PasswordChanged]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_current_password_check_at_hashing_capacity_is_throttled() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "busy@x.test", true).await;
+        let browser = signed_in(&backend, &identity).await;
+        let id = open(&backend, &browser, PASSWORD_PAGE).await;
+        let all = u32::try_from(backend.hash_permits.available_permits()).unwrap();
+        let _held = backend
+            .hash_permits
+            .clone()
+            .acquire_many_owned(all)
+            .await
+            .unwrap();
+        let done = change(
+            &backend,
+            &browser,
+            &id,
+            &[
+                ("method", "password"),
+                ("current_password", PASSWORD),
+                ("password", STRONG),
+            ],
+        )
+        .await;
+        assert_eq!(done.outcome, SubmitOutcome::Page);
+        assert_eq!(messages(&backend, &id).await, (vec![9_000_001], vec![]));
+        let audit = audit_lines(&done);
+        assert!(audit.len() == 1 && audit[0].contains("busy"), "{audit:?}");
     }
 
     #[tokio::test]
@@ -1404,7 +1815,11 @@ mod tests {
             &backend,
             &browser,
             &id,
-            &[("method", "password"), ("password", STRONG)],
+            &[
+                ("method", "password"),
+                ("current_password", PASSWORD),
+                ("password", STRONG),
+            ],
         )
         .await;
         assert_eq!(location(&done), super::super::settings_sign_in());
@@ -1929,12 +2344,23 @@ mod tests {
         );
         assert!(shown.has_node("lookup_secret", "lookup_secret_confirm"));
         let codes = shown.lookup_codes.clone();
+        assert!(
+            codes
+                .iter()
+                .all(|c| c.len() == 29 && c.split('-').count() == 6)
+        );
         let rec = backend.load_flow(&id).await.unwrap().unwrap();
         assert!(!rec.row.context.contains(&codes[0]), "the codes are sealed");
 
         let done = change(&backend, &browser, &id, &confirm).await;
         assert_eq!(location(&done), TWO_FA);
-        assert!(has(&backend, &identity, "lookup_secret").await);
+        let stored = store::credential(&backend.db, &identity, "lookup_secret")
+            .await
+            .unwrap()
+            .expect("stored");
+        let stored: lookup::LookupConfig = serde_json::from_str(&stored.config).unwrap();
+        assert_eq!(stored.codes.len(), crate::identity_native::lookup::COUNT);
+        assert!(stored.codes.iter().all(|c| c.mac.starts_with("sha256:")));
         let audit = audit_lines(&done);
         assert!(audit[0].contains("mfa.lookup.regenerated"));
         assert!(codes.iter().all(|c| !audit[0].contains(c.as_str())));
@@ -2179,7 +2605,11 @@ mod tests {
                 &backend,
                 &browser,
                 &id,
-                &[("method", "password"), ("password", "short")],
+                &[
+                    ("method", "password"),
+                    ("current_password", PASSWORD),
+                    ("password", "short"),
+                ],
             )
             .await;
             assert_eq!(done.outcome, SubmitOutcome::Page);
@@ -2219,7 +2649,11 @@ mod tests {
             &backend,
             &browser,
             &id,
-            &[("method", "password"), ("password", "short")],
+            &[
+                ("method", "password"),
+                ("current_password", PASSWORD),
+                ("password", "short"),
+            ],
         )
         .await;
         assert_eq!(messages(&backend, &id).await.1[0].1, 4_000_032, "{done:?}");
@@ -2878,7 +3312,11 @@ mod tests {
             backend,
             browser,
             &id,
-            &[("method", "password"), ("password", STRONG)],
+            &[
+                ("method", "password"),
+                ("current_password", PASSWORD),
+                ("password", STRONG),
+            ],
         )
         .await
     }
@@ -2999,29 +3437,38 @@ mod tests {
             [Notice::SecondFactorAdded, Notice::SecondFactorAdded]
         );
 
-        // Backup codes are no notice of their own.
-        change(
-            &backend,
-            &raised,
-            &id,
-            &[
-                ("method", "lookup_secret"),
-                ("lookup_secret_regenerate", "true"),
-            ],
-        )
-        .await;
-        let done = change(
-            &backend,
-            &raised,
-            &id,
-            &[
-                ("method", "lookup_secret"),
-                ("lookup_secret_confirm", "true"),
-            ],
-        )
-        .await;
-        assert_eq!(location(&done), TWO_FA);
-        assert_eq!(backend.notices("add-2fa@x.test").await.len(), 2);
+        // Backup codes notify once stored; a replaced set is one notice, not a removal and an add.
+        for round in [3, 4] {
+            change(
+                &backend,
+                &raised,
+                &id,
+                &[
+                    ("method", "lookup_secret"),
+                    ("lookup_secret_regenerate", "true"),
+                ],
+            )
+            .await;
+            assert_eq!(
+                backend.notices("add-2fa@x.test").await.len(),
+                round - 1,
+                "codes shown are not stored yet"
+            );
+            let done = change(
+                &backend,
+                &raised,
+                &id,
+                &[
+                    ("method", "lookup_secret"),
+                    ("lookup_secret_confirm", "true"),
+                ],
+            )
+            .await;
+            assert_eq!(location(&done), TWO_FA);
+            let notices = backend.notices("add-2fa@x.test").await;
+            assert_eq!(notices.len(), round);
+            assert_eq!(notices.last(), Some(&Notice::SecondFactorAdded));
+        }
     }
 
     #[tokio::test]
@@ -3032,6 +3479,20 @@ mod tests {
         let key = plant(&db, &identity, KeyKind::Webauthn).await;
         let browser = stepped_up(&backend, signed_in(&backend, &identity).await).await;
         let id = open(&backend, &browser, TWO_FA).await;
+        plant_lookup_codes(&backend, &identity).await;
+        let disable = [
+            ("method", "lookup_secret"),
+            ("lookup_secret_disable", "true"),
+        ];
+        for _ in 0..2 {
+            let done = change(&backend, &browser, &id, &disable).await;
+            assert_eq!(location(&done), TWO_FA);
+            assert_eq!(
+                backend.notices("rm-2fa@x.test").await,
+                [Notice::SecondFactorRemoved],
+                "a disable with no codes left is silent"
+            );
+        }
         let done = change(
             &backend,
             &browser,
@@ -3040,15 +3501,12 @@ mod tests {
         )
         .await;
         assert_eq!(location(&done), TWO_FA);
-        assert_eq!(
-            backend.notices("rm-2fa@x.test").await,
-            [Notice::SecondFactorRemoved]
-        );
+        assert_eq!(backend.notices("rm-2fa@x.test").await.len(), 2);
         let done = remove(&backend, &browser, &id, "webauthn_remove", &key).await;
         assert_eq!(location(&done), TWO_FA);
         assert_eq!(
             backend.notices("rm-2fa@x.test").await,
-            [Notice::SecondFactorRemoved, Notice::SecondFactorRemoved]
+            [Notice::SecondFactorRemoved; 3]
         );
 
         // The admin reset removes factors on the user's behalf; one with nothing to remove is silent.
@@ -3060,7 +3518,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(backend.notices("rm-2fa@x.test").await.len(), 3);
+        assert_eq!(backend.notices("rm-2fa@x.test").await.len(), 4);
         assert!(
             backend
                 .admin_reset_second_factors(&identity)
@@ -3068,7 +3526,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(backend.notices("rm-2fa@x.test").await.len(), 3);
+        assert_eq!(backend.notices("rm-2fa@x.test").await.len(), 4);
     }
 
     #[tokio::test]

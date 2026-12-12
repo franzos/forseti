@@ -21,7 +21,8 @@ use super::keys::Alg;
 use crate::backend::oauth::OAuthClient;
 use crate::db::{DbPool, rfc3339};
 use crate::db_interact;
-use crate::oidc_rp::discovery::{self as rp, Jwk, Jwks};
+use crate::oauth::client_keys::{MAX_JWKS_BYTES, MIN_RSA_BITS, check_jwk, check_set, rsa_bits};
+use crate::oidc_rp::discovery::{self as rp, Jwks};
 use crate::oidc_rp::id_token::{decoding_key, select_key};
 use crate::schema::oauth_assertion_jtis;
 
@@ -35,16 +36,11 @@ const MAX_JTI_BYTES: usize = 256;
 pub(super) const SKEW_SECS: i64 = 60;
 /// How far ahead a client assertion's `exp` may be, skew aside.
 const MAX_LIFETIME_SECS: i64 = 300;
-const MIN_RSA_BITS: usize = 2048;
-/// A registered `jwks` may be as large as a fetched one.
-const MAX_JWKS_BYTES: usize = 64 * 1024;
 const KEY_TTL: Duration = Duration::from_secs(5 * 60);
 const REFETCH_INTERVAL: Duration = Duration::from_secs(30);
 /// Bound of the fetched key sets, weighed by the bytes of their members.
 const KEY_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 const REFETCH_ENTRIES: u64 = 10_000;
-/// Members of a private or symmetric JWK (RFC 7518 section 6).
-const PRIVATE_MEMBERS: [&str; 8] = ["d", "p", "q", "dp", "dq", "qi", "oth", "k"];
 
 /// Key sets fetched from `jwks_uri`s, and the fetch attempts of the last [`REFETCH_INTERVAL`],
 /// both per client id and URI. Per process: a key a client removes stays usable here for up to
@@ -477,27 +473,6 @@ pub(crate) fn check_registration(
     Ok(())
 }
 
-fn check_set(set: &Value) -> Result<(), &'static str> {
-    if set.to_string().len() > MAX_JWKS_BYTES {
-        return Err("jwks is larger than 64 KiB");
-    }
-    let keys = set
-        .get("keys")
-        .and_then(Value::as_array)
-        .filter(|k| !k.is_empty())
-        .ok_or("jwks must be a JSON Web Key Set with at least one key")?;
-    let mut seen = std::collections::HashSet::new();
-    for key in keys {
-        check_jwk(key)?;
-        // `select_key` finds two candidates for such a pair and refuses every assertion.
-        let pair = (key["kty"].as_str(), key.get("kid").and_then(Value::as_str));
-        if !seen.insert(pair) {
-            return Err("jwks holds two keys of one type with the same kid, or without a kid");
-        }
-    }
-    Ok(())
-}
-
 /// One public signing key under the rules of [`check_set`], with a `kid`, which it returns.
 pub(crate) fn check_single_key(jwk: &Value) -> Result<String, &'static str> {
     if jwk.to_string().len() > MAX_JWKS_BYTES {
@@ -509,43 +484,6 @@ pub(crate) fn check_single_key(jwk: &Value) -> Result<String, &'static str> {
         .filter(|k| !k.is_empty())
         .map(str::to_string)
         .ok_or("the key has no kid")
-}
-
-fn check_jwk(jwk: &Value) -> Result<(), &'static str> {
-    let obj = jwk.as_object().ok_or("jwks keys must be JSON objects")?;
-    if obj.get("kty").and_then(Value::as_str) == Some("oct")
-        || PRIVATE_MEMBERS.iter().any(|m| obj.contains_key(*m))
-    {
-        return Err(
-            "jwks must hold public keys only: it holds a private or symmetric key, which was not \
-             stored",
-        );
-    }
-    let parsed: Jwk =
-        serde_json::from_value(jwk.clone()).map_err(|_| "jwks holds a malformed key")?;
-    if parsed.use_.as_deref().is_some_and(|u| u != "sig") {
-        return Err("jwks keys must have use sig or no use");
-    }
-    let alg = match (parsed.kty.as_str(), parsed.crv.as_deref()) {
-        ("RSA", _) => Alg::Rs256,
-        ("EC", Some("P-256")) => Alg::Es256,
-        _ => return Err("jwks keys must be RSA or EC P-256 keys"),
-    };
-    if parsed.alg.as_deref().is_some_and(|a| a != alg.name()) {
-        return Err("a jwks key's alg must be RS256 for an RSA key and ES256 for an EC key");
-    }
-    let usable = match alg {
-        Alg::Rs256 => rsa_bits(&parsed) >= MIN_RSA_BITS,
-        Alg::Es256 => [&parsed.x, &parsed.y].iter().all(|c| {
-            c.as_deref()
-                .and_then(|c| URL_SAFE_NO_PAD.decode(c).ok())
-                .is_some_and(|c| c.len() == 32)
-        }),
-    };
-    if !usable || decoding_key(&parsed).is_err() {
-        return Err("jwks keys must be RSA keys of at least 2048 bits or complete EC P-256 keys");
-    }
-    Ok(())
 }
 
 fn check_uri(raw: &Value, allow_private: bool) -> Result<(), &'static str> {
@@ -564,20 +502,6 @@ pub(super) fn is_fetchable_uri(raw: &str, allow_private: bool) -> bool {
         && url::Url::parse(raw).is_ok_and(|url| {
             url.fragment().is_none() && crate::outbound::check_target(&url, allow_private).is_ok()
         })
-}
-
-/// Bits of an RSA key's modulus, leading zero bits aside; 0 without a readable `n`.
-fn rsa_bits(jwk: &Jwk) -> usize {
-    let Some(n) = jwk
-        .n
-        .as_deref()
-        .and_then(|n| URL_SAFE_NO_PAD.decode(n).ok())
-    else {
-        return 0;
-    };
-    let n = &n[n.iter().take_while(|b| **b == 0).count()..];
-    n.first()
-        .map_or(0, |top| n.len() * 8 - top.leading_zeros() as usize)
 }
 
 #[cfg(test)]

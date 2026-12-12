@@ -171,6 +171,7 @@ admin-client-token-auth-private-key-jwt-hint = (JWT ที่ลงนาม ไ
 admin-client-field-jwks = กุญแจสาธารณะ (JWK Set)
 admin-client-field-jwks-uri = URL ของ JWK Set
 admin-client-field-jwks-hint = สำหรับ private_key_jwt: วาง JWK Set สาธารณะของไคลเอนต์ หรือระบุ URL แบบ https ที่ให้บริการ JWK Set นั้น อย่างใดอย่างหนึ่งเท่านั้น ใช้กุญแจ RSA ขนาด 2048 บิตขึ้นไป หรือกุญแจ EC P-256
+admin-client-field-jwks-hint-hydra = สำหรับ private_key_jwt: วาง JWK Set สาธารณะของไคลเอนต์ ใช้กุญแจ RSA ขนาด 2048 บิตขึ้นไป หรือกุญแจ EC P-256 Hydra ตรวจสอบ assertion ด้วย RS256 เว้นแต่จะตั้งอัลกอริทึมการลงนามของไคลเอนต์ผ่าน admin API ของ Hydra ไคลเอนต์ที่ตั้ง URL ของ JWK Set ไว้ที่นั่นจะยังคงใช้ URL นั้น และไม่สามารถมีกุญแจที่นี่ได้อีก
 admin-client-field-request-uris = URI ของ request object
 admin-client-field-request-uris-hint = URL แบบ https หนึ่งรายการต่อบรรทัด ไคลเอนต์ส่ง request_uri ได้เฉพาะค่าใดค่าหนึ่งในรายการนี้ และลงนาม request object ด้วยกุญแจด้านบน
 admin-client-field-token-lifespans = อายุของโทเค็น

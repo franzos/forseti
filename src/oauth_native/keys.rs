@@ -253,6 +253,33 @@ pub(crate) async fn rotate(db: &DbPool, seal: &SealKey, alg: Alg) -> Result<Rota
     })
 }
 
+/// Deletes the retired key `kid` in one transaction. Refuses an unknown `kid` and an active key.
+pub(crate) async fn remove(db: &DbPool, kid: &str) -> Result<()> {
+    let owned = kid.to_string();
+    let status = crate::serialized_txn!(db, Option<String>, diesel::result::Error, |c| {
+        let status = oauth_signing_keys::table
+            .find(&owned)
+            .select(oauth_signing_keys::status)
+            .first::<String>(c)
+            .optional()?;
+        if status.as_deref() == Some(RETIRED) {
+            diesel::delete(
+                oauth_signing_keys::table
+                    .find(&owned)
+                    .filter(oauth_signing_keys::status.eq(RETIRED)),
+            )
+            .execute(c)?;
+        }
+        Ok(status)
+    })
+    .context("remove the OAuth signing key")?;
+    match status.as_deref() {
+        Some(RETIRED) => Ok(()),
+        Some(_) => bail!("OAuth signing key {kid:?} is active; rotate it first, nothing changed"),
+        None => bail!("no OAuth signing key {kid:?}; nothing changed"),
+    }
+}
+
 async fn swap_active(db: &DbPool, alg: Alg, retired: String, row: Row) -> Result<()> {
     let swapped = crate::serialized_txn!(db, bool, diesel::result::Error, |c| {
         let changed = diesel::update(
@@ -1030,6 +1057,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remove_refuses_an_active_key() {
+        let db = test_pool().await;
+        let keys = load_or_bootstrap(&db, &seal_key(1)).await.unwrap();
+        for alg in Alg::ALL {
+            let kid = keys.signing_for(alg).kid.clone();
+            let msg = format!("{:#}", remove(&db, &kid).await.unwrap_err());
+            assert!(msg.contains("is active"), "{msg}");
+            assert!(msg.contains(&kid), "{msg}");
+        }
+        assert_eq!(counts(&db).await, (2, 2));
+    }
+
+    #[tokio::test]
+    async fn remove_refuses_an_unknown_kid() {
+        let db = test_pool().await;
+        load_or_bootstrap(&db, &seal_key(1)).await.unwrap();
+        let msg = format!("{:#}", remove(&db, "evil\n\u{1b}kid").await.unwrap_err());
+        assert!(msg.contains("no OAuth signing key"), "{msg}");
+        assert!(!msg.contains('\n') && !msg.contains('\u{1b}'), "{msg:?}");
+        assert_eq!(counts(&db).await, (2, 2));
+    }
+
+    #[tokio::test]
+    async fn remove_deletes_a_retired_key_only() {
+        let db = test_pool().await;
+        load_or_bootstrap(&db, &seal_key(1)).await.unwrap();
+        let rotated = rotate(&db, &seal_key(1), Alg::Rs256).await.unwrap();
+        assert_eq!(counts(&db).await, (3, 2));
+        remove(&db, &rotated.retired).await.unwrap();
+        assert_eq!(counts(&db).await, (2, 2));
+        let keys = load(&db, &seal_key(1)).await.unwrap();
+        assert!(keys.verifying(&rotated.retired).is_none());
+        assert_eq!(keys.signing().kid, rotated.active);
+        let again = format!("{:#}", remove(&db, &rotated.retired).await.unwrap_err());
+        assert!(again.contains("no OAuth signing key"), "{again}");
+    }
+
+    #[tokio::test]
     async fn load_does_not_bootstrap() {
         let db = test_pool().await;
         let err = load(&db, &seal_key(1)).await.unwrap_err();
@@ -1210,6 +1275,27 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_removed_retired_key_leaves_the_jwks_and_stops_verifying_after_a_reload() {
+            let db = test_pool().await;
+            let oauth = instance(&db).await;
+            let token = token_from_stored_key(&oauth).await;
+            let rotated = oauth.rotate_key(Alg::Rs256).await.unwrap();
+            age_last_reload(&oauth).await;
+            assert!(published(&oauth).await.contains(&rotated.retired));
+
+            oauth.remove_key(&rotated.retired).await.unwrap();
+            age_last_reload(&oauth).await;
+            assert!(!published(&oauth).await.contains(&rotated.retired));
+            assert!(oauth.keys().unwrap().verifying(&rotated.retired).is_none());
+            assert!(
+                oauth
+                    .verify_jwt(&token, Typ::AccessToken, None)
+                    .await
+                    .is_err()
+            );
+        }
+
+        #[tokio::test]
         async fn reloads_are_throttled_for_unknown_kids_and_the_jwks() {
             let db = test_pool().await;
             let oauth = instance(&db).await;
@@ -1219,6 +1305,8 @@ mod tests {
 
             let second = oauth.rotate_key(Alg::Rs256).await.unwrap();
             let token = token_from_stored_key(&oauth).await;
+            // RSA generation on a loaded machine can outlast the reload interval.
+            *oauth.last_reload.lock().await = Some(Instant::now());
             assert!(
                 oauth
                     .verify_jwt(&token, Typ::AccessToken, None)

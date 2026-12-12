@@ -9,8 +9,7 @@ use crate::common::*;
 const LOGIN: &str = "http://localhost:3000/self-service/login/browser";
 const LINKED: &str = "http://localhost:3000/settings/linked-providers";
 
-const ACCOUNT_EXISTS: &str =
-    "An account with the same identifier (email, phone, username, ...) exists already.";
+const LINK_HINT: &str = "already has an account. Sign in to it below to link Playground";
 const INVALID_CREDENTIALS: &str = "The provided credentials are invalid";
 const LAST_METHOD: &str = "Unable to remove the last sign-in method.";
 
@@ -105,31 +104,73 @@ async fn provider_sign_in_reaches_the_linked_identity() {
 }
 
 #[tokio::test]
-async fn provider_sign_in_with_a_taken_address_is_refused() {
+async fn provider_sign_in_with_a_taken_address_links_after_a_password_sign_in() {
     assert!(portal_reachable().await);
     let email = unique_email("up-taken");
-    let existing =
-        kratos_admin_create_verified_password_identity(&email, "Sup3rSecret-Taken-Pw!").await;
+    let password = "Sup3rSecret-Taken-Pw!";
+    let existing = kratos_admin_create_verified_password_identity(&email, password).await;
     let sub = subject("up-taken");
     let (_, manual, _) = paired_clients();
 
     let (at, html) =
         provider_round_trip(&manual, LOGIN, "provider", &sub, &verified_claims(&email)).await;
-    assert_eq!(
-        at.path(),
-        "/registration",
-        "a refusal lands on a registration flow"
+    assert_eq!(at.path(), "/login", "sign-in-to-link lands on a login flow");
+    assert!(
+        html.contains(LINK_HINT),
+        "1010016 shown: {}",
+        html.chars().take(1500).collect::<String>()
     );
-    assert!(html.contains(ACCOUNT_EXISTS), "4000007 shown");
     assert!(
         provider_link_owner(PLAYGROUND, &sub).is_none(),
-        "nothing linked"
-    );
-    assert!(
-        provider_links(&existing).is_empty(),
-        "the existing account is not linked"
+        "nothing linked before the sign-in"
     );
     assert!(!whoami_is_active(&manual).await, "no session");
+
+    let wrong = [
+        ("identifier", email.as_str()),
+        ("password", "Wr0ng-Password-For-Taken"),
+        ("method", "password"),
+    ];
+    let (again, html) = submit_flow_fields(&manual, at.as_str(), &wrong).await;
+    assert_eq!(again.path(), "/login");
+    assert!(html.contains(INVALID_CREDENTIALS), "4000006 shown");
+    assert!(
+        html.contains(LINK_HINT),
+        "1010016 kept after a failed submit"
+    );
+
+    let right = [
+        ("identifier", email.as_str()),
+        ("password", password),
+        ("method", "password"),
+    ];
+    let (landed, _) = submit_flow_fields(&manual, at.as_str(), &right).await;
+    assert_eq!(landed.path(), "/", "the landing links and goes on");
+    assert_eq!(
+        provider_links(&existing),
+        vec![(PLAYGROUND.to_string(), sub.clone())]
+    );
+    assert!(audit_row_exists("identity.oidc.linked", &existing));
+    assert!(
+        wait_for_mailcrab(
+            &email,
+            "A sign-in provider was linked",
+            Duration::from_secs(15)
+        )
+        .await
+        .is_some(),
+        "the provider-linked notice is mailed"
+    );
+
+    // The link now signs the account in through the provider.
+    let (_, fresh, _) = paired_clients();
+    let (at, _) =
+        provider_round_trip(&fresh, LOGIN, "provider", &sub, &verified_claims(&email)).await;
+    assert_eq!(at.path(), "/");
+    assert_eq!(
+        whoami_identity(&fresh).await.map(|(i, _)| i).as_deref(),
+        Some(existing.as_str())
+    );
 
     delete_test_identity(&existing).await.ok();
 }

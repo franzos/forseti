@@ -28,8 +28,8 @@ The identity backends compare like this:
 | | Kratos backend | Native backend |
 |---|---|---|
 | Services to run | Forseti, Kratos, Hydra | Forseti, Hydra |
-| Self-service flows | login, registration, verification, recovery, settings, logout | the same |
-| Second factors | TOTP, backup codes, WebAuthn security keys | the same |
+| Self-service flows | login, registration, verification, recovery, settings, logout | the same flows, with [differences](./operator-guide-native.md#differs-from-the-kratos-build) |
+| Second factors | TOTP, backup codes, WebAuthn security keys | the same; backup codes are shown once and only with TOTP or a security key |
 | Passwordless sign-in | passkeys, email codes | passkeys (no email codes) |
 | Upstream sign-in | every provider Kratos supports | OpenID Connect providers and GitHub (no Apple) |
 | Enterprise SAML SSO | yes | yes |
@@ -44,12 +44,12 @@ And the OAuth backends:
 | | Hydra | Built-in server |
 |---|---|---|
 | Issuer | Hydra's `urls.self.issuer`, e.g. `https://accounts.example.com/hydra` | `[self].url`, no path |
-| Flows | authorization code, device grant (Linux PAM sign-in), client credentials | authorization code, device grant (Linux PAM sign-in) |
+| Flows | authorization code, device grant (Linux PAM sign-in), client credentials | authorization code, device grant (Linux PAM sign-in), client credentials, JWT bearer |
 | Logout | RP-initiated and back-channel | RP-initiated and back-channel (`logout+jwt` token with `exp`) |
 | Revocation, introspection | yes | yes; introspection on the internal listener |
 | CIMD (MCP clients onboarding themselves) | yes | yes |
 | `/hydra` front proxy | yes | no |
-| Signing key rotation | through Hydra | `forseti rotate-oauth-key` |
+| Signing key rotation | through Hydra | `forseti rotate-oauth-key`, `forseti remove-oauth-key` |
 | Access tokens | JWT, `typ: JWT` | JWT, `typ: at+jwt` (RFC 9068) |
 | Signing keys | Hydra's JWKS, in Hydra's database | generated on first boot, sealed under `[security].cookie_secret` in Forseti's database |
 | Existing Hydra clients and consents | in place | no import; fresh installs |
@@ -654,7 +654,7 @@ The two-tier code lives at `src/admin/mod.rs::require_admin` (Tier 1) and `src/a
 
 ### App templates
 
-`/admin/clients/new` shows a "Popular apps" group below the five base client types. Picking one (GitLab, Nextcloud, Grafana, …) pre-fills the create form for that app — redirect URIs, scope, token-endpoint auth method, PKCE, and any logout/webhook URLs — so you don't have to look up each app's OIDC quirks. The machine-to-machine type registers `client_credentials` only, with no response types and no redirect URIs. The edit form has a checkbox for `authorization_code`, `refresh_token`, `client_credentials` and the device code grant, plus the JWT bearer grant on the built-in OAuth build; saving keeps any other grant the client holds.
+`/admin/clients/new` shows a "Popular apps" group below the five base client types. Picking one (GitLab, Nextcloud, Grafana, …) pre-fills the create form for that app — redirect URIs, scope, token-endpoint auth method, PKCE, and any logout/webhook URLs — so you don't have to look up each app's OIDC quirks. The machine-to-machine type registers `client_credentials` only, with no response types and no redirect URIs. The edit form has a checkbox for `authorization_code`, `refresh_token`, `client_credentials` and the device code grant, plus the JWT bearer grant on the built-in OAuth build; saving keeps any other grant the client holds. The auth method select offers `private_key_jwt` on both builds, with a field for the client's public JWK Set (`jwks`), checked as on the built-in server (see [Clients](./operator-guide-native-oauth.md#clients)). Keys by URL (`jwks_uri`), `request_uris` and trusted issuers are built-in server only. On the Hydra build creating a `private_key_jwt` client shows no secret. Hydra keeps a stored client secret across a switch to `private_key_jwt`; it is not usable while the method is `private_key_jwt`. A `jwks` set through Hydra's admin API is checked only when a save changes it. A client whose `jwks_uri` was set through Hydra's admin API keeps it on save, and a save that adds a `jwks` to it is refused.
 
 The picker at `/admin/clients/new` is always the source of truth, but the bundled templates are:
 
@@ -734,7 +734,7 @@ Three sources feed the table:
 2. **Kratos flow webhooks** delivered to `POST /internal/audit/kratos` on the **internal listener**. Flow-completion events only: `identity.created` (registration), `auth.login` (login.{password,passkey} — AAL2 step-up methods intentionally don't fire so a single sign-in produces one row, not two), `password.changed` (settings.password), `password.recovered` (recovery), `verification.completed` (verification), `mfa.*` (settings.{totp,webauthn,lookup}). Kratos's admin API does not fire flow hooks, so admin-driven identity writes go through path 1.
 3. **Hydra consent decisions** emitted from Forseti's own `src/oauth/consent.rs` (Hydra has thin hook surface; scraping logs is fragile).
 
-The `password.changed` webhook does more than audit: Forseti revokes the user's other Kratos sessions through the Kratos admin API, ends the user's app sessions in their other browsers and revokes those sessions' grants, keeping the browser that made the change. A password reset counts too, since Kratos sets the new password through the same settings flow. `password.recovered` is audit-only. The `revoke_active_sessions` hook on `recovery.after` ends the identity's other Kratos sessions as soon as recovery completes, so a recovery abandoned before the new password is set still signs those out; app sessions in other browsers end only when the new password is set. A failed Kratos listing or revoke is logged as a warning and the app sessions are still ended. This needs the `settings.after.password` hook and the `kratos_session_id` field the reference `audit_event.jsonnet` reads from `ctx.session`; a deployment without them keeps working, but skips this step (and logs a warning when the session id is missing).
+The `password.changed` webhook does more than audit: Forseti revokes the user's other Kratos sessions through the Kratos admin API, ends the user's app sessions in their other browsers and revokes those sessions' grants, keeping the browser that made the change. A grant whose login session had already ended, for example by signing out, stays until the user revokes the app at `/settings/authorized-apps` or its refresh tokens expire. A password reset counts too, since Kratos sets the new password through the same settings flow. `password.recovered` is audit-only, so a recovery abandoned before the new password is set leaves the other Kratos and app sessions alive. A failed Kratos listing or revoke is logged as a warning and the app sessions are still ended. This needs the `settings.after.password` hook and the `kratos_session_id` field the reference `audit_event.jsonnet` reads from `ctx.session`; a deployment without them keeps working, but skips this step (and logs a warning when the session id is missing).
 
 The webhook receiver's bearer token, replay check and status counters are in the Kratos guide's [Audit logging](./operator-guide-kratos.md#audit-logging).
 
@@ -1049,7 +1049,7 @@ webfinger:
 
 - `issuer` is the public hostname downstream apps see in `iss` claims and use for OIDC discovery.
 - `login`, `consent`, `logout` redirect the user to Forseti carrying a challenge query parameter. Forseti exchanges the challenge with Hydra's admin API and accepts or rejects it.
-- `error` is where Hydra sends OAuth errors it can't return to the client (unknown client, unregistered redirect URI). `post_logout_redirect` is the landing after a logout that names no registered `post_logout_redirect_uri`. `registration` serves `prompt=create`: Forseti's authorize endpoint rewrites it to Hydra's `prompt=registration`, and Hydra hands the challenge to this URL. Unset, users see Hydra's unbranded fallback pages.
+- `error` is where Hydra sends OAuth errors it can't return to the client (unknown client, unregistered redirect URI). `post_logout_redirect` is the landing after a logout that names no registered `post_logout_redirect_uri`; a logout Forseti continues without ending anything (the hinted session is gone and another user is signed in) lands on Forseti's `/` instead. `registration` serves `prompt=create`: Forseti's authorize endpoint rewrites it to Hydra's `prompt=registration`, and Hydra hands the challenge to this URL. Unset, users see Hydra's unbranded fallback pages.
 - `webfinger.oidc_discovery` fills discovery's `scopes_supported` and `claims_supported`. Hydra adds `openid`, `offline` and `offline_access` itself.
 - `forseti-config check` warns when any of these are unset or the three landings aren't on the same origin as `urls.login`.
 
@@ -1106,11 +1106,11 @@ Where the playground sits relative to current OAuth / OIDC normative work (as of
 | RFC 8707 Resource Indicators (`resource=` parameter) | Hydra ignores `resource=` entirely; Forseti's consent handler bridges it — a requested `resource` is bound into the access token's `aud` when it matches an enabled [resource registry](#the-resource-registry-adminresources) row (default deny). See [RFC 8707 `resource` → access-token audience](#rfc-8707-resource--access-token-audience) |
 | RFC 9449 DPoP | **Not implemented.** Tokens are bearer-only |
 | RFC 8705 mTLS client auth + cert-bound tokens | Not configured |
-| RFC 9126 PAR (Pushed Authorization Requests) | Supported by Hydra; no Forseti-side enforcement |
+| RFC 9126 PAR (Pushed Authorization Requests) | Not served: Hydra has no PAR endpoint |
 | RFC 9101 JAR (signed request objects) | Supported by Hydra; no Forseti-side enforcement |
 | RFC 9396 RAR (Rich Authorization Requests) | Not used |
 | RFC 9700 OAuth Security BCP (Jan 2025) | Reference document — the items above cover the BCP's MUST-level requirements except DPoP/mTLS |
-| CIMD (draft-ietf-oauth-client-id-metadata-document) | Implemented by Forseti's `/oauth2/authorize` shim + augmented discovery, since Hydra has no native support ([ory/hydra#4061](https://github.com/ory/hydra/issues/4061)). Public clients (`token_endpoint_auth_method: "none"`) only |
+| CIMD (draft-ietf-oauth-client-id-metadata-document) | Implemented by Forseti's `/oauth2/authorize` shim + augmented discovery, since Hydra has no native support ([ory/hydra#4061](https://github.com/ory/hydra/issues/4061)). Public clients (`none`) only; a document without an auth method is public |
 
 ### MCP support
 
@@ -1214,9 +1214,9 @@ CIMD ([Client ID Metadata Documents](https://datatracker.ietf.org/doc/draft-ietf
 **The shim: `GET /oauth2/authorize`.** Forseti's augmented discovery advertises this route as the `authorization_endpoint`. On each request:
 
 1. A `client_id` that is **not** an `https://` URL passes straight through — 302 to Hydra's real `/oauth2/auth` with the query string byte-identical. Pre-registered clients are unaffected.
-2. An `https://` URL `client_id` takes the CIMD path: fetch the document through the SSRF guard (https only, public IPs only re-checked at DNS resolution, no redirects, 5 s timeout, 64 KiB cap, 512-byte URL cap, no credentials/fragment in the URL), validate it (its `client_id` member must equal the fetched URL byte-for-byte; `token_endpoint_auth_method` must be `"none"` — public clients only; `grant_types` must include `authorization_code`, and only `authorization_code` and `refresh_token` are carried onto the Hydra client (claude.ai also lists `jwt-bearer`, which is ignored); `response_types` = `["code"]`; every `redirect_uris` entry `https://` or loopback `http://`), match the request's `redirect_uri` against the document (exact, except loopback URIs match on any port per RFC 8252 §7.3), then create or update the matching Hydra client row and 302 into Hydra. Validation failures render a plain 400 naming the reason — never a redirect, because the redirect URI isn't trusted yet.
+2. An `https://` URL `client_id` takes the CIMD path: fetch the document through the SSRF guard (https only, public IPs only re-checked at DNS resolution, no redirects, 5 s timeout, 64 KiB cap, 512-byte URL cap, no credentials/fragment in the URL), validate it (its `client_id` member must equal the request's `client_id` byte-for-byte; the client must be public: `token_endpoint_auth_method` is `"none"`, or it is absent and `token_endpoint_auth_methods_supported` lists `"none"`, or the document has neither property; `grant_types` must include `authorization_code`, and only `authorization_code` and `refresh_token` are carried onto the Hydra client (claude.ai also lists `jwt-bearer`, which is ignored); `response_types` must include `code`, and the Hydra client gets `["code"]` only; every `redirect_uris` entry `https://` or loopback `http://`), match the request's `redirect_uri` against the document (exact, except loopback URIs match on any port per RFC 8252 §7.3), then create or update the matching Hydra client row and 302 into Hydra. Validation failures render a plain 400 naming the reason — never a redirect, because the redirect URI isn't trusted yet.
 
-Documents are cached in-process (1024 entries, TTL from `Cache-Control: max-age` clamped to [60 s, 24 h], 300 s default, single-flight per URL, 1 h serve-stale-on-error grace), and a warm path skips the Hydra admin calls entirely when the document hash is unchanged and the redirect URI is already registered — the common repeat visit is cache hit → redirect, no writes.
+Documents that pass validation are cached in-process (1024 entries, keyed by the request's `client_id`, TTL from `Cache-Control: max-age` clamped to [60 s, 24 h], 300 s default, single-flight per `client_id`). When a refetch fails with a network error, a timeout or a non-2xx status, the last valid copy is served for up to 1 h past its TTL; a document that fails validation is never cached or served stale. Such a document is fetched again on every authorization request that names it, for a registered client too (the global first-sighting limit only counts unregistered ones); the per-IP limits on `/oauth2/authorize` bound how often. A warm path skips the Hydra admin calls entirely when the document hash is unchanged and the redirect URI is already registered — the common repeat visit is cache hit → redirect, no writes.
 
 **The `localhost` compensation.** Hydra's loopback redirect matching is IP-literal-only: a registered port-less `http://127.0.0.1/callback` matches any port, but `http://localhost/callback` does not — and Claude Code builds `http://localhost:{ephemeral}/callback` at runtime. The shim compensates by upserting the requested literal onto the Hydra row when it matched a loopback document entry only via the any-port rule. At most 5 such literals are kept (oldest evicted); document URIs are never evicted.
 

@@ -345,6 +345,57 @@ async fn refresh_replay_revokes_the_family_and_the_grant() {
     assert_eq!(refresh_rows(&o.db).await.len(), 1);
 }
 
+#[tokio::test]
+async fn revoking_a_grants_refresh_tokens_keeps_its_access_tokens_and_other_grants() {
+    let o = offline_backend().await;
+    o.init().await.unwrap();
+    let (grant_id, code) = code_with(&o, "app", "alice", OFFLINE, &[API], "").await;
+    let issued = redeem(&o, &exchange("app", &code)).await.unwrap();
+    let first = issued.refresh_token.clone().unwrap();
+    let from_code = access_token(&o, "app", &issued).await;
+    let rotated = rotate_now(&o, &rotate("app", &first)).await.unwrap();
+    let newest = rotated.refresh_token.clone().unwrap();
+    let from_refresh = access_token(&o, "app", &rotated).await;
+    let (_, _, other) = offline_tokens(&o).await;
+    assert_eq!(refresh_rows(&o.db).await.len(), 3);
+
+    revoke_grant_refresh(&o.db, &grant_id).await.unwrap();
+
+    let left = refresh_rows(&o.db).await;
+    assert_eq!(left.len(), 1);
+    assert_ne!(left[0].grant_id, grant_id);
+    assert!(tokens_revoked_at(&o.db, &grant_id).await.is_none());
+    assert!(in_force(&o, &from_code).await);
+    assert!(in_force(&o, &from_refresh).await);
+    assert_eq!(
+        refused(rotate_now(&o, &rotate("app", &newest)).await),
+        Invalid::Grant
+    );
+    assert!(rotate_now(&o, &rotate("app", &other)).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_rotation_read_before_a_grant_refresh_revoke_inserts_nothing() {
+    let o = offline_backend().await;
+    let (grant_id, _, token) = offline_tokens(&o).await;
+    let stale = find_refresh(&o.db, &token).await.unwrap().unwrap();
+    revoke_grant_refresh(&o.db, &grant_id).await.unwrap();
+    assert_eq!(
+        refused(
+            rotate_row(
+                &o.db,
+                stale,
+                &rotate("app", &token),
+                &defaults(&o),
+                Utc::now()
+            )
+            .await
+        ),
+        Invalid::Grant
+    );
+    assert!(refresh_rows(&o.db).await.is_empty());
+}
+
 async fn set_handled_at(db: &DbPool, grant_id: &str, at: DateTime<Utc>) {
     let (id, at) = (grant_id.to_string(), rfc3339(at));
     let r: Result<usize> = async {
@@ -995,6 +1046,24 @@ async fn concurrent_redeems_of_one_code_or_token_win_once_on_sqlite() {
 }
 
 #[tokio::test]
+async fn a_rotation_racing_a_grant_refresh_revoke_leaves_nothing_usable_on_sqlite() {
+    let o = offline_backend().await;
+    for round in 0..10 {
+        let (grant_id, _, token) = offline_tokens(&o).await;
+        let family = family_of(&o.db, &token).await;
+        let x = rotate("app", &token);
+        let revoke = revoke_grant_refresh(&o.db, &grant_id);
+        let revoked = if round % 2 == 0 {
+            tokio::join!(rotate_now(&o, &x), revoke).1
+        } else {
+            tokio::join!(revoke, rotate_now(&o, &x)).0
+        };
+        revoked.unwrap();
+        assert_eq!(usable_in_family(&o.db, &family).await, 0, "round {round}");
+    }
+}
+
+#[tokio::test]
 #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
 async fn concurrent_redeems_of_one_code_or_token_win_once_on_postgres() {
     let setup = crate::db::test_postgres_pool().await;
@@ -1154,5 +1223,50 @@ async fn a_rotation_racing_a_family_revoke_leaves_nothing_in_force_on_postgres()
     assert!(
         leaks.is_empty(),
         "tokens in force after a family revoke: {leaks:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+async fn a_rotation_racing_a_grant_refresh_revoke_leaves_nothing_usable_on_postgres() {
+    const ROUNDS: usize = 30;
+    let setup = crate::db::test_postgres_pool().await;
+    let o = backend_on(&setup).await;
+    let client_id = format!("race-{}", uuid::Uuid::new_v4().simple());
+    let subject = format!("subject-{}", uuid::Uuid::new_v4().simple());
+    o.create_client(offline_client(&client_id)).await.unwrap();
+    let a = backend_on(&crate::db::test_postgres_pool().await).await;
+    let b = backend_on(&crate::db::test_postgres_pool().await).await;
+
+    let mut leaks = Vec::new();
+    for round in 0..ROUNDS {
+        let (grant_id, code) = code_with(&o, &client_id, &subject, OFFLINE, &[], "").await;
+        let token = redeem(&o, &exchange(&client_id, &code))
+            .await
+            .unwrap()
+            .refresh_token
+            .unwrap();
+        let family = family_of(&setup, &token).await;
+        let x = rotate(&client_id, &token);
+        let rotation = rotate_now(&a, &x);
+        let revoke = revoke_grant_refresh(&b.db, &grant_id);
+        let (rotated, revoked) = if round % 2 == 0 {
+            tokio::join!(rotation, revoke)
+        } else {
+            let (revoked, rotated) = tokio::join!(revoke, rotation);
+            (rotated, revoked)
+        };
+        revoked.unwrap();
+        let usable = usable_in_family(&setup, &family).await;
+        if usable != 0 {
+            leaks.push((round, rotated.is_ok(), usable));
+        }
+    }
+
+    o.delete_client(&client_id).await.unwrap();
+    o.revoke_login_sessions_for_subject(&subject).await.unwrap();
+    assert!(
+        leaks.is_empty(),
+        "usable tokens left after a grant refresh revoke: {leaks:?}"
     );
 }

@@ -198,12 +198,10 @@
         </option>
         <option value="none"
                 {% if token_endpoint_auth_method == "none" %}selected{% endif %}>none {{ chrome.t("admin-client-token-auth-none-hint") }}</option>
-        {% if native_oauth %}
         <option value="private_key_jwt"
                 {% if token_endpoint_auth_method == "private_key_jwt" %}selected{% endif %}>
           private_key_jwt {{ chrome.t("admin-client-token-auth-private-key-jwt-hint") }}
         </option>
-        {% endif %}
         {% if self.auth_method_unlisted() %}
         <option value="{{ token_endpoint_auth_method }}" selected>{{ token_endpoint_auth_method }}</option>
         {% endif %}
@@ -221,12 +219,17 @@
                 {% if id_token_signed_response_alg == "ES256" %}selected{% endif %}>ES256</option>
       </select>
     </label>
+    {% endif %}
     <label class="flex flex-col gap-1">
       <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-jwks") }}</span>
       <textarea name="jwks"
                 rows="4"
                 class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2 font-mono">{{ jwks }}</textarea>
+      {% if !native_oauth %}
+      <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-field-jwks-hint-hydra") }}</span>
+      {% endif %}
     </label>
+    {% if native_oauth %}
     <label class="flex flex-col gap-1">
       <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-jwks-uri") }}</span>
       <input type="url"

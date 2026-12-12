@@ -193,9 +193,10 @@ support_email = "support@example.com"
 # CIMD authorization shim (`GET /oauth2/authorize` with a URL-shaped
 # client_id). The shim fetches the client metadata document from the client_id
 # URL through an SSRF guard: https only, public IPs only (checked again at DNS
-# resolution time), no redirects, 5 s timeout, 64 KiB body cap. Documents are
-# cached in-process (1024 entries, TTL from Cache-Control max-age clamped to
-# [60 s, 24 h], default 300 s), with a 1 h serve-stale-on-error grace.
+# resolution time), no redirects, 5 s timeout, 64 KiB body cap. Valid documents
+# are cached in-process (1024 entries, TTL from Cache-Control max-age clamped
+# to [60 s, 24 h], default 300 s); the last valid copy is served for 1 h more
+# when a refetch fails with a transport error or a non-2xx status.
 #
 # `allow_private_targets` stands the guard down (allows http:// and
 # loopback/private-IP document URLs) so local fixture servers work in
@@ -323,8 +324,8 @@ support_email = "support@example.com"
 # `privileged_session_max_age`.
 #
 # Native build only, with their defaults below:
-# `session_lifespan_hours` (1 to 8760): a session ends this long after sign-in,
-# however active it is.
+# `session_lifespan_hours` (1 to 8760): a session ends this long after its last
+# sign-in, re-authentication or second-factor step, however active it is.
 # `password_min_length` (8 to 256): shortest accepted password, counted in
 # characters after NFC normalisation. Values below 15 fit only with a second
 # factor (NIST SP 800-63B-4).

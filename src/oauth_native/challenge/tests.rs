@@ -20,7 +20,10 @@ fn query_of(url: &str) -> String {
 async fn login_and_consent_requests_carry_what_the_hydra_fixtures_carry() {
     let o = backend().await;
     let fixture_client: OAuthClient = serde_json::from_str(FIXTURE_CLIENT).unwrap();
-    o.create_client(fixture_client).await.unwrap();
+    // The fixture's backchannel_logout_uri is on 127.0.0.1.
+    crate::oauth_native::clients::create(&o.db, &o.hash_permits, fixture_client, true)
+        .await
+        .unwrap();
     let hydra_login: LoginRequest = serde_json::from_str(FIXTURE_LOGIN).unwrap();
     let raw = query_of(&hydra_login.request_url);
     let s = start_raw(&o, &raw, None).await;

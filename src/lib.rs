@@ -224,6 +224,24 @@ pub async fn run_cli() -> anyhow::Result<()> {
                 }
             }
         }
+        #[cfg(feature = "oauth-native")]
+        Some(Cmd::RemoveOauthKey { kid }) => {
+            let cfg = config::AppConfig::load()?;
+            let oauth_backend = cli_oauth(&cfg, &bootstrap_db(&cfg).await?);
+            match oauth_backend.remove_key(&kid).await {
+                Ok(()) => {
+                    println!("remove-oauth-key: removed {kid:?}");
+                    println!(
+                        "  running instances stop publishing and verifying with it after their next key reload, within an hour; restart them to drop it at once"
+                    );
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("remove-oauth-key: {e:#}");
+                    std::process::exit(1);
+                }
+            }
+        }
         #[cfg(any(feature = "identity-native", feature = "oauth-native"))]
         Some(Cmd::Reseal) => {
             let cfg = config::AppConfig::load()?;

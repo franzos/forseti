@@ -156,13 +156,10 @@ pub(crate) async fn resolve(
             rate_limit::retry_after_secs(wait),
         )));
     }
-    let doc = match cimd_fetch::fetch_document(state, &doc_url).await {
+    let doc = match cimd_fetch::fetch_document(state, &client_id, &doc_url).await {
         Ok(d) => d,
         Err(e) => return Err(reject(state, actx, &client_id, &e.to_string()).await),
     };
-    if let Err(reason) = validate_doc(&doc, &client_id) {
-        return Err(reject(state, actx, &client_id, &reason).await);
-    }
     let matched = match match_redirect_uri(&request_redirect_uri, &doc.redirect_uris) {
         Some(m) => m,
         None => {
@@ -384,9 +381,10 @@ fn host_policy_violation(url: &url::Url, allowed: &[String]) -> Option<String> {
 }
 
 /// Validate the parsed document per the CIMD draft's public-client subset.
-fn validate_doc(doc: &CimdDocument, url: &str) -> Result<(), String> {
+/// `client_id` is the request's string, never a re-serialised `Url`.
+pub(super) fn validate_doc(doc: &CimdDocument, client_id: &str) -> Result<(), String> {
     // Byte equality per the draft: the document must claim exactly the URL it was fetched from.
-    if doc.client_id != url {
+    if doc.client_id != client_id {
         return Err("document client_id does not equal the fetched URL".to_string());
     }
     if doc.token_endpoint_auth_method != "none" {
@@ -396,8 +394,8 @@ fn validate_doc(doc: &CimdDocument, url: &str) -> Result<(), String> {
     if !doc.grant_types.iter().any(|g| g == "authorization_code") {
         return Err("grant_types must include authorization_code".to_string());
     }
-    if !(doc.response_types.len() == 1 && doc.response_types[0] == "code") {
-        return Err("response_types must be exactly [\"code\"]".to_string());
+    if !doc.response_types.iter().any(|r| r == "code") {
+        return Err("response_types must include code".to_string());
     }
     if doc.redirect_uris.is_empty() {
         return Err("redirect_uris must be a non-empty array of strings".to_string());
@@ -841,7 +839,7 @@ async fn upsert_client(
         .filter(|u| store_accepts_web_uri(u));
     c.token_endpoint_auth_method = Some("none".to_string());
     c.grant_types = Some(supported_grant_types(&doc.grant_types));
-    c.response_types = Some(doc.response_types.clone());
+    c.response_types = Some(vec!["code".to_string()]);
     c.scope = Some(scope);
     c.redirect_uris = Some(redirect_uris);
     if !is_update {

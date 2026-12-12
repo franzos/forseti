@@ -120,3 +120,5 @@ kratos-9000001 = Too many sign-in attempts right now. Please try again in a few 
 kratos-9000002 = Signing in with the provider did not work. Please try again.
 # 9000003 is Forseti's own id; Kratos has none for a sign-in method disabled after failures.
 kratos-9000003 = This sign-in method is disabled after too many failed attempts. Recover your account or ask an administrator to reset your second factor.
+# 9000004 is Forseti's own id; Kratos asks for no current password on a password change.
+kratos-9000004 = Current password

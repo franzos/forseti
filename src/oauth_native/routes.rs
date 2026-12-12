@@ -2119,8 +2119,8 @@ mod tests {
             (json!({ "client_id": "other" }), "oauth-authz-req+jwt"),
             (json!({ "client_id": null }), "oauth-authz-req+jwt"),
             (json!({ "client_id": 7 }), "oauth-authz-req+jwt"),
+            (json!({ "client_id": 7 }), "JWT"),
             (json!({ "response_type": "token" }), "JWT"),
-            (json!({ "response_type": null }), "JWT"),
             (json!({ "response_type": null }), "oauth-authz-req+jwt"),
         ] {
             let claims = object_claims(overrides.clone());
@@ -2138,6 +2138,11 @@ mod tests {
         assert_eq!(client_error(&resp).0, "invalid_request_object");
         let object = sign_object(&keys, Alg::Es256, &claims);
         let resp = Browser::default().get(&app, &without(&object)).await;
+        login_of(&state, &resp).await;
+        // A plain object without client_id and response_type takes them from the query.
+        let claims = object_claims(json!({ "client_id": null, "response_type": null }));
+        let object = sign_typed(&keys, Alg::Es256, &claims, "JWT");
+        let resp = Browser::default().get(&app, &with_request(&object)).await;
         login_of(&state, &resp).await;
     }
 

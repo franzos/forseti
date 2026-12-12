@@ -66,7 +66,6 @@ pub struct ListQuery {
     page_token: Option<String>,
 }
 
-/// Page size, also the "is there more?" heuristic: a full page implies a next.
 const SESSIONS_PAGE_SIZE: i64 = 100;
 
 pub async fn list(
@@ -84,7 +83,7 @@ pub async fn list(
     );
     let page_token = query.page_token.as_deref().filter(|s| !s.is_empty());
 
-    let sessions = match state
+    let (sessions, next_page_token) = match state
         .identity
         .admin_list_all_sessions(
             SESSIONS_PAGE_SIZE,
@@ -137,13 +136,6 @@ pub async fn list(
         })
         .collect();
 
-    // Next-page heuristic: the last row's session ID doubles as Kratos's
-    // opaque token, since `admin_list_all_sessions` doesn't return the Link header.
-    let next_page_token = if rows.len() == SESSIONS_PAGE_SIZE as usize {
-        rows.last().map(|r| r.id.clone()).unwrap_or_default()
-    } else {
-        String::new()
-    };
     let has_prev = page_token.is_some();
 
     let (flash_msg, clear_flash) = state.take_flash(&headers, "/admin/sessions");
@@ -162,7 +154,7 @@ pub async fn list(
         rows,
         active_only,
         flash: flash_msg,
-        next_page_token,
+        next_page_token: next_page_token.unwrap_or_default(),
         has_prev,
     });
     flash::attach_set_cookie(resp, clear_flash)
@@ -248,5 +240,38 @@ pub async fn revoke(
                 &format!("Could not revoke session: {e}"),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use askama::Template as _;
+
+    use super::*;
+
+    #[test]
+    fn next_link_encodes_the_page_token() {
+        let brand = crate::config::AppConfig::test_fixture().brand;
+        let html = SessionsListTemplate {
+            chrome: PageChrome::from_brand_with_admin(
+                brand,
+                String::new(),
+                String::new(),
+                true,
+                "en".parse().unwrap(),
+            ),
+            admin_active: AdminSection::Sessions,
+            rows: Vec::new(),
+            active_only: true,
+            flash: String::new(),
+            next_page_token: "a+b/c=".into(),
+            has_prev: false,
+        }
+        .render()
+        .unwrap();
+        assert!(
+            html.contains(r#"href="/admin/sessions?page_token=a%2Bb%2Fc%3D&active_only=1""#),
+            "{html}"
+        );
     }
 }

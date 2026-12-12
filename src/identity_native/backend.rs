@@ -7,9 +7,9 @@ use super::flows::Found;
 use super::{NativeBackend, errors, mail, session, store};
 use crate::backend::IdentityBackend;
 use crate::backend::identity::{
-    Aal, BrowserSession, CourierStatus, FlowFetch, FlowInit, FlowKind, FlowOutcome, Identity,
-    IdentityState, PrivilegedReason, RecoveryCode, SecondFactorsReset, SelfServiceError, Session,
-    SessionOrigin, WhoamiOutcome, browser_init_url,
+    Aal, BrowserSession, CourierStatus, FlowFetch, FlowInit, FlowKind, Identity, IdentityState,
+    PrivilegedReason, RecoveryCode, SecondFactorsReset, SelfServiceError, Session, SessionOrigin,
+    WhoamiOutcome, browser_init_url,
 };
 use crate::flow_view::Flow;
 
@@ -84,23 +84,6 @@ impl IdentityBackend for NativeBackend {
         })
     }
 
-    async fn resolve_flow(
-        &self,
-        kind: FlowKind,
-        flow_id: Option<&str>,
-        cookie: &str,
-    ) -> FlowOutcome {
-        let Some(flow_id) = flow_id else {
-            return FlowOutcome::Init;
-        };
-        match self.get_flow(kind, flow_id, cookie).await {
-            Ok(FlowFetch::Ok(flow)) => FlowOutcome::Ready(flow),
-            Ok(FlowFetch::Gone) => FlowOutcome::Reinit,
-            Ok(FlowFetch::PrivilegedRequired(reason)) => FlowOutcome::Privileged(reason),
-            Err(e) => FlowOutcome::Error(e),
-        }
-    }
-
     async fn verify_known_email(&self, flow: &Flow, email: &str, _cookie: &str) -> Result<()> {
         self.request_verification_for_known(&flow.id, email).await
     }
@@ -165,7 +148,7 @@ impl IdentityBackend for NativeBackend {
         page_size: i64,
         page_token: Option<&str>,
         active: Option<bool>,
-    ) -> Result<Vec<Session>> {
+    ) -> Result<(Vec<Session>, Option<String>)> {
         session::list_all(&self.db, page_size, page_token, active).await
     }
 

@@ -59,6 +59,10 @@ error-boundary-sso-failed-title = Single sign-on non riuscito
 error-boundary-sso-validation-failed-body = Non è stato possibile convalidare questo tentativo di accesso. Ricomincia dal link SSO della tua organizzazione.
 error-boundary-sso-upstream-failed-body = Il servizio di accesso è temporaneamente non disponibile. Riprova.
 error-boundary-sso-no-email-body = Il provider di identità non ha fornito un indirizzo email. Chiedi al tuo amministratore di mappare l'attributo email sulla connessione SAML.
+error-boundary-provider-link-title = Provider non collegato
+error-boundary-provider-link-not-confirmed-body = Non è stato collegato nulla: questo accesso non corrisponde all'account indicato dal provider, oppure non era un nuovo accesso. Accedi di nuovo con il provider per ricominciare.
+error-boundary-provider-link-elsewhere-body = Questo account del provider è già collegato a un altro account, quindi non è stato collegato nulla.
+error-boundary-provider-link-has-other-body = Il tuo account è già collegato a un altro account di questo provider. Scollegalo prima nelle impostazioni, poi accedi di nuovo con il provider.
 
 # Pagina di errore self-service di Kratos (error.html), fallback impostati in Rust.
 error-page-generic-title = Qualcosa è andato storto

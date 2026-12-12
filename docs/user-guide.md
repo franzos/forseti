@@ -24,6 +24,8 @@ From your account settings you can turn on a second factor for extra protection.
 
 The account settings pages let you update your profile and email, change your password, manage your 2FA methods, and review or end active sessions.
 
+Changing your password asks for your current one first, except right after you recover your account. If you've forgotten it, use the "forgot password" link and set a new one from there. Some sites don't ask for the current password at all.
+
 ## Connected apps and consent
 
 When an app asks to use your account, you'll see a consent screen listing what it wants access to. You can approve or decline. Sites that support it let you review and revoke previously connected apps from your account settings.

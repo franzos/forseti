@@ -364,6 +364,7 @@ On the native identity build (see [Native identity backend](./operator-guide-nat
 - **The session cookie is Forseti's.** It is `forseti_session`, or `__Host-forseti_session` when `[self].url` is https. The `__Host-` prefix means `Secure`, `Path=/` and no `Domain`, so the cookie is host-only on Forseti's hostname and is never shared with another subdomain. Whether cookies are `Secure` follows the scheme of `[self].url`, not `X-Forwarded-Proto`.
 - **Login throttling is built in.** Forseti limits `POST /self-service/login` per client IP itself (`[identity].login_ip_rate_per_minute` and `login_ip_rate_per_hour`) and password attempts per email address. A proxy-level throttle is optional; the per-IP buckets need `[proxy].trust_forwarded_for` and `trusted_hops` set to tell clients apart behind the proxy.
 - **The internal listener** has no audit webhook receiver; it carries the POSIX resolver and `/metrics`.
+- **A long `return_to` sits in the request line.** Flow starts keep a `return_to` of up to 8192 bytes and drop a longer one. It arrives percent-encoded in the query of `/login` and `/self-service/login/browser`, and an OAuth sign-in whose request carries an `id_token_hint` puts a login challenge of a few KB there. The proxy's buffer for the request line and headers has to fit it: nginx's `large_client_header_buffers` defaults to 8 KB per line (raise it, for example to `4 16k`); haproxy's `tune.bufsize` defaults to 16 KB for the whole request head.
 
 ---
 

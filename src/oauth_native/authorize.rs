@@ -693,20 +693,23 @@ fn merge(
     let Some(object) = claims.as_object() else {
         return refuse("the request object's payload is not a JSON object");
     };
-    let text = |name| object.get(name).and_then(Value::as_str);
     if object.contains_key("request") || object.contains_key("request_uri") {
         return refuse("the request object carries request or request_uri");
     }
     let client_id = query.client_id().unwrap_or_default();
-    if text("client_id") != Some(client_id) {
-        return refuse("the request object's client_id is missing or not the query's");
+    // A plain object may omit both (OIDC Core 6.1); a JAR object must carry them (RFC 9101 6.3).
+    match object.get("client_id") {
+        None if !jar => {}
+        Some(Value::String(id)) if id == client_id => {}
+        _ => return refuse("the request object's client_id is missing or not the query's"),
     }
-    let Some(response_type) = text("response_type") else {
-        return refuse("the request object's response_type is missing or not the query's");
+    let response_type = match object.get("response_type") {
+        None if !jar => "",
+        Some(Value::String(rt)) if jar || query.get("response_type") == Some(rt.as_str()) => {
+            rt.as_str()
+        }
+        _ => return refuse("the request object's response_type is missing or not the query's"),
     };
-    if !jar && Some(response_type) != query.get("response_type") {
-        return refuse("the request object's response_type is missing or not the query's");
-    }
     if object
         .get("iss")
         .is_some_and(|iss| iss.as_str() != Some(client_id))

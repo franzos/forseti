@@ -7,18 +7,21 @@ use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
-use super::login::{INVALID_CREDENTIALS, NOT_VERIFIED};
+use super::login::{INVALID_CREDENTIALS, NOT_VERIFIED, reauthenticated};
 use super::registration::{ACCOUNT_EXISTS, traits_of};
 use super::settings::{self, NO_STRATEGY as SETTINGS_NO_STRATEGY};
 use super::verification::{INVALID_CODE, address_problem};
 use super::{
-    Checked, Context, Dispatch, FINISHED, FlowRecord, PendingTraits, SAVE_ATTEMPTS, SEAL_UPSTREAM,
-    Saved, Submission, SubmitOutcome, Submitted, kind_from_segment, new_flow, page_url,
+    Checked, Context, Dispatch, FINISHED, FlowRecord, LinkHint, PendingTraits, SAVE_ATTEMPTS,
+    SEAL_UPSTREAM, Saved, Submission, SubmitOutcome, Submitted, kind_from_segment, new_flow,
+    page_url,
 };
 use crate::audit::{AuditEvent, action, target_kind};
-use crate::backend::identity::{Aal, FlowInit, FlowKind, browser_init_url};
+use crate::backend::identity::{Aal, FlowInit, FlowKind, Session, browser_init_url};
 use crate::identity_native::codes::Purpose;
-use crate::identity_native::session::{self, Device, SessionRow};
+use crate::identity_native::mail::Notice;
+use crate::identity_native::routes::RETURN_TO_MAX_BYTES;
+use crate::identity_native::session::{Device, SessionRow};
 use crate::identity_native::store::{
     self, CreateWithLink, IdentityRow, LinkDeleted, LinkInserted, NAME_MAX_CHARS,
 };
@@ -47,6 +50,14 @@ const STATE_COOKIE_TTL_SECS: u64 = 600;
 /// Clock skew allowed on `auth_time` either side, as the ID token's `iat` leeway.
 const AUTH_TIME_SKEW_SECS: i64 = 60;
 
+/// Where a sign-in-to-link login flow returns to.
+pub(in crate::identity_native) const LINK_PATH: &str = "/self-service/methods/oidc/link";
+
+const LINK_COOKIE_TTL_SECS: u64 = 900;
+
+/// Longest pending-link payload; hex doubles it, and the cookie stays well under 4096 bytes.
+const LINK_PAYLOAD_MAX_BYTES: usize = 1024;
+
 /// The state cookie; `secure` follows `[self].url`.
 fn state_cookie(secure: bool) -> SignedCookie<'static> {
     SignedCookie {
@@ -56,6 +67,31 @@ fn state_cookie(secure: bool) -> SignedCookie<'static> {
         secure,
         path: CALLBACK_PATH.trim_end_matches('/'),
     }
+}
+
+/// The pending-link cookie; `secure` follows `[self].url`.
+pub(in crate::identity_native) fn link_cookie(secure: bool) -> SignedCookie<'static> {
+    SignedCookie {
+        name: "forseti_provider_link",
+        salt: b"forseti::identity::provider-link::v1",
+        ttl_secs: LINK_COOKIE_TTL_SECS,
+        secure,
+        path: "/",
+    }
+}
+
+/// `Set-Cookie` that clears the pending-link cookie.
+pub(in crate::identity_native) fn clear_link_cookie(secure: bool) -> String {
+    link_cookie(secure).clear_header()
+}
+
+/// Payload of the pending-link cookie: provider, subject and the address the provider verified.
+/// The cookie's own timestamp is the mint time.
+#[derive(Serialize, Deserialize)]
+struct PendingLink {
+    p: String,
+    s: String,
+    a: String,
 }
 
 /// Payload of the state cookie: provider, flow kind, flow id, `state`.
@@ -365,6 +401,7 @@ async fn settings_start(backend: &NativeBackend, mut s: Submission<'_>) -> Resul
     let configured: Vec<&str> = backend.upstream.ids().collect();
     match store::delete_link(&backend.db, &row.id, provider, &configured).await? {
         LinkDeleted::Deleted => {
+            backend.queue_notice(&row, Notice::ProviderUnlinked).await;
             let event = provider_event(
                 action::IDENTITY_OIDC_UNLINKED,
                 &s.flow,
@@ -395,6 +432,19 @@ fn provider_event(
         .metadata(crate::audit_metadata!(
             "source" => "native",
             "flow_id" => flow.row.id,
+            "kratos_session_id" => session.id,
+            "provider" => provider,
+        ))
+}
+
+/// `identity.oidc.linked` from the link landing, which has no flow.
+fn landing_event(session: &Session, provider: &str) -> AuditEvent {
+    let (identity_id, email) = session.principal();
+    AuditEvent::new(action::IDENTITY_OIDC_LINKED)
+        .actor_user(&identity_id, &email)
+        .target(target_kind::IDENTITY, &identity_id)
+        .metadata(crate::audit_metadata!(
+            "source" => "native",
             "kratos_session_id" => session.id,
             "provider" => provider,
         ))
@@ -683,9 +733,10 @@ async fn linked_sign_in(
 }
 
 /// Login or registration, no identity has this provider account: sign-up with the address the
-/// provider asserts verified, a refusal when that address is taken or an admin's, or the
-/// email-needed screen. An existing identity is never linked here. A sign-up from a login flow
-/// spends the registration buckets first; over them nothing is created and the answer is a `429`.
+/// provider asserts verified, sign-in-to-link when an active identity with a verified address
+/// holds it, a refusal when the holder is neither or the address is an admin's, or the
+/// email-needed screen. Nothing is linked here. A sign-up from a login flow spends the
+/// registration buckets first; over them nothing is created and the answer is a `429`.
 async fn unlinked_sign_in(
     backend: &NativeBackend,
     cb: Callback<'_>,
@@ -728,7 +779,18 @@ async fn unlinked_sign_in(
         CreateWithLink::Created(row) => {
             signed_up(backend, cb.flow, provider, &row, cb.device).await?
         }
-        CreateWithLink::EmailTaken => refuse(backend, cb.flow, provider, "account_exists").await?,
+        CreateWithLink::EmailTaken => {
+            let holder = store::row_by_email(&backend.db, &email).await?;
+            let linkable =
+                holder.is_some_and(|r| store::is_active(&r) && r.email_verified_at.is_some());
+            match linkable.then(|| pending_link_cookie(backend, provider, &account.subject, &email))
+            {
+                Some(Some(cookie)) => {
+                    sign_in_to_link(backend, cb.flow, provider, &email, cookie).await?
+                }
+                _ => refuse(backend, cb.flow, provider, "account_exists").await?,
+            }
+        }
         // A concurrent callback linked this provider account first.
         CreateWithLink::LinkTaken => {
             provider_failed(backend, cb.flow, provider, "link_taken").await?
@@ -832,6 +894,204 @@ async fn refuse(
     move_to_registration(backend, flow, fill, vec![event]).await
 }
 
+/// `Set-Cookie` of the pending link; `None` when the account is too large to carry.
+fn pending_link_cookie(
+    backend: &NativeBackend,
+    provider: &str,
+    subject: &str,
+    address: &str,
+) -> Option<String> {
+    let payload = PendingLink {
+        p: provider.to_string(),
+        s: subject.to_string(),
+        a: address.to_string(),
+    };
+    let payload = serde_json::to_vec(&payload).expect("pending link serialises");
+    if payload.len() > LINK_PAYLOAD_MAX_BYTES {
+        return None;
+    }
+    let codec = link_cookie(backend.https);
+    let mut cookie =
+        codec.set_header(&codec.encode(&backend.cookie_secret, &payload, unix_seconds_now()));
+    cookie.push_str(&format!("; Max-Age={LINK_COOKIE_TTL_SECS}"));
+    Some(cookie)
+}
+
+/// The link landing, carrying `return_to` unless the URL would outgrow what a flow keeps.
+fn link_landing(return_to: Option<&str>) -> String {
+    return_to
+        .map(|rt| format!("{LINK_PATH}?return_to={}", crate::web::urlencode(rt)))
+        .filter(|url| url.len() <= RETURN_TO_MAX_BYTES)
+        .unwrap_or_else(|| LINK_PATH.to_string())
+}
+
+/// An account holds the address the provider verified: spend `flow` and send the browser to a
+/// login flow for that address, showing 1010016 and returning to the link landing, with the
+/// pending-link cookie set. Nothing is linked here.
+async fn sign_in_to_link(
+    backend: &NativeBackend,
+    mut flow: FlowRecord,
+    provider: &str,
+    address: &str,
+    cookie: String,
+) -> Result<Submitted> {
+    if !flow.finish(&backend.db).await? {
+        return Ok(expired());
+    }
+    let landing = link_landing(flow.row.return_to.as_deref());
+    let request_url = browser_init_url(
+        &backend.self_url,
+        FlowKind::Login,
+        FlowInit {
+            return_to: Some(&landing),
+            ..FlowInit::default()
+        },
+    );
+    let ctx = Context {
+        identifier: Some(address.to_string()),
+        link_hint: Some(LinkHint {
+            provider: provider.to_string(),
+            address: address.to_string(),
+        }),
+        ..Context::default()
+    };
+    let next = new_flow(
+        FlowKind::Login,
+        flow.row.binding.clone(),
+        None,
+        Some("aal1"),
+        false,
+        Some(&landing),
+        request_url,
+        ctx,
+    );
+    backend.store_flow(&next.row).await?;
+    Ok(SubmitOutcome::Redirect {
+        location: page_url(FlowKind::Login, &next.row.id),
+        set_cookies: vec![cookie],
+    }
+    .into())
+}
+
+/// Kratos's 1010016 for a sign-in-to-link login flow.
+pub(super) fn link_message(hint: &LinkHint) -> Message {
+    let provider = crate::oidc_providers::display_name(&hint.provider);
+    let address = &hint.address;
+    Message::info(
+        1_010_016,
+        format!(
+            "You tried to sign in with \"{address}\", but that email is already used by another account. Sign in to your account with one of the options below to add your account \"{address}\" at \"{provider}\" as another way to sign in."
+        ),
+    )
+    .with_context(serde_json::json!({
+        "duplicateIdentifier": address,
+        "provider": provider,
+    }))
+}
+
+/// How the link landing ended.
+#[derive(Debug, PartialEq)]
+pub(in crate::identity_native) enum Landing {
+    /// No pending link, or the provider account is linked to the session's identity.
+    Continue,
+    Refused(LinkRefusal),
+}
+
+/// Why the link landing linked nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::identity_native) enum LinkRefusal {
+    /// The session is not a sign-in, made after the cookie, of the identity holding the address.
+    NotConfirmed,
+    /// The provider account is linked to another identity.
+    LinkedElsewhere,
+    /// The identity links the provider under another subject.
+    HasOther,
+}
+
+/// Whether `session` proved a first factor (an AAL1 method: password, passkey, provider, or a
+/// re-authentication) at or after `minted_at`, the cookie's unix second. Both clocks are
+/// Forseti's, so there is no skew allowance; a second-factor step-up does not count.
+fn first_factor_since(session: &Session, minted_at: u64) -> bool {
+    let Ok(minted_at) = i64::try_from(minted_at) else {
+        return false;
+    };
+    session
+        .authentication_methods
+        .iter()
+        .flatten()
+        .filter(|m| m.aal == Some(Aal::Aal1))
+        .filter_map(|m| m.completed_at.as_deref())
+        .filter_map(crate::oauth::reauth::parse_rfc3339)
+        .any(|at| at.timestamp() >= minted_at)
+}
+
+impl NativeBackend {
+    /// `GET /self-service/methods/oidc/link`: link the pending provider account to the session's
+    /// identity when the session proved a first factor after the cookie was minted, the identity
+    /// is active, its address verified and still the one the provider verified. The caller clears
+    /// the cookie whatever the answer.
+    pub(in crate::identity_native) async fn provider_link_landing(
+        &self,
+        headers: &HeaderMap,
+        session: &Session,
+    ) -> Result<(Landing, Vec<AuditEvent>)> {
+        let Some((minted_at, pending)) = link_cookie(self.https)
+            .decode_with_issued_at(&self.cookie_secret, headers, unix_seconds_now())
+            .and_then(|(at, raw)| {
+                serde_json::from_slice::<PendingLink>(&raw)
+                    .ok()
+                    .map(|p| (at, p))
+            })
+        else {
+            return Ok((Landing::Continue, Vec::new()));
+        };
+        let provider = pending.p.as_str();
+        let refused = |refusal, reason: &str| {
+            let event = landing_event(session, provider).failed(reason);
+            Ok::<_, anyhow::Error>((Landing::Refused(refusal), vec![event]))
+        };
+        if !first_factor_since(session, minted_at) {
+            return refused(LinkRefusal::NotConfirmed, "stale_authentication");
+        }
+        let (identity_id, _) = session.principal();
+        let row = store::row_by_id(&self.db, &identity_id).await?;
+        let Some(row) = row.filter(store::is_active) else {
+            return refused(LinkRefusal::NotConfirmed, "invalid_credentials");
+        };
+        if row.email_verified_at.is_none() {
+            return refused(LinkRefusal::NotConfirmed, "email_unverified");
+        }
+        if store::email_norm(&row.email) != store::email_norm(&pending.a) {
+            return refused(LinkRefusal::NotConfirmed, "address_mismatch");
+        }
+        if self.upstream.kind(provider).is_none() {
+            return refused(LinkRefusal::NotConfirmed, "provider_not_configured");
+        }
+        let writer = store::Writer {
+            identity_id: &row.id,
+            session_id: &session.id,
+            verified_only: true,
+        };
+        match store::link_for(&self.db, writer, provider, &pending.s).await? {
+            Ok(LinkInserted::Linked) => {
+                self.queue_notice(&row, Notice::ProviderLinked).await;
+                Ok((Landing::Continue, vec![landing_event(session, provider)]))
+            }
+            Ok(LinkInserted::Taken) => {
+                match store::link_owner(&self.db, provider, &pending.s).await? {
+                    Some(owner) if owner == row.id => Ok((Landing::Continue, Vec::new())),
+                    Some(_) => refused(LinkRefusal::LinkedElsewhere, "link_taken"),
+                    None => refused(LinkRefusal::HasOther, "provider_already_linked"),
+                }
+            }
+            Err(store::Refused::NotVerified) => {
+                refused(LinkRefusal::NotConfirmed, "address_not_verified")
+            }
+            Err(store::Refused::SignedOut) => refused(LinkRefusal::NotConfirmed, "signed_out"),
+        }
+    }
+}
+
 /// No verified address: a new registration flow asking for one, the account sealed to it.
 async fn email_needed(
     backend: &NativeBackend,
@@ -904,14 +1164,15 @@ fn fresh_login(auth_time: Option<i64>, hop_started_at: i64, now: i64) -> bool {
 }
 
 /// Refresh login through a provider: the provider must be an `oidc` one, its account linked to the
-/// session's identity, and it must report a fresh login. Success advances
-/// `authenticated_at` on the same session and keeps its token and AAL, as a password refresh
-/// does; anything else leaves the session as it was.
+/// session's identity, and it must report a fresh login. Success advances `authenticated_at`,
+/// restarts the lifespan and moves the same session to a new token, keeping its AAL, as a
+/// password refresh does; anything else leaves the session as it was.
 async fn refresh_callback(
     backend: &NativeBackend,
     mut cb: Callback<'_>,
     user: UpstreamUser,
 ) -> Result<Submitted> {
+    let started = crate::db::now_rfc3339();
     let provider = cb.provider;
     let Some(session) = cb.session.take() else {
         return Ok(expired());
@@ -943,19 +1204,20 @@ async fn refresh_callback(
         let event = failed_event(&cb.flow, provider, Some(&row), "address_not_verified");
         return page(backend, cb.flow, Some(NOT_VERIFIED), vec![event]).await;
     }
-    if !cb.flow.finish(&backend.db).await?
-        || !session::refresh(&backend.db, &session.id, "oidc", Some(provider), Aal::Aal1).await?
-    {
+    if !cb.flow.finish(&backend.db).await? {
         return Ok(expired());
     }
     let event = login_event(&cb.flow, provider, &row, &session.id);
-    Ok(Submitted::new(
-        SubmitOutcome::Redirect {
-            location: return_to(&cb.flow),
-            set_cookies: Vec::new(),
-        },
+    reauthenticated(
+        backend,
+        &session,
+        "oidc",
+        Some(provider),
+        &started,
+        return_to(&cb.flow),
         vec![event],
-    ))
+    )
+    .await
 }
 
 /// Settings link: the provider account joins the session's identity, which
@@ -989,6 +1251,7 @@ async fn settings_callback(
     };
     match store::link_for(&backend.db, writer, provider, &user.subject).await? {
         Ok(LinkInserted::Linked) => {
+            backend.queue_notice(&row, Notice::ProviderLinked).await;
             let event = provider_event(
                 action::IDENTITY_OIDC_LINKED,
                 &cb.flow,
@@ -1010,6 +1273,7 @@ async fn settings_callback(
 mod tests {
     use super::super::Form;
     use super::*;
+    use crate::identity_native::session;
 
     #[test]
     fn upstream_submits_are_recognised() {
@@ -1053,6 +1317,41 @@ mod tests {
         assert!(!fresh(Some(now + AUTH_TIME_SKEW_SECS + 1)));
         assert!(!fresh(Some(i64::MIN)));
         assert!(!fresh(Some(i64::MAX)));
+    }
+
+    #[test]
+    fn only_a_first_factor_at_or_after_the_mint_second_counts() {
+        use crate::backend::identity::AuthMethod;
+        // 2026-01-01T10:00:00Z
+        let minted = 1_767_261_600;
+        let session = |methods: &[(Aal, &str)]| Session {
+            authentication_methods: Some(
+                methods
+                    .iter()
+                    .map(|(aal, at)| AuthMethod {
+                        aal: Some(*aal),
+                        completed_at: Some((*at).to_string()),
+                        ..AuthMethod::default()
+                    })
+                    .collect(),
+            ),
+            ..Session::default()
+        };
+        let fresh = |methods: &[(Aal, &str)]| first_factor_since(&session(methods), minted);
+        assert!(fresh(&[(Aal::Aal1, "2026-01-01T10:00:00.000001+00:00")]));
+        assert!(
+            fresh(&[(Aal::Aal1, "2026-01-01T10:00:00.000000+00:00")]),
+            "the mint second is truncated"
+        );
+        assert!(!fresh(&[(Aal::Aal1, "2026-01-01T09:59:59.999999+00:00")]));
+        assert!(
+            !fresh(&[
+                (Aal::Aal1, "2026-01-01T09:59:30.000000+00:00"),
+                (Aal::Aal2, "2026-01-01T10:05:00.000000+00:00"),
+            ]),
+            "a step-up alone does not count"
+        );
+        assert!(!first_factor_since(&Session::default(), minted));
     }
 
     #[test]

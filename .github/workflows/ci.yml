@@ -44,6 +44,21 @@ jobs:
             check: make check-features FEATURES=identity-ory,oauth-native
           - features: identity-native,oauth-native
             check: make check-features FEATURES=identity-native,oauth-native
+            postgres: true
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: portal
+          POSTGRES_PASSWORD: secret
+          POSTGRES_DB: portal
+        ports:
+          - 5450:5432
+        options: >-
+          --health-cmd "pg_isready -U portal"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
@@ -54,6 +69,11 @@ jobs:
           key: ${{ matrix.features }}
       - run: ${{ matrix.check }}
       - run: cargo test --lib --no-default-features --features ${{ matrix.features }}
+      # The skipped test is a bare #[ignore] that writes demo HTML into the working directory.
+      - if: matrix.postgres
+        run: cargo test --lib --no-default-features --features ${{ matrix.features }} -- --ignored --test-threads=1 --skip render_settings_hub_demo
+        env:
+          FORSETI_TEST_POSTGRES_URL: postgres://portal:secret@127.0.0.1:5450/portal
       - if: matrix.default
         run: cargo test -p forseti-config -p forseti-common
 

@@ -50,8 +50,8 @@ The choice is made at compile time with cargo features; a binary carries exactly
 | | Kratos backend | Native backend |
 | --- | --- | --- |
 | **Services to run** | Forseti, Kratos, Hydra (or the built-in OAuth server) | Forseti, Hydra (or the built-in OAuth server) |
-| **Self-service flows** | Login, registration, verification, recovery, settings, logout | The same |
-| **Second factors** | TOTP, backup codes, WebAuthn security keys | The same |
+| **Self-service flows** | Login, registration, verification, recovery, settings, logout | The same flows, with [differences](docs/operator-guide-native.md#differs-from-the-kratos-build): 15-minute settings, recovery and verification flows, the current password on a password change, sessions ended at recovery code entry |
+| **Second factors** | TOTP, backup codes, WebAuthn security keys | The same; backup codes are shown once and only with TOTP or a security key |
 | **Passwordless sign-in** | Passkeys, email codes | Passkeys (no email codes) |
 | **Upstream sign-in** | Every provider Kratos supports | OpenID Connect providers and GitHub (no Apple) |
 | **Enterprise SAML SSO** *(licensed)* | Yes | Yes |
@@ -71,9 +71,9 @@ That table is the identity side. The OAuth side:
 | **Logout** | RP-initiated and back-channel | The same |
 | **Revocation, introspection** | Yes | Yes; introspection on the internal listener |
 | **CIMD (MCP clients onboarding themselves)** | Yes | Yes |
-| **Signing key rotation** | Through Hydra | `forseti rotate-oauth-key` |
+| **Signing key rotation** | Through Hydra | `forseti rotate-oauth-key`, `forseti remove-oauth-key` |
 | **Access tokens** | JWT, `typ: JWT` | JWT, `typ: at+jwt` (RFC 9068) |
-| **Request objects** | Yes | Signed only (RS256, ES256) |
+| **Request objects** | Yes; `organization_id`, `idp_hint` and `resource` inside one are not read | Signed only (RS256, ES256) |
 | **`/hydra` front proxy** | Yes | No |
 | **Existing Hydra clients and consents** | Stay where they are | No import; fresh installs only |
 | **How you get it** | Release tarballs, packages, container image | Build from source: `--no-default-features --features identity-ory,oauth-native` (or `identity-native,oauth-native`) |

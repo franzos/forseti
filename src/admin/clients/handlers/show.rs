@@ -21,8 +21,8 @@ use crate::render::render;
 use crate::state::AppState;
 
 use crate::admin::clients::form::{
-    BadLifespanLine, ClientForm, ID_TOKEN_ALG, JWKS, JWKS_URI, REQUEST_URIS, lifespans_text,
-    lists_auth_method,
+    BadLifespanLine, ClientForm, ID_TOKEN_ALG, JWKS, JWKS_URI, REQUEST_URIS, check_keys,
+    lifespans_text, lists_auth_method,
 };
 use crate::admin::clients::projection::{
     ClientRow, project_row, read_client_type, read_require_pkce,
@@ -84,8 +84,9 @@ struct ClientShowTemplate {
     token_endpoint_auth_method: String,
     /// Native OAuth only; empty selects RS256.
     id_token_signed_response_alg: String,
-    /// Native OAuth only: the client's public JWK Set, pretty-printed, and its URL.
+    /// The client's public JWK Set, pretty-printed.
     jwks: String,
+    /// Native OAuth only: the URL of the client's JWK Set.
     jwks_uri: String,
     /// Native OAuth only: the registered `request_uris`, one per line.
     request_uris: String,
@@ -414,6 +415,7 @@ pub async fn update(
         }
     };
     let existing_grants = existing.grant_types.clone();
+    let existing_jwks = existing.extra.get(JWKS).cloned();
     let mut payload = match form.to_oauth2_client(Some(existing)) {
         Ok(c) => c,
         Err(BadLifespanLine(line)) => {
@@ -432,6 +434,16 @@ pub async fn update(
         constrain_org_scoped_client(&state, &scope, &mut payload, existing_grants.as_deref()).await
     {
         return render_admin_error(&state, "Client not saved", &msg);
+    }
+    // The native store checks the keys itself.
+    if cfg!(feature = "oauth-ory")
+        && let Err(e) = check_keys(&payload, existing_jwks.as_ref())
+    {
+        return render_admin_error(
+            &state,
+            "Update failed",
+            &format!("Could not update client: {e}"),
+        );
     }
 
     // Checked on the merged payload, not the raw form: an empty field means

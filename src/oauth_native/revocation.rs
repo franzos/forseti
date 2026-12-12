@@ -79,7 +79,8 @@ pub(super) async fn revoke(
     }
 }
 
-/// An access token of `client_id` goes on the denylist; anything else is tried as a refresh token.
+/// An access token of `client_id` goes on the denylist and, when it names a grant, the grant's
+/// refresh tokens are deleted, as Hydra does; anything else is tried as a refresh token.
 async fn revoke_token(
     oauth: &NativeOAuth,
     client_id: &str,
@@ -89,6 +90,9 @@ async fn revoke_token(
     if let Ok(claims) = oauth.verify_jwt(token, Typ::AccessToken, None).await {
         if claims["client_id"] == client_id {
             deny(&oauth.db, &claims).await?;
+            if let Some(gid) = claims["gid"].as_str() {
+                tokens::revoke_grant_refresh(&oauth.db, gid).await?;
+            }
         }
         return Ok(());
     }
@@ -231,6 +235,7 @@ async fn introspection(oauth: &NativeOAuth, token: &str, now: DateTime<Utc>) -> 
             }
         }
         out.insert("token_type".into(), json!("bearer"));
+        out.insert("token_use".into(), json!("access_token"));
         return Ok(Value::Object(out));
     }
     let Some(row) = tokens::find_refresh(&oauth.db, token).await? else {
@@ -248,6 +253,7 @@ async fn introspection(oauth: &NativeOAuth, token: &str, now: DateTime<Utc>) -> 
         "iat": parse_time(&row.created_at)?.timestamp(),
         "aud": from_json::<Vec<String>>(&row.audience)?,
         "iss": oauth.issuer,
+        "token_use": "refresh_token",
     }))
 }
 

@@ -117,3 +117,4 @@ kratos-4070006 = Il codice di verifica non è valido o è già stato utilizzato.
 kratos-9000001 = Troppi tentativi di accesso in questo momento. Riprova tra qualche minuto.
 kratos-9000002 = L'accesso tramite il provider non è riuscito. Riprova.
 kratos-9000003 = Questo metodo di accesso è disattivato dopo troppi tentativi non riusciti. Recupera il tuo account o chiedi a un amministratore di reimpostare il tuo secondo fattore.
+kratos-9000004 = Password attuale

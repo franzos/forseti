@@ -73,6 +73,10 @@ impl OAuthBackend for NativeOAuth {
         logout::accept_logout_request(self, challenge).await
     }
 
+    async fn reject_logout_request(&self, challenge: &str) -> Result<()> {
+        logout::reject_logout_request(&self.db, challenge).await
+    }
+
     async fn device_authorization(
         &self,
         client_id: &str,

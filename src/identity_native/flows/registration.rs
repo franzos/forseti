@@ -1167,8 +1167,9 @@ mod tests {
             panic!("re-authenticated");
         };
         assert_eq!(location, two_fa);
+        browser.session = Some(session_cookie(&done).expect("moved to a new token"));
         let WhoamiOutcome::Ok(refreshed) = whoami(&backend, &browser).await else {
-            panic!("the same token stays live");
+            panic!("live");
         };
         assert_eq!(refreshed.id, session.id);
         assert!(refreshed.authenticated_at.as_deref().unwrap() > old);

@@ -128,6 +128,9 @@ pub struct LogoutRequest {
     /// As the client sent it, not yet checked against its registered URIs.
     #[serde(default)]
     pub post_logout_redirect_uri: Option<String>,
+    /// The client's `state`, sent along with `post_logout_redirect_uri`.
+    #[serde(default)]
+    pub state: Option<String>,
 }
 
 /// A granted consent.
@@ -237,8 +240,6 @@ pub struct TokenSet {
 /// Outcome of one device-code token poll (RFC 8628 §3.5). The error
 /// strings Hydra returns at `/oauth2/token` map onto these so callers
 /// pattern-match instead of string-sniffing.
-// Only the Hydra backend constructs these.
-#[cfg_attr(feature = "oauth-native", allow(dead_code))]
 #[derive(Debug, Clone)]
 pub enum DeviceTokenOutcome {
     /// `authorization_pending`: keep polling at the current interval.
