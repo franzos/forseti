@@ -90,7 +90,7 @@ pub(super) fn check_traits(flow: &mut FlowRecord, traits: &PendingTraits) -> boo
 async fn profile(backend: &NativeBackend, mut s: Submission<'_>) -> Result<Submitted> {
     let traits = traits_of(s.form);
     s.flow.ctx.credential_step = check_traits(&mut s.flow, &traits);
-    s.flow.ctx.traits = Some(traits);
+    s.flow.ctx.traits = Some(traits.bounded());
     // The passkey registration names the address, which may have changed.
     s.flow.ctx.passkey_ceremony = None;
     page(backend, s.flow).await
@@ -660,6 +660,68 @@ mod tests {
         )
         .await;
         assert_eq!(messages(&backend, &id).await.0, [4_040_002]);
+    }
+
+    #[tokio::test]
+    async fn step_one_keeps_the_length_messages_but_not_over_long_values() {
+        let (_, backend) = setup().await;
+        let browser = Browser::new();
+        let id = begin(&backend, &browser, None).await;
+        let email = format!("{}@x.test", "a".repeat(393));
+        let name = "ä".repeat(300);
+        submit(
+            &backend,
+            &browser,
+            FlowKind::Registration,
+            &id,
+            &[
+                ("method", "profile"),
+                ("traits.email", &email),
+                ("traits.name.first", &name),
+                ("traits.name.last", "Lovelace"),
+            ],
+        )
+        .await;
+        let rec = backend.load_flow(&id).await.unwrap().unwrap();
+        let notes: Vec<(&str, &str)> = rec
+            .ctx
+            .node_messages
+            .iter()
+            .map(|n| (n.node.as_str(), n.message.text.as_str()))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                ("traits.email", "length must be <= 320, but got 400"),
+                ("traits.name.first", "length must be <= 256, but got 300"),
+            ]
+        );
+        assert_eq!(
+            rec.ctx.traits,
+            Some(PendingTraits {
+                email: String::new(),
+                first: String::new(),
+                last: "Lovelace".into(),
+            })
+        );
+        assert!(!rec.ctx.credential_step);
+
+        let huge = "x".repeat(100_000);
+        submit(
+            &backend,
+            &browser,
+            FlowKind::Registration,
+            &id,
+            &[
+                ("method", "profile"),
+                ("traits.email", &huge),
+                ("traits.name.first", &huge),
+                ("traits.name.last", &huge),
+            ],
+        )
+        .await;
+        let rec = backend.load_flow(&id).await.unwrap().unwrap();
+        assert!(rec.row.context.len() < 1024, "{}", rec.row.context.len());
     }
 
     #[tokio::test]

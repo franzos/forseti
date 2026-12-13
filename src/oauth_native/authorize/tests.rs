@@ -596,20 +596,16 @@ fn prompt() {
     for p in ["none login", "consent none", "none create"] {
         assert_eq!(code(&[("prompt", p)]), ErrorCode::InvalidRequest, "{p}");
     }
-    assert!(ok(&[("prompt", "select_account")]).prompt.select_account);
-    assert_eq!(
-        ok(&[("prompt", "select_account login")]).prompt,
-        Prompt {
-            login: true,
-            select_account: true,
-            ..Prompt::default()
-        }
-    );
-    assert_eq!(
-        code(&[("prompt", "none select_account")]),
-        ErrorCode::InvalidRequest
-    );
-    for p in ["select-account", "login bogus", "NONE", "registration"] {
+    for p in ["select_account login", "none select_account"] {
+        assert_eq!(code(&[("prompt", p)]), ErrorCode::InvalidRequest, "{p}");
+    }
+    for p in [
+        "select_account",
+        "select-account",
+        "login bogus",
+        "NONE",
+        "registration",
+    ] {
         assert_eq!(code(&[("prompt", p)]), ErrorCode::InvalidRequest, "{p}");
     }
 }
@@ -837,6 +833,14 @@ fn duplicates() {
 }
 
 #[test]
+fn duplicate_check_over_thousands_of_distinct_keys() {
+    let distinct: String = (0..5000).map(|i| format!("k{i}=v&")).collect();
+    assert!(!AuthorizeQuery::parse(&distinct).has_duplicate());
+    assert!(AuthorizeQuery::parse(&format!("{distinct}k4999=")).has_duplicate());
+    assert!(!AuthorizeQuery::parse(&format!("{distinct}audience=a&audience=a")).has_duplicate());
+}
+
+#[test]
 fn carries_what_the_handlers_read() {
     let r = ok(&[
         ("nonce", "n-1"),
@@ -867,12 +871,8 @@ fn carries_what_the_handlers_read() {
 
 #[test]
 fn oidc_context_orders_prompt_and_converts_max_age() {
-    let ctx = ok(&[
-        ("prompt", "select_account consent login"),
-        ("max_age", "300"),
-    ])
-    .oidc_context();
-    assert_eq!(ctx.prompt, ["login", "consent", "select_account"]);
+    let ctx = ok(&[("prompt", "consent login"), ("max_age", "300")]).oidc_context();
+    assert_eq!(ctx.prompt, ["login", "consent"]);
     assert_eq!(ctx.max_age, Some(300));
     assert_eq!(ok(&[("prompt", "none")]).oidc_context().prompt, ["none"]);
     assert!(ok(&[("prompt", "create")]).oidc_context().prompt.is_empty());

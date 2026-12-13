@@ -60,6 +60,11 @@ pub(crate) fn router(proxy_cfg: &ProxyConfig, claim_cfg: &ClaimEmailConfig) -> R
     )
 }
 
+/// A claim deletes an unverified account so its address can be registered again.
+fn registration_closed(state: &AppState) -> Option<Response> {
+    (!state.identity.registration_enabled()).then(|| Redirect::to("/login").into_response())
+}
+
 #[derive(Template)]
 #[template(path = "identity/claim_email.html")]
 struct ClaimEmailTemplate {
@@ -77,6 +82,9 @@ async fn claim_get(
     csrf: Csrf,
     crate::page_chrome::ReqLocale(locale): crate::page_chrome::ReqLocale,
 ) -> Response {
+    if let Some(closed) = registration_closed(&state) {
+        return closed;
+    }
     render(&ClaimEmailTemplate {
         chrome: PageChrome::from_parts(&state, String::new(), None, csrf.0, locale),
         error: None,
@@ -95,6 +103,9 @@ async fn claim_post(
     crate::page_chrome::ReqLocale(locale): crate::page_chrome::ReqLocale,
     CsrfForm(form): CsrfForm<ClaimForm>,
 ) -> Response {
+    if let Some(closed) = registration_closed(&state) {
+        return closed;
+    }
     let email = form.email.trim().to_lowercase();
     if !crate::mailer::is_valid_email(&email) {
         let msg = crate::i18n::lookup(&locale, "claim-error-invalid-email");
@@ -248,6 +259,9 @@ async fn confirm_get(
     csrf: Csrf,
     crate::page_chrome::ReqLocale(locale): crate::page_chrome::ReqLocale,
 ) -> Response {
+    if let Some(closed) = registration_closed(&state) {
+        return closed;
+    }
     let Some(token) = q.token.filter(|t| !t.is_empty()) else {
         return Redirect::to("/claim-email").into_response();
     };
@@ -270,6 +284,9 @@ async fn confirm_post(
     crate::page_chrome::ReqLocale(locale): crate::page_chrome::ReqLocale,
     CsrfForm(form): CsrfForm<ConfirmForm>,
 ) -> Response {
+    if let Some(closed) = registration_closed(&state) {
+        return closed;
+    }
     let reveal_ttl = state.cfg.flash.reveal_ttl_seconds;
     let attempt =
         flash::claim_attempt(&state.db, reveal_ttl, &form.token, MAX_CLAIM_CODE_ATTEMPTS).await;
@@ -613,5 +630,91 @@ mod tests {
                 email: "user@example.com".to_string()
             }
         );
+    }
+}
+
+#[cfg(all(test, feature = "identity-native"))]
+mod registration_closed_tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use tower::ServiceExt as _;
+
+    use crate::config::AppConfig;
+    use crate::state::AppState;
+
+    async fn app(registration_enabled: bool) -> axum::Router {
+        let mut cfg = AppConfig::test_fixture();
+        cfg.identity.registration_enabled = registration_enabled;
+        let db = crate::db::test_pool().await;
+        let identity =
+            crate::backend::build_identity(&cfg, &db, &crate::secrets::Secrets::single(&[7; 32]));
+        let router = super::router(&cfg.proxy, &cfg.claim_email);
+        router.with_state(AppState::for_test(cfg, db, identity, &[7; 32]))
+    }
+
+    async fn send(
+        app: &axum::Router,
+        req: axum::http::request::Builder,
+        body: &str,
+    ) -> (StatusCode, Option<String>) {
+        let addr: std::net::SocketAddr = "192.0.2.9:443".parse().unwrap();
+        let mut req = req
+            .header(header::COOKIE, "forseti_csrf=tok")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(addr));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let location = resp
+            .headers()
+            .get(header::LOCATION)
+            .map(|v| v.to_str().unwrap().to_string());
+        (resp.status(), location)
+    }
+
+    async fn answers(app: &axum::Router) -> Vec<(StatusCode, Option<String>)> {
+        vec![
+            send(app, Request::get("/claim-email"), "").await,
+            send(
+                app,
+                Request::post("/claim-email"),
+                "_csrf=tok&email=old%40x.test",
+            )
+            .await,
+            send(app, Request::get("/claim-email/confirm?token=abc"), "").await,
+            send(
+                app,
+                Request::post("/claim-email/confirm"),
+                "_csrf=tok&token=abc&code=ABCD-EFGH",
+            )
+            .await,
+        ]
+    }
+
+    #[tokio::test]
+    async fn every_claim_handler_sends_to_login_while_registration_is_closed() {
+        let app = app(false).await;
+        for answer in answers(&app).await {
+            assert_eq!(answer, (StatusCode::SEE_OTHER, Some("/login".to_string())));
+        }
+    }
+
+    #[tokio::test]
+    async fn claim_handlers_serve_while_registration_is_open() {
+        let app = app(true).await;
+        let answers = answers(&app).await;
+        assert_eq!(answers[0], (StatusCode::OK, None));
+        assert_eq!(answers[1].0, StatusCode::SEE_OTHER);
+        assert!(
+            answers[1]
+                .1
+                .as_deref()
+                .is_some_and(|l| l.starts_with("/claim-email/confirm?token=")),
+            "{:?}",
+            answers[1]
+        );
+        assert_eq!(answers[2], (StatusCode::OK, None));
+        assert_eq!(answers[3], (StatusCode::OK, None));
     }
 }

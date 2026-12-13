@@ -27,6 +27,9 @@
             {{ chrome.t("join-confirm-decline") }}
           </a>
         {% endif %}
+      {% else if sign_in_url != "" %}
+        <a href="{{ sign_in_url }}"
+           class="bg-primary text-on-primary rounded-lg px-4 py-2 font-label-md text-label-md inline-block w-fit">{{ chrome.t("auth-registration-sign-in-link") }}</a>
       {% else %}
         <a href="{{ register_url }}"
            class="bg-primary text-on-primary rounded-lg px-4 py-2 font-label-md text-label-md inline-block w-fit">{{ chrome.tv1("join-confirm-register-cta", "org", &org_name) }}</a>

@@ -4,6 +4,7 @@ use crate::backend::identity::SelfServiceError;
 
 pub(super) const FLOW_EXPIRED: &str = "self_service_flow_expired";
 pub(super) const CSRF_VIOLATION: &str = "security_csrf_violation";
+pub(super) const REGISTRATION_DISABLED: &str = "self_service_flow_disabled";
 
 /// (id, message, reason) in Kratos's wording.
 const ERRORS: &[(&str, &str, &str)] = &[
@@ -16,6 +17,11 @@ const ERRORS: &[(&str, &str, &str)] = &[
         CSRF_VIOLATION,
         "the request was rejected to protect you from Cross-Site-Request-Forgery",
         "Please retry the flow and optionally clear your cookies. The request was rejected to protect you from Cross-Site-Request-Forgery (CSRF) which could cause account takeover, leaking personal information, and other serious security issues.",
+    ),
+    (
+        REGISTRATION_DISABLED,
+        "registration flow disabled",
+        "Registration is not allowed because it was disabled.",
     ),
 ];
 
@@ -41,7 +47,7 @@ mod tests {
 
     #[test]
     fn known_ids_resolve_and_others_do_not() {
-        for id in [FLOW_EXPIRED, CSRF_VIOLATION] {
+        for id in [FLOW_EXPIRED, CSRF_VIOLATION, REGISTRATION_DISABLED] {
             let e = lookup(id).expect("listed");
             assert_eq!(e.id.as_deref(), Some(id));
             assert!(e.message.is_some_and(|m| !m.is_empty()));
@@ -49,5 +55,13 @@ mod tests {
         }
         assert_eq!(lookup("00000000-0000-4000-8000-000000000000"), None);
         assert_eq!(url(FLOW_EXPIRED), "/error?id=self_service_flow_expired");
+        let disabled = lookup("self_service_flow_disabled").expect("listed");
+        assert_eq!(
+            (disabled.message.as_deref(), disabled.reason.as_deref()),
+            (
+                Some("registration flow disabled"),
+                Some("Registration is not allowed because it was disabled.")
+            )
+        );
     }
 }

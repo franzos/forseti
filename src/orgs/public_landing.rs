@@ -70,9 +70,11 @@ struct PublicLandingTemplate {
     /// Registration CTA href: bound to `/join/confirm?org=<slug>` via Kratos
     /// registration when `slug` resolves live, else the plain link.
     register_href: String,
-    /// Sign-in CTA, present only for a resolved (branded) org; `None` keeps the
-    /// unknown/disabled fallback byte-identical.
+    /// Sign-in CTA: the branded login for a resolved org, plain `/login` for the
+    /// fallback while registration is closed, else `None`. Never depends on the slug
+    /// for an unknown/disabled one.
     login_href: Option<String>,
+    registration_open: bool,
 }
 
 /// Branded-login link for the landing page: `/login?organization_id=<slug>`.
@@ -80,6 +82,14 @@ struct PublicLandingTemplate {
 /// this org and returning members log in there.
 fn login_href(slug: &str) -> String {
     format!("/login?organization_id={}", crate::web::urlencode(slug))
+}
+
+fn landing_login_href(resolved: bool, slug: &str, registration_open: bool) -> Option<String> {
+    if resolved {
+        Some(login_href(slug))
+    } else {
+        (!registration_open).then(|| "/login".to_string())
+    }
 }
 
 /// Bind the registration CTA to `/join/confirm?org=<slug>` when `slug`
@@ -156,12 +166,14 @@ pub(crate) async fn landing(
     )
     .await;
     let register_href = register_href(&state.cfg.self_.url, &state.identity, &slug, is_signup_org);
-    let login_href = org_name.as_ref().map(|_| login_href(&slug));
+    let registration_open = state.identity.registration_enabled();
+    let login_href = landing_login_href(org_name.is_some(), &slug, registration_open);
     let mut resp = render(&PublicLandingTemplate {
         chrome,
         org_name,
         register_href,
         login_href,
+        registration_open,
     });
     if let Some(cookie) = cookie
         && let Ok(v) = axum::http::HeaderValue::from_str(&cookie)
@@ -359,6 +371,88 @@ mod tests {
         assert_eq!(super::login_href("acme"), "/login?organization_id=acme");
         // crate::web::urlencode is form-urlencoded (matches oauth/login.rs's use), so space -> `+`.
         assert_eq!(super::login_href("a b"), "/login?organization_id=a+b");
+    }
+
+    fn render_landing(resolved: bool, registration_open: bool) -> String {
+        PublicLandingTemplate {
+            chrome: chrome(),
+            org_name: resolved.then(|| "Acme".to_string()),
+            register_href: DEFAULT_REGISTER_HREF.to_string(),
+            login_href: landing_login_href(resolved, "acme", registration_open),
+            registration_open,
+        }
+        .render()
+        .unwrap()
+    }
+
+    #[test]
+    fn open_landing_offers_registration_and_the_branded_sign_in() {
+        let resolved = render_landing(true, true);
+        assert!(resolved.contains("href=\"/registration\""));
+        assert!(resolved.contains("create an account"));
+        assert!(resolved.contains("href=\"/login?organization_id=acme\""));
+        let fallback = render_landing(false, true);
+        assert!(fallback.contains("href=\"/registration\""));
+        assert!(!fallback.contains("href=\"/login"));
+    }
+
+    #[test]
+    fn closed_landing_offers_only_sign_in() {
+        let resolved = render_landing(true, false);
+        assert!(resolved.contains("href=\"/login?organization_id=acme\""));
+        let fallback = render_landing(false, false);
+        assert!(fallback.contains("href=\"/login\""));
+        for page in [&resolved, &fallback] {
+            assert!(!page.contains("/registration"), "{page}");
+            assert!(!page.contains("create an account"), "{page}");
+            assert!(page.contains("Sign in\n  </a>"), "{page}");
+        }
+    }
+
+    #[cfg(feature = "identity-native")]
+    #[tokio::test]
+    async fn closed_registration_landing_offers_sign_in_only() {
+        use axum::body::to_bytes;
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.identity.registration_enabled = false;
+        let db = crate::db::test_pool().await;
+        let identity = crate::backend::build_identity(&cfg, &db, &secret());
+        let state = AppState::for_test(cfg, db, identity, b"public-landing-test-secret");
+        crate::orgs::db::create_org(&state.db, "o1", "acme", "Acme", None)
+            .await
+            .unwrap();
+        crate::orgs::db::update_theme(&state.db, "o1", None, None, None, None, 1)
+            .await
+            .unwrap();
+        crate::orgs::db::create_org(&state.db, "o2", "hidden", "Hidden", None)
+            .await
+            .unwrap();
+        let body = |slug: &'static str| {
+            let state = state.clone();
+            async move {
+                let resp = landing(State(state), Path(slug.to_string()), Chrome(chrome())).await;
+                String::from_utf8(
+                    to_bytes(resp.into_body(), usize::MAX)
+                        .await
+                        .unwrap()
+                        .to_vec(),
+                )
+                .unwrap()
+            }
+        };
+
+        let resolved = body("acme").await;
+        assert!(
+            resolved.contains("href=\"/login?organization_id=acme\""),
+            "{resolved}"
+        );
+        let unknown = body("nope").await;
+        assert_eq!(unknown, body("hidden").await);
+        assert!(unknown.contains("href=\"/login\""), "{unknown}");
+        for page in [&resolved, &unknown] {
+            assert!(!page.contains("/registration"), "{page}");
+            assert!(!page.contains("create an account"), "{page}");
+        }
     }
 
     #[tokio::test]

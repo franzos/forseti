@@ -259,7 +259,16 @@ async fn trusted_issuer_assertion_mints_a_grantless_token() {
     for absent in ["gid", "sid", "acr", "auth_time", "email"] {
         assert!(at.get(absent).is_none(), "{absent}");
     }
-    assert!(active(&state, &token).await);
+    let introspected = post(
+        &internal(&state),
+        "/oauth2/introspect",
+        &[("token", &token)],
+        Some(("basic", "basic-secret")),
+    )
+    .await;
+    assert_ok(&introspected);
+    assert_eq!(introspected.1["active"], true);
+    assert_eq!(introspected.1["ext"], json!({}));
 
     // Userinfo has no user to answer for.
     let userinfo = send(

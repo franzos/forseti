@@ -166,12 +166,18 @@ impl OrgHarness {
     pub(crate) async fn get(&self, uri: &str, actor: &Actor) -> TestResponse {
         self.send(
             Request::get(uri),
-            actor,
+            Some(actor),
             &self.csrf_token,
             "",
             Body::empty(),
         )
         .await
+    }
+
+    /// GET without a session.
+    pub(crate) async fn get_anonymous(&self, uri: &str) -> TestResponse {
+        self.send(Request::get(uri), None, &self.csrf_token, "", Body::empty())
+            .await
     }
 
     /// GET the redirect target of `resp`, carrying the cookies it set.
@@ -185,7 +191,7 @@ impl OrgHarness {
             .collect();
         self.send(
             Request::get(uri),
-            actor,
+            Some(actor),
             &self.csrf_token,
             &set.join("; "),
             Body::empty(),
@@ -220,8 +226,14 @@ impl OrgHarness {
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .header(header::ORIGIN, "null")
             .header("sec-fetch-site", "same-origin");
-        self.send(req, actor, cookie_token, "", Body::from(body.finish()))
-            .await
+        self.send(
+            req,
+            Some(actor),
+            cookie_token,
+            "",
+            Body::from(body.finish()),
+        )
+        .await
     }
 
     /// Audit rows with `action`, up to 200.
@@ -242,7 +254,7 @@ impl OrgHarness {
     async fn send(
         &self,
         req: axum::http::request::Builder,
-        actor: &Actor,
+        actor: Option<&Actor>,
         csrf_cookie: &str,
         extra_cookies: &str,
         body: Body,
@@ -253,7 +265,7 @@ impl OrgHarness {
             cookies.push_str("; ");
             cookies.push_str(extra_cookies);
         }
-        if let Some(org) = &actor.active_org {
+        if let Some(org) = actor.and_then(|a| a.active_org.as_ref()) {
             let set = super::cookie::set_active_org_cookie(
                 &crate::secrets::Secrets::single(COOKIE_SECRET),
                 self.state.cfg.orgs.active_org_cookie_ttl_seconds,
@@ -271,8 +283,11 @@ impl OrgHarness {
             .header(header::COOKIE, cookies)
             .body(body)
             .expect("valid test request");
-        req.extensions_mut()
-            .insert(CachedWhoami(WhoamiOutcome::Ok(Box::new(actor.session()))));
+        let whoami = match actor {
+            Some(actor) => WhoamiOutcome::Ok(Box::new(actor.session())),
+            None => WhoamiOutcome::None,
+        };
+        req.extensions_mut().insert(CachedWhoami(whoami));
         let resp = self
             .router
             .clone()

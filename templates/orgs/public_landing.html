@@ -15,11 +15,13 @@
 {% endblock %}
 
 {% block card_body %}
+  {%- if registration_open %}
   <p class="font-body-md text-body-md text-on-surface-variant">{{ chrome.t("orgs-public-landing-note") }}</p>
   <a href="{{ register_href }}"
      class="inline-flex items-center justify-center font-label-lg text-label-lg rounded-lg bg-primary text-on-primary px-stack-lg py-stack-sm hover:opacity-90 transition-opacity">
     {{ chrome.t("orgs-public-landing-register") }}
   </a>
+  {%- endif %}
   {% match login_href %}
     {% when Some with (href) %}
   <a href="{{ href }}"

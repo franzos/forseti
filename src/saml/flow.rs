@@ -1284,7 +1284,22 @@ mod native_callback_tests {
         stored_subject: Option<&str>,
         asserted_subject: &'static str,
     ) -> (Response, Arc<NativeBackend>, crate::db::DbPool, String) {
-        let mut cfg = AppConfig::test_fixture();
+        callback_on(
+            AppConfig::test_fixture(),
+            verified,
+            stored_subject,
+            asserted_subject,
+        )
+        .await
+    }
+
+    /// As [`callback_for`], under `cfg`.
+    async fn callback_on(
+        mut cfg: AppConfig,
+        verified: bool,
+        stored_subject: Option<&str>,
+        asserted_subject: &'static str,
+    ) -> (Response, Arc<NativeBackend>, crate::db::DbPool, String) {
         cfg.saml = Some(SamlConfig {
             jackson_url: jackson_stub(asserted_subject).await,
             jackson_internal_url: None,
@@ -1446,6 +1461,24 @@ mod native_callback_tests {
             stored_subject(&db).await.as_deref(),
             Some("idp-subject-other")
         );
+    }
+
+    #[tokio::test]
+    async fn an_https_confirmation_bounce_sets_the_host_prefixed_pending_cookie() {
+        let mut cfg = AppConfig::test_fixture();
+        cfg.self_.url = "https://id.example.test".into();
+        let (resp, _, _, _) = callback_on(cfg, true, Some("idp-subject-other"), SUBJECT).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let pending = set_cookies(&resp)
+            .into_iter()
+            .find(|c| c.starts_with("__Host-forseti_saml_pending="))
+            .expect("the pending-link cookie");
+        assert!(
+            pending.split("; ").any(|a| a == "Secure")
+                && pending.split("; ").any(|a| a == "Path=/"),
+            "{pending}"
+        );
+        assert!(!pending.contains("Domain"), "{pending}");
     }
 
     #[tokio::test]

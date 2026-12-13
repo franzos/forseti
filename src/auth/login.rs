@@ -36,6 +36,7 @@ struct LoginTemplate {
     /// Re-authentication or step-up for a signed-in user: there's no
     /// account to create, so the page doesn't offer it.
     reauth: bool,
+    registration_open: bool,
 }
 
 pub(crate) async fn login(
@@ -156,6 +157,7 @@ pub(crate) async fn login(
                     query.return_to.as_deref(),
                     app,
                     hint.as_deref(),
+                    state.identity.registration_enabled(),
                 ),
             };
             idp.clear_cookie(&mut resp, "/login", secure);
@@ -203,6 +205,7 @@ fn render_login(
     return_to: Option<&str>,
     continue_to_app: Option<String>,
     login_hint: Option<&str>,
+    registration_open: bool,
 ) -> Response {
     let mut form = FlowFormView::from_flow(flow, FlowKind::Login, return_to, &chrome.locale);
     // Prefill, never overwrite: a value Kratos echoes back (a failed attempt)
@@ -244,6 +247,7 @@ fn render_login(
         aal2_unavailable,
         continue_to_app,
         reauth,
+        registration_open,
     })
 }
 
@@ -344,6 +348,10 @@ mod tests {
     }
 
     fn render_with_message(id: u64) -> String {
+        render_page(id, true)
+    }
+
+    fn render_page(id: u64, registration_open: bool) -> String {
         use crate::flow_view::{FlowFormView, GroupedNodes, MessageView};
         use askama::Template;
         super::LoginTemplate {
@@ -365,6 +373,7 @@ mod tests {
             aal2_unavailable: false,
             continue_to_app: None,
             reauth: false,
+            registration_open,
         }
         .render()
         .expect("login template renders")
@@ -375,5 +384,17 @@ mod tests {
         let link = r#"href="/verification?return_to=%2Fapps""#;
         assert!(render_with_message(4_000_010).contains(link));
         assert!(!render_with_message(4_000_006).contains(link));
+    }
+
+    #[test]
+    fn the_create_account_link_follows_registration() {
+        let link = r#"href="/registration?return_to=%2Fapps""#;
+        let open = render_page(0, true);
+        assert!(open.contains(link));
+        assert!(open.contains("Create account"));
+        let closed = render_page(0, false);
+        assert!(!closed.contains(link));
+        assert!(!closed.contains("Create account"));
+        assert!(!closed.contains("have an account?"));
     }
 }

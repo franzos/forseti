@@ -390,6 +390,15 @@ async fn duplicate_parameters_are_refused() {
     assert_eq!(a.status, StatusCode::OK, "{}", a.body);
 }
 
+#[test]
+fn repeated_over_thousands_of_distinct_keys() {
+    let distinct: String = (0..5000).map(|i| format!("k{i}=v&")).collect();
+    assert!(!Form::parse(distinct.as_bytes()).repeated(&[]));
+    let late = format!("{distinct}k4999=");
+    assert!(Form::parse(late.as_bytes()).repeated(&[]));
+    assert!(!Form::parse(late.as_bytes()).repeated(&["k4999"]));
+}
+
 #[tokio::test]
 async fn a_body_over_16_kib_is_refused() {
     let (app, state) = app().await;
@@ -487,6 +496,34 @@ async fn refresh_returns_new_tokens_and_an_id_token_without_nonce() {
         StatusCode::BAD_REQUEST,
         "invalid_grant",
     );
+}
+
+#[tokio::test]
+async fn a_refresh_follows_the_client_scope() {
+    let (app, state) = app().await;
+    let code = code_for(&state, "basic", "").await;
+    let basic = Some(("basic", "basic-secret"));
+    let first = post_token(&app, &code_form(&code, &[]), basic).await;
+    let refresh = form(&[
+        ("grant_type", "refresh_token"),
+        (
+            "refresh_token",
+            first.body["refresh_token"].as_str().unwrap(),
+        ),
+    ]);
+
+    let full = state.oauth.get_client("basic").await.unwrap();
+    let narrowed = OAuthClient {
+        scope: Some("openid profile offline_access".to_string()),
+        ..full.clone()
+    };
+    state.oauth.update_client("basic", narrowed).await.unwrap();
+    let a = post_token(&app, &refresh, basic).await;
+    assert_error(&a, StatusCode::BAD_REQUEST, "invalid_scope");
+
+    state.oauth.update_client("basic", full).await.unwrap();
+    let a = post_token(&app, &refresh, basic).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
 }
 
 #[tokio::test]

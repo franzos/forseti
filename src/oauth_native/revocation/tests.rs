@@ -498,6 +498,7 @@ async fn introspection_of_an_access_token() {
         "aud": [API],
         "iss": ISSUER,
         "jti": claims["jti"],
+        "ext": {"tenant": "t1"},
         "token_type": "bearer",
         "token_use": "access_token",
     });
@@ -621,6 +622,7 @@ async fn grantless_token_introspects_active_until_the_jti_is_denied() {
         "aud": [ISSUER],
         "iss": ISSUER,
         "jti": claims["jti"],
+        "ext": {},
         "token_type": "bearer",
         "token_use": "access_token",
     });

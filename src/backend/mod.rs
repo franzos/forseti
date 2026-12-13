@@ -127,6 +127,11 @@ pub trait IdentityBackend: Send + Sync + 'static {
             Err(e) => FlowOutcome::Error(e),
         }
     }
+    /// Whether self-registration is open. Kratos builds answer `true`: Forseti can't read
+    /// Kratos's `selfservice.flows.registration.enabled`.
+    fn registration_enabled(&self) -> bool {
+        true
+    }
     async fn verify_known_email(&self, flow: &Flow, email: &str, cookie: &str) -> Result<()>;
     async fn get_self_service_error(&self, error_id: &str) -> Result<Option<SelfServiceError>>;
     async fn probe_oidc_provider_ids(&self) -> Result<Vec<String>>;
@@ -312,10 +317,22 @@ const _: fn(&IdentityImpl, &OAuthImpl) = |identity, oauth| {
     require_send(OAuthBackend::fetch_discovery(oauth));
 };
 
-#[cfg(all(test, feature = "identity-native", feature = "oauth-native"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn registration_is_open_by_default() {
+        let db = crate::db::test_pool().await;
+        let identity = build_identity(
+            &AppConfig::test_fixture(),
+            &db,
+            &Secrets::single(&[0x42; 32]),
+        );
+        assert!(identity.registration_enabled());
+    }
+
+    #[cfg(all(feature = "identity-native", feature = "oauth-native"))]
     #[tokio::test]
     async fn identity_and_oauth_share_the_boot_semaphore() {
         let cfg = AppConfig::test_fixture();

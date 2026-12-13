@@ -171,7 +171,7 @@
 {% endif %}
 </form>
 
-{% if !reauth %}
+{% if !reauth && registration_open %}
 <div class="text-center mt-stack-sm">
   <p class="font-body-sm text-body-sm text-on-surface-variant">
     {{ chrome.t("auth-login-no-account") }}

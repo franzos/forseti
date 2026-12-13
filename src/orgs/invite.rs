@@ -337,14 +337,15 @@ struct InviteAcceptTemplate {
     /// Carried into the POST form. Empty when `can_accept_now == false`.
     token: String,
     /// Sign-in alternative to the register CTA, for an invitee who already
-    /// has an account. Empty unless anonymous.
+    /// has an account. Empty unless anonymous with registration open.
     sign_in_url: String,
 }
 
 /// `GET /invite/accept?token=...`: idempotent confirmation page only; the
 /// membership write is gated behind the POST handler so it's CSRF-protected.
 ///
-/// 1. Anonymous → CTA to Kratos registration, `return_to=/invite/finalize`.
+/// 1. Anonymous → CTA to Kratos registration, `return_to=/invite/finalize`; to
+///    sign-in while registration is closed.
 /// 2. Signed in + verified email matches → CSRF-protected POST form.
 /// 3. Signed in as a different email → CTA to logout + re-sign-in.
 async fn invite_accept_get(
@@ -406,13 +407,6 @@ async fn invite_accept_get(
             state.cfg.self_.url.trim_end_matches('/'),
             token
         );
-        let reg_url = state.identity.flow_init_url(
-            FlowKind::Registration,
-            FlowInit {
-                return_to: Some(&return_to),
-                ..Default::default()
-            },
-        );
         let chrome = theme(PageChrome::from_parts(
             &state,
             String::new(),
@@ -420,21 +414,37 @@ async fn invite_accept_get(
             csrf_token.clone(),
             locale.clone(),
         ));
-        let cta_label = chrome.t("auth-login-create-account");
+        let sign_in_url = format!(
+            "/login?return_to={}&login_hint={}",
+            crate::web::urlencode(&return_to),
+            crate::web::urlencode(&invite.email)
+        );
+        let (cta_label, cta_url, sign_in_url) = if state.identity.registration_enabled() {
+            let reg_url = state.identity.flow_init_url(
+                FlowKind::Registration,
+                FlowInit {
+                    return_to: Some(&return_to),
+                    ..Default::default()
+                },
+            );
+            (chrome.t("auth-login-create-account"), reg_url, sign_in_url)
+        } else {
+            (
+                chrome.t("auth-registration-sign-in-link"),
+                sign_in_url,
+                String::new(),
+            )
+        };
         return render(&InviteAcceptTemplate {
             chrome,
             org_name,
             invited_email: invite.email.clone(),
             role: invite.role.clone(),
             cta_label,
-            cta_url: reg_url,
+            cta_url,
             can_accept_now: false,
             token: String::new(),
-            sign_in_url: format!(
-                "/login?return_to={}&login_hint={}",
-                crate::web::urlencode(&return_to),
-                crate::web::urlencode(&invite.email)
-            ),
+            sign_in_url,
         });
     };
 
@@ -956,6 +966,53 @@ mod accept_tests {
             orgs::org_role(h.db(), "ident-owner", "acme-id").await,
             Some(Role::Owner)
         );
+    }
+
+    const SIGN_IN: &str = "/login?return_to=http%3A%2F%2Flocalhost%3A3000%2Finvite%2Ffinalize%3Ftoken%3Dtok&#38;login_hint=new%40acme.test";
+
+    async fn anonymous_page(h: &OrgHarness) -> String {
+        orgs::create_org(h.db(), "acme-id", "acme", "Acme", None)
+            .await
+            .unwrap();
+        orgs::insert_invite(
+            h.db(),
+            "tok",
+            "acme-id",
+            "new@acme.test",
+            Role::Member,
+            None,
+            7,
+        )
+        .await
+        .unwrap();
+        let page = h.get_anonymous("/invite/accept?token=tok").await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        page.body
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_invitee_is_offered_registration_and_sign_in() {
+        let body = anonymous_page(&OrgHarness::new().await).await;
+        assert!(body.contains("Create account"), "{body}");
+        assert!(body.contains(&format!("href=\"{SIGN_IN}\"")), "{body}");
+        assert!(body.contains("Already have an account?"), "{body}");
+    }
+
+    #[cfg(feature = "identity-native")]
+    #[tokio::test]
+    async fn an_anonymous_invitee_only_signs_in_while_registration_is_closed() {
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.identity.registration_enabled = false;
+        let body = anonymous_page(&OrgHarness::with_config(cfg).await).await;
+        assert!(!body.contains("Create account"), "{body}");
+        assert!(!body.contains("/registration"), "{body}");
+        assert!(!body.contains("Already have an account?"), "{body}");
+        assert_eq!(
+            body.matches(&format!("href=\"{SIGN_IN}\"")).count(),
+            1,
+            "{body}"
+        );
+        assert!(body.contains(">Sign in</a>"), "{body}");
     }
 }
 

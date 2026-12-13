@@ -21,12 +21,21 @@ const CLIENT_AUTH_METHODS: [&str; 4] = [
 ];
 
 /// The document for `issuer` (no trailing slash). Lists only what this build serves.
-pub(crate) fn document(issuer: &str, idp_provider_ids: &[String]) -> Value {
+pub(crate) fn document(
+    issuer: &str,
+    idp_provider_ids: &[String],
+    registration_enabled: bool,
+) -> Value {
     let scopes: Vec<&str> = BASE_SCOPES
         .iter()
         .chain(&SUPPORTED_SCOPES)
         .copied()
         .collect();
+    let prompts = if registration_enabled {
+        &["none", "login", "consent", "create"][..]
+    } else {
+        &["none", "login", "consent"][..]
+    };
     let mut doc = json!({
         "issuer": issuer,
         "authorization_endpoint": format!("{issuer}{AUTHORIZE_PATH}"),
@@ -63,7 +72,7 @@ pub(crate) fn document(issuer: &str, idp_provider_ids: &[String]) -> Value {
         "backchannel_logout_session_supported": true,
         "frontchannel_logout_supported": true,
         "frontchannel_logout_session_supported": true,
-        "prompt_values_supported": ["none", "login", "consent", "create"],
+        "prompt_values_supported": prompts,
         "acr_values_supported": ["aal1", "aal2"],
         "authorization_response_iss_parameter_supported": true,
         "client_id_metadata_document_supported": true,
@@ -88,7 +97,7 @@ mod tests {
     #[test]
     fn golden_document() {
         assert_eq!(
-            document(ISSUER, &[]),
+            document(ISSUER, &[], true),
             json!({
                 "issuer": "https://id.example.com",
                 "authorization_endpoint": "https://id.example.com/oauth2/authorize",
@@ -144,7 +153,7 @@ mod tests {
 
     #[test]
     fn advertises_only_served_endpoints() {
-        let doc = document(ISSUER, &["github".to_string()]);
+        let doc = document(ISSUER, &["github".to_string()], true);
         let doc = doc.as_object().unwrap();
         let served = [
             "authorization_endpoint",
@@ -185,7 +194,7 @@ mod tests {
 
     #[test]
     fn request_flags_are_true() {
-        let doc = document(ISSUER, &[]);
+        let doc = document(ISSUER, &[], true);
         for flag in [
             "request_parameter_supported",
             "request_uri_parameter_supported",
@@ -201,7 +210,7 @@ mod tests {
 
     #[tokio::test]
     async fn id_token_algs_include_rs256() {
-        let doc = document(ISSUER, &[]);
+        let doc = document(ISSUER, &[], true);
         let algs = &doc["id_token_signing_alg_values_supported"];
         // OIDC Discovery 1.0 section 3: "The algorithm RS256 MUST be included."
         assert_eq!(algs, &json!(["RS256", "ES256"]));
@@ -233,13 +242,13 @@ mod tests {
             docs.push(raw);
         }
         assert_eq!(docs[0], docs[1]);
-        assert_eq!(docs[0], document(ISSUER, &[]));
+        assert_eq!(docs[0], document(ISSUER, &[], true));
     }
 
     #[test]
     fn lists_idp_hints_as_the_ory_build_does() {
         let ids = ["github".to_string(), "playground".to_string()];
-        let out = document(ISSUER, &ids);
+        let out = document(ISSUER, &ids, true);
         assert_eq!(
             out["idp_hints_supported"],
             json!([
@@ -249,6 +258,22 @@ mod tests {
         );
         let mut with = out.as_object().unwrap().clone();
         with.remove("idp_hints_supported");
-        assert_eq!(&with, document(ISSUER, &[]).as_object().unwrap());
+        assert_eq!(&with, document(ISSUER, &[], true).as_object().unwrap());
+    }
+
+    #[test]
+    fn prompt_values_follow_registration() {
+        assert_eq!(
+            document(ISSUER, &[], true)["prompt_values_supported"],
+            json!(["none", "login", "consent", "create"])
+        );
+        let closed = document(ISSUER, &[], false);
+        assert_eq!(
+            closed["prompt_values_supported"],
+            json!(["none", "login", "consent"])
+        );
+        let mut open = document(ISSUER, &[], true);
+        open["prompt_values_supported"] = closed["prompt_values_supported"].clone();
+        assert_eq!(open, closed);
     }
 }

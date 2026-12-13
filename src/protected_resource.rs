@@ -34,8 +34,8 @@ pub fn has_fetchable_host(resource: &str) -> bool {
         .is_some()
 }
 
-/// RFC 9728 §3 well-known location, path-aware: the well-known prefix sits
-/// between the origin and the resource's path component.
+/// RFC 9728 §3 well-known location: the well-known prefix sits between the
+/// origin and the resource's path and query components.
 fn protected_resource_metadata_url(resource: &Url) -> Option<Url> {
     resource.host_str()?;
     let path = resource.path().trim_end_matches('/');
@@ -45,7 +45,6 @@ fn protected_resource_metadata_url(resource: &Url) -> Option<Url> {
         format!("/.well-known/oauth-protected-resource{path}")
     };
     let mut url = resource.clone();
-    url.set_query(None);
     url.set_fragment(None);
     url.set_path(&wk);
     Some(url)
@@ -174,10 +173,10 @@ mod tests {
     }
 
     #[test]
-    fn well_known_url_keeps_port_and_drops_query() {
+    fn well_known_url_keeps_port_and_query() {
         assert_eq!(
             wk("http://127.0.0.1:8890/mcp/v1?x=1"),
-            "http://127.0.0.1:8890/.well-known/oauth-protected-resource/mcp/v1"
+            "http://127.0.0.1:8890/.well-known/oauth-protected-resource/mcp/v1?x=1"
         );
     }
 
@@ -192,6 +191,17 @@ mod tests {
         assert!(!resource_matches("https://other.example/mcp", stored));
         // Verbatim non-URI identifiers only ever match verbatim.
         assert!(resource_matches("stackpit-web", "stackpit-web"));
+    }
+
+    #[test]
+    fn resource_matches_keeps_the_query() {
+        let stored = "https://mcp.example.com/mcp?tenant=a";
+        assert!(resource_matches(stored, stored));
+        assert!(!resource_matches(
+            "https://mcp.example.com/mcp?tenant=b",
+            stored
+        ));
+        assert!(!resource_matches("https://mcp.example.com/mcp", stored));
     }
 
     #[test]

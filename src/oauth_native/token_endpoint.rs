@@ -2,6 +2,8 @@
 //! `refresh_token`, `client_credentials`, device code and JWT bearer grants, and the tokens they
 //! mint.
 
+use std::collections::HashSet;
+
 use anyhow::Result;
 use axum::body::Body;
 use axum::extract::State;
@@ -68,9 +70,12 @@ impl Form {
 
     /// Whether a parameter other than the `repeatable` ones appears twice.
     pub(super) fn repeated(&self, repeatable: &[&str]) -> bool {
-        self.pairs.iter().enumerate().any(|(i, (k, _))| {
-            !repeatable.contains(&k.as_str()) && self.pairs[..i].iter().any(|(p, _)| p == k)
-        })
+        let mut seen = HashSet::new();
+        self.pairs
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .filter(|k| !repeatable.contains(k))
+            .any(|k| !seen.insert(k))
     }
 }
 
@@ -455,6 +460,7 @@ pub(super) async fn token(
                 refresh_token,
                 scope: scope.as_deref(),
                 resource: &resource,
+                client_scope: client.scope.as_deref(),
             };
             tokens::refresh(&oauth.db, &x, &ttls, now).await
         }

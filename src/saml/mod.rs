@@ -34,6 +34,10 @@ pub(crate) fn state_cookie(secure: bool) -> SignedCookie<'static> {
     }
 }
 
+const PENDING_LINK_COOKIE: &str = "forseti_saml_pending";
+/// `__Host-` keeps a sibling subdomain from setting it.
+const PENDING_LINK_COOKIE_SECURE: &str = "__Host-forseti_saml_pending";
+
 /// Carries a pending link across the credential-confirmation bounce: the
 /// assertion has been validated and resolved to an existing identity, but
 /// nothing is written until the user proves they hold that identity. Same 10
@@ -44,10 +48,63 @@ pub(crate) fn state_cookie(secure: bool) -> SignedCookie<'static> {
 /// Kratos, and the cookie has to survive the round trip.
 pub(crate) fn pending_link_cookie(secure: bool) -> SignedCookie<'static> {
     SignedCookie {
-        name: "forseti_saml_pending",
+        name: if secure {
+            PENDING_LINK_COOKIE_SECURE
+        } else {
+            PENDING_LINK_COOKIE
+        },
         salt: b"forseti::saml_pending::v1",
         ttl_secs: 600,
         secure,
         path: "/",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::Secrets;
+    use crate::signed_cookie::unix_seconds_now;
+    use axum::http::{HeaderMap, header};
+
+    fn headers(cookie: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::COOKIE, cookie.parse().unwrap());
+        h
+    }
+
+    #[test]
+    fn the_pending_link_cookie_takes_the_host_prefix_on_https() {
+        assert_eq!(
+            pending_link_cookie(true).name,
+            "__Host-forseti_saml_pending"
+        );
+        assert_eq!(pending_link_cookie(false).name, "forseti_saml_pending");
+        let line = pending_link_cookie(true).set_header("v");
+        assert!(line.starts_with("__Host-forseti_saml_pending=v;"), "{line}");
+        assert!(
+            line.split("; ").any(|a| a == "Secure") && line.split("; ").any(|a| a == "Path=/"),
+            "{line}"
+        );
+        assert!(!line.contains("Domain"), "{line}");
+        let cleared = pending_link_cookie(true).clear_header();
+        assert!(
+            cleared.starts_with("__Host-forseti_saml_pending=;"),
+            "{cleared}"
+        );
+    }
+
+    #[test]
+    fn an_https_pending_link_round_trips_and_ignores_the_plain_name() {
+        let secrets = Secrets::single(&[7; 32]);
+        let codec = pending_link_cookie(true);
+        let value = codec.encode(&secrets, b"payload", unix_seconds_now());
+        let read = |cookie: &str| codec.decode(&secrets, &headers(cookie), unix_seconds_now());
+        assert_eq!(
+            read(&format!("__Host-forseti_saml_pending={value}")).as_deref(),
+            Some(&b"payload"[..])
+        );
+        let plain = pending_link_cookie(false).encode(&secrets, b"payload", unix_seconds_now());
+        assert!(read(&format!("forseti_saml_pending={plain}")).is_none());
     }
 }

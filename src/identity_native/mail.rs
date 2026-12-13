@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -188,7 +189,10 @@ fn notice_mail(
     let closing = match (notice, support) {
         (Notice::AddressChanged, Some(support)) => format!("contact {support}."),
         (Notice::AddressChanged, None) => format!("contact the administrator of {site}."),
-        _ => format!("recover your account at {self_url}/recovery"),
+        (_, Some(support)) => {
+            format!("recover your account at {self_url}/recovery, or contact {support}.")
+        }
+        (_, None) => format!("recover your account at {self_url}/recovery"),
     };
     let body = format!("{what} at {at} UTC.\n\nIf this was not you, {closing}\n");
     (subject.to_string(), body)
@@ -338,7 +342,7 @@ impl Sender for Smtp {
 }
 
 /// Drain the outbox until `shutdown`: every [`TICK_SECS`], right after a row is queued, and again
-/// at once after a full batch. A drain in flight finishes its bookkeeping before the task exits.
+/// at once after a drain that claimed a row. A drain in flight finishes its bookkeeping before the task exits.
 pub(crate) fn spawn_worker<S: Sender>(
     backend: Arc<NativeBackend>,
     sender: S,
@@ -349,15 +353,15 @@ pub(crate) fn spawn_worker<S: Sender>(
             if shutdown.is_cancelled() {
                 break;
             }
-            let full_batch = match drain_once(&backend, &sender).await {
-                Ok(fetched) => fetched >= BATCH,
+            let claimed_any = match drain_once(&backend, &sender).await {
+                Ok(claimed) => claimed > 0,
                 Err(e) => {
                     tracing::warn!(error = %e, "identity mail worker tick failed");
                     false
                 }
             };
             backend.mail_worker.beat();
-            if full_batch {
+            if claimed_any {
                 continue;
             }
             tokio::select! {
@@ -370,8 +374,9 @@ pub(crate) fn spawn_worker<S: Sender>(
     })
 }
 
-/// One batch of due rows; returns how many were fetched.
+/// One batch of due rows; returns how many this drain claimed.
 async fn drain_once<S: Sender>(backend: &NativeBackend, sender: &S) -> Result<usize> {
+    let claimed = AtomicUsize::new(0);
     let now = crate::db::now_rfc3339();
     let due: Vec<OutboxRow> = db_interact!(backend.db, |c| {
         identity_mail_outbox::table
@@ -382,11 +387,13 @@ async fn drain_once<S: Sender>(backend: &NativeBackend, sender: &S) -> Result<us
             .select(OutboxRow::as_select())
             .load(c)
     })?;
-    let fetched = due.len();
     futures_util::stream::iter(due)
-        .for_each_concurrent(CONCURRENCY, |row| async move {
+        .for_each_concurrent(CONCURRENCY, |row| async {
             match claim(&backend.db, &row).await {
-                Ok(Some(lease)) => deliver(backend, sender, row, &lease, SEND_TIMEOUT).await,
+                Ok(Some(lease)) => {
+                    claimed.fetch_add(1, Ordering::Relaxed);
+                    deliver(backend, sender, row, &lease, SEND_TIMEOUT).await;
+                }
                 Ok(None) => {}
                 Err(e) => {
                     tracing::warn!(error = %e, row_id = %row.id, "identity mail claim failed")
@@ -394,7 +401,7 @@ async fn drain_once<S: Sender>(backend: &NativeBackend, sender: &S) -> Result<us
             }
         })
         .await;
-    Ok(fetched)
+    Ok(claimed.into_inner())
 }
 
 /// Lease the row by moving `next_attempt_at` from the value read to the returned lease value;
@@ -929,8 +936,7 @@ mod tests {
 
         let (email, _) = queued(&backend, "race@x.test").await;
         let (a, b) = tokio::join!(drain_once(&backend, &sender), drain_once(&backend, &sender));
-        a.unwrap();
-        b.unwrap();
+        assert_eq!(a.unwrap() + b.unwrap(), 1, "a lost claim does not count");
         assert_eq!(sender.count(), 1);
         assert_eq!(only_row(&backend, &email).await.state, "sent");
     }
@@ -1153,11 +1159,34 @@ mod tests {
             let closing = if subject == "Your email address was changed" {
                 "If this was not you, contact help@x.test.\n"
             } else {
-                "If this was not you, recover your account at http://localhost:3000/recovery\n"
+                "If this was not you, recover your account at http://localhost:3000/recovery, or contact help@x.test.\n"
             };
             assert!(body.ends_with(closing), "{body}");
         }
         assert_eq!(sent.len(), 2);
+
+        let (_, body) = notice_mail(
+            Notice::PasswordChanged,
+            "Test",
+            "http://localhost:3000",
+            Some("help@x.test"),
+            "2026-12-09T14:03:27.123456+00:00",
+        );
+        assert_eq!(
+            body,
+            "The password of your Test account was changed at 2026-12-09 14:03 UTC.\n\nIf this was not you, recover your account at http://localhost:3000/recovery, or contact help@x.test.\n"
+        );
+        let (_, body) = notice_mail(
+            Notice::PasskeyRemoved,
+            "Test",
+            "http://localhost:3000",
+            Some("help@x.test"),
+            "2026-12-09T14:03:27.123456+00:00",
+        );
+        assert_eq!(
+            body,
+            "A passkey was removed from your Test account at 2026-12-09 14:03 UTC.\n\nIf this was not you, recover your account at http://localhost:3000/recovery, or contact help@x.test.\n"
+        );
     }
 
     #[tokio::test]

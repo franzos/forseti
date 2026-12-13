@@ -196,7 +196,7 @@ support_email = "support@example.com"
 # resolution time), no redirects, 5 s timeout, 64 KiB body cap. Valid documents
 # are cached in-process (1024 entries, TTL from Cache-Control max-age clamped
 # to [60 s, 24 h], default 300 s); the last valid copy is served for 1 h more
-# when a refetch fails with a transport error or a non-2xx status.
+# when a refetch fails with a transport error or any status other than 200.
 #
 # `allow_private_targets` stands the guard down (allows http:// and
 # loopback/private-IP document URLs) so local fixture servers work in
@@ -340,6 +340,10 @@ support_email = "support@example.com"
 # address can use up its password attempts for 15 minutes.
 # Rate values are clamped to the same ceilings as the other rate keys; 0 turns
 # a limit off.
+# `registration_enabled`: false closes self-registration (password, passkey and
+# provider sign-up for an address without an account); accounts then come only
+# from SAML just-in-time sign-in. Register the first admin before turning it
+# off. The Kratos build uses `selfservice.flows.registration.enabled` instead.
 # [identity]
 # unverified_ttl_days = 7
 # privileged_session_minutes = 15
@@ -349,6 +353,7 @@ support_email = "support@example.com"
 # login_ip_rate_per_minute = 20
 # login_ip_rate_per_hour = 200
 # login_identifier_rate_per_15m = 10
+# registration_enabled = true
 #
 # Upstream sign-in providers, native build only, at most 16. `id` (A-Z, a-z,
 # 0-9, `.`, `_`, `-`; unique ignoring case) names the provider in the redirect

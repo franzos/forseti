@@ -440,7 +440,7 @@ The split is not about how strong each provider's verification is, it's about wh
 
 This is a deliberately conservative default rather than a ceiling. If your deployment federates only with a corporate IdP you have a contractual relationship with, carrying its verification over is defensible — but that's an operator decision, made by hand-editing the mapper and accepting the `forseti-config check` warning, not something `oidc enable` will do for you.
 
-Carry-over applies at identity creation only. It does nothing for identities that already exist, so upgrading doesn't retroactively verify anyone, and it doesn't affect account linking (Kratos rejects a social sign-in whose email collides with an existing identity, rather than merging).
+Carry-over applies at identity creation only. It does nothing for identities that already exist, so upgrading doesn't retroactively verify anyone, and it doesn't affect account linking (when a social sign-in's email belongs to an existing identity, Kratos v26.2.0 asks the user to sign in to that identity and links the provider once they do, rather than merging).
 
 Apple is the one provider that doesn't fit that shape. Worked example:
 
@@ -522,6 +522,8 @@ selfservice:
       after:
         default_browser_return_url: https://accounts.example.com/login
 ```
+
+`selfservice.flows.registration.enabled: false` closes self-registration; `[identity].registration_enabled` is native-only and ignored here. Forseti can't read Kratos's setting, so its pages keep their registration links on the Kratos build, and a click on one ends on Kratos's "registration flow disabled" error page.
 
 #### Per-method post-settings landing
 

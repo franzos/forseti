@@ -39,8 +39,8 @@ pub struct CimdDocument {
     pub grant_types: Vec<String>,
     pub response_types: Vec<String>,
     /// The one method resolved from `token_endpoint_auth_method` and
-    /// `token_endpoint_auth_methods_supported` (draft section 5): the singular
-    /// value when present, else `none` when listed, else the list's first
+    /// `token_endpoint_auth_methods_supported` (draft section 5): `none` when
+    /// the list holds it, else the singular value, else the list's first
     /// entry; `none` when the document has neither.
     pub token_endpoint_auth_method: String,
     /// Unioned into the Hydra row's scope ceiling at upsert time.
@@ -177,6 +177,10 @@ async fn fetch_once(
     let resp = crate::outbound::get_ok(client, url.as_str(), Some("application/json"), timeout)
         .await
         .map_err(CimdFetchError::from)?;
+    // Draft section 6: only 200 is a document; `get_ok` passes any 2xx.
+    if resp.status() != reqwest::StatusCode::OK {
+        return Err(CimdFetchError::Status(resp.status().as_u16()));
+    }
     let ttl = ttl_from_cache_control(
         resp.headers()
             .get(reqwest::header::CACHE_CONTROL)
@@ -268,24 +272,22 @@ fn parse_document(raw: &[u8]) -> Result<CimdDocument, CimdFetchError> {
         grant_types: Option<Vec<String>>,
         response_types: Option<Vec<String>>,
         token_endpoint_auth_method: Option<String>,
-        // Read only without the singular, so a malformed one never fails a document that has it.
+        // A Value, so a malformed one falls back to the singular instead of failing the document.
         token_endpoint_auth_methods_supported: Option<serde_json::Value>,
         scope: Option<String>,
     }
     let doc: RawDoc =
         serde_json::from_slice(raw).map_err(|e| CimdFetchError::Invalid(e.to_string()))?;
-    let token_endpoint_auth_method = match (
-        doc.token_endpoint_auth_method,
-        doc.token_endpoint_auth_methods_supported,
-    ) {
-        (Some(method), _) => method,
+    let plural = doc
+        .token_endpoint_auth_methods_supported
+        .map(serde_json::from_value::<Vec<String>>);
+    let token_endpoint_auth_method = match (plural, doc.token_endpoint_auth_method) {
+        (Some(Ok(methods)), _) if methods.iter().any(|m| m == "none") => "none".to_string(),
+        (_, Some(method)) => method,
         (None, None) => "none".to_string(),
-        // Not an array of strings, or empty: no method, which validation refuses.
-        (None, Some(plural)) => match serde_json::from_value::<Vec<String>>(plural) {
-            Ok(methods) if methods.iter().any(|m| m == "none") => "none".to_string(),
-            Ok(methods) => methods.into_iter().next().unwrap_or_default(),
-            Err(_) => String::new(),
-        },
+        // Validation refuses anything but `none`, so an empty method stands for a malformed list.
+        (Some(Ok(methods)), None) => methods.into_iter().next().unwrap_or_default(),
+        (Some(Err(_)), None) => String::new(),
     };
     Ok(CimdDocument {
         raw_hash: sha2::Sha256::digest(raw).into(),
@@ -509,6 +511,34 @@ mod tests {
         }
     }
 
+    const NON_200_SUCCESS: [u16; 4] = [201, 203, 204, 206];
+
+    #[tokio::test]
+    async fn a_success_status_other_than_200_is_refused() {
+        let fx = serve_fixture(doc_json, false, Duration::ZERO, None).await;
+        for status in NON_200_SUCCESS {
+            fx.respond(status, doc_json(fx.url.as_str()));
+            let caches = (new_cache(), new_cache());
+            match get(&caches, fx.url.as_str(), FIVE_SECS).await {
+                Err(CimdFetchError::Status(s)) if s == status => {}
+                other => panic!("{status}: expected Status({status}), got: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_success_status_other_than_200_serves_the_stale_copy() {
+        let fx = serve_fixture(doc_json, false, Duration::ZERO, None).await;
+        let caches = (new_cache(), new_cache());
+        let good = get(&caches, fx.url.as_str(), FIVE_SECS).await.unwrap();
+        for status in NON_200_SUCCESS {
+            caches.0.invalidate(fx.url.as_str()).await;
+            fx.respond(status, confidential_doc_json(fx.url.as_str()));
+            let stale = get(&caches, fx.url.as_str(), FIVE_SECS).await.unwrap();
+            assert_eq!(stale.raw_hash, good.raw_hash, "{status}");
+        }
+    }
+
     const DOC_URL: &str = "https://client.example/doc";
 
     /// Parse and validate a minimal valid document with `extra` merged in.
@@ -583,14 +613,38 @@ mod tests {
             }),
             serde_json::json!({"token_endpoint_auth_methods_supported": []}),
             serde_json::json!({"token_endpoint_auth_method": "client_secret_basic"}),
-            serde_json::json!({
-                "token_endpoint_auth_method": "private_key_jwt",
-                "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
-                "jwks_uri": "https://client.example/jwks.json",
-            }),
         ] {
             let err = method(extra.clone()).unwrap_err();
             assert!(err.contains("token_endpoint_auth_method"), "{extra}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_plural_listing_none_wins_over_the_singular() {
+        assert_eq!(
+            method(serde_json::json!({
+                "token_endpoint_auth_method": "private_key_jwt",
+                "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
+                "jwks_uri": "https://client.example/jwks.json",
+            })),
+            Ok("none".to_string()),
+        );
+    }
+
+    #[test]
+    fn a_singular_none_covers_a_plural_without_none() {
+        for plural in [
+            serde_json::json!(["private_key_jwt"]),
+            serde_json::json!({"none": true}),
+        ] {
+            assert_eq!(
+                method(serde_json::json!({
+                    "token_endpoint_auth_method": "none",
+                    "token_endpoint_auth_methods_supported": plural,
+                    "jwks_uri": "https://client.example/jwks.json",
+                })),
+                Ok("none".to_string()),
+            );
         }
     }
 

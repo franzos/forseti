@@ -84,6 +84,10 @@ impl IdentityBackend for NativeBackend {
         })
     }
 
+    fn registration_enabled(&self) -> bool {
+        self.settings.registration_enabled
+    }
+
     async fn verify_known_email(&self, flow: &Flow, email: &str, _cookie: &str) -> Result<()> {
         self.request_verification_for_known(&flow.id, email).await
     }

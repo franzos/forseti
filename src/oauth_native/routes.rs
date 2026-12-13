@@ -24,6 +24,7 @@ use super::token_endpoint::{self, TOKEN_PATH};
 use super::userinfo::{self, USERINFO_PATH};
 use super::{clients, sessions};
 use crate::audit::AuditCtx;
+use crate::backend::IdentityBackend;
 use crate::config::{AppConfig, CimdConfig};
 use crate::locale::LanguageIdentifier;
 use crate::oauth::cimd;
@@ -272,6 +273,17 @@ async fn authorize_request(
         Ok(req) => req,
         Err(e) => return refused(e, issuer, locale),
     };
+    // Initiating User Registration 4.1: `create` is left out of discovery while closed.
+    if req.prompt.create && !state.identity.registration_enabled() {
+        return response::error(
+            &req.delivery,
+            issuer,
+            authorize::ErrorCode::InvalidRequest.as_str(),
+            "unsupported prompt value",
+            Navigation::Redirect,
+            locale,
+        );
+    }
     // OIDC Core 3.1.2.1: an ID token this server issued to this client; `exp` is not checked.
     if let Some(hint) = &req.id_token_hint {
         let usable = oauth.verify_hint(hint).await.is_ok_and(|claims| {
@@ -437,7 +449,11 @@ async fn resume(
 
 async fn discovery(State(state): State<AppState>) -> Response {
     let providers = state.idp_provider_ids().await;
-    let doc = super::discovery::document(&state.oauth.issuer, &providers);
+    let doc = super::discovery::document(
+        &state.oauth.issuer,
+        &providers,
+        state.identity.registration_enabled(),
+    );
     (
         StatusCode::OK,
         [
@@ -1238,6 +1254,87 @@ mod tests {
         let req = state.oauth.get_login_request(&challenge).await.unwrap();
         assert!(!req.skip);
         assert!(req.request_url.contains("prompt=create"));
+    }
+
+    async fn closed_flow_app() -> (axum::Router, AppState) {
+        let (app, state) = app_with(|cfg| cfg.identity.registration_enabled = false).await;
+        state.oauth.create_client(client("app")).await.unwrap();
+        (app, state)
+    }
+
+    fn advertises_create(doc: &serde_json::Value) -> bool {
+        doc["prompt_values_supported"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("create"))
+    }
+
+    #[cfg(feature = "identity-native")]
+    #[tokio::test]
+    async fn prompt_create_is_invalid_request_while_registration_is_closed() {
+        let (app, _) = closed_flow_app().await;
+        let (_, doc) = get(&app, "/.well-known/openid-configuration").await;
+        assert!(!advertises_create(&doc));
+        let resp = Browser::default()
+            .get(&app, &authorize_query("&prompt=create"))
+            .await;
+        let to = location(&resp);
+        assert!(to.starts_with(REDIRECT), "{to}");
+        assert_eq!(param(&to, "error").as_deref(), Some("invalid_request"));
+        assert_eq!(param(&to, "state").as_deref(), Some("xyz"));
+        assert_eq!(param(&to, "iss").as_deref(), Some("https://id.example.com"));
+        assert!(binding_set(&resp).is_none());
+        let resp = Browser::default().get(&app, &authorize_query("")).await;
+        assert!(
+            location(&resp).starts_with("https://id.example.com/oauth/login?"),
+            "{}",
+            location(&resp)
+        );
+    }
+
+    #[cfg(feature = "identity-ory")]
+    #[tokio::test]
+    async fn a_kratos_build_keeps_prompt_create_whatever_the_key_says() {
+        let (app, _) = closed_flow_app().await;
+        let (_, doc) = get(&app, "/.well-known/openid-configuration").await;
+        assert!(advertises_create(&doc));
+        let resp = Browser::default()
+            .get(&app, &authorize_query("&prompt=create"))
+            .await;
+        let to = location(&resp);
+        assert!(
+            to.starts_with("https://id.example.com/oauth/register?login_challenge="),
+            "{to}"
+        );
+    }
+
+    #[cfg(feature = "identity-native")]
+    #[tokio::test]
+    async fn a_stale_register_challenge_ends_on_the_error_page() {
+        let (_, state) = closed_flow_app().await;
+        let app = axum::Router::new()
+            .merge(super::router(&state.cfg))
+            .merge(crate::oauth::router(&state.cfg.oauth, &state.cfg.proxy))
+            .merge(crate::auth::router(&state.cfg.proxy, &state.cfg.auth))
+            .merge(crate::identity_native::routes::router(&state.cfg))
+            .with_state(state.clone());
+        let mut browser = Browser::default();
+        let resp = browser.get(&app, &authorize_query("")).await;
+        let challenge = param(&location(&resp), "login_challenge").unwrap();
+        let mut to = format!(
+            "/oauth/register?login_challenge={}",
+            crate::web::urlencode(&challenge)
+        );
+        for _ in 0..5 {
+            if to == "/error?id=self_service_flow_disabled" {
+                return;
+            }
+            let path = to.strip_prefix("https://id.example.com").unwrap_or(&to);
+            let resp = browser.get(&app, path).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{to}");
+            to = location(&resp);
+        }
+        panic!("ended on {to}");
     }
 
     #[tokio::test]

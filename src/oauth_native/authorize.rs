@@ -2,6 +2,7 @@
 //! RFC 8707), request objects (OIDC Core section 6) and the login-skip decision. Only [`expand`]
 //! does I/O; the client and the login session are inputs.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -171,8 +172,6 @@ pub(crate) struct Prompt {
     pub(crate) login: bool,
     pub(crate) consent: bool,
     pub(crate) create: bool,
-    /// Accepted as Hydra does, not acted on and not advertised.
-    pub(crate) select_account: bool,
 }
 
 /// A validated authorization request.
@@ -205,16 +204,11 @@ impl AuthorizeRequest {
     pub(crate) fn oidc_context(&self) -> OidcContext {
         let non_empty = |v: &Vec<String>| (!v.is_empty()).then(|| v.clone());
         let p = &self.prompt;
-        let prompt = [
-            (p.none, "none"),
-            (p.login, "login"),
-            (p.consent, "consent"),
-            (p.select_account, "select_account"),
-        ]
-        .into_iter()
-        .filter(|(set, _)| *set)
-        .map(|(_, name)| name.to_string())
-        .collect();
+        let prompt = [(p.none, "none"), (p.login, "login"), (p.consent, "consent")]
+            .into_iter()
+            .filter(|(set, _)| *set)
+            .map(|(_, name)| name.to_string())
+            .collect();
         OidcContext {
             acr_values: non_empty(&self.acr_values),
             login_hint: self.login_hint.clone(),
@@ -283,10 +277,12 @@ impl AuthorizeQuery {
     }
 
     fn first_duplicate(&self) -> Option<&str> {
+        let mut seen = HashSet::new();
         self.pairs
             .iter()
             .map(|(k, _)| k.as_str())
-            .find(|k| !REPEATABLE.contains(k) && self.count(k) > 1)
+            .filter(|k| !REPEATABLE.contains(k))
+            .find(|k| !seen.insert(*k))
     }
 }
 
@@ -372,7 +368,7 @@ pub(crate) fn validate(
     let Some(prompt) = parse_prompt(query.get("prompt")) else {
         return fail(&delivery, InvalidRequest, "unsupported prompt value");
     };
-    if prompt.none && (prompt.login || prompt.consent || prompt.create || prompt.select_account) {
+    if prompt.none && (prompt.login || prompt.consent || prompt.create) {
         return fail(
             &delivery,
             InvalidRequest,
@@ -915,7 +911,6 @@ fn parse_prompt(raw: Option<&str>) -> Option<Prompt> {
             "login" => prompt.login = true,
             "consent" => prompt.consent = true,
             "create" => prompt.create = true,
-            "select_account" => prompt.select_account = true,
             _ => return None,
         }
     }

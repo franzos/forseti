@@ -20,6 +20,7 @@ use diesel::result::Error as DieselError;
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 
+use super::authorize::space_list;
 use super::grants::GrantRow;
 use super::lifetimes::TokenTtls;
 use super::{from_json, parse_time, random_token, token_hash};
@@ -123,6 +124,8 @@ pub(super) struct RefreshExchange<'a> {
     pub(super) scope: Option<&'a [String]>,
     /// A narrower audience for this response only.
     pub(super) resource: &'a [String],
+    /// The client's registered `scope`, which every granted scope must still be on.
+    pub(super) client_scope: Option<&'a str>,
 }
 
 /// What a successful exchange hands to token minting.
@@ -597,7 +600,8 @@ fn rollback_as_refused<T: Default>(e: DieselError) -> Result<(Consumed, T), Dies
 
 /// Rotates a refresh token. Checks run in order: the token exists and belongs to the client
 /// (else nothing changes), a used token revokes its family as [`revoke_refresh`] does, an expired
-/// one is refused, a narrower scope or resource must be within the grant. Then the token is
+/// one is refused, every granted scope must still be on the client's `scope` (else `invalid_scope`,
+/// the token left unused), a narrower scope or resource must be within the grant. Then the token is
 /// consumed and its successor, carrying the full grant, inserted in the same transaction; a grant
 /// past its absolute refresh lifetime is refused and the token left unused.
 pub(super) async fn refresh(
@@ -630,6 +634,10 @@ async fn rotate_row(
         return Err(Invalid::Grant.into());
     }
     let granted_scope: Vec<String> = from_json(&row.scope)?;
+    let allowed = space_list(x.client_scope);
+    if !granted_scope.iter().all(|s| allowed.contains(s)) {
+        return Err(Invalid::Scope.into());
+    }
     let scope = narrowed_scope(&granted_scope, x.scope.unwrap_or_default())?;
     let audience = narrowed_audience(&from_json::<Vec<String>>(&row.audience)?, x.resource)?;
     let amr: Vec<String> = from_json(&row.amr)?;

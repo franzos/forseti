@@ -20,6 +20,8 @@ use crate::schema::{
 
 pub(super) const REDIRECT: &str = "https://app.example/cb";
 pub(super) const API: &str = "https://api.example";
+/// The `scope` of [`client`].
+pub(super) const CLIENT_SCOPE: &str = "openid email profile offline_access";
 
 pub(super) async fn backend_on(db: &DbPool) -> Arc<NativeOAuth> {
     NativeOAuth::new(
@@ -38,7 +40,7 @@ pub(super) fn client(id: &str) -> OAuthClient {
         client_id: Some(id.to_string()),
         client_name: Some(format!("App {id}")),
         redirect_uris: Some(vec![REDIRECT.to_string()]),
-        scope: Some("openid email profile offline_access".to_string()),
+        scope: Some(CLIENT_SCOPE.to_string()),
         audience: Some(vec![API.to_string()]),
         token_endpoint_auth_method: Some("client_secret_basic".to_string()),
         metadata: Some(json!({"forseti": {"client_type": "web_app"}})),

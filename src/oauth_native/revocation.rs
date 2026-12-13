@@ -27,8 +27,9 @@ pub(super) const INTROSPECT_PATH: &str = "/oauth2/introspect";
 /// The `jsonwebtoken` default leeway `jwt::verify` keeps: a token verifies this long past `exp`.
 const VERIFY_LEEWAY_SECS: i64 = 60;
 
-/// Access token claims RFC 7662 section 2.2 names, copied into an introspection response.
-const INTROSPECTED_CLAIMS: [&str; 9] = [
+/// Access token claims RFC 7662 section 2.2 names, and Hydra's `ext`, copied into an
+/// introspection response.
+const INTROSPECTED_CLAIMS: [&str; 10] = [
     "scope",
     "client_id",
     "sub",
@@ -38,6 +39,7 @@ const INTROSPECTED_CLAIMS: [&str; 9] = [
     "aud",
     "iss",
     "jti",
+    "ext",
 ];
 
 /// The form of an authenticated revocation or introspection request and its `token`.
@@ -80,7 +82,8 @@ pub(super) async fn revoke(
 }
 
 /// An access token of `client_id` goes on the denylist and, when it names a grant, the grant's
-/// refresh tokens are deleted, as Hydra does; anything else is tried as a refresh token.
+/// refresh tokens are deleted, as Hydra does, but not its other access tokens, which Hydra also
+/// ends; anything else is tried as a refresh token.
 async fn revoke_token(
     oauth: &NativeOAuth,
     client_id: &str,

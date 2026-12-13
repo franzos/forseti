@@ -38,6 +38,7 @@ fn rotate<'a>(client_id: &'a str, refresh_token: &'a str) -> RefreshExchange<'a>
         refresh_token,
         scope: None,
         resource: &[],
+        client_scope: Some(CLIENT_SCOPE),
     }
 }
 
@@ -682,6 +683,63 @@ async fn an_expired_refresh_token_is_refused() {
         Invalid::Grant
     );
     assert!(refresh_rows(&o.db).await[0].used_at.is_none());
+}
+
+#[tokio::test]
+async fn a_granted_scope_off_the_client_refuses_without_consuming() {
+    let o = offline_backend().await;
+    let (_, _, token) = offline_tokens(&o).await;
+    let narrow = strings(&["openid"]);
+    for (client_scope, scope) in [
+        (Some("openid profile offline_access"), None),
+        (
+            Some("openid profile offline_access"),
+            Some(narrow.as_slice()),
+        ),
+        (None, None),
+    ] {
+        let x = RefreshExchange {
+            client_scope,
+            scope,
+            ..rotate("app", &token)
+        };
+        assert_eq!(
+            refused(rotate_now(&o, &x).await),
+            Invalid::Scope,
+            "{client_scope:?}"
+        );
+    }
+    let rows = refresh_rows(&o.db).await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].used_at.is_none());
+    let issued = rotate_now(&o, &rotate("app", &token)).await.unwrap();
+    assert_eq!(issued.scope, strings(OFFLINE));
+}
+
+#[tokio::test]
+async fn an_expired_token_off_the_client_scope_is_invalid_grant() {
+    let o = offline_backend().await;
+    let (_, _, token) = offline_tokens(&o).await;
+    expire_refresh(&o.db, &token).await;
+    let x = RefreshExchange {
+        client_scope: Some("openid"),
+        ..rotate("app", &token)
+    };
+    assert_eq!(refused(rotate_now(&o, &x).await), Invalid::Grant);
+    assert!(refresh_rows(&o.db).await[0].used_at.is_none());
+}
+
+#[tokio::test]
+async fn a_used_token_off_the_client_scope_still_ends_its_family() {
+    let o = offline_backend().await;
+    let (_, _, first) = offline_tokens(&o).await;
+    rotate_now(&o, &rotate("app", &first)).await.unwrap();
+    let x = RefreshExchange {
+        client_scope: Some("openid"),
+        ..rotate("app", &first)
+    };
+    assert_eq!(refused(rotate_now(&o, &x).await), Invalid::Grant);
+    assert!(refresh_rows(&o.db).await.is_empty());
 }
 
 #[tokio::test]

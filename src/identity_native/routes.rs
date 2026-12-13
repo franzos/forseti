@@ -538,7 +538,15 @@ mod tests {
         cfg: AppConfig,
         github: Option<&crate::identity_native::test_support::GithubStub>,
     ) -> App {
-        let db = test_pool().await;
+        app_over(cfg, test_pool().await, github)
+    }
+
+    /// An app over `db`, which another app may share.
+    fn app_over(
+        cfg: AppConfig,
+        db: DbPool,
+        github: Option<&crate::identity_native::test_support::GithubStub>,
+    ) -> App {
         let backend = match github {
             Some(stub) => NativeBackend::with_github(&cfg, &db, SECRET, stub.urls()),
             None => NativeBackend::new(&cfg, &db, &crate::secrets::Secrets::single(SECRET)),
@@ -671,6 +679,13 @@ mod tests {
                 format!("forseti_session={}; forseti_csrf={token}", issued.token),
                 token,
             )
+        }
+
+        /// `cookie` with a live session for `identity_id` added.
+        async fn with_session(&self, identity_id: &str, cookie: &str) -> String {
+            let (_, signed_in, _) = self.signed_in(identity_id).await;
+            let session = signed_in.split("; ").next().unwrap();
+            format!("{cookie}; {session}")
         }
 
         async fn add_totp(&self, identity_id: &str) {
@@ -1862,6 +1877,139 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_signed_in_browser_on_an_anonymous_login_flow_is_sent_on_unchecked() {
+        use crate::identity_native::test_support::{PASSWORD, identity_with_password};
+        let app = app().await;
+        identity_with_password(&app.db, "pw@x.test", true).await;
+        let holder = app.user("holder@x.test").await;
+        for (query, to, password) in [
+            ("?return_to=%2Fsettings", "/settings", PASSWORD),
+            ("", "/", "wrong horse battery"),
+        ] {
+            let (id, cookie, token) = app.start("login", query).await;
+            let signed_in = app.with_session(&holder, &cookie).await;
+            let resp = app
+                .post(
+                    &format!("/self-service/login?flow={id}"),
+                    &signed_in,
+                    &password_body(&token, "pw@x.test", password),
+                )
+                .await;
+            assert_eq!(location(&resp), to, "{password}");
+            assert!(session_cookie(&resp).is_none());
+            assert_eq!(app.row(&id).await.state, "choose_method");
+            let page = app.get(&format!("/login?flow={id}"), &signed_in).await;
+            assert_eq!(page.status(), StatusCode::OK);
+            let flow = app.flow(FlowKind::Login, &id, &signed_in).await;
+            assert!(flow.messages.is_empty(), "no credential was checked");
+        }
+        assert!(audit_rows(&app.db).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_browser_on_an_oauth_login_flow_continues_the_challenge() {
+        use crate::identity_native::test_support::{PASSWORD, identity_with_password};
+        let app = app().await;
+        identity_with_password(&app.db, "router@x.test", true).await;
+        let holder = app.user("holder@x.test").await;
+        let target = "http://localhost:3000/oauth/login?login_challenge=abc";
+        let query = format!("?return_to={}", crate::web::urlencode(target));
+        let (id, cookie, token) = app.start("login", &query).await;
+        let signed_in = app.with_session(&holder, &cookie).await;
+        let resp = app
+            .post(
+                &format!("/self-service/login?flow={id}"),
+                &signed_in,
+                &password_body(&token, "router@x.test", PASSWORD),
+            )
+            .await;
+        assert_eq!(location(&resp), target);
+        assert!(session_cookie(&resp).is_none());
+        assert!(audit_rows(&app.db).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_browser_on_an_anonymous_registration_flow_creates_nothing() {
+        let app = app().await;
+        let holder = app.user("holder@x.test").await;
+        let (id, cookie, token) = app.start("registration", "?return_to=%2Fsettings").await;
+        let uri = format!("/self-service/registration?flow={id}");
+        let resp = app
+            .post(
+                &uri,
+                &cookie,
+                &format!(
+                    "csrf_token={token}&method=profile&traits.email=web%40x.test&traits.name.first=Web&traits.name.last=User"
+                ),
+            )
+            .await;
+        assert_eq!(location(&resp), format!("/registration?flow={id}"));
+        let before = app.row(&id).await;
+        let signed_in = app.with_session(&holder, &cookie).await;
+        let resp = app
+            .post(
+                &uri,
+                &signed_in,
+                &format!(
+                    "csrf_token={token}&method=password&password=violet+staircase+42&traits.email=web%40x.test"
+                ),
+            )
+            .await;
+        assert_eq!(location(&resp), "/settings");
+        assert!(session_cookie(&resp).is_none());
+        let after = app.row(&id).await;
+        assert_eq!(
+            (after.state, after.version),
+            (before.state, before.version),
+            "the flow is untouched"
+        );
+        assert!(
+            store::row_by_email(&app.db, "web@x.test")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(app.backend.mailed("web@x.test").await.is_empty());
+        assert!(audit_rows(&app.db).await.unwrap().is_empty());
+        app.flow(FlowKind::Registration, &id, &signed_in).await;
+    }
+
+    #[tokio::test]
+    async fn signed_in_detour_leaves_flows_that_are_not_anonymous_sign_ins() {
+        let app = app().await;
+        let identity = app.user("in@example.com").await;
+        let (_, cookie, _) = app.signed_in(&identity).await;
+        for query in ["?refresh=true", "?aal=aal2"] {
+            let resp = app
+                .get(&format!("/self-service/login/browser{query}"), &cookie)
+                .await;
+            let id = location(&resp)
+                .strip_prefix("/login?flow=")
+                .unwrap()
+                .to_string();
+            let rec = app.backend.load_flow(&id).await.unwrap().unwrap();
+            assert!(rec.row.session_id.is_some(), "{query}");
+            let detour = app.backend.signed_in_detour(&rec, &cookie).await.unwrap();
+            assert_eq!(detour, None, "{query}");
+        }
+        for kind in ["recovery", "verification"] {
+            let (id, fresh, _) = app.start(kind, "").await;
+            let signed_in = app.with_session(&identity, &fresh).await;
+            let rec = app.backend.load_flow(&id).await.unwrap().unwrap();
+            let detour = app
+                .backend
+                .signed_in_detour(&rec, &signed_in)
+                .await
+                .unwrap();
+            assert_eq!(detour, None, "{kind}");
+        }
+        let (id, fresh, _) = app.start("login", "").await;
+        let rec = app.backend.load_flow(&id).await.unwrap().unwrap();
+        let anonymous = app.backend.signed_in_detour(&rec, &fresh).await.unwrap();
+        assert_eq!(anonymous, None, "no session, no detour");
+    }
+
+    #[tokio::test]
     async fn unknown_and_wrong_password_answers_match_over_http() {
         use crate::identity_native::test_support::{PASSWORD, identity_with_password};
         let app = app().await;
@@ -2035,6 +2183,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(e.id.as_deref(), Some("security_csrf_violation"));
+        let e = app
+            .backend
+            .get_self_service_error("self_service_flow_disabled")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(e.message.as_deref(), Some("registration flow disabled"));
+        let html = body(app.get("/error?id=self_service_flow_disabled", "").await).await;
+        assert!(
+            html.contains("Registration is not allowed because it was disabled."),
+            "{html}"
+        );
         assert!(
             app.backend
                 .get_self_service_error("other")
@@ -2896,10 +3056,15 @@ mod tests {
     const STATE_COOKIE: &str = "forseti_upstream_state";
 
     /// An app whose providers are `stub` (and `other`, when `two`) at the OIDC stub.
-    async fn stub_app(stub: &OidcStub, two: bool) -> App {
+    fn stub_cfg(stub: &OidcStub) -> AppConfig {
         let mut cfg = AppConfig::test_fixture();
         cfg.oauth.cimd.allow_private_targets = true;
         cfg.identity.oidc_providers = vec![stub.provider_config("stub")];
+        cfg
+    }
+
+    async fn stub_app(stub: &OidcStub, two: bool) -> App {
+        let mut cfg = stub_cfg(stub);
         if two {
             cfg.identity
                 .oidc_providers
@@ -3092,6 +3257,55 @@ mod tests {
             ),
             "TOTP still demands the second factor"
         );
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_browser_on_an_anonymous_provider_callback_is_sent_on_unchecked() {
+        let stub = OidcStub::start().await;
+        let app = stub_app(&stub, false).await;
+        let linked = linked_user(&app, "linked@x.test", true).await;
+        let holder = app.user("holder@x.test").await;
+        for (kind, query, to, claims) in [
+            (
+                "login",
+                "?return_to=%2Fsettings",
+                "/settings",
+                serde_json::json!({}),
+            ),
+            (
+                "registration",
+                "",
+                "/",
+                serde_json::json!({"sub": "new-subject", "email": "new@x.test", "email_verified": true}),
+            ),
+        ] {
+            let mut hop = start_hop(&app, kind, query, "stub").await;
+            hop.cookie = app.with_session(&holder, &hop.cookie).await;
+            let resp = stub_callback(&app, &stub, &hop, claims).await;
+            assert_eq!(location(&resp), to, "{kind}");
+            assert!(session_cookie(&resp).is_none(), "{kind}");
+            assert_ne!(app.row(&hop.flow).await.state, "passed_challenge", "{kind}");
+        }
+        assert_eq!(
+            store::link_owner(&app.db, "stub", "stub-subject")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(linked.as_str())
+        );
+        assert!(
+            store::link_owner(&app.db, "stub", "new-subject")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store::row_by_email(&app.db, "new@x.test")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(audit_rows(&app.db).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -4425,6 +4639,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_over_long_address_on_the_email_needed_screen_is_not_stored() {
+        let stub = OidcStub::start().await;
+        let app = stub_app(&stub, true).await;
+        let (hop, flow) = email_needed_flow(&app, &stub, serde_json::json!({})).await;
+        let email = format!("{}@x.test", "a".repeat(5_000));
+        let resp = submit_address(&app, &hop, &flow, &email, "stub").await;
+        assert_eq!(location(&resp), format!("/registration?flow={flow}"));
+        let rec = app.backend.load_flow(&flow).await.unwrap().unwrap();
+        let notes: Vec<(&str, &str)> = rec
+            .ctx
+            .node_messages
+            .iter()
+            .map(|n| (n.node.as_str(), n.message.text.as_str()))
+            .collect();
+        assert_eq!(
+            notes,
+            [("traits.email", "length must be <= 320, but got 5007")]
+        );
+        assert_eq!(rec.ctx.traits.unwrap().email, "");
+        assert!(!rec.row.context.contains("aaaa"), "{}", rec.row.context);
+        assert!(app.backend.mailed(&email).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn an_allowlisted_address_on_the_email_needed_screen_is_refused_at_the_code() {
         let stub = OidcStub::start().await;
         let mut cfg = AppConfig::test_fixture();
@@ -4799,6 +5037,262 @@ mod tests {
         let resp = enter_code(&app, &hop.cookie, hop.csrf(), &verification, &code).await;
         assert!(session_cookie(&resp).is_none(), "the attempt limit applies");
         assert_eq!(identity_and_link_counts(&app.db).await, (2, 0));
+    }
+
+    const DISABLED: &str = "/error?id=self_service_flow_disabled";
+
+    fn closed(mut cfg: AppConfig) -> AppConfig {
+        cfg.identity.registration_enabled = false;
+        cfg
+    }
+
+    async fn registration_flow_count(db: &DbPool) -> i64 {
+        crate::identity_native::test_support::sql(db, |c| {
+            identity_flows::table
+                .filter(identity_flows::kind.eq("registration"))
+                .count()
+                .get_result(c)
+        })
+        .await
+    }
+
+    fn claims_for(sub: &str, email: &str, verified: bool) -> serde_json::Value {
+        serde_json::json!({"sub": sub, "email": email, "email_verified": verified})
+    }
+
+    #[tokio::test]
+    async fn a_closed_registration_init_ends_on_the_error_page() {
+        let app = app_with(closed(AppConfig::test_fixture())).await;
+        let resp = app.get("/self-service/registration/browser", "").await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), DISABLED);
+        let identity = app.user("in@x.test").await;
+        let (_, cookie, _) = app.signed_in(&identity).await;
+        let resp = app
+            .get(
+                "/self-service/registration/browser?return_to=%2Fsettings",
+                &cookie,
+            )
+            .await;
+        assert_eq!(location(&resp), DISABLED, "also for a signed-in browser");
+        assert_eq!(registration_flow_count(&app.db).await, 0);
+        app.start("login", "").await;
+    }
+
+    #[tokio::test]
+    async fn the_login_page_links_registration_only_while_it_is_open() {
+        let link = "href=\"/registration";
+        for (cfg, open) in [
+            (AppConfig::test_fixture(), true),
+            (closed(AppConfig::test_fixture()), false),
+        ] {
+            let app = app_with(cfg).await;
+            let (id, cookie, _) = app.start("login", "").await;
+            let resp = app.get(&format!("/login?flow={id}"), &cookie).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let page = body(resp).await;
+            assert_eq!(page.contains(link), open, "{page}");
+            assert_eq!(page.contains("Create account"), open);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_registration_flow_opened_before_closing_creates_nothing() {
+        use crate::identity_native::test_authenticator::Authenticator;
+        let stub = OidcStub::start().await;
+        let open = app_with(stub_cfg(&stub)).await;
+        let shut = app_over(closed(stub_cfg(&stub)), open.db.clone(), None);
+        let profile = |token: &str, email: &str| {
+            format!(
+                "csrf_token={token}&method=profile&traits.email={}&traits.name.first=Ada&traits.name.last=L",
+                crate::web::urlencode(email)
+            )
+        };
+
+        let (pw, pw_cookie, pw_token) = open.start("registration", "").await;
+        let pw_uri = format!("/self-service/registration?flow={pw}");
+        open.post(&pw_uri, &pw_cookie, &profile(&pw_token, "pw@x.test"))
+            .await;
+        let pw_body = format!(
+            "csrf_token={pw_token}&method=password&password=violet+staircase+42&traits.email=pw%40x.test"
+        );
+        let resp = shut.post(&pw_uri, &pw_cookie, &pw_body).await;
+        assert_eq!(location(&resp), DISABLED);
+        assert!(session_cookie(&resp).is_none());
+
+        let (pk, pk_cookie, pk_token) = open.start("registration", "").await;
+        let pk_uri = format!("/self-service/registration?flow={pk}");
+        open.post(&pk_uri, &pk_cookie, &profile(&pk_token, "pk@x.test"))
+            .await;
+        let flow = open.flow(FlowKind::Registration, &pk, &pk_cookie).await;
+        let options = flow
+            .inputs
+            .iter()
+            .find(|(_, i)| i.name == "passkey_create_data")
+            .map(|(_, i)| serde_json::from_str(&i.value).unwrap())
+            .expect("passkey options shown");
+        let response = Authenticator::passkey()
+            .register("localhost", "http://localhost:3000", &options)
+            .to_string();
+        let pk_body = format!(
+            "csrf_token={pk_token}&traits.email=pk%40x.test&passkey_register={}",
+            crate::web::urlencode(&response)
+        );
+        let resp = shut.post(&pk_uri, &pk_cookie, &pk_body).await;
+        assert_eq!(location(&resp), DISABLED);
+        assert!(session_cookie(&resp).is_none());
+
+        let (button, cookie, token) = open.start("registration", "").await;
+        let resp = shut
+            .post(
+                &format!("/self-service/registration?flow={button}"),
+                &cookie,
+                &format!("csrf_token={token}&provider=stub"),
+            )
+            .await;
+        assert_eq!(location(&resp), DISABLED);
+        assert!(
+            set_cookies(&resp)
+                .iter()
+                .all(|c| !c.starts_with(&format!("{STATE_COOKIE}="))),
+            "no provider hop"
+        );
+        let hop = start_hop(&open, "registration", "", "stub").await;
+        let resp = stub_callback(&shut, &stub, &hop, verified("hop@x.test")).await;
+        assert_eq!(location(&resp), DISABLED);
+        assert!(session_cookie(&resp).is_none());
+        assert_eq!(identity_and_link_counts(&open.db).await, (0, 0));
+        assert!(open.backend.mailed("pw@x.test").await.is_empty());
+
+        let resp = open.post(&pw_uri, &pw_cookie, &pw_body).await;
+        assert!(
+            session_cookie(&resp).is_some(),
+            "the password flow was live"
+        );
+        let resp = open.post(&pk_uri, &pk_cookie, &pk_body).await;
+        assert!(session_cookie(&resp).is_some(), "the passkey flow was live");
+        assert_eq!(identity_and_link_counts(&open.db).await, (2, 0));
+    }
+
+    #[tokio::test]
+    async fn a_closed_registration_signs_up_nobody_through_a_provider() {
+        let stub = OidcStub::start().await;
+        let app = app_with(closed(stub_cfg(&stub))).await;
+        for claims in [
+            verified("new@x.test"),
+            serde_json::json!({"given_name": "Grace"}),
+            claims_for("stub-subject", "unverified@x.test", false),
+        ] {
+            let hop = start_hop(&app, "login", "", "stub").await;
+            let resp = stub_callback(&app, &stub, &hop, claims.clone()).await;
+            assert_eq!(location(&resp), DISABLED, "{claims}");
+            assert!(clears_state_cookie(&resp));
+            assert!(session_cookie(&resp).is_none() && link_cookie_pair(&resp).is_none());
+        }
+        assert_eq!(identity_and_link_counts(&app.db).await, (0, 0));
+        assert_eq!(
+            registration_flow_count(&app.db).await,
+            0,
+            "no email-needed flow"
+        );
+        let rows = audit_rows(&app.db).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r.action == "auth.login_failed"
+            && r.actor_id.is_none()
+            && r.metadata.contains("registration_disabled")));
+    }
+
+    #[tokio::test]
+    async fn a_closed_registration_keeps_provider_sign_in_and_sign_in_to_link() {
+        use crate::identity_native::test_support::identity_with_password;
+        let stub = OidcStub::start().await;
+        let mut cfg = closed(stub_cfg(&stub));
+        cfg.admin.allowed_emails = vec!["root@x.test".into(), "boss@x.test".into()];
+        let app = app_with(cfg).await;
+        linked_user(&app, "linked@x.test", true).await;
+        let hop = start_hop(&app, "login", "", "stub").await;
+        let resp = stub_callback(&app, &stub, &hop, serde_json::json!({})).await;
+        assert!(
+            session_cookie(&resp).is_some(),
+            "a linked provider signs in"
+        );
+
+        identity_with_password(&app.db, "taken@x.test", true).await;
+        let hop = start_hop(&app, "login", "", "stub").await;
+        let resp = stub_callback(&app, &stub, &hop, claims_for("t", "taken@x.test", true)).await;
+        login_flow(&resp);
+        assert!(link_cookie_pair(&resp).is_some(), "sign-in-to-link");
+
+        identity_with_password(&app.db, "never@x.test", false).await;
+        let inactive = identity_with_password(&app.db, "inactive@x.test", true).await;
+        store::set_state(
+            &app.db,
+            &inactive,
+            crate::backend::identity::IdentityState::Inactive,
+        )
+        .await
+        .unwrap();
+        identity_with_password(&app.db, "boss@x.test", true).await;
+        for email in [
+            "never@x.test",
+            "inactive@x.test",
+            "root@x.test",
+            "boss@x.test",
+        ] {
+            let hop = start_hop(&app, "login", "", "stub").await;
+            let resp = stub_callback(&app, &stub, &hop, claims_for(email, email, true)).await;
+            assert_eq!(location(&resp), DISABLED, "{email}");
+            assert!(session_cookie(&resp).is_none() && link_cookie_pair(&resp).is_none());
+        }
+        assert_eq!(identity_and_link_counts(&app.db).await, (5, 1));
+        assert_eq!(registration_flow_count(&app.db).await, 0);
+        let failed: Vec<String> = audit_rows(&app.db)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.action == "auth.login_failed")
+            .map(|r| r.metadata)
+            .collect();
+        assert_eq!(failed.len(), 4, "{failed:?}");
+        assert_eq!(
+            failed
+                .iter()
+                .filter(|r| r.contains("account_exists"))
+                .count(),
+            2,
+            "{failed:?}"
+        );
+        assert_eq!(
+            failed
+                .iter()
+                .filter(|r| r.contains("admin_allowlisted_email"))
+                .count(),
+            2,
+            "{failed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sign_up_code_after_closing_mails_and_creates_nothing() {
+        let stub = OidcStub::start().await;
+        let open = app_with(stub_cfg(&stub)).await;
+        let shut = app_over(closed(stub_cfg(&stub)), open.db.clone(), None);
+        let (hop, flow) = email_needed_flow(&open, &stub, serde_json::json!({})).await;
+        let resp = submit_address(&shut, &hop, &flow, "typed@x.test", "stub").await;
+        assert_eq!(location(&resp), DISABLED, "the email-needed submit");
+        assert!(open.backend.mailed("typed@x.test").await.is_empty());
+
+        let verification = signup_verification(&open, &hop, &flow, "typed@x.test").await;
+        let code = open.backend.mailed("typed@x.test").await[0].code.clone();
+        for entered in ["", code.as_str()] {
+            let resp = enter_code(&shut, &hop.cookie, hop.csrf(), &verification, entered).await;
+            assert_eq!(location(&resp), DISABLED, "code {entered:?}");
+            assert!(session_cookie(&resp).is_none());
+        }
+        assert_eq!(open.backend.mailed("typed@x.test").await.len(), 1);
+        assert_eq!(identity_and_link_counts(&open.db).await, (0, 0));
+        let resp = enter_code(&open, &hop.cookie, hop.csrf(), &verification, &code).await;
+        assert!(session_cookie(&resp).is_some(), "the code was not spent");
     }
 
     use crate::identity_native::test_support::{GithubAccount, GithubAddress, GithubStub};

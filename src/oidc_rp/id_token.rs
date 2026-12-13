@@ -222,10 +222,12 @@ fn validate(
     if !audiences.iter().any(|a| a == client_id) {
         return Err("ID token audience does not include the client");
     }
-    match claims.azp.as_deref() {
-        Some(azp) if azp != client_id => return Err("ID token azp is not the client"),
-        None if audiences.len() > 1 => return Err("ID token has several audiences and no azp"),
-        _ => {}
+    // No trusted-audience list exists, so any extra audience is untrusted (OIDC Core 3.1.3.7).
+    if audiences.len() > 1 {
+        return Err("ID token has several audiences");
+    }
+    if claims.azp.as_deref().is_some_and(|azp| azp != client_id) {
+        return Err("ID token azp is not the client");
     }
     if claims.exp.saturating_add(LEEWAY_SECS) < now {
         return Err("ID token has expired");
@@ -629,22 +631,18 @@ XEH6zw62Un2IKQvFhYpW5WvWhJckGsdZ8NLQEYOVgwD9dN/LPiXeKLchPJ/xsRXH
     #[test]
     fn azp_rules() {
         let token = |c: Value| mint(Algorithm::RS256, Some("rsa-1"), &with(c));
-        assert_eq!(
-            check(&token(json!({"aud": [CLIENT, "other"]}))).unwrap_err(),
-            "ID token has several audiences and no azp"
-        );
-        assert_eq!(
-            check(&token(json!({"aud": [CLIENT, "other"], "azp": CLIENT}))).unwrap(),
-            "42"
-        );
-        assert_eq!(
-            check(&token(json!({"aud": [CLIENT, "other"], "azp": "other"}))).unwrap_err(),
-            "ID token azp is not the client"
-        );
+        for azp in [Value::Null, json!(CLIENT), json!("other")] {
+            assert_eq!(
+                check(&token(json!({"aud": [CLIENT, "other"], "azp": azp}))).unwrap_err(),
+                "ID token has several audiences",
+                "{azp}"
+            );
+        }
         assert_eq!(
             check(&token(json!({"azp": "other"}))).unwrap_err(),
             "ID token azp is not the client"
         );
+        assert_eq!(check(&token(json!({"azp": CLIENT}))).unwrap(), "42");
         assert_eq!(check(&token(json!({"aud": [CLIENT]}))).unwrap(), "42");
     }
 
@@ -772,6 +770,15 @@ XEH6zw62Un2IKQvFhYpW5WvWhJckGsdZ8NLQEYOVgwD9dN/LPiXeKLchPJ/xsRXH
         assert_eq!(
             verify_claims(&token, &default_jwks(), None, ISS, CLIENT, NONCE, NOW).unwrap_err(),
             "ID token audience does not include the client"
+        );
+        let token = mint(
+            Algorithm::RS256,
+            Some("rsa-1"),
+            &with(json!({"aud": [CLIENT, "other"], "azp": CLIENT})),
+        );
+        assert_eq!(
+            verify_claims(&token, &default_jwks(), None, ISS, CLIENT, NONCE, NOW).unwrap_err(),
+            "ID token has several audiences"
         );
     }
 

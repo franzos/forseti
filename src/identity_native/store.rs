@@ -2738,4 +2738,166 @@ mod tests {
                 .is_some()
         );
     }
+
+    async fn postgres_pools(n: usize) -> Vec<DbPool> {
+        let mut pools = Vec::new();
+        for _ in 0..n {
+            pools.push(crate::db::test_postgres_pool().await);
+        }
+        pools
+    }
+
+    async fn signed_in_on_postgres(db: &DbPool, verified: bool) -> (String, String) {
+        let email = format!("{}@x.test", uuid::Uuid::new_v4());
+        let id = create(db, &email, None, None, verified)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let session = open_session(db, &id).await;
+        (id, session)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    async fn no_link_outlives_a_concurrent_reset_on_postgres() {
+        let db = crate::db::test_postgres_pool().await;
+        let (id, session) = signed_in_on_postgres(&db, false).await;
+        let email = row_by_id(&db, &id).await.unwrap().unwrap().email;
+        let subject = uuid::Uuid::new_v4().to_string();
+        let mut pools = postgres_pools(5).await;
+        let reset_pool = pools.pop().unwrap();
+        let mut tasks = Vec::new();
+        for (n, pool) in pools.into_iter().enumerate() {
+            let (id, session, subject) = (id.clone(), session.clone(), subject.clone());
+            tasks.push(tokio::spawn(async move {
+                link_for(&pool, writer(&id, &session), &format!("p{n}"), &subject)
+                    .await
+                    .unwrap()
+            }));
+        }
+        let reset = {
+            let id = id.clone();
+            tokio::spawn(async move {
+                verify_recovered(&reset_pool, &id, &email, true)
+                    .await
+                    .unwrap()
+            })
+        };
+        let mut outcomes = Vec::new();
+        for task in tasks {
+            outcomes.push(task.await.unwrap());
+        }
+        let reset = reset.await.unwrap().and_then(|(_, reset)| reset);
+        let left = links_of(&db, &id).await.unwrap().len();
+        delete(&db, &id).await.unwrap();
+        assert_eq!(left, 0);
+        assert!(
+            outcomes
+                .iter()
+                .all(|o| matches!(o, Ok(LinkInserted::Linked) | Err(Refused::SignedOut))),
+            "{outcomes:?}"
+        );
+        let linked = outcomes.iter().filter(|o| o.is_ok()).count();
+        assert_eq!(reset.map(|r| r.links), Some(linked));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    async fn concurrent_sign_ups_create_one_identity_on_postgres() {
+        let db = crate::db::test_postgres_pool().await;
+        let email = format!("{}@x.test", uuid::Uuid::new_v4());
+        let mut tasks = Vec::new();
+        for pool in postgres_pools(4).await {
+            let email = email.clone();
+            tasks.push(tokio::spawn(async move {
+                let password = FirstCredential::Password("{}".to_string());
+                create_with_first_credential(&pool, &email, None, None, password)
+                    .await
+                    .unwrap()
+            }));
+        }
+        let (mut created, mut taken) = (Vec::new(), 0);
+        for task in tasks {
+            match task.await.unwrap() {
+                CreateWithCredential::Created(row) => created.push(row.id),
+                CreateWithCredential::AddressTaken => taken += 1,
+                CreateWithCredential::KeyTaken => panic!("no passkey"),
+            }
+        }
+        for id in &created {
+            delete(&db, id).await.unwrap();
+        }
+        assert_eq!((created.len(), taken), (1, 3));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    async fn a_provider_account_links_once_under_contention_on_postgres() {
+        let db = crate::db::test_postgres_pool().await;
+        let subject = uuid::Uuid::new_v4().to_string();
+        let mut signed_in = Vec::new();
+        for _ in 0..2 {
+            signed_in.push(signed_in_on_postgres(&db, true).await);
+        }
+        let owners: Vec<String> = signed_in.iter().map(|(id, _)| id.clone()).collect();
+        let mut tasks = Vec::new();
+        for (pool, (id, session)) in postgres_pools(2).await.into_iter().zip(signed_in) {
+            let subject = subject.clone();
+            tasks.push(tokio::spawn(async move {
+                link_for(&pool, writer(&id, &session), "github", &subject)
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut outcomes = Vec::new();
+        for task in tasks {
+            outcomes.push(task.await.unwrap());
+        }
+        let owner = link_owner(&db, "github", &subject).await.unwrap();
+        for id in &owners {
+            delete(&db, id).await.unwrap();
+        }
+        let linked: Vec<usize> = (0..2)
+            .filter(|&n| outcomes[n] == Ok(LinkInserted::Linked))
+            .collect();
+        assert_eq!(linked.len(), 1, "{outcomes:?}");
+        assert!(outcomes.contains(&Ok(LinkInserted::Taken)), "{outcomes:?}");
+        assert_eq!(owner.as_ref(), Some(&owners[linked[0]]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    async fn concurrent_address_changes_to_one_address_apply_once_on_postgres() {
+        let db = crate::db::test_postgres_pool().await;
+        let email = format!("{}@x.test", uuid::Uuid::new_v4());
+        let mut signed_in = Vec::new();
+        for _ in 0..2 {
+            signed_in.push(signed_in_on_postgres(&db, true).await);
+        }
+        let owners: Vec<String> = signed_in.iter().map(|(id, _)| id.clone()).collect();
+        let mut tasks = Vec::new();
+        for (pool, (id, session)) in postgres_pools(2).await.into_iter().zip(signed_in) {
+            let email = email.clone();
+            tasks.push(tokio::spawn(async move {
+                apply_address_change(&pool, writer(&id, &session), &email)
+                    .await
+                    .unwrap()
+            }));
+        }
+        let (mut applied, mut taken) = (Vec::new(), 0);
+        for (n, task) in tasks.into_iter().enumerate() {
+            match task.await.unwrap() {
+                AddressApplied::Applied { .. } => applied.push(n),
+                AddressApplied::Taken => taken += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        let holder = row_by_email(&db, &email).await.unwrap().map(|r| r.id);
+        for id in &owners {
+            delete(&db, id).await.unwrap();
+        }
+        assert_eq!((applied.len(), taken), (1, 1));
+        assert_eq!(holder.as_ref(), Some(&owners[applied[0]]));
+    }
 }

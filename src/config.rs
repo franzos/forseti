@@ -1142,6 +1142,11 @@ pub struct IdentityConfig {
     #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
     #[serde(default = "default_login_identifier_rate_per_15m")]
     pub login_identifier_rate_per_15m: u32,
+    /// Self-registration: password and passkey sign-up and provider sign-up for an address without
+    /// an account. Off, accounts come only from SAML just-in-time sign-in.
+    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
+    #[serde(default = "default_registration_enabled")]
+    pub registration_enabled: bool,
     /// Upstream sign-in providers, `[[identity.oidc_providers]]`.
     #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
     #[serde(default)]
@@ -1195,6 +1200,7 @@ impl Default for IdentityConfig {
             login_ip_rate_per_minute: default_login_ip_rate_per_minute(),
             login_ip_rate_per_hour: default_login_ip_rate_per_hour(),
             login_identifier_rate_per_15m: default_login_identifier_rate_per_15m(),
+            registration_enabled: default_registration_enabled(),
             oidc_providers: Vec::new(),
         }
     }
@@ -1236,6 +1242,10 @@ fn default_login_ip_rate_per_hour() -> u32 {
 
 fn default_login_identifier_rate_per_15m() -> u32 {
     10
+}
+
+fn default_registration_enabled() -> bool {
+    true
 }
 
 /// `[webhook].signing_alg`; any other value fails the config load.
@@ -2749,6 +2759,7 @@ mod tests {
             login_ip_rate_per_minute = 20
             login_ip_rate_per_hour = 200
             login_identifier_rate_per_15m = 10
+            registration_enabled = false
 
             [[identity.oidc_providers]]
             id = "google"
@@ -2760,6 +2771,7 @@ mod tests {
         )
         .expect("native identity keys are accepted on the Ory identity build");
         assert_eq!(cfg.identity.privileged_session_minutes, 20);
+        assert!(!cfg.identity.registration_enabled);
     }
 
     #[test]
@@ -2773,6 +2785,7 @@ mod tests {
             login_ip_rate_per_minute = 30
             login_ip_rate_per_hour = 300
             login_identifier_rate_per_15m = 5
+            registration_enabled = false
 
             [[identity.oidc_providers]]
             id = "google"
@@ -2789,6 +2802,7 @@ mod tests {
         assert_eq!(i.login_ip_rate_per_minute, 30);
         assert_eq!(i.login_ip_rate_per_hour, 300);
         assert_eq!(i.login_identifier_rate_per_15m, 5);
+        assert!(!i.registration_enabled);
         let [google] = &i.oidc_providers[..] else {
             panic!("one provider");
         };
@@ -2824,6 +2838,19 @@ mod tests {
         assert_eq!(unset.access_token_ttl_secs, None);
         assert_eq!(unset.refresh_token_max_age_secs, None);
         assert_eq!(unset.jwt_bearer_assertion_max_age_secs, None);
+    }
+
+    #[test]
+    fn registration_defaults_open() {
+        assert!(IdentityConfig::default().registration_enabled);
+        assert!(parse_with("").unwrap().identity.registration_enabled);
+        assert!(
+            parse_with("[identity]\nprivileged_session_minutes = 20")
+                .unwrap()
+                .identity
+                .registration_enabled
+        );
+        assert!(AppConfig::test_fixture().identity.registration_enabled);
     }
 
     #[test]

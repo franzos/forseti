@@ -50,8 +50,8 @@ The choice is made at compile time with cargo features; a binary carries exactly
 | | Kratos backend | Native backend |
 | --- | --- | --- |
 | **Services to run** | Forseti, Kratos, Hydra (or the built-in OAuth server) | Forseti, Hydra (or the built-in OAuth server) |
-| **Self-service flows** | Login, registration, verification, recovery, settings, logout | The same flows, with [differences](docs/operator-guide-native.md#differs-from-the-kratos-build): 15-minute settings, recovery and verification flows, the current password on a password change, sessions ended at recovery code entry |
-| **Second factors** | TOTP, backup codes, WebAuthn security keys | The same; backup codes are shown once and only with TOTP or a security key |
+| **Self-service flows** | Login, registration, verification, recovery, settings, logout | The same flows, with [differences](docs/operator-guide-native.md#differs-from-the-kratos-build): 15-minute settings, recovery and verification flows, the current password on a password change, sessions ended at recovery code entry, an address change pending until its code is entered, same-origin `return_to` only, browser flows only (no API clients or session tokens), codes instead of links |
+| **Second factors** | TOTP, backup codes, WebAuthn security keys | The same; backup codes are shown once and only with TOTP or a security key, ten per set; a TOTP code works once; an authenticator is disabled after 100 consecutive failures |
 | **Passwordless sign-in** | Passkeys, email codes | Passkeys (no email codes) |
 | **Upstream sign-in** | Every provider Kratos supports | OpenID Connect providers and GitHub (no Apple) |
 | **Enterprise SAML SSO** *(licensed)* | Yes | Yes |

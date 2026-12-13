@@ -90,6 +90,9 @@ struct JoinConfirmTemplate {
     decline_href: String,
     /// Advisory OAuth `client_id` for the POST form's hidden field ("" when none).
     client_id: String,
+    /// `/login` back to this page, shown in place of the register CTA while
+    /// registration is closed ("" otherwise).
+    sign_in_url: String,
 }
 
 /// Theme the chrome from `org`'s branding (colors only, no tenant logo — the
@@ -105,7 +108,8 @@ fn themed_chrome(state: &AppState, org: &Org, chrome: PageChrome) -> PageChrome 
 /// membership write is gated behind the POST handler so it's CSRF-protected.
 ///
 /// 1. Unknown/internal/disabled slug -> 404 (anti-enumeration, like `/o/{slug}`).
-/// 2. Anonymous -> CTA into Kratos registration, `return_to=/join/confirm?org=<slug>`.
+/// 2. Anonymous -> CTA into Kratos registration, `return_to=/join/confirm?org=<slug>`;
+///    into sign-in while registration is closed.
 /// 3. Signed in + already a member -> redirect `/`.
 /// 4. Signed in + not a member -> CSRF-protected confirm form.
 async fn join_confirm_get(
@@ -142,13 +146,21 @@ async fn join_confirm_get(
         if let Some(cid) = q.client_id.as_deref().filter(|s| !s.is_empty()) {
             join_target.push_str(&format!("&client_id={}", crate::web::urlencode(cid)));
         }
-        let register_url = state.identity.flow_init_url(
-            FlowKind::Registration,
-            FlowInit {
-                return_to: Some(&join_target),
-                ..Default::default()
-            },
-        );
+        let (register_url, sign_in_url) = if state.identity.registration_enabled() {
+            let url = state.identity.flow_init_url(
+                FlowKind::Registration,
+                FlowInit {
+                    return_to: Some(&join_target),
+                    ..Default::default()
+                },
+            );
+            (url, String::new())
+        } else {
+            (
+                String::new(),
+                format!("/login?return_to={}", crate::web::urlencode(&join_target)),
+            )
+        };
         return render(&JoinConfirmTemplate {
             chrome: themed_chrome(
                 &state,
@@ -162,6 +174,7 @@ async fn join_confirm_get(
             return_to: q.return_to.clone().unwrap_or_default(),
             decline_href: String::new(),
             client_id: q.client_id.clone().unwrap_or_default(),
+            sign_in_url,
         });
     };
 
@@ -192,6 +205,7 @@ async fn join_confirm_get(
         return_to: q.return_to.clone().unwrap_or_default(),
         decline_href: decline_target(&state.cfg, q.return_to.as_deref()).unwrap_or_default(),
         client_id: q.client_id.clone().unwrap_or_default(),
+        sign_in_url: String::new(),
     })
 }
 
@@ -414,5 +428,88 @@ mod tests {
             orgs::org_role(&db, "op-1", "acme-id").await,
             Some(Role::Member)
         );
+    }
+}
+
+#[cfg(test)]
+mod confirm_page_tests {
+    use axum::http::StatusCode;
+
+    use crate::orgs::AccessMode;
+    use crate::orgs::db::{create_org, set_access_mode, update_theme};
+    use crate::orgs::test_harness::OrgHarness;
+
+    async fn anonymous_page(h: &OrgHarness) -> String {
+        create_org(h.db(), "o1", "acme", "Acme", None)
+            .await
+            .unwrap();
+        set_access_mode(h.db(), "o1", AccessMode::External)
+            .await
+            .unwrap();
+        update_theme(h.db(), "o1", None, None, None, None, 1)
+            .await
+            .unwrap();
+        let page = h.get_anonymous("/join/confirm?org=acme").await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        page.body
+    }
+
+    fn render_anonymous(register_url: &str, sign_in_url: &str) -> String {
+        use askama::Template;
+        super::JoinConfirmTemplate {
+            chrome: crate::page_chrome::PageChrome::from_brand_with_admin(
+                crate::config::AppConfig::test_fixture().brand,
+                String::new(),
+                String::new(),
+                false,
+                "en".parse().unwrap(),
+            ),
+            org_name: "Acme".into(),
+            org_slug: "acme".into(),
+            can_join_now: false,
+            register_url: register_url.into(),
+            return_to: String::new(),
+            decline_href: String::new(),
+            client_id: String::new(),
+            sign_in_url: sign_in_url.into(),
+        }
+        .render()
+        .unwrap()
+    }
+
+    #[test]
+    fn the_anonymous_cta_follows_registration() {
+        let open = render_anonymous("/registration?return_to=x", "");
+        assert!(open.contains("href=\"/registration?return_to=x\""));
+        assert!(open.contains("Register to join Acme"));
+        let closed = render_anonymous("", "/login?return_to=x");
+        assert!(closed.contains("href=\"/login?return_to=x\""));
+        assert!(closed.contains(">Sign in</a>"));
+        assert!(!closed.contains("Register to join"));
+        assert!(!closed.contains("/registration"));
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_visitor_is_offered_registration() {
+        let body = anonymous_page(&OrgHarness::new().await).await;
+        assert!(body.contains("Register to join Acme"), "{body}");
+        assert!(!body.contains("/login?return_to="), "{body}");
+    }
+
+    #[cfg(feature = "identity-native")]
+    #[tokio::test]
+    async fn an_anonymous_visitor_signs_in_while_registration_is_closed() {
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.identity.registration_enabled = false;
+        let body = anonymous_page(&OrgHarness::with_config(cfg).await).await;
+        assert!(!body.contains("Register to join"), "{body}");
+        assert!(!body.contains("/registration"), "{body}");
+        assert!(
+            body.contains(
+                "href=\"/login?return_to=http%3A%2F%2Flocalhost%3A3000%2Fjoin%2Fconfirm%3Forg%3Dacme\""
+            ),
+            "{body}"
+        );
+        assert!(body.contains(">Sign in</a>"), "{body}");
     }
 }

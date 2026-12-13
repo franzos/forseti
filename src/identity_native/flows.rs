@@ -15,8 +15,9 @@ use super::session::{Device, SessionRow};
 use super::store::keys::{Key, KeyKind, KeyRow};
 use super::ui::{self, Message, NodeMessage};
 use super::webauthn::{self, Slot};
-use super::{NativeBackend, store, totp};
+use super::{NativeBackend, errors, store, totp};
 use crate::audit::AuditEvent;
+use crate::backend::IdentityBackend;
 use crate::backend::identity::{FlowInit, FlowKind, Identity, IdentityState, browser_init_url};
 use crate::db::DbPool;
 use crate::db_interact;
@@ -114,6 +115,22 @@ pub(super) struct PendingTraits {
     pub(super) first: String,
     #[serde(default)]
     pub(super) last: String,
+}
+
+impl PendingTraits {
+    /// The traits with any value over its store limit emptied.
+    pub(super) fn bounded(mut self) -> Self {
+        for (value, max) in [
+            (&mut self.email, store::EMAIL_MAX_CHARS),
+            (&mut self.first, store::NAME_MAX_CHARS),
+            (&mut self.last, store::NAME_MAX_CHARS),
+        ] {
+            if value.chars().count() > max {
+                value.clear();
+            }
+        }
+        self
+    }
 }
 
 /// `identity_flows.context`: what a flow carries between requests.
@@ -423,7 +440,7 @@ pub(super) enum Dispatch {
     Expired,
     /// Binding or CSRF mismatch.
     Forged,
-    /// The submit needs a sign-in first; go to this URL.
+    /// Go to this URL: a sign-in the submit needs first, or an error page.
     SignIn(String),
     /// Over a rate limit: the plain `429`, with these `Retry-After` seconds.
     TooManyRequests(Option<u64>),
@@ -455,6 +472,11 @@ pub(super) fn sign_in_for(kind: FlowKind, id: &str) -> String {
         ),
         _ => settings_sign_in(),
     }
+}
+
+/// Where a signed-in browser goes instead of a login, registration or recovery flow.
+fn signed_in_home(return_to: Option<&str>) -> String {
+    return_to.unwrap_or("/").to_string()
 }
 
 /// Start parameters of a browser flow, `return_to` already sanitised.
@@ -869,7 +891,7 @@ impl NativeBackend {
                 refresh: params.refresh,
             },
         );
-        let home = || params.return_to.unwrap_or("/").to_string();
+        let home = || signed_in_home(params.return_to);
         let session = self.browser_session(cookie).await?;
         let binding = Some(binding_of(csrf_token));
         let created = |rec: FlowRecord| Ok::<_, anyhow::Error>(InitOutcome::Created(rec.row.id));
@@ -916,6 +938,9 @@ impl NativeBackend {
                 ),
                 Some(_) => Ok(InitOutcome::Redirect(home())),
             },
+            FlowKind::Registration if !self.registration_enabled() => Ok(InitOutcome::Redirect(
+                errors::url(errors::REGISTRATION_DISABLED),
+            )),
             FlowKind::Registration | FlowKind::Recovery if session.is_some() => {
                 Ok(InitOutcome::Redirect(home()))
             }
@@ -949,6 +974,23 @@ impl NativeBackend {
                 )
             }
         }
+    }
+
+    /// Where a submit on `rec` goes when the browser holding `cookie` is already signed in:
+    /// `None` unless `rec` is a login or registration flow that belongs to no session.
+    pub(super) async fn signed_in_detour(
+        &self,
+        rec: &FlowRecord,
+        cookie: &str,
+    ) -> Result<Option<String>> {
+        let sign_in = matches!(rec.kind(), Some(FlowKind::Login | FlowKind::Registration));
+        if !sign_in || rec.row.session_id.is_some() {
+            return Ok(None);
+        }
+        Ok(self
+            .browser_session(cookie)
+            .await?
+            .map(|_| signed_in_home(rec.row.return_to.as_deref())))
     }
 
     /// The stored flow `id` as the browser holding `cookie` may use it. `adopt` binds an unbound
@@ -1427,6 +1469,9 @@ impl NativeBackend {
         csrf_valid: bool,
         device: Device<'_>,
     ) -> Result<Dispatch> {
+        if kind == FlowKind::Registration && !self.registration_enabled() {
+            return Ok(Dispatch::SignIn(errors::url(errors::REGISTRATION_DISABLED)));
+        }
         let (flow, session) = match self.check(kind, id, cookie, csrf_valid).await? {
             Checked::Ok(found) => *found,
             Checked::Missing | Checked::Expired => return Ok(Dispatch::Expired),
@@ -1436,6 +1481,9 @@ impl NativeBackend {
         };
         if !csrf_valid {
             return Ok(Dispatch::Forged);
+        }
+        if let Some(to) = self.signed_in_detour(&flow, cookie).await? {
+            return Ok(Dispatch::SignIn(to));
         }
         let submission = Submission {
             flow,
