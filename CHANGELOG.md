@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.2.44] - 2026-12-13
+
+### Added
+- Admin: remove an identity's password
+- `forseti set-resource-claim` sets or removes an operator-set claim
+- Kratos build: boot warning when `[identity].registration_enabled` is `false`
+
+### Changed
+- Native identity: a never-verified reset gives the address a new account id
+- Resource-claim linking needs a verified address
+- Native identity: an AAL2 session ends a lifespan after reaching AAL2
+- Native identity: 100 second-factor failures also disable the password
+- Native identity: finishing a recovery ends the browser's earlier session
+- `http` redirect URIs are accepted on loopback hosts only
+- Built-in OAuth: used refresh tokens are kept until they expire
+- Built-in OAuth: every 401 `invalid_client` carries a `Basic` challenge
+- CIMD: a plural auth-method list without `none` is refused
+- `forseti-config check` and `status` pass without Kratos or Hydra files
+
+### Fixed
+- Native identity: a mailed recovery code could be redeemed as an admin code
+- Built-in OAuth: no back-channel logout for a just-expired login session
+
 ## [0.2.43] - 2026-12-13
 
 ### Added
