@@ -108,6 +108,8 @@ This is the subtle part. Get the recovery model wrong and you'll lock users out 
 
 **Lost device, no recovery codes.** This user is locked out of self-service, by design. They have no factor they can present, and a recovery link or code doesn't help either: the recovered session is AAL1 and settings demand AAL2. That's exactly the property 2FA is supposed to have. The escape hatch is **Reset 2FA** on the admin identity page, `/admin/identities/{id}`, which shows while the identity has TOTP, recovery codes or a security key. After a confirm page Forseti revokes every session of the identity (`DELETE /admin/identities/{id}/sessions`), deletes its `totp`, `lookup_secret` and `webauthn` credentials through the Kratos admin API (`DELETE /admin/identities/{id}/credentials/{type}`), and revokes the sessions again, which ends any sign-in that landed in between. When the first revoke fails nothing is deleted, so a retry runs the whole reset. Passkeys and the password stay, and so do `webauthn` keys registered as passwordless, which Kratos keeps on that delete. The user then signs in with the password, or, having forgotten it too, through email recovery or an admin recovery code (`POST /admin/identities/{id}/recovery`), and re-enrols. Whoever knows the password can sign in after the reset and enrol a factor of their own, so check who is asking first. The audit row is `admin.identity.second_factors_reset` (critical) with the kinds removed; a reset that fails part way shows an error naming what it already removed and writes the same row marked failed. This is *why* forcing recovery codes matters: every user without them is a future support ticket that only an admin can resolve.
 
+**Removing a password.** When a password is known or suspected to be compromised, **Remove password** on `/admin/identities/{id}` takes it away; it shows while the identity has a `password` credential. After a confirm page Forseti revokes every session of the identity (`DELETE /admin/identities/{id}/sessions`), deletes the credential (`DELETE /admin/identities/{id}/credentials/password`), and revokes the sessions again. When the first revoke fails nothing is deleted, so a retry runs the whole removal; when the second one fails the error says the password is already gone. Kratos refuses to remove the last first factor: an identity whose only sign-in method is the password answers 400, and Forseti shows Kratos's reason, "You cannot remove the last first factor credential." The sessions were revoked before that delete, so the identity is signed out either way, and its password still works. For that account, disable the identity, or have the user set a new password through email recovery or an admin recovery code. Kratos sends no mail about the removal. The audit row is `admin.identity.password_removed` (critical) with `removed: ["password"]`; a refused or failed removal writes the same row marked failed, with the error. The native build removes the last password too (see [Removing a password](./operator-guide-native.md#removing-a-password)).
+
 **Disabling an identity.** Disable on `/admin/identities/{id}` sets the identity `inactive` in Kratos, revokes all of its Kratos sessions (`DELETE /admin/identities/{id}/sessions`) and ends its OAuth sessions. Enabling it again restores none of them. When the session revoke fails, the flash says some sessions could not be ended and the `admin.identity.disabled` audit row carries `sessions_revoked: false`.
 
 ## Config CLI
@@ -134,7 +136,7 @@ forseti-config check --strict                          # also fail the run on WA
 2. the `FORSETI_KRATOS_CONFIG` / `FORSETI_HYDRA_CONFIG` env var,
 3. the dev default (`infra/kratos/kratos.yml` / `infra/hydra/hydra.yml`) — but **only if that file actually exists**.
 
-If none of those resolves to a file, `forseti-config check` doesn't silently proceed — it prints a clear error naming the missing config (e.g. `No Kratos config found. Pass --kratos <path> or set $FORSETI_KRATOS_CONFIG.`) and exits non-zero. The output header shows the resolved path and where it came from, so you can always see exactly which file was linted and why:
+If none of those resolves to a file, that file isn't in use: its section prints `[ -- ] not in use.` with how to pass one (e.g. `No Kratos config found. Pass --kratos <path> or set $FORSETI_KRATOS_CONFIG.`), and it doesn't count as a failure. A path passed by flag or env var that doesn't exist is a FAIL. `config.toml` (`--forseti-config`, `$FORSETI_CONFIG_PATH`, or `./config.toml` when it exists) gets its own section whenever it loads: placeholder secrets, the webhook token length and `oauth.cimd.allow_private_targets`. The webhook token crosslink between `config.toml` and `kratos.yml` stays in the Kratos section. The output header shows the resolved path and where it came from, so you can always see exactly which file was linted and why:
 
 ```
 == Kratos (/etc/kratos/kratos.yml — from --kratos) ==
@@ -218,7 +220,7 @@ Bare `forseti-config` (no subcommand) drops into an interactive menu when stdin 
 | Command | What it does |
 |---|---|
 | `forseti-config` | Interactive menu (TTY only) |
-| `forseti-config status [--json]` | One-line-per-setting summary: OIDC providers, secret rotation state, SMTP, webhook token |
+| `forseti-config status [--json]` | One-line-per-setting summary: OIDC providers, secret rotation state, SMTP, webhook token. A Kratos or Hydra file that isn't in use gets one `not in use` line |
 | `forseti-config check [--strict]` | The linter described above |
 | `forseti-config init ...` | The generator described above |
 | `forseti-config oidc enable <google\|github\|microsoft> --client-id <id> (--client-secret-env/-file/-stdin) [--microsoft-tenant <id>] [--keep-mapper]` | Add/replace an upstream sign-in provider |
@@ -523,7 +525,7 @@ selfservice:
         default_browser_return_url: https://accounts.example.com/login
 ```
 
-`selfservice.flows.registration.enabled: false` closes self-registration; `[identity].registration_enabled` is native-only and ignored here. Forseti can't read Kratos's setting, so its pages keep their registration links on the Kratos build, and a click on one ends on Kratos's "registration flow disabled" error page.
+`selfservice.flows.registration.enabled: false` closes self-registration; `[identity].registration_enabled` is native-only and ignored here, and setting it to `false` logs a warning at boot that names `selfservice.flows.registration.enabled`. Forseti can't read Kratos's setting, so its pages keep their registration links on the Kratos build, and a click on one ends on Kratos's "registration flow disabled" error page.
 
 #### Per-method post-settings landing
 

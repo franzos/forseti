@@ -28,6 +28,19 @@ pub enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Set or remove one metadata_admin key on an identity, such as a resource's access-token claim; other keys stay
+    SetResourceClaim {
+        /// Identity id
+        id: String,
+        /// metadata_admin key, e.g. forgejo_aud
+        key: String,
+        /// Value to store as a string
+        #[arg(required_unless_present = "remove", conflicts_with = "remove")]
+        value: Option<String>,
+        /// Remove the key instead of setting it
+        #[arg(long)]
+        remove: bool,
+    },
     /// Drop POSIX accounts, offline secrets and device sessions whose Kratos identity is gone
     PosixReconcile,
     /// Create the Hydra OAuth2 client the POSIX/PAM device flow logs in with
@@ -114,6 +127,54 @@ mod tests {
             parsed.is_ok(),
             cfg!(any(feature = "identity-native", feature = "oauth-native"))
         );
+    }
+
+    #[test]
+    fn set_resource_claim_takes_a_value_or_remove() {
+        let parse = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.cmd) {
+            Ok(Some(Cmd::SetResourceClaim {
+                id,
+                key,
+                value,
+                remove,
+            })) => Some((id, key, value, remove)),
+            _ => None,
+        };
+        assert_eq!(
+            parse(&[
+                "forseti",
+                "set-resource-claim",
+                "i1",
+                "forgejo_aud",
+                "u:1:x"
+            ]),
+            Some((
+                "i1".to_string(),
+                "forgejo_aud".to_string(),
+                Some("u:1:x".to_string()),
+                false
+            ))
+        );
+        assert_eq!(
+            parse(&[
+                "forseti",
+                "set-resource-claim",
+                "i1",
+                "forgejo_aud",
+                "--remove"
+            ]),
+            Some(("i1".to_string(), "forgejo_aud".to_string(), None, true))
+        );
+    }
+
+    #[test]
+    fn set_resource_claim_refuses_both_or_neither() {
+        assert!(
+            Cli::try_parse_from(["forseti", "set-resource-claim", "i1", "k", "v", "--remove"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["forseti", "set-resource-claim", "i1", "k"]).is_err());
+        assert!(Cli::try_parse_from(["forseti", "set-resource-claim", "i1"]).is_err());
     }
 
     #[test]

@@ -888,6 +888,28 @@ pub(super) async fn delete_credentials(
     })?)
 }
 
+/// Delete the identity's password with its failure count and revoke every live session of the
+/// identity; `false` when it has no password.
+pub(super) async fn remove_password(db: &DbPool, identity_id: &str) -> Result<bool> {
+    let identity_id = identity_id.to_string();
+    let now = crate::db::now_rfc3339();
+    Ok(serialized_txn!(db, bool, DieselError, |c| {
+        identity_lock(identity_id.clone()).execute(c)?;
+        let deleted = diesel::delete(
+            identity_credentials::table
+                .filter(identity_credentials::identity_id.eq(&identity_id))
+                .filter(identity_credentials::kind.eq("password")),
+        )
+        .execute(c)?;
+        if deleted == 0 {
+            return Ok(false);
+        }
+        failures::clear_in(c, &identity_id, &[Factor::Password])?;
+        session::revoke_live_in(c, &identity_id, None, &now)?;
+        Ok(true)
+    })?)
+}
+
 /// How [`update_profile`] ended.
 #[derive(Debug, PartialEq)]
 pub(super) enum ProfileSaved {
@@ -1546,8 +1568,10 @@ where
 }
 
 /// What [`verify_recovered`] removed from a never-verified identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Reset {
+    /// The never-verified identity, left inactive without an address.
+    pub(super) previous_id: String,
     pub(super) sessions: usize,
     /// Credentials and WebAuthn keys.
     pub(super) credentials: usize,
@@ -1558,10 +1582,12 @@ pub(super) struct Reset {
 /// [`mark_verified`] for an address proven by a mailed recovery or verification code. An identity
 /// whose address was never verified before loses its live sessions, every credential and
 /// WebAuthn key, every provider link, its offline passphrase, its outstanding codes and its
-/// pending address changes, in the same transaction; `end_sessions`, set by a completed recovery,
-/// revokes the live sessions of any identity, clears its password failure count and bumps its
-/// password credential's version. The row afterwards and the reset, if one happened; `None`
-/// when the identity is gone or holds another address now.
+/// pending address changes, then goes inactive under `reset:<id>` while a new verified identity
+/// takes the address, in the same transaction (OIDC Core 5.7: a `sub` is never reassigned to
+/// another End-User). For a verified identity `end_sessions`, set by a completed recovery,
+/// revokes its live sessions, clears its password failure count and bumps its password
+/// credential's version. The identity holding the address afterwards and the reset, if one
+/// happened; `None` when the identity is gone or holds another address now.
 pub(super) async fn verify_recovered(
     db: &DbPool,
     id: &str,
@@ -1585,69 +1611,89 @@ pub(super) async fn verify_recovered(
             if locked == 0 {
                 return Ok(None);
             }
-            let first: Option<String> = target.select(identities::first_verified_at).first(c)?;
-            if end_sessions {
-                // A disabled second factor needs an admin to come back (NIST SP 800-63B-4 3.2.2).
-                failures::clear_in(c, &id, &[Factor::Password])?;
-                // A password sign-in that verified the hash before this commits issues no session.
-                diesel::update(
-                    identity_credentials::table
-                        .filter(identity_credentials::identity_id.eq(&id))
-                        .filter(identity_credentials::kind.eq("password")),
-                )
-                .set(identity_credentials::version.eq(identity_credentials::version + 1))
-                .execute(c)?;
-            }
-            let sessions = if end_sessions || first.is_none() {
-                session::revoke_live_in(c, &id, None, &now)?
-            } else {
-                0
-            };
-            let reset = if first.is_none() {
-                let stored = diesel::delete(
-                    identity_credentials::table.filter(identity_credentials::identity_id.eq(&id)),
-                )
-                .execute(c)?;
-                let keys = diesel::delete(
-                    identity_webauthn_keys::table
-                        .filter(identity_webauthn_keys::identity_id.eq(&id)),
-                )
-                .execute(c)?;
-                let links = delete_links(c, &id)?;
-                let offline_secrets = diesel::delete(
-                    offline_secrets::table.filter(offline_secrets::identity_id.eq(&id)),
-                )
-                .execute(c)?;
-                // The code being redeemed is already marked used; nothing reads it again.
-                diesel::delete(identity_codes::table.filter(identity_codes::identity_id.eq(&id)))
+            let old = target.select(IdentityRow::as_select()).first(c)?;
+            if old.first_verified_at.is_some() {
+                if end_sessions {
+                    // A disabled second factor needs an admin to come back (NIST SP 800-63B-4 3.2.2).
+                    failures::clear_in(c, &id, &[Factor::Password])?;
+                    // A password sign-in that verified the hash before this commits issues no session.
+                    diesel::update(
+                        identity_credentials::table
+                            .filter(identity_credentials::identity_id.eq(&id))
+                            .filter(identity_credentials::kind.eq("password")),
+                    )
+                    .set(identity_credentials::version.eq(identity_credentials::version + 1))
                     .execute(c)?;
-                // Pending address changes: a resend on one would mail a fresh code.
-                diesel::delete(
-                    identity_flows::table
-                        .filter(identity_flows::identity_id.eq(&id))
-                        .filter(identity_flows::kind.eq(FlowKind::Verification.path_segment())),
-                )
+                    session::revoke_live_in(c, &id, None, &now)?;
+                }
+                diesel::update(target.filter(identities::email_verified_at.is_null()))
+                    .set((
+                        identities::email_verified_at.eq(&now),
+                        identities::updated_at.eq(&now),
+                    ))
+                    .execute(c)?;
+                let row = target.select(IdentityRow::as_select()).first(c)?;
+                return Ok(Some((row, None)));
+            }
+            let sessions = session::revoke_live_in(c, &id, None, &now)?;
+            let stored = diesel::delete(
+                identity_credentials::table.filter(identity_credentials::identity_id.eq(&id)),
+            )
+            .execute(c)?;
+            let keys = diesel::delete(
+                identity_webauthn_keys::table.filter(identity_webauthn_keys::identity_id.eq(&id)),
+            )
+            .execute(c)?;
+            let links = delete_links(c, &id)?;
+            let offline_secrets =
+                diesel::delete(offline_secrets::table.filter(offline_secrets::identity_id.eq(&id)))
+                    .execute(c)?;
+            // The code being redeemed is already marked used; nothing reads it again.
+            diesel::delete(identity_codes::table.filter(identity_codes::identity_id.eq(&id)))
                 .execute(c)?;
-                Some(Reset {
-                    sessions,
-                    credentials: stored + keys,
-                    links,
-                    offline_secrets,
-                })
-            } else {
-                None
-            };
-            diesel::update(target.filter(identities::email_verified_at.is_null()))
+            // Pending address changes: a resend on one would mail a fresh code.
+            diesel::delete(
+                identity_flows::table
+                    .filter(identity_flows::identity_id.eq(&id))
+                    .filter(identity_flows::kind.eq(FlowKind::Verification.path_segment())),
+            )
+            .execute(c)?;
+            // The address moves to the new row in this transaction, so it is never free.
+            diesel::update(target)
                 .set((
-                    identities::email_verified_at.eq(&now),
+                    identities::email_norm.eq(format!("reset:{id}")),
+                    identities::state.eq(state_str(IdentityState::Inactive)),
+                    identities::state_changed_at.eq(&now),
                     identities::updated_at.eq(&now),
                 ))
                 .execute(c)?;
-            diesel::update(target.filter(identities::first_verified_at.is_null()))
-                .set(identities::first_verified_at.eq(&now))
+            let row = IdentityRow {
+                id: uuid::Uuid::new_v4().to_string(),
+                email: old.email,
+                email_norm: norm,
+                email_verified_at: Some(now.clone()),
+                first_name: None,
+                last_name: None,
+                preferred_language: None,
+                state: state_str(IdentityState::Active).to_string(),
+                state_changed_at: now.clone(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                metadata_public: None,
+                metadata_admin: None,
+                first_verified_at: Some(now),
+            };
+            diesel::insert_into(identities::table)
+                .values(&row)
                 .execute(c)?;
-            let row = target.select(IdentityRow::as_select()).first(c)?;
-            Ok(Some((row, reset)))
+            let reset = Reset {
+                previous_id: id,
+                sessions,
+                credentials: stored + keys,
+                links,
+                offline_secrets,
+            };
+            Ok(Some((row, Some(reset))))
         }
     )?)
 }
@@ -2470,6 +2516,107 @@ mod tests {
         assert_eq!(keys::of_identity(&db, &owned).await.unwrap().len(), 2);
     }
 
+    #[tokio::test]
+    async fn a_reset_gives_the_address_a_new_identity() {
+        let db = test_pool().await;
+        let old = seed(&db, "Sq@x.test", "2026-01-01T00:00:00.000000+00:00").await;
+        {
+            let old = old.clone();
+            sql(&db, move |c| {
+                diesel::update(identities::table.find(&old))
+                    .set((
+                        identities::first_name.eq("Squatter"),
+                        identities::last_name.eq("Name"),
+                        identities::preferred_language.eq("de"),
+                        identities::metadata_public.eq(r#"{"a":1}"#),
+                        identities::metadata_admin.eq(r#"{"b":2}"#),
+                    ))
+                    .execute(c)
+            })
+            .await;
+        }
+        add_credential(&db, &old, "password").await;
+        let session = open_session(&db, &old).await;
+
+        let (row, reset) = verify_recovered(&db, &old, "Sq@x.test", true)
+            .await
+            .unwrap()
+            .unwrap();
+        let reset = reset.expect("a never-verified identity is reset");
+        assert_eq!(reset.previous_id, old);
+        assert_eq!((reset.sessions, reset.credentials), (1, 1));
+        assert_ne!(row.id, old);
+        assert_eq!(row.email, "Sq@x.test");
+        assert_eq!(row.email_norm, email_norm("Sq@x.test"));
+        assert!(row.email_verified_at.is_some() && row.first_verified_at.is_some());
+        assert_eq!(row.state, "active");
+        assert_eq!(
+            (
+                &row.first_name,
+                &row.last_name,
+                &row.preferred_language,
+                &row.metadata_public,
+                &row.metadata_admin
+            ),
+            (&None, &None, &None, &None, &None)
+        );
+        assert_eq!(
+            row_by_id(&db, &row.id).await.unwrap().map(|r| r.created_at),
+            Some(row.created_at.clone())
+        );
+        assert_eq!(
+            row_by_email(&db, "sq@x.test").await.unwrap().map(|r| r.id),
+            Some(row.id.clone())
+        );
+        assert!(
+            get(&db, &row.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .credentials
+                .is_none()
+        );
+
+        let tomb = row_by_id(&db, &old).await.unwrap().unwrap();
+        assert_eq!(tomb.email_norm, format!("reset:{old}"));
+        assert_eq!(tomb.state, "inactive");
+        assert!(tomb.email_verified_at.is_none() && tomb.first_verified_at.is_none());
+        assert!(!is_live(&db, &session).await);
+        assert!(get(&db, &old).await.unwrap().unwrap().credentials.is_none());
+        assert!(
+            verify_recovered(&db, &old, "Sq@x.test", true)
+                .await
+                .unwrap()
+                .is_none(),
+            "the old row holds no address"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_verified_identity_keeps_its_id() {
+        let db = test_pool().await;
+        let id = verified(&db, "kept@x.test").await;
+        add_credential(&db, &id, "password").await;
+        for end_sessions in [false, true] {
+            let (row, reset) = verify_recovered(&db, &id, "kept@x.test", end_sessions)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(reset.is_none());
+            assert_eq!(row.id, id);
+            assert_eq!(row.email_norm, email_norm("kept@x.test"));
+            assert_eq!(row.state, "active");
+        }
+        assert!(get(&db, &id).await.unwrap().unwrap().credentials.is_some());
+        assert_eq!(
+            row_by_email(&db, "kept@x.test")
+                .await
+                .unwrap()
+                .map(|r| r.id),
+            Some(id)
+        );
+    }
+
     async fn open_session(db: &DbPool, identity_id: &str) -> String {
         super::super::session::create(
             db,
@@ -2788,9 +2935,10 @@ mod tests {
         for task in tasks {
             outcomes.push(task.await.unwrap());
         }
-        let reset = reset.await.unwrap().and_then(|(_, reset)| reset);
+        let (row, reset) = reset.await.unwrap().unwrap();
         let left = links_of(&db, &id).await.unwrap().len();
         delete(&db, &id).await.unwrap();
+        delete(&db, &row.id).await.unwrap();
         assert_eq!(left, 0);
         assert!(
             outcomes
@@ -2800,6 +2948,58 @@ mod tests {
         );
         let linked = outcomes.iter().filter(|o| o.is_ok()).count();
         assert_eq!(reset.map(|r| r.links), Some(linked));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    async fn a_sign_up_racing_a_reset_finds_the_address_taken_on_postgres() {
+        let db = crate::db::test_postgres_pool().await;
+        for _ in 0..10 {
+            let (id, _) = signed_in_on_postgres(&db, false).await;
+            let email = row_by_id(&db, &id).await.unwrap().unwrap().email;
+            let mut pools = postgres_pools(5).await;
+            let reset_pool = pools.pop().unwrap();
+            let mut sign_ups = Vec::new();
+            for (n, pool) in pools.into_iter().enumerate() {
+                let email = email.clone();
+                sign_ups.push(tokio::spawn(async move {
+                    if n % 2 == 0 {
+                        create(&pool, &email, None, None, false)
+                            .await
+                            .unwrap()
+                            .map(|i| i.id)
+                    } else {
+                        let password = FirstCredential::Password("{}".to_string());
+                        match create_with_first_credential(&pool, &email, None, None, password)
+                            .await
+                            .unwrap()
+                        {
+                            CreateWithCredential::Created(row) => Some(row.id),
+                            CreateWithCredential::AddressTaken => None,
+                            CreateWithCredential::KeyTaken => panic!("no passkey"),
+                        }
+                    }
+                }));
+            }
+            let reset = {
+                let (id, email) = (id.clone(), email.clone());
+                tokio::spawn(async move {
+                    verify_recovered(&reset_pool, &id, &email, true)
+                        .await
+                        .unwrap()
+                })
+            };
+            let mut created = Vec::new();
+            for task in sign_ups {
+                created.extend(task.await.unwrap());
+            }
+            let (row, reset) = reset.await.unwrap().unwrap();
+            for gone in created.iter().chain([&id, &row.id]) {
+                delete(&db, gone).await.unwrap();
+            }
+            assert!(created.is_empty(), "{created:?}");
+            assert_eq!(reset.map(|r| r.previous_id), Some(id));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

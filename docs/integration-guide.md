@@ -72,6 +72,7 @@ The JWKS holds an RSA key (`alg: RS256`) and a P-256 key (`kty: EC`, `crv: P-256
 ### Client registration
 
 - **Redirect URIs match exactly**, byte for byte. The only exception is `http` on `localhost`, `127.0.0.1` or `[::1]`, where any port matches the registered one, for native apps that pick a port per login.
+- **`http` redirect URIs** are only accepted on `localhost`, `127.0.0.1` or `[::1]` (RFC 9700 section 2.6); register `https` for anything else. Post-logout redirect URIs may use `http` on any host.
 - **PKCE** is `S256` only, and required for public clients (`token_endpoint_auth_method: none`); a public client's request without `code_challenge` is answered with `invalid_request`. Confidential clients may use it and should.
 - **Client authentication** is `none`, `client_secret_basic` (the default), `client_secret_post` or `private_key_jwt` (see [Client assertions](#client-assertions-private_key_jwt)), exactly the registered one. The operator sees the secret once, on create or rotate; ask again for a rotation if it's lost.
 - **Refresh tokens** need `refresh_token` among the client's grant types and `offline_access` (or `offline`) in the granted scope.
@@ -127,7 +128,7 @@ The operator sets the defaults, and a client registration can override them per 
 
 **Refresh tokens rotate on every use.** Each refresh returns a new `refresh_token`; store it and drop the old one. Presenting a refresh token a second time is treated as theft: every refresh token descended from the same authorization code is deleted, the access tokens of that authorization stop working at `/userinfo` and introspection, and the answer is `invalid_grant`, so the next step is a new authorization. Redeeming a code twice does the same. There is no grace period, so serialize refreshes across processes and tabs. A resource server that validates access tokens locally accepts the ones already issued until they expire. A refresh may ask for a narrower `scope` or `resource` for that one response; the new refresh token still carries the full grant. When the operator removes a scope of your grant from your client, a refresh answers `invalid_scope` and the refresh token stays unused; it works again once the scope is back.
 
-**Userinfo** returns `sub` and the consent-time claims that the access token's `scope` releases, the same scope-to-claim mapping the ID token uses. A token from a refresh or code exchange that asked for a narrower `scope` gets fewer claims than the grant holds: without `email` there is no `email` or `email_verified`, and without `profile` no `name`, `picture` or the other profile claims. Once the user revokes your app, or your client revokes the grant's refresh token or the access token itself, `/userinfo` answers `401 invalid_token` for those tokens, and a revoked refresh token stops working. A request without an access token gets `401` with a bare `WWW-Authenticate: Bearer` and no body (RFC 6750 section 3.1).
+**Userinfo** returns `sub` and the consent-time claims that the access token's `scope` releases, the same scope-to-claim mapping the ID token uses. A token from a refresh or code exchange that asked for a narrower `scope` gets fewer claims than the grant holds: without `email` there is no `email` or `email_verified`, and without `profile` no `name`, `picture` or the other profile claims. Once the user revokes your app, or your client revokes the grant's refresh token or the access token itself, `/userinfo` answers `401 invalid_token` for those tokens, and a revoked refresh token stops working. A request without an access token gets `401` with a bare `WWW-Authenticate: Bearer` and no body (RFC 6750 section 3.1). `/userinfo` accepts an access token whatever its `aud`, as Hydra does, so a resource server that receives a token with `openid` can read the claims that token's scope releases.
 
 ### Request objects
 
@@ -250,7 +251,7 @@ Your app is an OAuth2 client of Hydra. Forseti operator registers it; you tell t
 - **Grant types** — typically `authorization_code`, plus `refresh_token` if you need offline access.
 - **Response types** — typically `code`.
 - **Scopes** — start with `openid` (required for OIDC); add `email`, `profile`, `offline_access` as you need them. See [Scope reference](#scope-reference).
-- **Redirect URI(s)** — every URL Hydra is allowed to send the user back to after authentication. Exact match, no wildcards.
+- **Redirect URI(s)** — every URL Hydra is allowed to send the user back to after authentication. Exact match, no wildcards. `https`, or `http` on `localhost`, `127.0.0.1` or `[::1]` only.
 - **Token-endpoint auth method** — one of:
   - `client_secret_post` — credentials in the form body. Most common.
   - `client_secret_basic` — HTTP Basic header.
@@ -270,7 +271,7 @@ From the operator, capture:
 - `client_id`
 - `client_secret` (confidential clients only)
 
-Config changes later go back through the operator (admin UI or admin API) — there is no client-held management credential.
+Config changes later go back through the operator (admin UI, or Hydra's admin API on the Hydra build) — there is no client-held management credential.
 
 For the operator-side CLI invocation, see [`operator-guide.md`](./operator-guide.md#client-registration). On the built-in OAuth server, public clients must use PKCE, `client_credentials` needs a confidential client, and the logout and web URIs must be absolute http(s); see [Client registration](#client-registration) there.
 
@@ -567,7 +568,7 @@ grant_type=refresh_token
 
 ### What you get back
 
-The `refresh_token` field is an opaque string (`ory_rt_...`) — **always opaque, regardless of whether access tokens are JWT or opaque**. That's deliberate: refresh tokens have to be immediately revocable, and JWT-style local validation can't honor a revocation until the token expires. The format stays opaque even in the JWT access-token configuration.
+The `refresh_token` field is an opaque string (`ory_rt_...`) — **always opaque, regardless of whether access tokens are JWT or opaque** (opaque access tokens are Hydra build only). That's deliberate: refresh tokens have to be immediately revocable, and JWT-style local validation can't honor a revocation until the token expires. The format stays opaque even in the JWT access-token configuration.
 
 The token response also does not include an `expires_in` for the refresh token itself. RFC 6749 doesn't define one, and Hydra doesn't surface a lifetime in the response — the only ways to know if a refresh token is still alive are (a) try to use it and handle `invalid_grant`, or (b) introspect it (see below). Hydra's default refresh-token TTL is 720h (30 days); if your operator hasn't tuned it, that's what you've got.
 
@@ -587,11 +588,11 @@ A 400 with `error: invalid_grant` means the refresh token has been used, revoked
 
 One nuance with strict rotation: a network retry on a refresh request Hydra already processed lands as `invalid_grant` even though the user's grant is fine — your retry looks like a replay. If you implement retries on transient errors, a single backoff-then-retry is defensible, but treat the *second* `invalid_grant` as authoritative and re-auth. Don't loop.
 
-Operators can also wire `oauth2.refresh_token_hook` to deny refresh based on out-of-band signals (account flagged, device revoked, step-up required). To the client, that surfaces as the same `invalid_grant`. Same handling: re-auth.
+On the Hydra build only, operators can also wire `oauth2.refresh_token_hook` to deny refresh based on out-of-band signals (account flagged, device revoked, step-up required). To the client, that surfaces as the same `invalid_grant`. Same handling: re-auth.
 
 ### Checking validity without consuming the token
 
-If you have a route into the operator's admin network — service mesh, private link, anything reaching Hydra's admin port — you can introspect a refresh token to check it's still valid without redeeming it:
+On the Hydra build, if you have a route into the operator's admin network — service mesh, private link, anything reaching Hydra's admin port — you can introspect a refresh token to check it's still valid without redeeming it:
 
 ```http
 POST /admin/oauth2/introspect HTTP/1.1
@@ -602,7 +603,7 @@ token=<the refresh token>
 &token_type_hint=refresh_token
 ```
 
-Same caveat as the opaque access-token case (see [Alternative: opaque + introspection](#alternative-opaque--introspection-private-network-only)): **the admin API is private**. If your app runs on Cloudflare Workers, Vercel, or anywhere without a tunnel into the operator's network, introspection is not an option — you check validity by trying to refresh and handling `invalid_grant`.
+Same caveat as the opaque access-token case (see [Alternative: opaque + introspection](#alternative-opaque--introspection-private-network-only)): **Hydra's admin API is private**, and it exists on the Hydra build only. If your app runs on Cloudflare Workers, Vercel, or anywhere without a tunnel into the operator's network, introspection is not an option — you check validity by trying to refresh and handling `invalid_grant`.
 
 `active: true` confirms the token is currently redeemable. `active: false` means dead — skip the redemption round trip and go straight to re-auth.
 
@@ -659,7 +660,7 @@ The data is already in two places by the time your app holds tokens: in the id_t
 | ----------------------------------- | ----------------------------------------- | ---------------------------------------------------------------- |
 | id_token (JWT)                      | Decode it locally.                        | Already signed, already validated, no network call.              |
 | JWT access token (default)          | Decode it. Same JWKS as the id_token.     | Same trust path; `/userinfo` is redundant.                       |
-| Opaque access token (operator opt-in) | `GET /userinfo` with the bearer token.  | The token is opaque to you — `/userinfo` is the read-out.        |
+| Opaque access token (operator opt-in, Hydra build only) | `GET /userinfo` with the bearer token.  | The token is opaque to you — `/userinfo` is the read-out.        |
 
 `/userinfo` shape:
 
@@ -681,7 +682,7 @@ Three patterns, ranked by user-visible friction:
 
 1. **Silent re-auth (SSO).** Redirect to `/oauth2/auth` again, no `prompt=login`. If the user still has a live Forseti session — which they almost always do for the lifetime of the cookie — Hydra round-trips through Forseti silently and hands you a freshly-built id_token. With `skip_consent: true` on your client (first-party apps), the user sees nothing but a brief redirect chain. This is the right pattern when you want fresh claims on a specific page load (account settings, billing, anything that displays the user's own info back to them).
 2. **`prompt=login`.** Forces a full re-auth (password, 2FA if enrolled). Use when you actually want the user to reauthenticate for a sensitive operation, not when you just want fresh claims — the friction is significant.
-3. **Refresh-token exchange.** **Does not refresh claims** in the playground config. Hydra reuses the cached consent session payload, so the new id_token carries the same `email_verified` / `name` / `picture` as the old one, with only `iat` / `exp` advanced. Hydra exposes an `oauth2.refresh_token_hook` that lets Forseti repopulate claims on every refresh, but `infra/hydra/hydra.yml` doesn't wire it. If your operator has configured one (ask them), refresh becomes the cleanest path; otherwise treat refresh as token-lifetime extension only.
+3. **Refresh-token exchange.** **Does not refresh claims** in the playground config. Hydra reuses the cached consent session payload, so the new id_token carries the same `email_verified` / `name` / `picture` as the old one, with only `iat` / `exp` advanced. Hydra exposes an `oauth2.refresh_token_hook` (Hydra build only) that lets Forseti repopulate claims on every refresh, but `infra/hydra/hydra.yml` doesn't wire it. If your operator has configured one (ask them), refresh becomes the cleanest path; otherwise treat refresh as token-lifetime extension only.
 
 ### Freshness cheatsheet
 
@@ -689,7 +690,7 @@ Three patterns, ranked by user-visible friction:
 | -------------------- | ------------------------------------------------------- | ----------------------------------------------- |
 | `id_token` (held)    | Claims from when the user consented.                    | No.                                             |
 | `/userinfo` call     | Claims from when the user consented.                    | No.                                             |
-| Refresh-token grant  | New id_token; same claims as the old one.               | No (unless operator wired a refresh hook).      |
+| Refresh-token grant  | New id_token; same claims as the old one.               | No (unless operator wired a refresh hook, Hydra build only). |
 | Silent re-auth (SSO) | New id_token built from a fresh Kratos + Forseti read.  | Yes.                                            |
 | `prompt=login`       | Same, but interactive.                                  | Yes.                                            |
 
@@ -1025,13 +1026,13 @@ Details that matter:
 
 Clients reach Hydra one of two ways. Neither involves a registration endpoint — RFC 7591 Dynamic Client Registration is retired (no `registration_endpoint` is advertised, Hydra's `/oauth2/register` is disabled).
 
-**Path 1 — CIMD (Claude Code, claude.ai, any CIMD-capable client; zero coordination).** The client's `client_id` is an HTTPS URL pointing at a JSON metadata document the client's vendor hosts (Claude Code uses `https://claude.ai/oauth/claude-code-client-metadata`). Forseti advertises `client_id_metadata_document_supported: true` in the AS discovery document and serves the `authorization_endpoint` itself: on each authorize request with a URL-shaped `client_id`, it fetches the document (SSRF-guarded, cached once valid), validates it (the document's `client_id` must equal the request's `client_id` byte for byte; auth method `none`: `"none"` in the `token_endpoint_auth_methods_supported` array, or `token_endpoint_auth_method: "none"`, or neither property; `response_types` must include `code`, and the client gets `["code"]` only; https or loopback redirect URIs), upserts the matching Hydra client, and forwards into Hydra's `/oauth2/auth`. Nobody registers anything; the client exists because its metadata URL answered.
+**Path 1 — CIMD (Claude Code, claude.ai, any CIMD-capable client; zero coordination).** The client's `client_id` is an HTTPS URL pointing at a JSON metadata document the client's vendor hosts (Claude Code uses `https://claude.ai/oauth/claude-code-client-metadata`). Forseti advertises `client_id_metadata_document_supported: true` in the AS discovery document and serves the `authorization_endpoint` itself: on each authorize request with a URL-shaped `client_id`, it fetches the document (SSRF-guarded, cached once valid), validates it (the document's `client_id` must equal the request's `client_id` byte for byte; auth method `none`: `"none"` in the `token_endpoint_auth_methods_supported` array, or, without a well-formed array, `token_endpoint_auth_method: "none"` or neither property; `response_types` must include `code`, and the client gets `["code"]` only; https or loopback redirect URIs), upserts the matching Hydra client, and forwards into Hydra's `/oauth2/auth`. Nobody registers anything; the client exists because its metadata URL answered.
 
 What this means for you as an MCP-server author: **there is no client-side setup step**. A user runs `claude mcp add yourapp https://mcp.yourapp.com/mcp --transport http`, authenticates, and the flow works — provided your registry row (above) and RFC 9728 document (below) are in place.
 
 Properties worth knowing:
 
-- CIMD clients are public clients with PKCE, always. Confidential CIMD (`private_key_jwt`) is not supported; a document whose `token_endpoint_auth_methods_supported` contains `none` registers as a public client, whatever else the list holds and whatever `token_endpoint_auth_method` says.
+- CIMD clients are public clients with PKCE, always. Confidential CIMD (`private_key_jwt`) is not supported; a document whose `token_endpoint_auth_methods_supported` contains `none` registers as a public client, whatever else the list holds and whatever `token_endpoint_auth_method` says. A list without `none` is refused, even next to `token_endpoint_auth_method: "none"`; the singular counts only when the list is absent or not an array of strings (draft section 5).
 - The consent screen shows the client URL's **host** (e.g. `claude.ai`) as the primary identity — the document's self-asserted `client_name` is secondary — and consent is always rendered, never skipped.
 - A CIMD client's record is never audience policy: your registry row is the only thing that grants your `aud`. A malicious CIMD document cannot mint itself an audience.
 - Ephemeral loopback callback ports (Claude Code picks one per login) are handled server-side; you don't care.
@@ -1128,7 +1129,7 @@ Cache `jti` for the token's lifetime on high-value endpoints — RFC 9068 mandat
 
 #### Alternative: opaque + introspection (private-network only)
 
-If you need true sub-minute revocation — e.g. a regulated environment where a 5-minute revocation lag is unacceptable — ask the operator to flip `strategies.access_token: opaque` in `hydra.yml`. Be clear-eyed about what you're signing up for:
+Hydra build only: the built-in OAuth server always issues JWT access tokens. If you need true sub-minute revocation — e.g. a regulated environment where a 5-minute revocation lag is unacceptable — ask the operator to flip `strategies.access_token: opaque` in `hydra.yml`. Be clear-eyed about what you're signing up for:
 
 > **Opaque token validation requires calling Hydra's introspection endpoint on the admin API (`/admin/oauth2/introspect` on `:4445`). The admin API is private and MUST NOT be exposed to the public internet.** Your MCP server therefore needs a route into the operator's internal network — service mesh, private link, VPC peering, whichever your platform calls it.
 
@@ -1171,9 +1172,9 @@ A spec-compliant client reads `acr_values` from the challenge and re-runs the au
 
 - **Scope names come straight from your `scopes_supported`.** Claude Code requests exactly what your RFC 9728 document advertises (no `openid` added on its own). Publish `offline_access` (the OIDC standard name), not Hydra's legacy `offline` alias, or Hydra rejects with `invalid_scope` ([anthropics/claude-code#4540](https://github.com/anthropics/claude-code/issues/4540) — same Hydra-backed AS as ours). If your server can validate tokens against other IdPs too, advertising `openid` keeps those portable.
 - **DCR-only clients don't work.** Cursor and other MCP clients that only implement RFC 7591 can't onboard — there is no registration endpoint. They'll work when they ship CIMD.
-- **`FAST_JWT_MALFORMED` (or any "not a valid JWT") on token validation.** Means the operator has switched Hydra to opaque access tokens (`strategies.access_token: opaque`) but your MCP server is still trying to verify them as JWTs. Either switch your server to use Hydra's admin introspection endpoint (private network only — see [the opaque alternative above](#alternative-opaque--introspection-private-network-only)), or ask the operator to revert to the JWT default.
-- **`active: false` on introspection of every token.** The inverse: operator is on the JWT default but your MCP server is calling introspection. Stop introspecting; verify the JWT against `<issuer>/.well-known/jwks.json` instead.
-- **Testing without a browser.** Hydra's admin API lets you accept login and consent challenges programmatically (`PUT /admin/oauth2/auth/requests/login/accept` and `PUT /admin/oauth2/auth/requests/consent/accept`) with a synthetic subject. Useful for end-to-end tests of your MCP server's token flow without standing up a real Kratos identity.
+- **`FAST_JWT_MALFORMED` (or any "not a valid JWT") on token validation.** Hydra build only. Means the operator has switched Hydra to opaque access tokens (`strategies.access_token: opaque`) but your MCP server is still trying to verify them as JWTs. Either switch your server to use Hydra's admin introspection endpoint (private network only — see [the opaque alternative above](#alternative-opaque--introspection-private-network-only)), or ask the operator to revert to the JWT default.
+- **`active: false` on introspection of every token.** Hydra build only. The inverse: operator is on the JWT default but your MCP server is calling introspection. Stop introspecting; verify the JWT against `<issuer>/.well-known/jwks.json` instead.
+- **Testing without a browser.** Hydra build only. Hydra's admin API lets you accept login and consent challenges programmatically (`PUT /admin/oauth2/auth/requests/login/accept` and `PUT /admin/oauth2/auth/requests/consent/accept`) with a synthetic subject. Useful for end-to-end tests of your MCP server's token flow without standing up a real Kratos identity.
 
 Further reading:
 

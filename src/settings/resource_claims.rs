@@ -12,6 +12,7 @@ use subtle::ConstantTimeEq;
 
 use crate::audit::{self, AuditCtx, AuditEvent, action, target_kind};
 use crate::backend::IdentityBackend;
+use crate::backend::identity::address_is_verified;
 use crate::claim_template;
 use crate::csrf::{CsrfForm, NoPayload};
 use crate::extractors::{OptionalSession, RequireSession};
@@ -319,6 +320,9 @@ pub(crate) async fn settings_resource_claims_start(
         let (state, actx, locale) = (&state, &actx, &locale);
         async move { link_failed(state, actx, locale, &attempt, reason, flash_key).await }
     };
+    if !address_is_verified(sess.session.addresses(), &sess.email) {
+        return fail(attempt, "address_unverified", "kratos-4000010").await;
+    }
     if !START_QUOTA.admit(&sess.identity_id) {
         return fail(attempt, "rate_limited", "flash-claim-rate-limited").await;
     }
@@ -437,7 +441,9 @@ async fn finish_link(
     };
     // No bounce through login: the code would sit in the return URL.
     let OptionalSession::Ok {
-        identity_id, email, ..
+        session,
+        identity_id,
+        email,
     } = session
     else {
         let attempt = Attempt {
@@ -458,6 +464,9 @@ async fn finish_link(
     }
     if link.identity_id != identity_id {
         return fail(attempt, "identity_mismatch", "flash-claim-start-again").await;
+    }
+    if !address_is_verified(session.addresses(), &email) {
+        return fail(attempt, "address_unverified", "kratos-4000010").await;
     }
     if query.error.is_some() {
         return fail(attempt, "upstream_error", "flash-claim-failed").await;
@@ -681,6 +690,141 @@ mod tests {
         assert_eq!(
             redirect_uri("https://id.example.com/"),
             "https://id.example.com/settings/resource-claims/callback"
+        );
+    }
+
+    const SECRET: &[u8] = &[0x42; 32];
+    const EMAIL: &str = "ann@example.test";
+
+    async fn state() -> AppState {
+        let cfg = crate::config::AppConfig::test_fixture();
+        let db = crate::db::test_pool().await;
+        let identity =
+            crate::backend::build_identity(&cfg, &db, &crate::secrets::Secrets::single(SECRET));
+        AppState::for_test(cfg, db, identity, SECRET)
+    }
+
+    fn session(identity_id: &str, verified: bool) -> crate::backend::identity::Session {
+        use crate::backend::identity::{Identity, Session, VerifiableAddress};
+        Session {
+            id: format!("sess-{identity_id}"),
+            active: Some(true),
+            identity: Some(Box::new(Identity {
+                id: identity_id.to_string(),
+                traits: Some(serde_json::json!({ "email": EMAIL })),
+                verifiable_addresses: Some(vec![VerifiableAddress {
+                    value: EMAIL.to_string(),
+                    via: "email".to_string(),
+                    status: if verified { "completed" } else { "pending" }.to_string(),
+                    verified,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn en() -> LanguageIdentifier {
+        "en".parse().expect("locale")
+    }
+
+    /// The flash `resp` stages for the list page.
+    fn flash_of(state: &AppState, resp: &Response) -> String {
+        let set = resp
+            .headers()
+            .get_all(axum::http::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|c| c.starts_with("forseti_flash="))
+            .expect("flash cookie");
+        state.take_flash(&request_with(set), PAGE).0
+    }
+
+    async fn failure_reason(state: &AppState, identity_id: &str) -> Option<String> {
+        let (rows, _) = audit::query(
+            &state.db,
+            audit::AuditFilter {
+                target_id: Some(identity_id.to_string()),
+                action_exact: Some(action::RESOURCE_CLAIM_LINK_FAILED.to_string()),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("audit query");
+        let row = rows.first()?;
+        let meta: serde_json::Value = serde_json::from_str(&row.metadata).expect("metadata");
+        meta["reason"].as_str().map(str::to_string)
+    }
+
+    async fn start(state: &AppState, identity_id: &str, verified: bool) -> Response {
+        settings_resource_claims_start(
+            State(state.clone()),
+            Path(i64::MAX),
+            RequireSession {
+                session: session(identity_id, verified),
+                identity_id: identity_id.to_string(),
+                email: EMAIL.to_string(),
+            },
+            AuditCtx::default(),
+            crate::page_chrome::ReqLocale(en()),
+            CsrfForm(StartForm {
+                value: String::new(),
+            }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn start_refuses_an_unverified_address() {
+        let state = state().await;
+        let resp = start(&state, "id-unverified", false).await;
+        assert_eq!(resp.headers()[axum::http::header::LOCATION], PAGE);
+        assert_eq!(
+            flash_of(&state, &resp),
+            crate::i18n::lookup(&en(), "kratos-4000010")
+        );
+        assert_eq!(
+            failure_reason(&state, "id-unverified").await.as_deref(),
+            Some("address_unverified")
+        );
+
+        start(&state, "id-verified", true).await;
+        assert_eq!(
+            failure_reason(&state, "id-verified").await.as_deref(),
+            Some("not_available")
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_refuses_an_unverified_address() {
+        let state = state().await;
+        let resp = finish_link(
+            &state,
+            OptionalSession::Ok {
+                session: Box::new(session("id-1", false)),
+                identity_id: "id-1".to_string(),
+                email: EMAIL.to_string(),
+            },
+            &AuditCtx::default(),
+            &en(),
+            Some(link()),
+            CallbackQuery {
+                state: Some("st".to_string()),
+                code: Some("code".to_string()),
+                ..CallbackQuery::default()
+            },
+        )
+        .await;
+        assert_eq!(resp.headers()[axum::http::header::LOCATION], PAGE);
+        assert_eq!(
+            flash_of(&state, &resp),
+            crate::i18n::lookup(&en(), "kratos-4000010")
+        );
+        assert_eq!(
+            failure_reason(&state, "id-1").await.as_deref(),
+            Some("address_unverified")
         );
     }
 }

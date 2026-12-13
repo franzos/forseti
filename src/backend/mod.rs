@@ -182,6 +182,8 @@ pub trait IdentityBackend: Send + Sync + 'static {
     async fn admin_delete_identity(&self, id: &str) -> Result<()>;
     /// Delete the identity's TOTP, lookup codes and security keys; passkeys stay.
     async fn admin_reset_second_factors(&self, id: &str) -> Result<SecondFactorsReset>;
+    /// Delete the identity's password and end its sessions; `false` when it has none.
+    async fn admin_remove_password(&self, id: &str) -> Result<bool>;
     async fn admin_create_recovery_code(&self, identity_id: &str) -> Result<RecoveryCode>;
     /// Hand the browser a session for an identity the server has already authenticated.
     /// `return_to` must already be validated by the caller.

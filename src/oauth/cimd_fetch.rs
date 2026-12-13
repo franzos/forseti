@@ -39,9 +39,9 @@ pub struct CimdDocument {
     pub grant_types: Vec<String>,
     pub response_types: Vec<String>,
     /// The one method resolved from `token_endpoint_auth_method` and
-    /// `token_endpoint_auth_methods_supported` (draft section 5): `none` when
-    /// the list holds it, else the singular value, else the list's first
-    /// entry; `none` when the document has neither.
+    /// `token_endpoint_auth_methods_supported` (draft section 5): a list that
+    /// parses decides alone, `none` when it holds it, else its first entry;
+    /// otherwise the singular value; `none` when the document has neither.
     pub token_endpoint_auth_method: String,
     /// Unioned into the Hydra row's scope ceiling at upsert time.
     pub scope: Option<String>,
@@ -272,7 +272,7 @@ fn parse_document(raw: &[u8]) -> Result<CimdDocument, CimdFetchError> {
         grant_types: Option<Vec<String>>,
         response_types: Option<Vec<String>>,
         token_endpoint_auth_method: Option<String>,
-        // A Value, so a malformed one falls back to the singular instead of failing the document.
+        // A Value, so a malformed one defers to the singular instead of failing the document.
         token_endpoint_auth_methods_supported: Option<serde_json::Value>,
         scope: Option<String>,
     }
@@ -283,10 +283,10 @@ fn parse_document(raw: &[u8]) -> Result<CimdDocument, CimdFetchError> {
         .map(serde_json::from_value::<Vec<String>>);
     let token_endpoint_auth_method = match (plural, doc.token_endpoint_auth_method) {
         (Some(Ok(methods)), _) if methods.iter().any(|m| m == "none") => "none".to_string(),
+        // Validation refuses anything but `none`; empty stands for an empty or malformed list.
+        (Some(Ok(methods)), _) => methods.into_iter().next().unwrap_or_default(),
         (_, Some(method)) => method,
         (None, None) => "none".to_string(),
-        // Validation refuses anything but `none`, so an empty method stands for a malformed list.
-        (Some(Ok(methods)), None) => methods.into_iter().next().unwrap_or_default(),
         (Some(Err(_)), None) => String::new(),
     };
     Ok(CimdDocument {
@@ -580,7 +580,11 @@ mod tests {
 
     #[test]
     fn a_malformed_plural_is_ignored_next_to_a_singular() {
-        for plural in [serde_json::json!("none"), serde_json::json!([1])] {
+        for plural in [
+            serde_json::json!("none"),
+            serde_json::json!([1]),
+            serde_json::json!({"none": true}),
+        ] {
             assert_eq!(
                 method(serde_json::json!({
                     "token_endpoint_auth_method": "none",
@@ -613,6 +617,11 @@ mod tests {
             }),
             serde_json::json!({"token_endpoint_auth_methods_supported": []}),
             serde_json::json!({"token_endpoint_auth_method": "client_secret_basic"}),
+            serde_json::json!({
+                "token_endpoint_auth_method": "none",
+                "token_endpoint_auth_methods_supported": ["private_key_jwt"],
+                "jwks_uri": "https://client.example/jwks.json",
+            }),
         ] {
             let err = method(extra.clone()).unwrap_err();
             assert!(err.contains("token_endpoint_auth_method"), "{extra}: {err}");
@@ -629,23 +638,6 @@ mod tests {
             })),
             Ok("none".to_string()),
         );
-    }
-
-    #[test]
-    fn a_singular_none_covers_a_plural_without_none() {
-        for plural in [
-            serde_json::json!(["private_key_jwt"]),
-            serde_json::json!({"none": true}),
-        ] {
-            assert_eq!(
-                method(serde_json::json!({
-                    "token_endpoint_auth_method": "none",
-                    "token_endpoint_auth_methods_supported": plural,
-                    "jwks_uri": "https://client.example/jwks.json",
-                })),
-                Ok("none".to_string()),
-            );
-        }
     }
 
     #[test]

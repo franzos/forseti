@@ -34,6 +34,42 @@ fn cli_signing_key(cfg: &AppConfig, verb: &str) -> Option<SigningKey> {
     Some(signing_key)
 }
 
+/// Entry point for the `set-resource-claim` subcommand: sets `key` to `value`, or removes it when
+/// `value` is `None`. Returns the process exit code: 0 done, 1 failed or identity not found.
+pub async fn set_resource_claim_cli(
+    identity: &IdentityImpl,
+    id: &str,
+    key: &str,
+    value: Option<&str>,
+) -> i32 {
+    let result = match value {
+        Some(value) => identity
+            .admin_set_metadata_admin_key(id, key, value)
+            .await
+            .map(|()| format!("set {key} on identity {id}")),
+        None => identity
+            .admin_remove_metadata_admin_key(id, key)
+            .await
+            .map(|was_set| {
+                if was_set {
+                    format!("removed {key} from identity {id}")
+                } else {
+                    format!("{key} was not set on identity {id}")
+                }
+            }),
+    };
+    match result {
+        Ok(line) => {
+            println!("set-resource-claim: {line}");
+            0
+        }
+        Err(e) => {
+            eprintln!("set-resource-claim: {e:#}");
+            1
+        }
+    }
+}
+
 /// Entry point for the `delete-identity` subcommand. Returns the process
 /// exit code: 0 deleted, 1 refused or failed, 2 confirmation needed but
 /// stdin is not a terminal.
@@ -379,6 +415,78 @@ mod tests {
     use super::*;
     use crate::backend::identity::Identity;
     use crate::backend::identity::VerifiableAddress;
+
+    #[cfg(feature = "identity-native")]
+    #[tokio::test]
+    async fn set_resource_claim_sets_and_removes_one_key() {
+        let cfg = AppConfig::test_fixture();
+        let db = crate::db::test_pool().await;
+        let backend = crate::backend::build_identity(
+            &cfg,
+            &db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        );
+        let id = backend
+            .admin_create_identity_verified("default", "rc@x.test", "A", "B")
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let claim = |key: &'static str| {
+            let backend = backend.clone();
+            let id = id.clone();
+            async move {
+                backend
+                    .admin_get_identity(&id)
+                    .await
+                    .unwrap()
+                    .metadata_admin
+                    .and_then(|m| m.get(key).cloned())
+            }
+        };
+
+        assert_eq!(
+            set_resource_claim_cli(&backend, &id, "other", Some("o")).await,
+            0
+        );
+        assert_eq!(
+            set_resource_claim_cli(&backend, &id, "forgejo_aud", Some("u:1:x")).await,
+            0
+        );
+        assert_eq!(claim("forgejo_aud").await, Some(serde_json::json!("u:1:x")));
+
+        assert_eq!(
+            set_resource_claim_cli(&backend, &id, "forgejo_aud", None).await,
+            0
+        );
+        assert_eq!(claim("forgejo_aud").await, None);
+        assert_eq!(claim("other").await, Some(serde_json::json!("o")));
+        assert_eq!(
+            set_resource_claim_cli(&backend, &id, "forgejo_aud", None).await,
+            0
+        );
+    }
+
+    #[cfg(feature = "identity-native")]
+    #[tokio::test]
+    async fn set_resource_claim_on_a_missing_identity_exits_1() {
+        let cfg = AppConfig::test_fixture();
+        let db = crate::db::test_pool().await;
+        let backend = crate::backend::build_identity(
+            &cfg,
+            &db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        );
+        let missing = "00000000-0000-0000-0000-000000000000";
+        assert_eq!(
+            set_resource_claim_cli(&backend, missing, "k", Some("v")).await,
+            1
+        );
+        assert_eq!(
+            set_resource_claim_cli(&backend, missing, "k", None).await,
+            1
+        );
+    }
 
     fn addr(value: &str, verified: bool) -> VerifiableAddress {
         VerifiableAddress {

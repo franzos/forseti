@@ -90,7 +90,12 @@ pub(super) fn set_cookie(token: &str, secure: bool, lifespan: chrono::Duration) 
         .secure(secure)
         .build()
         .to_string();
-    s.push_str(&format!("; Max-Age={}", lifespan.num_seconds().max(0)));
+    let seconds = match lifespan.num_seconds() {
+        // A live session's last second still carries a cookie.
+        0 if lifespan > chrono::Duration::zero() => 1,
+        s => s.max(0),
+    };
+    s.push_str(&format!("; Max-Age={seconds}"));
     s
 }
 
@@ -125,6 +130,11 @@ fn storable(aal: Aal) -> Result<Aal> {
 
 fn parse_methods(text: &str) -> Result<Vec<StoredMethod>> {
     serde_json::from_str(text).map_err(|e| anyhow!("identity_sessions.methods is not valid: {e}"))
+}
+
+/// Whether `method` completed on the session `row`; `false` for an unreadable method list.
+pub(super) fn has_method(row: &SessionRow, method: &str) -> bool {
+    parse_methods(&row.methods).is_ok_and(|methods| methods.iter().any(|m| m.method == method))
 }
 
 fn methods_json(methods: &[StoredMethod]) -> String {
@@ -235,7 +245,8 @@ pub(super) fn new_row(
 /// How [`record_method`] ended.
 #[derive(Debug, PartialEq)]
 enum Recorded {
-    Done,
+    /// The session's remaining lifetime.
+    Done(chrono::Duration),
     NotLive,
     /// The session moved off the expected token before this change landed.
     Superseded,
@@ -247,10 +258,11 @@ struct Rotation {
     to: String,
 }
 
-/// Record `method` (through `provider`) on a live session, advance `authenticated_at`, restart
-/// `lifespan` from now and raise the AAL to `aal` if it is higher; the AAL never drops. The method
-/// list keeps the newest entry per method name, oldest first. The session moves to the new token
-/// of `rotation`.
+/// Record `method` (through `provider`) on a live session, advance `authenticated_at` and raise
+/// the AAL to `aal` if it is higher; the AAL never drops. An AAL1 session restarts `lifespan` from
+/// now; an AAL2 session keeps its `expires_at` whatever the method (NIST SP 800-63B-4 2.2.3). The
+/// method list keeps the newest entry per method name, oldest first. The session moves to the new
+/// token of `rotation`.
 async fn record_method(
     db: &DbPool,
     id: &str,
@@ -267,10 +279,6 @@ async fn record_method(
         for _ in 0..APPEND_ATTEMPTS {
             let at = chrono::Utc::now();
             let now = crate::db::rfc3339(at);
-            let expires = at
-                .checked_add_signed(lifespan)
-                .map(crate::db::rfc3339)
-                .ok_or_else(|| anyhow!("session lifespan {lifespan} is out of range"))?;
             let row: Option<SessionRow> = identity_sessions::table
                 .find(&id)
                 .select(SessionRow::as_select())
@@ -290,7 +298,22 @@ async fn record_method(
                 aal: aal.as_str().to_string(),
                 completed_at: now.clone(),
             });
-            let raised = parse_aal(&row.aal)?.max(aal);
+            let stored = parse_aal(&row.aal)?;
+            let (expires, left) = if stored == Aal::Aal2 {
+                let ends = chrono::DateTime::parse_from_rfc3339(&row.expires_at)
+                    .map_err(|e| anyhow!("identity_sessions.expires_at is not valid: {e}"))?;
+                (
+                    row.expires_at.clone(),
+                    ends.with_timezone(&chrono::Utc) - at,
+                )
+            } else {
+                let expires = at
+                    .checked_add_signed(lifespan)
+                    .map(crate::db::rfc3339)
+                    .ok_or_else(|| anyhow!("session lifespan {lifespan} is out of range"))?;
+                (expires, lifespan)
+            };
+            let raised = stored.max(aal);
             // The expiry filter keeps a session that lapsed after the read from being renewed.
             let updated = diesel::update(
                 identity_sessions::table
@@ -309,7 +332,7 @@ async fn record_method(
             ))
             .execute(c)?;
             if updated > 0 {
-                return Ok(Recorded::Done);
+                return Ok(Recorded::Done(left));
             }
         }
         Err(anyhow!(
@@ -321,8 +344,8 @@ async fn record_method(
 /// What a step-up or re-authentication did.
 #[derive(Debug, PartialEq)]
 pub(super) enum StepUp {
-    /// The new cookie value; the old one stops working.
-    Rotated(String),
+    /// The new cookie value and the session's remaining lifetime; the old value stops working.
+    Rotated(String, chrono::Duration),
     /// A concurrent step-up or re-authentication moved the session to another token first;
     /// nothing was changed.
     Superseded,
@@ -330,8 +353,8 @@ pub(super) enum StepUp {
 }
 
 /// A further authentication step on the live `session`: records `method`, raises the AAL,
-/// restarts `lifespan` from now, and moves the session from the token the caller holds to a new
-/// one.
+/// restarts `lifespan` from now on an AAL1 session, and moves the session from the token the caller
+/// holds to a new one.
 pub(super) async fn step_up(
     db: &DbPool,
     session: &SessionRow,
@@ -347,7 +370,7 @@ pub(super) async fn step_up(
     };
     Ok(
         match record_method(db, &session.id, method, provider, aal, lifespan, rotation).await? {
-            Recorded::Done => StepUp::Rotated(token),
+            Recorded::Done(left) => StepUp::Rotated(token, left),
             Recorded::Superseded => StepUp::Superseded,
             Recorded::NotLive => StepUp::NotLive,
         },
@@ -355,7 +378,7 @@ pub(super) async fn step_up(
 }
 
 /// Re-authentication on the live `session` with an AAL1 `method`: a [`step_up`] that keeps an AAL
-/// already reached.
+/// already reached. An AAL1 session's lifespan restarts; an AAL2 session keeps its end.
 pub(super) async fn refresh(
     db: &DbPool,
     session: &SessionRow,
@@ -1013,9 +1036,10 @@ mod tests {
         let issued = sign_in(&backend, &id).await;
         let held = near_its_end(&db, &issued.id).await;
 
-        let StepUp::Rotated(token) = refresh(&db, &held, "password").await.unwrap() else {
+        let StepUp::Rotated(token, left) = refresh(&db, &held, "password").await.unwrap() else {
             panic!("a live session rotates");
         };
+        assert_eq!(left, LIFESPAN);
         assert_ne!(token, issued.token);
         assert!(matches!(
             whoami(&backend, &issued.token).await,
@@ -1042,17 +1066,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn step_up_restarts_the_lifespan() {
+    async fn the_step_up_to_aal2_restarts_the_lifespan_and_nothing_after_it_does() {
         let (db, backend) = setup().await;
         let id = identity(&db, "life@x.test").await;
         let issued = sign_in(&backend, &id).await;
         let held = near_its_end(&db, &issued.id).await;
-        let StepUp::Rotated(token) = step_up(&db, &held, "totp", None, Aal::Aal2).await.unwrap()
+        let StepUp::Rotated(token, left) =
+            step_up(&db, &held, "totp", None, Aal::Aal2).await.unwrap()
         else {
             panic!("a live session rotates");
         };
+        assert_eq!(left, LIFESPAN);
         let s = session_of(whoami(&backend, &token).await);
         assert!(renewed(s.expires_at.as_deref().unwrap()));
+
+        let held = near_its_end(&db, &issued.id).await;
+        let StepUp::Rotated(token, left) = step_up(&db, &held, "lookup_secret", None, Aal::Aal2)
+            .await
+            .unwrap()
+        else {
+            panic!("a live session rotates");
+        };
+        assert!(
+            left > chrono::Duration::minutes(59) && left <= chrono::Duration::hours(1),
+            "an AAL2 session keeps its end whatever the method: {left}"
+        );
+        let s = session_of(whoami(&backend, &token).await);
+        assert_eq!(s.expires_at.as_deref(), Some(held.expires_at.as_str()));
+    }
+
+    #[tokio::test]
+    async fn a_single_factor_reauthentication_keeps_the_end_of_an_aal2_session() {
+        let (db, backend) = setup().await;
+        let id = identity(&db, "keep@x.test").await;
+        add_credential(&db, &id, "totp").await;
+        for (method, provider) in [
+            ("password", None),
+            ("passkey", None),
+            ("oidc", Some("acme")),
+        ] {
+            let issued = sign_in(&backend, &id).await;
+            let row = find_live(&db, &issued.id).await.unwrap().unwrap();
+            let StepUp::Rotated(raised, _) =
+                step_up(&db, &row, "totp", None, Aal::Aal2).await.unwrap()
+            else {
+                panic!("a live session rotates");
+            };
+            let old = "2026-01-01T00:00:00.000000+00:00";
+            set_column(&db, &issued.id, "authenticated_at", old).await;
+            let held = near_its_end(&db, &issued.id).await;
+
+            let StepUp::Rotated(token, left) =
+                super::refresh(&db, &held, method, provider, LIFESPAN)
+                    .await
+                    .unwrap()
+            else {
+                panic!("{method}: a live session rotates");
+            };
+            assert_ne!(token, raised, "{method}");
+            let after = find_live(&db, &issued.id).await.unwrap().unwrap();
+            assert_eq!(after.expires_at, held.expires_at, "{method}");
+            assert_eq!(after.aal, "aal2", "{method}");
+            assert!(after.authenticated_at.as_str() > old, "{method}");
+            assert_eq!(after.token_hash, codes::session_token_hash(&token));
+            assert!(
+                left > chrono::Duration::minutes(59) && left <= chrono::Duration::hours(1),
+                "{method}: {left}"
+            );
+            let cookie = set_cookie(&token, false, left);
+            let max_age: i64 = cookie.rsplit("Max-Age=").next().unwrap().parse().unwrap();
+            assert!((3540..=3600).contains(&max_age), "{method}: {cookie}");
+        }
+
+        let aal1 = sign_in(&backend, &id).await;
+        let held = near_its_end(&db, &aal1.id).await;
+        let StepUp::Rotated(_, left) = refresh(&db, &held, "password").await.unwrap() else {
+            panic!("a live session rotates");
+        };
+        assert_eq!(left, LIFESPAN, "an AAL1 session renews");
+        let after = find_live(&db, &aal1.id).await.unwrap().unwrap();
+        assert!(renewed(&after.expires_at));
     }
 
     #[tokio::test]
@@ -1211,6 +1304,21 @@ mod tests {
             set_cookie("tok", false, lifespan),
             "forseti_session=tok; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400"
         );
+        let max_age = |left| {
+            set_cookie("tok", false, left)
+                .rsplit("Max-Age=")
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(max_age(chrono::Duration::milliseconds(3_600_900)), "3600");
+        assert_eq!(
+            max_age(chrono::Duration::milliseconds(300)),
+            "1",
+            "a live session keeps its cookie"
+        );
+        assert_eq!(max_age(chrono::Duration::zero()), "0");
+        assert_eq!(max_age(chrono::Duration::seconds(-5)), "0");
         assert_eq!(
             clear_cookie(true),
             "__Host-forseti_session=; HttpOnly; SameSite=Lax; Secure; Path=/; \
@@ -1236,7 +1344,8 @@ mod tests {
         ));
 
         let row = find_live(&db, &issued.id).await.unwrap().unwrap();
-        let StepUp::Rotated(rotated) = step_up(&db, &row, "totp", None, Aal::Aal2).await.unwrap()
+        let StepUp::Rotated(rotated, _) =
+            step_up(&db, &row, "totp", None, Aal::Aal2).await.unwrap()
         else {
             panic!("live session rotates");
         };
@@ -1277,7 +1386,7 @@ mod tests {
         let issued = sign_in(&backend, &id).await;
         let held = find_live(&db, &issued.id).await.unwrap().unwrap();
 
-        let StepUp::Rotated(first) = step_up(&db, &held, "totp", None, Aal::Aal2).await.unwrap()
+        let StepUp::Rotated(first, _) = step_up(&db, &held, "totp", None, Aal::Aal2).await.unwrap()
         else {
             panic!("first step-up rotates");
         };
@@ -1392,7 +1501,7 @@ mod tests {
         add_credential(&db, &id, "totp").await;
         let issued = sign_in(&backend, &id).await;
         let row = find_live(&db, &issued.id).await.unwrap().unwrap();
-        let StepUp::Rotated(token) = step_up(&db, &row, "totp", None, Aal::Aal2).await.unwrap()
+        let StepUp::Rotated(token, _) = step_up(&db, &row, "totp", None, Aal::Aal2).await.unwrap()
         else {
             panic!("live session rotates");
         };
@@ -1403,7 +1512,8 @@ mod tests {
             let db = db.clone();
             async move {
                 let held = find_live_by_token(&db, &token).await.unwrap().unwrap();
-                let StepUp::Rotated(token) = refresh(&db, &held, "password").await.unwrap() else {
+                let StepUp::Rotated(token, _) = refresh(&db, &held, "password").await.unwrap()
+                else {
                     panic!("a live session rotates");
                 };
                 token
@@ -1456,7 +1566,7 @@ mod tests {
             .await
             .unwrap();
         let held = find_live(&db, &issued.id).await.unwrap().unwrap();
-        let StepUp::Rotated(token) = refresh(&db, &held, "password").await.unwrap() else {
+        let StepUp::Rotated(token, _) = refresh(&db, &held, "password").await.unwrap() else {
             panic!("a live session rotates");
         };
         let s = session_of(whoami(&backend, &token).await);
@@ -1469,7 +1579,7 @@ mod tests {
         );
         let row = find_live(&db, &issued.id).await.unwrap().unwrap();
         assert!(!row.methods.contains(r#""provider":null"#));
-        let StepUp::Rotated(token) = step_up(&db, &row, "oidc", Some("other"), Aal::Aal1)
+        let StepUp::Rotated(token, _) = step_up(&db, &row, "oidc", Some("other"), Aal::Aal1)
             .await
             .unwrap()
         else {

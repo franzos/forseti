@@ -372,6 +372,10 @@ fn check_uris(c: &OAuthClient, method: &str, allow_private: bool) -> Result<(), 
              use the javascript, data, vbscript, file or blob scheme",
         ));
     }
+    let mut redirects = c.redirect_uris.iter().flatten();
+    if !redirects.all(|uri| crate::oauth::redirect_scheme_allowed(uri, allow_private)) {
+        return Err(ClientError::Invalid(crate::oauth::HTTP_REDIRECT_RULE));
+    }
     // Hydra reports an unset one as an empty string.
     let web_uris = [&c.backchannel_logout_uri, &c.client_uri, &c.logo_uri];
     let web_ok = web_uris
@@ -972,12 +976,43 @@ mod tests {
         create(&db, &p, native).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn http_redirect_uris_need_a_loopback_host() {
+        let db = test_pool().await;
+        let p = permits();
+        let mut web = client("web", AUTH_NONE);
+        web.redirect_uris = strings(&["https://app.example/cb", "http://app.example/cb"]);
+        let err = create(&db, &p, web.clone()).await.unwrap_err();
+        assert!(
+            matches!(client_error(&err), Some(ClientError::Invalid(m)) if m.contains("[::1]")),
+            "{err:#}"
+        );
+        create(&db, &p, client("web", AUTH_NONE)).await.unwrap();
+        let err = update(&db, &p, "web", web.clone()).await.unwrap_err();
+        assert!(matches!(client_error(&err), Some(ClientError::Invalid(_))));
+        delete(&db, "web").await.unwrap();
+        assert!(!store_accepts(&db, web.clone()).await);
+        assert!(store_accepts_with(&db, web, true).await);
+
+        let mut loopback = client("loopback", AUTH_NONE);
+        loopback.redirect_uris = strings(&[
+            "http://localhost:8080/cb",
+            "http://127.0.0.1:5555/cb",
+            "http://[::1]:9999/cb",
+        ]);
+        assert!(store_accepts(&db, loopback).await);
+
+        let mut logout = client("logout", AUTH_NONE);
+        logout.post_logout_redirect_uris = strings(&["http://app.example/bye"]);
+        assert!(store_accepts(&db, logout).await);
+    }
+
     #[test]
     fn redirect_uri_table() {
         for uri in [
             "https://app.example.com/cb",
             "http://127.0.0.1:5555/callback",
-            "http://grafana.lan/login/generic_oauth",
+            "https://grafana.lan/login/generic_oauth",
             "com.example.app:/oauth2redirect",
             "myapp:/cb",
             "HTTPS://app.example.com/cb",
@@ -1512,8 +1547,12 @@ mod tests {
             "https://app.example/cb".to_string(),
             "http://127.0.0.1:9999/cb".to_string(),
             "http://localhost:8080/cb".to_string(),
-            "http://rp.example/cb".to_string(),
         ];
+        // The hatch lets the http redirect origin in; the frontchannel URI on it stays refused.
+        let mut c = client("fcl", AUTH_BASIC);
+        c.redirect_uris = strings(&["http://rp.example/cb"]);
+        c.frontchannel_logout_uri = Some("http://rp.example/fcl".to_string());
+        assert!(!store_accepts_with(&db, c, true).await);
         for method in [AUTH_NONE, AUTH_BASIC] {
             for uri in [
                 "https://app.example/fcl",

@@ -35,7 +35,7 @@ The identity backends compare like this:
 | Enterprise SAML SSO | yes | yes |
 | Mail | Kratos courier for flow mail, Forseti mailer for invites and claims | Forseti mailer for everything |
 | Audit of flow events | Kratos webhooks to the internal listener | written directly |
-| Config tooling | `forseti-config` verbs | none |
+| Config tooling | `forseti-config` verbs | `forseti-config check` for `config.toml` |
 | Existing Kratos identities | in place | no import; fresh installs |
 | How to get it | release tarballs, packages and the container image | build from source with `--no-default-features --features identity-native,oauth-ory` (or `,oauth-native`) |
 
@@ -348,7 +348,7 @@ Settings for the CIMD authorization shim at `GET /oauth2/authorize` (see [CIMD](
 
 | Key                        | Type     | Default          | Description                                                                                                                                                |
 |----------------------------|----------|------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `allow_private_targets`    | bool     | `false`          | Stand down the SSRF guard on outbound document fetches: allows `http://` and loopback/private-IP client_id and metadata URLs, so local fixture servers work in development and CI. **Never enable in production.** Forseti refuses to boot with it on when `[self].url` is production-shaped (`https` with any host except `localhost`, a loopback or private IPv4, or a loopback, unique-local or link-local IPv6), and `forseti-config check` reports it as FAIL. |
+| `allow_private_targets`    | bool     | `false`          | Stand down the SSRF guard on outbound document fetches: allows `http://` and loopback/private-IP client_id and metadata URLs, so local fixture servers work in development and CI. Also lets a client saved through Forseti register an `http` redirect URI on any host (see [App templates](#app-templates)). **Never enable in production.** Forseti refuses to boot with it on when `[self].url` is production-shaped (`https` with any host except `localhost`, a loopback or private IPv4, or a loopback, unique-local or link-local IPv6), and `forseti-config check` reports it as FAIL. |
 | `client_scope_extra`       | string[] | `[]`             | Scope entries every CIMD client's Hydra `scope` ceiling carries, after the built-in `openid offline offline_access` and before the document's `scope` and the request's allowlisted scopes. Each entry (whitespace-separated values count as separate scopes) is also on the [scope allowlist](#cimd-zero-config-client-onboarding) and applies to every resource; registry scopes are the per-resource source. Entries containing `*` are ignored. |
 | `allowed_client_hosts`     | string[] | `[]`             | When non-empty, only client_id URLs whose host matches an entry exactly (case-insensitive; subdomains do NOT match) may use the shim. Empty = open: any HTTPS client_id host is accepted, consent-gated, per the MCP open-client model. A client-vendor list (`["claude.ai"]`), not a per-resource list. |
 | `ip_rate_per_minute`       | u32      | `10`             | Per-IP rate limit on `GET /oauth2/authorize` — max requests per minute. In-memory, per-process. `0` disables this bucket.                                  |
@@ -373,7 +373,7 @@ The registry is a ceiling, not a grant: an audience only reaches a token when th
 
 #### Access-token claims from `metadata_admin`
 
-Some resource servers need a per-user value in the access token that no standard claim carries, such as forgejo-mcp, which reads the audience of the user's Forgejo Authorized Integration from `forgejo_aud`. This is the equivalent of Keycloak's user-attribute mapper or Auth0's `app_metadata` plus a custom claim: the value lives in the identity's `metadata_admin`, which only admins can write through Kratos's admin API, and the resource's [registry](#the-resource-registry-adminresources) row names the keys consent copies into tokens for that resource.
+Some resource servers need a per-user value in the access token that no standard claim carries, such as forgejo-mcp, which reads the audience of the user's Forgejo Authorized Integration from `forgejo_aud`. This is the equivalent of Keycloak's user-attribute mapper or Auth0's `app_metadata` plus a custom claim: the value lives in the identity's `metadata_admin`, which only operators can write, and the resource's [registry](#the-resource-registry-adminresources) row names the keys consent copies into tokens for that resource.
 
 Set them on the row (**Access-token claims**, on create or via **Edit** in the list), separated by spaces. Only Forseti-wide admins can set them: an org-scoped admin could otherwise route any user's operator-written metadata to their own resource server. Names are letters, digits, `_`, `-`, `.` and `:`, up to 64 characters and 10 per row; claims Hydra sets itself (`iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`, `client_id`, `scp`, `ext`) and the ID-token-only `nonce` and `at_hash` are refused.
 
@@ -385,7 +385,16 @@ oauth2:
     - forgejo_aud
 ```
 
-Set the value on an identity through the Kratos admin API. The patch below replaces the whole `metadata_admin`, so carry over any keys already in it:
+Set the value on an identity with `forseti set-resource-claim`, on every build. It reads the same `config.toml` as the server, writes one key and leaves the others alone, stores the value as a string, and accepts any key:
+
+```bash
+forseti set-resource-claim <id> forgejo_aud 'u:1:...'
+forseti set-resource-claim <id> forgejo_aud --remove
+```
+
+It prints one line and exits 0, or exits 1 when the identity doesn't exist or the write fails. Removing a key that isn't set exits 0 and says so.
+
+On a Kratos build the Kratos admin API works as well. The patch below replaces the whole `metadata_admin`, so carry over any keys already in it:
 
 ```bash
 curl -X PATCH http://kratos:4434/admin/identities/<id> -H 'Content-Type: application/json' \
@@ -396,7 +405,7 @@ A token carries a row's claims only when consent grants that resource as an audi
 
 #### Self-service resource claims
 
-Writing a value per user through the Kratos admin API doesn't scale past a handful of people. A registry row can instead let users set the value of one of its claims themselves, on **Settings > Resource accounts** (`/settings/resource-claims`). The user signs in at an upstream OIDC issuer, Forseti validates the ID token, derives the value from the token's `sub`, and writes `metadata_admin.<claim>` through the Kratos admin API, touching no other key. Users can't type a value in unverified: anyone who learns another user's value could otherwise act as them at the resource. Nothing from the upstream (tokens, profile) is stored.
+Writing a value per user by hand doesn't scale past a handful of people. A registry row can instead let users set the value of one of its claims themselves, on **Settings > Resource accounts** (`/settings/resource-claims`). The user signs in at an upstream OIDC issuer, Forseti validates the ID token, derives the value from the token's `sub`, and writes `metadata_admin.<claim>`, touching no other key. Users can't type a value in unverified: anyone who learns another user's value could otherwise act as them at the resource. Nothing from the upstream (tokens, profile) is stored.
 
 The case it's built for is forgejo-mcp. It reads the audience of the user's Forgejo Authorized Integration from `forgejo_aud`, and Forgejo generates that audience itself as `u:<forgejo-user-id>:<uuid>`. The user creates the integration in Forgejo, pastes the audience on the settings page and signs in at Forgejo; Forseti checks that the `u:<id>` part is the Forgejo account they signed in with, then stores the value.
 
@@ -418,11 +427,11 @@ The save writes one critical `admin.resource.claims_updated` audit row with the 
 
 **Who sees a row.** The settings page lists enabled rows with self-service configured. A row in the default org is visible to every user; a row in a named org only to that org's members. This gates the settings page and its link and remove actions only; consent copies claims without an org check.
 
-**Linking.** When the template has `{uuid}`, the submitted value must match the template. On the way back Forseti renders the template with the verified `sub` and the submitted UUID and compares the result to the submitted value; a mismatch says the account doesn't match. A `sub` that renders outside the claim-value characters or past 255 characters is refused. Users can link again to replace the value, or remove it (a JSON Patch `remove`, no round trip). Each outcome is audited: `resource.claim.linked` and `resource.claim.removed` (both critical) and `resource.claim.link_failed` with a `reason`, each with the resource, the claim and, once known, the upstream `sub`. As with admin-written values, a change reaches tokens on the client's next authorization.
+**Linking.** Only an account with a verified address can link: start and callback refuse an unverified one with "Account not active yet. Did you forget to verify your email address?" and a `resource.claim.link_failed` row with reason `address_unverified`. Removing a value needs no verified address. When the template has `{uuid}`, the submitted value must match the template. On the way back Forseti renders the template with the verified `sub` and the submitted UUID and compares the result to the submitted value; a mismatch says the account doesn't match. A `sub` that renders outside the claim-value characters or past 255 characters is refused. Users can link again to replace the value, or remove it (a JSON Patch `remove`, no round trip). Each outcome is audited: `resource.claim.linked` and `resource.claim.removed` (both critical) and `resource.claim.link_failed` with a `reason`, each with the resource, the claim and, once known, the upstream `sub`. As with admin-written values, a change reaches tokens on the client's next authorization.
 
 **Rate limits.** Starting a link is limited to 30 per 10 minutes per client IP and 10 per 10 minutes per identity, since each start fetches the issuer's discovery document. The callback has its own bucket of 60 per 10 minutes per client IP. Removing isn't limited. The numbers are fixed in code; client IPs follow [`[proxy]`](#proxy--reverse-proxy-trust).
 
-**Turning self-service off leaves values in place.** Values already linked stay in `metadata_admin` and keep reaching tokens for the row, and the row drops off the settings page, so users can't remove them anymore. Remove one by hand through the Kratos admin API (Kratos rejects a `remove` of a key that isn't there):
+**Turning self-service off leaves values in place.** Values already linked stay in `metadata_admin` and keep reaching tokens for the row, and the row drops off the settings page, so users can't remove them anymore. Remove one with `forseti set-resource-claim <id> forgejo_aud --remove`, or on a Kratos build through the Kratos admin API (Kratos rejects a `remove` of a key that isn't there):
 
 ```bash
 curl -X PATCH http://kratos:4434/admin/identities/<id> -H 'Content-Type: application/json' \
@@ -655,6 +664,8 @@ The two-tier code lives at `src/admin/mod.rs::require_admin` (Tier 1) and `src/a
 ### App templates
 
 `/admin/clients/new` shows a "Popular apps" group below the five base client types. Picking one (GitLab, Nextcloud, Grafana, …) pre-fills the create form for that app — redirect URIs, scope, token-endpoint auth method, PKCE, and any logout/webhook URLs — so you don't have to look up each app's OIDC quirks. The machine-to-machine type registers `client_credentials` only, with no response types and no redirect URIs. The edit form has a checkbox for `authorization_code`, `refresh_token`, `client_credentials` and the device code grant, plus the JWT bearer grant on the built-in OAuth build; saving keeps any other grant the client holds. The auth method select offers `private_key_jwt` on both builds, with a field for the client's public JWK Set (`jwks`), checked as on the built-in server (see [Clients](./operator-guide-native-oauth.md#clients)). Keys by URL (`jwks_uri`), `request_uris` and trusted issuers are built-in server only. On the Hydra build creating a `private_key_jwt` client shows no secret. Hydra keeps a stored client secret across a switch to `private_key_jwt`; it is not usable while the method is `private_key_jwt`. A `jwks` set through Hydra's admin API is checked only when a save changes it. A client whose `jwks_uri` was set through Hydra's admin API keeps it on save, and a save that adds a `jwks` to it is refused.
+
+On both builds the admin form accepts an `http` redirect URI only on `localhost`, `127.0.0.1` or `[::1]` (RFC 9700 section 2.6); any other `http` host needs `[oauth.cimd].allow_private_targets`, the development hatch. The check runs when a client is saved, so a stored client keeps working and is refused at its next save. Post-logout redirect URIs may use `http` on any host. On the Hydra build a client written through Hydra's admin API or its own registration endpoint follows Hydra's rules, not this one.
 
 The picker at `/admin/clients/new` is always the source of truth, but the bundled templates are:
 
@@ -1088,6 +1099,7 @@ hydra create client \
 
 - `skip_consent: true` in client metadata auto-grants consent without prompting. Set this only for clients the operator trusts to honor scope semantics (typically first-party apps).
 - Capture the printed `client_id` and `client_secret` and pass them to the downstream app's operator. (With DCR retired, Hydra's RFC 7592 management endpoints are gone — a `registration_access_token` has nothing to talk to; client changes go through the admin UI or the admin API.)
+- A client created through the `hydra` CLI or Hydra's admin API skips Forseti's checks, the `http` redirect URI rule included (see [App templates](#app-templates)).
 
 See [`integration-guide.md`](./integration-guide.md) for the downstream-app perspective on registration parameters.
 
@@ -1214,7 +1226,7 @@ CIMD ([Client ID Metadata Documents](https://datatracker.ietf.org/doc/draft-ietf
 **The shim: `GET /oauth2/authorize`.** Forseti's augmented discovery advertises this route as the `authorization_endpoint`. On each request:
 
 1. A `client_id` that is **not** an `https://` URL passes straight through — 302 to Hydra's real `/oauth2/auth` with the query string byte-identical. Pre-registered clients are unaffected.
-2. An `https://` URL `client_id` takes the CIMD path: fetch the document through the SSRF guard (https only, public IPs only re-checked at DNS resolution, no redirects, 5 s timeout, 64 KiB cap, 512-byte URL cap, no credentials/fragment in the URL), validate it (its `client_id` member must equal the request's `client_id` byte-for-byte; the client must be public: `token_endpoint_auth_methods_supported` is an array that lists `"none"`, or `token_endpoint_auth_method` is `"none"`, or the document has neither property; `grant_types` must include `authorization_code`, and only `authorization_code` and `refresh_token` are carried onto the Hydra client (claude.ai also lists `jwt-bearer`, which is ignored); `response_types` must include `code`, and the Hydra client gets `["code"]` only; every `redirect_uris` entry `https://` or loopback `http://`), match the request's `redirect_uri` against the document (exact, except loopback URIs match on any port per RFC 8252 §7.3), then create or update the matching Hydra client row and 302 into Hydra. Validation failures render a plain 400 naming the reason — never a redirect, because the redirect URI isn't trusted yet.
+2. An `https://` URL `client_id` takes the CIMD path: fetch the document through the SSRF guard (https only, public IPs only re-checked at DNS resolution, no redirects, 5 s timeout, 64 KiB cap, 512-byte URL cap, no credentials/fragment in the URL), validate it (its `client_id` member must equal the request's `client_id` byte-for-byte; the client must be public: `token_endpoint_auth_methods_supported` is an array that lists `"none"`, or, when that property is absent or not an array of strings, `token_endpoint_auth_method` is `"none"` or absent; an array without `"none"` is refused whatever the singular says; `grant_types` must include `authorization_code`, and only `authorization_code` and `refresh_token` are carried onto the Hydra client (claude.ai also lists `jwt-bearer`, which is ignored); `response_types` must include `code`, and the Hydra client gets `["code"]` only; every `redirect_uris` entry `https://` or loopback `http://`), match the request's `redirect_uri` against the document (exact, except loopback URIs match on any port per RFC 8252 §7.3), then create or update the matching Hydra client row and 302 into Hydra. Validation failures render a plain 400 naming the reason — never a redirect, because the redirect URI isn't trusted yet.
 
 Documents that pass validation are cached in-process (1024 entries, keyed by the request's `client_id`, TTL from `Cache-Control: max-age` clamped to [60 s, 24 h], 300 s default, single-flight per `client_id`). Only a `200` response is a document. When a refetch fails with a network error, a timeout or any other status, the last valid copy is served for up to 1 h past its TTL; a document that fails validation is never cached or served stale. Such a document is fetched again on every authorization request that names it, for a registered client too (the global first-sighting limit only counts unregistered ones); the per-IP limits on `/oauth2/authorize` bound how often. A warm path skips the Hydra admin calls entirely when the document hash is unchanged and the redirect URI is already registered — the common repeat visit is cache hit → redirect, no writes.
 

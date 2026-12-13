@@ -53,9 +53,11 @@ The choice is made at compile time with cargo features; a binary carries exactly
 | **Self-service flows** | Login, registration, verification, recovery, settings, logout | The same flows, with [differences](docs/operator-guide-native.md#differs-from-the-kratos-build): 15-minute settings, recovery and verification flows, the current password on a password change, sessions ended at recovery code entry, an address change pending until its code is entered, same-origin `return_to` only, browser flows only (no API clients or session tokens), codes instead of links |
 | **Second factors** | TOTP, backup codes, WebAuthn security keys | The same; backup codes are shown once and only with TOTP or a security key, ten per set; a TOTP code works once; an authenticator is disabled after 100 consecutive failures |
 | **Passwordless sign-in** | Passkeys, email codes | Passkeys (no email codes) |
-| **Upstream sign-in** | Every provider Kratos supports | OpenID Connect providers and GitHub (no Apple) |
+| **Identity schema** | Yours, with any traits | Fixed: one email address, first and last name, language |
+| **Upstream sign-in** | Every provider Kratos supports | OpenID Connect providers and GitHub (no Apple), fewer options per provider |
 | **Enterprise SAML SSO** *(licensed)* | Yes | Yes |
-| **Mail** | Kratos courier for flow mail, Forseti for invites | Forseti for everything |
+| **Mail** | Kratos courier for flow mail, Forseti for invites | Forseti for everything, fixed English plain text |
+| **Kratos APIs and flow hooks** | Kratos's session and admin APIs, operator-defined flow hooks | None: `/admin`, the `forseti` CLI and fixed flows |
 | **Config tooling** | `forseti-config` lints and edits the Ory config files | Nothing to lint: it's all in `config.toml` |
 | **Existing Kratos identities** | Stay where they are | No import; fresh installs only |
 | **How you get it** | Release tarballs, packages, container image | Build from source: `--no-default-features --features identity-native,oauth-ory` |
@@ -72,7 +74,8 @@ That table is the identity side. The OAuth side:
 | **Revocation, introspection** | Yes | Yes; introspection on the internal listener |
 | **CIMD (MCP clients onboarding themselves)** | Yes | Yes |
 | **Signing key rotation** | Through Hydra | `forseti rotate-oauth-key`, `forseti remove-oauth-key` |
-| **Access tokens** | JWT, `typ: JWT` | JWT, `typ: at+jwt` (RFC 9068) |
+| **Access tokens** | JWT, `typ: JWT`, or opaque when Hydra is set to it | JWT only, `typ: at+jwt` (RFC 9068) |
+| **Token hooks, Hydra's admin API** | Yes | No |
 | **Request objects** | Yes; `organization_id`, `idp_hint` and `resource` inside one are not read | Signed only (RS256, ES256) |
 | **`/hydra` front proxy** | Yes | No |
 | **Existing Hydra clients and consents** | Stay where they are | No import; fresh installs only |
@@ -80,7 +83,7 @@ That table is the identity side. The OAuth side:
 
 The native backends are new in the 0.2 series, and they're my code, not Ory's. The argument under [Why Forseti](#why-forseti) (your auth load sits on Ory's engines) only holds for the side that stays on Ory. What you get in return is a service less to run, configure and back up per side.
 
-If you need sign-in by emailed code, Apple sign-in or another provider that's neither OpenID Connect nor GitHub, or you already have identities in Kratos, stay on Kratos. The built-in OAuth server serves the authorization code flow with PKCE, refresh tokens, userinfo, discovery, JWKS, CIMD, the device grant behind Linux PAM sign-in, the `client_credentials` and JWT bearer grants, `private_key_jwt` client authentication, signed request objects, revocation, introspection, RP-initiated and back-channel logout, and signing key rotation (`forseti rotate-oauth-key`). It doesn't have the `/hydra` front proxy, and it doesn't import Hydra clients or consents. If you need any of those, or already run Hydra, stay on Hydra. Setup for each: [Kratos](docs/operator-guide-kratos.md), [native identity](docs/operator-guide-native.md), [built-in OAuth](docs/operator-guide-native-oauth.md).
+If you need sign-in by emailed code, Apple sign-in or another provider that's neither OpenID Connect nor GitHub, your own identity schema, Kratos's APIs or flow hooks, or you already have identities in Kratos, stay on Kratos. The built-in OAuth server serves the authorization code flow with PKCE, refresh tokens, userinfo, discovery, JWKS, CIMD, the device grant behind Linux PAM sign-in, the `client_credentials` and JWT bearer grants, `private_key_jwt` client authentication, signed request objects, revocation, introspection, RP-initiated and back-channel logout, and signing key rotation (`forseti rotate-oauth-key`). It doesn't have the `/hydra` front proxy, opaque access tokens, token hooks or Hydra's admin API, and it doesn't import Hydra clients or consents. If you need any of those, or already run Hydra, stay on Hydra. Setup for each: [Kratos](docs/operator-guide-kratos.md), [native identity](docs/operator-guide-native.md), [built-in OAuth](docs/operator-guide-native-oauth.md).
 
 ## Authorizing MCP servers
 

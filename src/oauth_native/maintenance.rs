@@ -30,8 +30,6 @@ pub(crate) const INTERVAL: Duration = Duration::from_secs(60 * 60);
 const GRACE: chrono::Duration = chrono::Duration::days(1);
 /// Expired codes stay this long, used ones too, so a replay is still recognised.
 const CODE_GRACE: chrono::Duration = chrono::Duration::hours(1);
-/// Used refresh tokens stay this long after use, so a replay still revokes the family.
-const USED_REFRESH_GRACE: chrono::Duration = chrono::Duration::days(7);
 /// Denylisted access tokens stay this long past the expiry stored with them.
 const REVOKED_TOKEN_GRACE: chrono::Duration = chrono::Duration::hours(1);
 /// A superseded remembered grant stays until every access token naming it has expired; a code
@@ -111,7 +109,6 @@ pub(crate) async fn prune(
     let now_s = rfc3339(now);
     let grace = rfc3339(now - GRACE);
     let code_grace = rfc3339(now - CODE_GRACE);
-    let used_refresh_grace = rfc3339(now - USED_REFRESH_GRACE);
     let revoked_grace = rfc3339(now - REVOKED_TOKEN_GRACE);
     let retired_key_grace = rfc3339(now - retired_key_grace);
     let superseded_grace = rfc3339(now - SUPERSEDED_GRANT_GRACE);
@@ -129,15 +126,8 @@ pub(crate) async fn prune(
                 .filter(oauth_authorization_codes::expires_at.lt(&code_grace)),
         )
         .execute(c)?;
-        let expired_unused = diesel::delete(
-            oauth_refresh_tokens::table
-                .filter(oauth_refresh_tokens::used_at.is_null())
-                .filter(oauth_refresh_tokens::expires_at.le(&now_s)),
-        )
-        .execute(c)?;
-        let used = diesel::delete(
-            oauth_refresh_tokens::table
-                .filter(oauth_refresh_tokens::used_at.lt(&used_refresh_grace)),
+        let refresh_tokens = diesel::delete(
+            oauth_refresh_tokens::table.filter(oauth_refresh_tokens::expires_at.le(&now_s)),
         )
         .execute(c)?;
         let grants = diesel::delete(
@@ -238,7 +228,7 @@ pub(crate) async fn prune(
             flows,
             sessions,
             codes,
-            refresh_tokens: expired_unused + used,
+            refresh_tokens,
             grants,
             revoked_tokens,
             device_codes,
@@ -607,7 +597,7 @@ mod tests {
                 "r-live",
                 "r-unused-live",
                 "r-used-6d",
-                "r-used-6d-expired"
+                "r-used-8d"
             ]
         );
         assert_eq!(

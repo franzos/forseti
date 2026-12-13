@@ -89,6 +89,10 @@ pub fn router() -> Router<AppState> {
             get(identities::reset_second_factors_confirm).post(identities::reset_second_factors),
         )
         .route(
+            "/admin/identities/{id}/remove-password",
+            get(identities::remove_password_confirm).post(identities::remove_password),
+        )
+        .route(
             "/admin/identities/{id}/delete",
             get(identities::delete_confirm).post(identities::delete),
         )

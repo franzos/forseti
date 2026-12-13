@@ -380,6 +380,8 @@ pub(super) struct Submission<'a> {
     /// verification flow when the browser holds one.
     pub(super) session: Option<SessionRow>,
     pub(super) device: Device<'a>,
+    /// The session token the request's cookie carries, live or not.
+    pub(super) session_token: Option<String>,
 }
 
 /// What a per-kind submit asks the route to do.
@@ -428,8 +430,13 @@ pub(super) enum AfterEffect {
         identity_id: String,
         session_id: String,
     },
-    /// A mailed code reset a never-verified identity: end its OP sessions and grants everywhere.
-    AccountReset { identity_id: String },
+    /// A mailed code reset a never-verified identity and gave its address to `identity_id`: delete
+    /// `previous_id` as an account deletion does.
+    AccountReset {
+        previous_id: String,
+        identity_id: String,
+        email: String,
+    },
 }
 
 /// The dispatcher's answer to a submit.
@@ -1490,6 +1497,7 @@ impl NativeBackend {
             form,
             session,
             device,
+            session_token: self.session_token(cookie),
         };
         Ok(Dispatch::Done(dispatch(self, kind, submission).await?))
     }

@@ -229,6 +229,10 @@ impl IdentityBackend for KratosBackend {
         kratos::admin_reset_second_factors(&self.clients, id).await
     }
 
+    async fn admin_remove_password(&self, id: &str) -> Result<bool> {
+        kratos::admin_remove_password(&self.clients, id).await
+    }
+
     async fn admin_create_recovery_code(&self, identity_id: &str) -> Result<RecoveryCode> {
         kratos::admin_create_recovery_code(&self.clients, identity_id).await
     }

@@ -143,6 +143,20 @@ pub async fn run_cli() -> anyhow::Result<()> {
                 .await;
             std::process::exit(code);
         }
+        Some(Cmd::SetResourceClaim {
+            id,
+            key,
+            value,
+            remove: _,
+        }) => {
+            let cfg = config::AppConfig::load()?;
+            let db = bootstrap_db(&cfg).await?;
+            let identity_backend = cli_identity(&cfg, &db);
+            let code =
+                identity::set_resource_claim_cli(&identity_backend, &id, &key, value.as_deref())
+                    .await;
+            std::process::exit(code);
+        }
         Some(Cmd::PosixReconcile) => {
             let cfg = config::AppConfig::load()?;
             let db = bootstrap_db(&cfg).await?;

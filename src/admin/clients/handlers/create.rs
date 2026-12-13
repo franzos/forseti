@@ -22,7 +22,9 @@ use crate::state::AppState;
 
 use super::list::ListQuery;
 use crate::admin::clients::app_templates::AppTemplate;
-use crate::admin::clients::form::{BadLifespanLine, ClientForm, check_keys, lists_auth_method};
+use crate::admin::clients::form::{
+    BadLifespanLine, ClientForm, check_keys, check_redirect_uris, lists_auth_method,
+};
 use crate::admin::clients::presets::{ClientTypeCard, Preset, picker_cards};
 use crate::admin::clients::scope::{constrain_org_scoped_client, resolve_create_target_org};
 
@@ -366,9 +368,11 @@ pub async fn create(
     if let Err(msg) = constrain_org_scoped_client(&state, &scope, &mut payload, None).await {
         return rerender(msg);
     }
-    // The native store checks the keys itself.
+    // The native store checks the keys and redirect URIs itself.
     if cfg!(feature = "oauth-ory")
-        && let Err(e) = check_keys(&payload, None)
+        && let Err(e) = check_keys(&payload, None).and_then(|()| {
+            check_redirect_uris(&payload, state.cfg.oauth.cimd.allow_private_targets)
+        })
     {
         return rerender(lookup_with_error(
             &ctx.locale,

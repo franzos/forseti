@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -1192,18 +1193,38 @@ pub(crate) fn redact_uri(uri: &str) -> String {
 // Rendering + dispatch.
 // ---------------------------------------------------------------------------
 
-pub(crate) fn print_finding(f: &Finding) {
+const NOT_IN_USE: &str = "[ -- ]";
+
+fn write_findings(
+    out: &mut impl Write,
+    findings: &[Finding],
+    total_warn: &mut usize,
+    total_fail: &mut usize,
+) -> std::io::Result<()> {
+    for f in findings {
+        match f.severity {
+            Severity::Warn => *total_warn += 1,
+            Severity::Fail => *total_fail += 1,
+            Severity::Ok => {}
+        }
+        write_finding(out, f)?;
+    }
+    Ok(())
+}
+
+fn write_finding(out: &mut impl Write, f: &Finding) -> std::io::Result<()> {
     if f.severity == Severity::Ok {
-        println!("  {} {} = {}", f.severity.marker(), f.key, f.current);
+        writeln!(out, "  {} {} = {}", f.severity.marker(), f.key, f.current)
     } else {
-        println!(
+        writeln!(
+            out,
             "  {} {} = {} (recommended: {})\n         {}",
             f.severity.marker(),
             f.key,
             f.current,
             f.recommended,
             f.impact
-        );
+        )
     }
 }
 
@@ -1249,38 +1270,74 @@ pub(crate) fn resolve_forseti_toml_path(flag: Option<&Path>) -> Option<PathBuf> 
         .then(|| PathBuf::from(DEFAULT_FORSETI_TOML))
 }
 
+type Resolved = Result<(PathBuf, String), String>;
+
+fn resolve_axes(paths: &PathArgs) -> (Resolved, Resolved) {
+    (
+        resolve_config_path(
+            paths.kratos.as_deref(),
+            DEFAULT_KRATOS,
+            "Kratos",
+            "--kratos",
+            ENV_KRATOS,
+        ),
+        resolve_config_path(
+            paths.hydra.as_deref(),
+            DEFAULT_HYDRA,
+            "Hydra",
+            "--hydra",
+            ENV_HYDRA,
+        ),
+    )
+}
+
 pub(crate) fn check(args: &CheckArgs) -> i32 {
-    let strict = args.strict;
+    let (kratos, hydra) = resolve_axes(&args.paths);
+    let forseti_toml = resolve_forseti_toml_path(args.paths.forseti_config.as_deref());
+    run_check(
+        &mut std::io::stdout(),
+        kratos,
+        hydra,
+        forseti_toml.as_deref(),
+        args.strict,
+    )
+    .unwrap_or(1)
+}
 
-    let kratos = resolve_config_path(
-        args.paths.kratos.as_deref(),
-        DEFAULT_KRATOS,
-        "Kratos",
-        "--kratos",
-        ENV_KRATOS,
-    );
-    let hydra = resolve_config_path(
-        args.paths.hydra.as_deref(),
-        DEFAULT_HYDRA,
-        "Hydra",
-        "--hydra",
-        ENV_HYDRA,
-    );
-
+fn run_check(
+    out: &mut impl Write,
+    kratos: Resolved,
+    hydra: Resolved,
+    forseti_toml: Option<&Path>,
+    strict: bool,
+) -> std::io::Result<i32> {
     let mut total_warn = 0usize;
     let mut total_fail = 0usize;
 
-    let forseti_doc = match resolve_forseti_toml_path(args.paths.forseti_config.as_deref()) {
-        Some(p) => match load_forseti_toml(&p) {
-            Ok(doc) => Some(doc),
-            Err(e) => {
-                total_fail += 1;
-                println!("== Forseti config ({}) ==", p.display());
-                println!("  {} could not read/parse: {e}", Severity::Fail.marker());
-                println!();
-                None
-            }
-        },
+    let forseti_doc = match forseti_toml {
+        Some(p) => {
+            writeln!(out, "== Forseti config ({}) ==", p.display())?;
+            let doc = match load_forseti_toml(p) {
+                Ok(doc) => {
+                    let mut findings = check_forseti_placeholders(&doc);
+                    findings.extend(check_forseti_webhook_length(&doc));
+                    findings.extend(check_forseti_cimd_private_targets(&doc));
+                    write_findings(out, &findings, &mut total_warn, &mut total_fail)?;
+                    Some(doc)
+                }
+                Err(e) => {
+                    total_fail += 1;
+                    writeln!(
+                        out,
+                        "  {} could not read/parse: {e}",
+                        Severity::Fail.marker()
+                    )?;
+                    None
+                }
+            };
+            writeln!(out)?;
+            doc
+        }
         None => None,
     };
 
@@ -1291,15 +1348,14 @@ pub(crate) fn check(args: &CheckArgs) -> i32 {
         let (path, source) = match resolved {
             Ok(r) => r,
             Err(msg) => {
-                total_fail += 1;
-                println!("== {label} ==");
-                println!("  {} {msg}", Severity::Fail.marker());
-                println!();
+                writeln!(out, "== {label} ==")?;
+                writeln!(out, "  {NOT_IN_USE} not in use. {msg}")?;
+                writeln!(out)?;
                 continue;
             }
         };
 
-        println!("== {label} ({} — {source}) ==", path.display());
+        writeln!(out, "== {label} ({} — {source}) ==", path.display())?;
         match load_yaml(&path) {
             Ok(root) => {
                 let mut findings = checker(&root);
@@ -1311,36 +1367,24 @@ pub(crate) fn check(args: &CheckArgs) -> i32 {
                     findings.extend(check_oidc_providers(&root, config_dir));
                     if let Some(doc) = &forseti_doc {
                         findings.extend(check_forseti_crosslink(&root, doc));
-                        findings.extend(check_forseti_placeholders(doc));
-                        findings.extend(check_forseti_webhook_length(doc));
-                        findings.extend(check_forseti_cimd_private_targets(doc));
                     }
                 }
-                for f in &findings {
-                    match f.severity {
-                        Severity::Warn => total_warn += 1,
-                        Severity::Fail => total_fail += 1,
-                        Severity::Ok => {}
-                    }
-                }
-                for f in &findings {
-                    print_finding(f);
-                }
+                write_findings(out, &findings, &mut total_warn, &mut total_fail)?;
             }
             Err(e) => {
                 total_fail += 1;
-                println!("  {} could not read/parse: {e}", Severity::Fail.marker());
+                writeln!(
+                    out,
+                    "  {} could not read/parse: {e}",
+                    Severity::Fail.marker()
+                )?;
             }
         }
-        println!();
+        writeln!(out)?;
     }
 
-    println!("Summary: {total_fail} FAIL, {total_warn} WARN");
-    if total_fail > 0 || (strict && total_warn > 0) {
-        1
-    } else {
-        0
-    }
+    writeln!(out, "Summary: {total_fail} FAIL, {total_warn} WARN")?;
+    Ok(i32::from(total_fail > 0 || (strict && total_warn > 0)))
 }
 
 pub(crate) fn state_marker(state: &str) -> &'static str {
@@ -1356,74 +1400,70 @@ pub(crate) fn state_marker(state: &str) -> &'static str {
     }
 }
 
-/// `config status [--json]`: same file resolution as `check` (kratos/hydra
-/// required-resolvable, forseti.toml optional), rendered either as a text
-/// table grouped by `Setting.group` or as JSON. Exits non-zero only when
-/// kratos.yml/hydra.yml can't be resolved/read — the settings themselves
-/// are reported regardless of their state.
+/// `config status [--json]`: same file resolution as `check`, rendered either
+/// as a text table grouped by `Setting.group` or as JSON. An Ory file that is
+/// neither passed nor present is reported as not in use; exits non-zero only
+/// when a resolved kratos.yml/hydra.yml can't be read.
 pub(crate) fn status(paths: &PathArgs, json: bool) -> i32 {
-    let kratos_path = match resolve_config_path(
-        paths.kratos.as_deref(),
-        DEFAULT_KRATOS,
-        "Kratos",
-        "--kratos",
-        ENV_KRATOS,
-    ) {
-        Ok((p, _)) => p,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return 1;
-        }
+    let (kratos, hydra) = resolve_axes(paths);
+    let forseti_toml = resolve_forseti_toml_path(paths.forseti_config.as_deref());
+    run_status(
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+        kratos,
+        hydra,
+        forseti_toml.as_deref(),
+        json,
+    )
+    .unwrap_or(1)
+}
+
+fn run_status(
+    out: &mut impl Write,
+    err: &mut impl Write,
+    kratos: Resolved,
+    hydra: Resolved,
+    forseti_toml: Option<&Path>,
+    json: bool,
+) -> std::io::Result<i32> {
+    let mut not_in_use = Vec::new();
+    let Some((kratos_root, kratos_path)) = load_axis(err, &mut not_in_use, "Kratos", kratos)?
+    else {
+        return Ok(1);
     };
-    let hydra_path = match resolve_config_path(
-        paths.hydra.as_deref(),
-        DEFAULT_HYDRA,
-        "Hydra",
-        "--hydra",
-        ENV_HYDRA,
-    ) {
-        Ok((p, _)) => p,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return 1;
-        }
+    let Some((hydra_root, _)) = load_axis(err, &mut not_in_use, "Hydra", hydra)? else {
+        return Ok(1);
     };
 
-    let kratos_root = match load_yaml(&kratos_path) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("{}: {e}", kratos_path.display());
-            return 1;
-        }
-    };
-    let hydra_root = match load_yaml(&hydra_path) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("{}: {e}", hydra_path.display());
-            return 1;
-        }
-    };
-
-    let forseti_doc = resolve_forseti_toml_path(paths.forseti_config.as_deref())
-        .and_then(|p| load_forseti_toml(&p).ok());
+    let forseti_doc = forseti_toml.and_then(|p| load_forseti_toml(p).ok());
 
     let config_dir = kratos_path
-        .parent()
+        .as_deref()
+        .and_then(Path::parent)
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let statuses = catalog::status_of(&kratos_root, &hydra_root, forseti_doc.as_ref(), config_dir);
 
     if json {
+        for line in &not_in_use {
+            writeln!(err, "{line}")?;
+        }
         match serde_json::to_string_pretty(&statuses) {
-            Ok(s) => println!("{s}"),
+            Ok(s) => writeln!(out, "{s}")?,
             Err(e) => {
-                eprintln!("error: {e}");
-                return 1;
+                writeln!(err, "error: {e}")?;
+                return Ok(1);
             }
         }
-        return 0;
+        return Ok(0);
     }
 
+    for line in &not_in_use {
+        writeln!(out, "{line}")?;
+    }
+    if !not_in_use.is_empty() {
+        writeln!(out)?;
+    }
     let mut current_group: Option<&str> = None;
     for setting in catalog::SETTINGS {
         let Some(s) = statuses.iter().find(|s| s.key == setting.key) else {
@@ -1431,21 +1471,45 @@ pub(crate) fn status(paths: &PathArgs, json: bool) -> i32 {
         };
         if current_group != Some(setting.group) {
             if current_group.is_some() {
-                println!();
+                writeln!(out)?;
             }
-            println!("== {} ==", setting.group);
+            writeln!(out, "== {} ==", setting.group)?;
             current_group = Some(setting.group);
         }
-        println!(
+        writeln!(
+            out,
             "  {} {:<24} {:<32} [{}] {}",
             state_marker(&s.state),
             setting.key,
             setting.title,
             setting.targets.join(", "),
             s.detail
-        );
+        )?;
     }
-    0
+    Ok(0)
+}
+
+/// An unresolved axis is `Value::Null` and a not-in-use line; `None` when a
+/// resolved file can't be read.
+fn load_axis(
+    err: &mut impl Write,
+    not_in_use: &mut Vec<String>,
+    label: &str,
+    resolved: Resolved,
+) -> std::io::Result<Option<(Value, Option<PathBuf>)>> {
+    match resolved {
+        Ok((path, _)) => match load_yaml(&path) {
+            Ok(v) => Ok(Some((v, Some(path)))),
+            Err(e) => {
+                writeln!(err, "{}: {e}", path.display())?;
+                Ok(None)
+            }
+        },
+        Err(msg) => {
+            not_in_use.push(format!("{NOT_IN_USE} {label} not in use. {msg}"));
+            Ok(Some((Value::Null, None)))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2324,6 +2388,97 @@ secrets:
 
     fn unique_tmp_dir(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("forseti-check-{}-{label}", std::process::id()))
+    }
+
+    fn absent(label: &str, flag: &str, env: &str) -> Resolved {
+        resolve_config_path(None, "does/not/exist.yml", label, flag, env)
+    }
+
+    fn write_forseti_toml(label: &str, body: &str) -> PathBuf {
+        let dir = unique_tmp_dir(label);
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, body).expect("write config.toml");
+        path
+    }
+
+    fn run_check_captured(
+        kratos: Resolved,
+        hydra: Resolved,
+        forseti_toml: Option<&Path>,
+    ) -> (i32, String) {
+        let mut out = Vec::new();
+        let code = run_check(&mut out, kratos, hydra, forseti_toml, false).expect("write to vec");
+        (code, String::from_utf8(out).expect("utf-8 output"))
+    }
+
+    #[test]
+    fn check_without_ory_files_and_a_clean_config_toml_exits_0() {
+        let path = write_forseti_toml("no-ory-clean", "[self]\nurl = \"http://localhost:8080\"\n");
+        let (code, out) = run_check_captured(
+            absent("Kratos", "--kratos", ENV_KRATOS),
+            absent("Hydra", "--hydra", ENV_HYDRA),
+            Some(&path),
+        );
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("Summary: 0 FAIL, 0 WARN"), "{out}");
+    }
+
+    #[test]
+    fn check_without_ory_files_still_lints_config_toml() {
+        let path = write_forseti_toml(
+            "no-ory-placeholder",
+            "[audit]\nwebhook_token = \"dev-playground-token-change-me\"\n",
+        );
+        let (code, out) = run_check_captured(
+            absent("Kratos", "--kratos", ENV_KRATOS),
+            absent("Hydra", "--hydra", ENV_HYDRA),
+            Some(&path),
+        );
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.lines()
+                .any(|l| l.contains("[FAIL]") && l.contains("audit.webhook_token =")),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn check_with_an_explicit_missing_kratos_fails() {
+        let kratos = resolve_config_path(
+            Some(Path::new("/does/not/exist/kratos.yml")),
+            DEFAULT_KRATOS,
+            "Kratos",
+            "--kratos",
+            ENV_KRATOS,
+        );
+        let (code, out) = run_check_captured(kratos, absent("Hydra", "--hydra", ENV_HYDRA), None);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("Summary: 1 FAIL"), "{out}");
+    }
+
+    #[test]
+    fn status_without_ory_files_names_both_axes_as_not_in_use() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_status(
+            &mut out,
+            &mut err,
+            absent("Kratos", "--kratos", ENV_KRATOS),
+            absent("Hydra", "--hydra", ENV_HYDRA),
+            None,
+            false,
+        )
+        .expect("write to vec");
+        let out = String::from_utf8(out).expect("utf-8 output");
+        assert_eq!(code, 0, "{out}");
+        for label in ["Kratos", "Hydra"] {
+            assert!(
+                out.lines()
+                    .any(|l| l.contains(label) && l.contains("not in use")),
+                "{label}: {out}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------

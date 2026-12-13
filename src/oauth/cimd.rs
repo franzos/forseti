@@ -418,7 +418,7 @@ fn supported_grant_types(requested: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")
 }
 

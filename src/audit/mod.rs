@@ -156,6 +156,7 @@ pub mod action {
     pub const ADMIN_IDENTITY_DELETED: &str = "admin.identity.deleted";
     pub const ADMIN_IDENTITY_RECOVERY_CODE_MINTED: &str = "admin.identity.recovery_code_minted";
     pub const ADMIN_IDENTITY_SECOND_FACTORS_RESET: &str = "admin.identity.second_factors_reset";
+    pub const ADMIN_IDENTITY_PASSWORD_REMOVED: &str = "admin.identity.password_removed";
     /// Hand-rolled "claim this email" flow has deleted an unverified
     /// identity that previously held a desired email address. Emitted at
     /// `critical` severity because it's a destructive identity-deletion

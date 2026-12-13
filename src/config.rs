@@ -1144,7 +1144,6 @@ pub struct IdentityConfig {
     pub login_identifier_rate_per_15m: u32,
     /// Self-registration: password and passkey sign-up and provider sign-up for an address without
     /// an account. Off, accounts come only from SAML just-in-time sign-in.
-    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
     #[serde(default = "default_registration_enabled")]
     pub registration_enabled: bool,
     /// Upstream sign-in providers, `[[identity.oidc_providers]]`.
@@ -2951,6 +2950,8 @@ mod tests {
         assert_parses_cleanly("config.ci.native.toml");
         #[cfg(all(feature = "identity-native", feature = "oauth-native"))]
         assert_parses_cleanly("config.ci.native-oauth.toml");
+        #[cfg(all(feature = "identity-ory", feature = "oauth-native"))]
+        assert_parses_cleanly("config.ci.kratos-native-oauth.toml");
     }
 
     #[test]

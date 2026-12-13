@@ -628,10 +628,6 @@ pub(super) async fn accept_login(
             return Err(Abort::Refused(ChallengeError::Used));
         }
         if let Some(session) = &session {
-            diesel::delete(
-                oauth_login_sessions::table.filter(oauth_login_sessions::expires_at.le(&now)),
-            )
-            .execute(c)?;
             diesel::insert_into(oauth_login_sessions::table)
                 .values(session)
                 .on_conflict(oauth_login_sessions::sid)

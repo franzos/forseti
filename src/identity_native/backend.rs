@@ -285,6 +285,15 @@ impl IdentityBackend for NativeBackend {
         Ok(reset)
     }
 
+    /// The identity's address gets a notice when the password went.
+    async fn admin_remove_password(&self, id: &str) -> Result<bool> {
+        let removed = store::remove_password(&self.db, id).await?;
+        if removed && let Some(row) = store::row_by_id(&self.db, id).await? {
+            self.queue_notice(&row, mail::Notice::PasswordChanged).await;
+        }
+        Ok(removed)
+    }
+
     async fn admin_create_recovery_code(&self, identity_id: &str) -> Result<RecoveryCode> {
         self.admin_recovery_code(identity_id).await
     }

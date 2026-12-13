@@ -201,8 +201,9 @@ async fn client_authentication_failures_are_401() {
             .unwrap();
         let a = send(&app, req).await;
         assert_error(&a, StatusCode::UNAUTHORIZED, "invalid_client");
-        assert!(
-            a.headers.contains_key(header::WWW_AUTHENTICATE),
+        assert_eq!(
+            a.headers[header::WWW_AUTHENTICATE],
+            "Basic realm=\"oauth2\"",
             "{malformed}"
         );
     }
@@ -217,8 +218,9 @@ async fn client_authentication_failures_are_401() {
     ] {
         let a = post_token(&app, &code_form(&code, &extra), None).await;
         assert_error(&a, StatusCode::UNAUTHORIZED, "invalid_client");
-        assert!(
-            !a.headers.contains_key(header::WWW_AUTHENTICATE),
+        assert_eq!(
+            a.headers[header::WWW_AUTHENTICATE],
+            "Basic realm=\"oauth2\"",
             "{extra:?}"
         );
     }
@@ -688,7 +690,10 @@ async fn public_client_gets_invalid_client() {
     let grant = [("grant_type", "client_credentials")];
     let a = post_token(&app, &form(&[grant[0], ("client_id", "pub")]), None).await;
     assert_error(&a, StatusCode::UNAUTHORIZED, "invalid_client");
-    assert!(!a.headers.contains_key(header::WWW_AUTHENTICATE));
+    assert_eq!(
+        a.headers[header::WWW_AUTHENTICATE],
+        "Basic realm=\"oauth2\""
+    );
     let a = post_token(&app, &form(&grant), Some(("pub", "pub-secret"))).await;
     assert_error(&a, StatusCode::UNAUTHORIZED, "invalid_client");
     assert_eq!(

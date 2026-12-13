@@ -848,6 +848,40 @@ pub async fn admin_reset_second_factors(
     Ok(reset)
 }
 
+/// Kratos's reason for a 400 on the delete; `send` drops the body, so it is matched on the status.
+const LAST_FIRST_FACTOR: &str = "You cannot remove the last first factor credential.";
+
+/// Revoke all of the identity's sessions, delete its `password` credential, then revoke the
+/// sessions again. Nothing is called past the fetch without a password. Kratos refuses the last
+/// first factor after the first revoke, which leaves the identity signed out.
+pub async fn admin_remove_password(clients: &KratosClients, id: &str) -> Result<bool> {
+    let identity = Identity::from(read_identity(clients, id).await?);
+    if !identity
+        .credentials
+        .as_ref()
+        .is_some_and(|c| c.contains_key("password"))
+    {
+        return Ok(false);
+    }
+    admin_revoke_identity_sessions(clients, id).await?;
+    let req = clients.kratos_admin.request(
+        Method::DELETE,
+        &format!("{}/credentials/password", identity_path(id)),
+    );
+    match send(req).await {
+        Ok(_) => {}
+        Err(e) if e.is_not_found() => return Ok(false),
+        Err(CallError::Status(StatusCode::BAD_REQUEST)) => anyhow::bail!(
+            "kratos admin delete_identity_credentials (password) refused: {LAST_FIRST_FACTOR}"
+        ),
+        Err(e) => anyhow::bail!("kratos admin delete_identity_credentials (password) failed: {e}"),
+    }
+    admin_revoke_identity_sessions(clients, id)
+        .await
+        .context("removed [password]")?;
+    Ok(true)
+}
+
 /// List the ids of every identity schema registered with Kratos. The admin
 /// configuration page surfaces these so operators can see which schemas
 /// drive registration / profile shape. Unpaged; Kratos returns the full set in one page.

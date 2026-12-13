@@ -111,19 +111,17 @@ pub(super) fn invalid_request(description: &'static str) -> Response {
     json_error(StatusCode::BAD_REQUEST, "invalid_request", description)
 }
 
-/// RFC 6749 section 5.2: 401, with a `WWW-Authenticate` challenge when the client tried Basic.
-fn invalid_client(basic: bool) -> Response {
+/// RFC 6749 section 5.2 with RFC 9110 section 15.5.2: a 401 always carries a challenge.
+fn invalid_client() -> Response {
     let mut resp = json_error(
         StatusCode::UNAUTHORIZED,
         "invalid_client",
         "client authentication failed",
     );
-    if basic {
-        resp.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            HeaderValue::from_static(BASIC_CHALLENGE),
-        );
-    }
+    resp.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static(BASIC_CHALLENGE),
+    );
     resp
 }
 
@@ -237,14 +235,14 @@ fn presented(headers: &HeaderMap, form: &Form) -> Result<Presented, Response> {
                 basic: true,
             })
         }
-        Some(None) => Err(invalid_client(true)),
+        Some(None) => Err(invalid_client()),
         None => match body_id {
             Some(client_id) => Ok(Presented {
                 client_id: client_id.to_string(),
                 secret: body_secret.map(str::to_string),
                 basic: false,
             }),
-            None => Err(invalid_client(false)),
+            None => Err(invalid_client()),
         },
     }
 }
@@ -265,7 +263,7 @@ pub(super) async fn authenticate_client(
     }
     let presented = presented(headers, form)?;
     if confidential && presented.secret.is_none() {
-        return Err(invalid_client(presented.basic));
+        return Err(invalid_client());
     }
     match clients::authenticate(&oauth.db, &oauth.hash_permits, presented.credentials()).await {
         Ok(client) => Ok(client),
@@ -274,7 +272,7 @@ pub(super) async fn authenticate_client(
                 client_id = presented.client_id,
                 "oauth client authentication failed"
             );
-            Err(invalid_client(presented.basic))
+            Err(invalid_client())
         }
         Err(ClientAuthError::Busy) => Err(busy()),
         Err(ClientAuthError::Failed(e)) => {
@@ -325,7 +323,7 @@ async fn authenticate_assertion(
         reason,
         "oauth client assertion refused"
     );
-    Err(invalid_client(false))
+    Err(invalid_client())
 }
 
 /// An empty or missing `grant_types` stands for `authorization_code` alone, as fosite defaults it.

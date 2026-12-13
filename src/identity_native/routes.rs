@@ -455,38 +455,21 @@ async fn submit(
             for event in done.audit {
                 let _ = crate::audit::log(&state.db, event.with_ctx(&audit)).await;
             }
-            let ended = match &done.after {
+            match done.after {
                 Some(AfterEffect::PasswordChanged {
                     identity_id,
                     session_id,
-                }) => Some((identity_id, Some(session_id.as_str()))),
-                Some(AfterEffect::AccountReset { identity_id }) => Some((identity_id, None)),
-                None => None,
-            };
-            if let Some((identity_id, kept)) = ended {
-                let all = crate::oauth::op_sessions::end_op_sessions_for_subject(
-                    &state.db,
-                    &state.oauth,
+                }) => {
+                    if !end_op_sessions(&state, &audit, &identity_id, Some(&session_id)).await {
+                        tracing::warn!(identity_id = %identity_id, "password changed, but the other browsers' OAuth sessions and grants were not all ended");
+                    }
+                }
+                Some(AfterEffect::AccountReset {
+                    previous_id,
                     identity_id,
-                    kept,
-                    crate::oauth::op_sessions::GrantRevocation::Revoke,
-                )
-                .await;
-                // A later recovery is no reset, so nothing retries this.
-                if !all && kept.is_none() {
-                    tracing::error!(identity_id = %identity_id, "OAuth sessions and grants of a reset identity not fully ended");
-                } else if !all {
-                    tracing::warn!(identity_id = %identity_id, "password changed, but the other browsers' OAuth sessions and grants were not all ended");
-                }
-                if !all {
-                    let event =
-                        crate::audit::AuditEvent::new(crate::audit::action::SESSIONS_BULK_REVOKED)
-                            .target(crate::audit::target_kind::IDENTITY, identity_id.as_str())
-                            .with_ctx(&audit)
-                            .metadata(crate::audit_metadata!("op_sessions_revoked" => false))
-                            .failed("OAuth sessions and grants not all ended");
-                    let _ = crate::audit::log(&state.db, event).await;
-                }
+                    email,
+                }) => delete_reset_identity(&state, &audit, previous_id, identity_id, email).await,
+                None => {}
             }
             respond(kind, &id, done.outcome)
         }
@@ -495,6 +478,67 @@ async fn submit(
         Ok(Dispatch::SignIn(to)) => Redirect::to(&to).into_response(),
         Ok(Dispatch::TooManyRequests(retry_after)) => rate_limit::too_many_requests(retry_after),
         Err(e) => failure(&state, &locale, &e),
+    }
+}
+
+/// End `identity_id`'s OP sessions and grants in every browser but the one holding `kept`; a
+/// partial end leaves a failed `sessions.bulk_revoked` row. `false` when not all ended.
+async fn end_op_sessions(
+    state: &AppState,
+    audit: &AuditCtx,
+    identity_id: &str,
+    kept: Option<&str>,
+) -> bool {
+    let all = crate::oauth::op_sessions::end_op_sessions_for_subject(
+        &state.db,
+        &state.oauth,
+        identity_id,
+        kept,
+        crate::oauth::op_sessions::GrantRevocation::Revoke,
+    )
+    .await;
+    if !all {
+        let event = crate::audit::AuditEvent::new(crate::audit::action::SESSIONS_BULK_REVOKED)
+            .target(crate::audit::target_kind::IDENTITY, identity_id)
+            .with_ctx(audit)
+            .metadata(crate::audit_metadata!("op_sessions_revoked" => false))
+            .failed("OAuth sessions and grants not all ended");
+        let _ = crate::audit::log(&state.db, event).await;
+    }
+    all
+}
+
+/// Delete the identity a reset emptied, as an account deletion does: its memberships, profile and
+/// resource claims go, its OP sessions and grants end and clients with a deletion webhook are told.
+async fn delete_reset_identity(
+    state: &AppState,
+    audit: &AuditCtx,
+    previous_id: String,
+    identity_id: String,
+    email: String,
+) {
+    use crate::identity::delete::{DeleteActor, DeleteReason, DeleteRequest};
+    let req = DeleteRequest {
+        identity_id: previous_id.clone(),
+        reason: DeleteReason::Reclaim,
+        actor: DeleteActor::User {
+            id: identity_id.clone(),
+            email,
+        },
+        force: false,
+        ctx: Some(audit.clone()),
+        metadata: crate::audit_metadata!(
+            "unverified_reset" => true,
+            "replacement_identity_id" => identity_id,
+        ),
+    };
+    let Err(e) = crate::identity::delete::delete_identity_detached(state, req).await else {
+        return;
+    };
+    tracing::error!(error = %e, identity_id = %previous_id, "reset identity not deleted; left inactive for unverified-prune");
+    // A later recovery is no reset, so nothing retries this.
+    if !end_op_sessions(state, audit, &previous_id, None).await {
+        tracing::error!(identity_id = %previous_id, "OAuth sessions and grants of a reset identity not fully ended");
     }
 }
 
@@ -1065,7 +1109,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let session::StepUp::Rotated(session) = session::step_up(
+        let session::StepUp::Rotated(session, _) = session::step_up(
             &app.db,
             &held,
             "totp",
@@ -1154,10 +1198,16 @@ mod tests {
         assert_eq!(location(&resp), "http://localhost:3000/settings/password");
         let rotated = session_cookie(&resp).expect("the session moves to a new token");
         let set = set_cookies(&resp);
+        let max_age: i64 = set
+            .iter()
+            .find(|c| c.starts_with("forseti_session="))
+            .and_then(|c| c.rsplit("Max-Age=").next())
+            .unwrap()
+            .parse()
+            .unwrap();
         assert!(
-            set.iter()
-                .any(|c| c.starts_with("forseti_session=") && c.ends_with("; Max-Age=86400")),
-            "{set:?}"
+            max_age > 0 && max_age < 86400,
+            "an AAL2 session keeps its end: {set:?}"
         );
         assert!(matches!(
             app.backend.whoami(Some(&cookie)).await.unwrap(),
@@ -1169,6 +1219,32 @@ mod tests {
         };
         assert_eq!(after.id, session_id);
         assert!(after.authenticated_at.as_deref().unwrap() > "2026-01-01T00:00:00.000000+00:00");
+    }
+
+    /// The `identity.reclaimed` row of a reset that deleted `previous`, and `previous` gone; the
+    /// address belongs to a new identity, the row's actor.
+    async fn assert_reclaimed(
+        app: &App,
+        rows: &[crate::audit::AuditRow],
+        previous: &str,
+        email: &str,
+    ) {
+        let owner = store::row_by_email(&app.db, email).await.unwrap().unwrap();
+        assert_ne!(owner.id, previous);
+        let reclaimed = rows
+            .iter()
+            .find(|r| r.action == "identity.reclaimed")
+            .expect("an identity.reclaimed row");
+        assert!(reclaimed.succeeded());
+        assert_eq!(reclaimed.target_id.as_deref(), Some(previous));
+        assert_eq!(reclaimed.actor_id.as_deref(), Some(owner.id.as_str()));
+        assert_eq!(reclaimed.actor_email.as_deref(), Some(email));
+        assert_eq!(reclaimed.user_agent.as_deref(), Some("Mozilla/5.0 test"));
+        let meta: serde_json::Value = serde_json::from_str(&reclaimed.metadata).unwrap();
+        assert_eq!(meta["unverified_reset"], true);
+        assert_eq!(meta["replacement_identity_id"], owner.id.as_str());
+        assert_eq!(meta["reason"], "reclaim");
+        assert!(store::row_by_id(&app.db, previous).await.unwrap().is_none());
     }
 
     #[cfg(feature = "oauth-ory")]
@@ -1331,7 +1407,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let session::StepUp::Rotated(aal2) = session::step_up(
+        let session::StepUp::Rotated(aal2, _) = session::step_up(
             &app.db,
             &held,
             "totp",
@@ -1386,8 +1462,10 @@ mod tests {
             location(&resp)
         );
         let rows = audit_rows(&app.db).await.unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].action, "password.recovered");
+        let actions: Vec<&str> = rows.iter().map(|r| r.action.as_str()).collect();
+        assert_eq!(actions.len(), 2, "{actions:?}");
+        assert!(actions.contains(&"password.recovered"), "{actions:?}");
+        assert_reclaimed(&app, &rows, &identity, "squat@x.test").await;
 
         let left = op_sessions::rows_for_subject(&app.db, &identity)
             .await
@@ -1516,6 +1594,40 @@ mod tests {
             assert_eq!(after.version, before.version, "{email}");
         }
         assert!(audit_rows(&app.db).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_resource_claim_link_needs_a_verified_address() {
+        let app = app().await;
+        let mut reasons = Vec::new();
+        for verified in [false, true] {
+            let email = if verified { "ok@x.test" } else { "new@x.test" };
+            let identity = store::create(&app.db, email, None, None, verified)
+                .await
+                .unwrap()
+                .unwrap()
+                .id;
+            let (_, cookie, token) = app.signed_in(&identity).await;
+            let resp = app
+                .post(
+                    "/settings/resource-claims/1/start",
+                    &cookie,
+                    &format!("_csrf={token}"),
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{email}");
+            assert_eq!(location(&resp), "/settings/resource-claims", "{email}");
+            let row = audit_rows(&app.db)
+                .await
+                .unwrap()
+                .into_iter()
+                .rfind(|r| r.target_id.as_deref() == Some(identity.as_str()))
+                .expect("link_failed row");
+            assert_eq!(row.action, crate::audit::action::RESOURCE_CLAIM_LINK_FAILED);
+            let meta: serde_json::Value = serde_json::from_str(&row.metadata).unwrap();
+            reasons.push(meta["reason"].as_str().unwrap().to_string());
+        }
+        assert_eq!(reasons, ["address_unverified", "not_available"]);
     }
 
     #[tokio::test]
@@ -1776,7 +1888,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let session::StepUp::Rotated(token) = session::step_up(
+        let session::StepUp::Rotated(token, _) = session::step_up(
             &app.db,
             &held,
             "totp",
@@ -2569,8 +2681,19 @@ mod tests {
     #[tokio::test]
     async fn the_unverified_sign_in_link_resets_and_lands_on_recovery_without_a_session() {
         use crate::identity_native::test_support::{PASSWORD, identity_with_password};
-        let app = app().await;
-        identity_with_password(&app.db, "late@x.test", false).await;
+        use crate::oauth::op_sessions;
+        #[cfg_attr(not(feature = "oauth-ory"), allow(unused_mut))]
+        let mut cfg = AppConfig::test_fixture();
+        #[cfg(feature = "oauth-ory")]
+        {
+            cfg.hydra.admin_url = fake_hydra_admin().await.0;
+        }
+        let app = app_with(cfg).await;
+        let previous = identity_with_password(&app.db, "late@x.test", false).await;
+        let (squatter, _, _) = app.signed_in(&previous).await;
+        op_sessions::record(&app.db, "sid-late", &previous, &squatter, 86400)
+            .await
+            .unwrap();
         let (login, cookie, token) = app.start("login", "?return_to=%2Fapps").await;
         let resp = app
             .post(
@@ -2637,6 +2760,13 @@ mod tests {
             .expect("a verification.completed row");
         let meta: serde_json::Value = serde_json::from_str(&verified.metadata).unwrap();
         assert_eq!(meta["unverified_reset"], true);
+        assert_eq!(meta["previous_identity_id"], previous.as_str());
+        assert_reclaimed(&app, &rows, &previous, "late@x.test").await;
+        let left = op_sessions::rows_for_subject(&app.db, &previous)
+            .await
+            .unwrap()
+            .login_sessions;
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[cfg(feature = "oauth-ory")]
@@ -2663,7 +2793,8 @@ mod tests {
         assert_eq!(location(&resp), "/recovery");
         assert_eq!(session_cookie(&resp), None);
         let rows = audit_rows(&app.db).await.unwrap();
-        assert_eq!(rows[0].action, "verification.completed");
+        assert!(rows.iter().any(|r| r.action == "verification.completed"));
+        assert_reclaimed(&app, &rows, &identity, "squat-v@x.test").await;
 
         let left = op_sessions::rows_for_subject(&app.db, &identity)
             .await
@@ -5850,7 +5981,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let session::StepUp::Rotated(raised) = session::step_up(
+            let session::StepUp::Rotated(raised, _) = session::step_up(
                 &app.db,
                 &held,
                 "totp",
@@ -5920,6 +6051,17 @@ mod tests {
         for aal2 in [true, false] {
             let (session, cookie, token) = refresh_browser(&app, &identity, aal2).await;
             let before = session_state(&app, &session).await;
+            let ends = |app: &App| {
+                let (db, id) = (app.db.clone(), session.clone());
+                async move {
+                    session::find_live(&db, &id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .expires_at
+                }
+            };
+            let ended = ends(&app).await;
             let hop = refresh_hop(&app, &cookie, &token, "stub").await;
             assert_eq!(param(&hop.authorize, "max_age").as_deref(), Some("0"));
             let started = hop_started_at(&app, &hop).await;
@@ -5945,6 +6087,21 @@ mod tests {
             };
             assert_eq!(now.id, session);
             assert!(after.1 > before.1, "{} > {}", after.1, before.1);
+            let lifespan = app.backend.session_lifespan().num_seconds();
+            let max_age: i64 = set_cookies(&resp)
+                .iter()
+                .find(|c| c.starts_with("forseti_session="))
+                .and_then(|c| c.rsplit("Max-Age=").next())
+                .unwrap()
+                .parse()
+                .unwrap();
+            if aal2 {
+                assert_eq!(ends(&app).await, ended, "one factor keeps the end of AAL2");
+                assert!(max_age > 0 && max_age < lifespan, "{max_age}");
+            } else {
+                assert!(ends(&app).await > ended, "an AAL1 session renews");
+                assert_eq!(max_age, lifespan);
+            }
             assert_eq!(oidc_method(&after.2)["provider"], "stub");
             assert_eq!(app.row(&hop.flow).await.state, "passed_challenge");
             sessions.push(session);
@@ -6125,13 +6282,14 @@ mod tests {
         assert!(oidc_inputs(&app.flow(FlowKind::Login, &flow, &cookie).await).is_empty());
     }
 
-    #[cfg(feature = "oauth-ory")]
     /// An app with `root@x.test` allowlisted as admin and Hydra's admin API stubbed, and that
     /// admin's AAL2 browser: (admin id, cookie header, CSRF token).
     async fn admin_app() -> (App, String, String, String) {
-        let (hydra, _) = fake_hydra_admin().await;
         let mut cfg = AppConfig::test_fixture();
-        cfg.hydra.admin_url = hydra;
+        #[cfg(feature = "oauth-ory")]
+        {
+            cfg.hydra.admin_url = fake_hydra_admin().await.0;
+        }
         cfg.admin.allowed_emails = vec!["root@x.test".into()];
         let app = app_with(cfg).await;
         let admin = app.user("root@x.test").await;
@@ -6139,7 +6297,6 @@ mod tests {
         (app, admin, cookie, token)
     }
 
-    #[cfg(feature = "oauth-ory")]
     /// A browser holding a session of `identity_id` at `aal`: (cookie header, CSRF token).
     async fn browser_at(app: &App, identity_id: &str, aal: Aal) -> (String, String) {
         let issued = app
@@ -6152,7 +6309,6 @@ mod tests {
         (cookie, token)
     }
 
-    #[cfg(feature = "oauth-ory")]
     /// The identity page as `cookie` sees it right after `redirect`, with its flash cookie.
     async fn page_after(app: &App, redirect: &Response, cookie: &str) -> String {
         let flash = set_cookies(redirect)
@@ -6308,6 +6464,175 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_password_removal_signs_out_and_a_recovery_code_sets_a_new_one() {
+        use crate::identity_native::failures::{self, Factor};
+        use crate::identity_native::test_support::identity_with_password;
+        let (app, admin, cookie, csrf) = admin_app().await;
+        let target = identity_with_password(&app.db, "t@x.test", true).await;
+        failures::plant(&app.db, &target, Factor::Password, 3).await;
+        let (aal1, _, _) = app.signed_in(&target).await;
+        browser_at(&app, &target, Aal::Aal2).await;
+        assert_eq!(
+            app.backend.active_session_ids(&target).await.unwrap().len(),
+            2
+        );
+        let show = format!("/admin/identities/{target}");
+        let uri = format!("{show}/remove-password");
+
+        assert!(body(app.get(&show, &cookie).await).await.contains(&uri));
+        let confirm = app.get(&uri, &cookie).await;
+        assert_eq!(confirm.status(), StatusCode::OK);
+        let dialog = body(confirm).await;
+        assert!(dialog.contains(&format!("action=\"{uri}\"")));
+        assert!(dialog.contains("Every browser session of the identity is signed out"));
+
+        let forged = app.post(&uri, &cookie, "confirm=yes").await;
+        assert_eq!(forged.status(), StatusCode::FORBIDDEN);
+        let unconfirmed = app.post(&uri, &cookie, &format!("_csrf={csrf}")).await;
+        assert_eq!(location(&unconfirmed), show);
+        assert!(
+            store::credential(&app.db, &target, "password")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let done = app
+            .post(&uri, &cookie, &format!("_csrf={csrf}&confirm=yes"))
+            .await;
+        assert_eq!(location(&done), show);
+        let page = page_after(&app, &done, &cookie).await;
+        assert!(page.contains("Password removed."), "{page}");
+        assert!(!page.contains(&uri));
+
+        let identity = store::get(&app.db, &target).await.unwrap().unwrap();
+        assert!(
+            !identity
+                .credentials
+                .unwrap_or_default()
+                .contains_key("password")
+        );
+        assert_eq!(
+            failures::count_of(&app.db, &target, Factor::Password).await,
+            0
+        );
+        assert!(session::find_live(&app.db, &aal1).await.unwrap().is_none());
+        assert!(
+            app.backend
+                .active_session_ids(&target)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            app.backend.notices("t@x.test").await,
+            [crate::identity_native::mail::Notice::PasswordChanged]
+        );
+
+        let removals = |rows: Vec<crate::audit::AuditRow>| {
+            rows.into_iter()
+                .filter(|r| r.action == crate::audit::action::ADMIN_IDENTITY_PASSWORD_REMOVED)
+                .collect::<Vec<_>>()
+        };
+        let rows = removals(audit_rows(&app.db).await.unwrap());
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.severity, "critical");
+        assert_eq!(row.actor_kind, "admin");
+        assert_eq!(row.actor_id.as_deref(), Some(admin.as_str()));
+        assert_eq!(
+            (row.target_kind.as_deref(), row.target_id.as_deref()),
+            (Some("identity"), Some(target.as_str()))
+        );
+        let metadata: serde_json::Value = serde_json::from_str(&row.metadata).unwrap();
+        assert_eq!(metadata, serde_json::json!({"removed": ["password"]}));
+
+        let again = app
+            .post(&uri, &cookie, &format!("_csrf={csrf}&confirm=yes"))
+            .await;
+        assert_eq!(location(&again), show);
+        assert!(
+            page_after(&app, &again, &cookie)
+                .await
+                .contains("This identity has no password to remove.")
+        );
+        assert_eq!(removals(audit_rows(&app.db).await.unwrap()).len(), 1);
+
+        let minted = app
+            .backend
+            .admin_create_recovery_code(&target)
+            .await
+            .unwrap();
+        let link = minted
+            .recovery_link
+            .strip_prefix("http://localhost:3000")
+            .unwrap()
+            .to_string();
+        let id = link.rsplit("flow=").next().unwrap().to_string();
+        let hop = app.get(&link, "").await;
+        let token = csrf_cookie(&hop).unwrap();
+        let resp = app
+            .post(
+                &format!("/self-service/recovery?flow={id}"),
+                &format!("forseti_csrf={token}"),
+                &format!(
+                    "csrf_token={token}&method=code&code={}",
+                    minted.recovery_code
+                ),
+            )
+            .await;
+        let settings = location(&resp);
+        let flow = settings
+            .strip_prefix("/settings?flow=")
+            .expect("recovery hands over to settings")
+            .to_string();
+        let session = session_cookie(&resp).unwrap();
+        let resp = app
+            .post(
+                &format!("/self-service/settings?flow={flow}"),
+                &format!("forseti_session={session}; forseti_csrf={token}"),
+                &format!("csrf_token={token}&method=password&password=violet+staircase+42"),
+            )
+            .await;
+        assert!(resp.status().is_redirection(), "{}", resp.status());
+        assert!(
+            store::credential(&app.db, &target, "password")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_password_removal_needs_an_aal2_admin() {
+        use crate::identity_native::test_support::identity_with_password;
+        let (app, admin, _, _) = admin_app().await;
+        let target = identity_with_password(&app.db, "t@x.test", true).await;
+        let uri = format!("/admin/identities/{target}/remove-password");
+
+        let (cookie, token) = browser_at(&app, &admin, Aal::Aal1).await;
+        let resp = app
+            .post(&uri, &cookie, &format!("_csrf={token}&confirm=yes"))
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert!(location(&resp).contains("aal=aal2"), "{}", location(&resp));
+
+        let user = app.user("user@x.test").await;
+        let (cookie, token) = browser_at(&app, &user, Aal::Aal2).await;
+        let resp = app
+            .post(&uri, &cookie, &format!("_csrf={token}&confirm=yes"))
+            .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        assert!(
+            store::credential(&app.db, &target, "password")
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 }

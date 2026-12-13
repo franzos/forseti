@@ -330,6 +330,36 @@ async fn resource_claim_start_refuses_unavailable_rows() {
     user.cleanup().await;
 }
 
+/// An account whose address isn't verified can't start a link.
+#[tokio::test]
+async fn resource_claim_start_refuses_an_unverified_address() {
+    assert!(portal_reachable().await);
+    let user = register_test_user_unverified("claims-unverified").await;
+    let mut fx = Fixtures::default();
+    let (_, _, id) = seed_self_service_row(&mut fx, "unverified", "{sub}");
+    let csrf = page_csrf(&user).await;
+
+    let res = post_start(&user, id, &[("_csrf", &csrf)]).await;
+    assert_eq!(res.status().as_u16(), 303);
+    assert_eq!(location(&res), PAGE);
+    assert!(
+        !res.headers().get_all("set-cookie").iter().any(|h| h
+            .to_str()
+            .is_ok_and(|c| c.starts_with("forseti_claim_link="))),
+        "no link cookie"
+    );
+    assert!(
+        page_shows(&user, "Account not active yet.").await,
+        "flash shown"
+    );
+    assert_eq!(
+        link_failed_reason(&user.identity_id).as_deref(),
+        Some("address_unverified")
+    );
+
+    user.cleanup().await;
+}
+
 /// Start is a CSRF-protected POST.
 #[tokio::test]
 async fn resource_claim_start_requires_csrf() {

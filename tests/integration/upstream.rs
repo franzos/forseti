@@ -452,22 +452,32 @@ async fn recovery_of_a_never_verified_account_resets_it() {
         "the recovery session sets a new password"
     );
 
+    assert!(!identity_exists(&id).await, "the old identity is deleted");
     assert!(
         credential_kinds(&id).is_empty(),
         "password and TOTP removed"
     );
     assert!(provider_links(&id).is_empty(), "provider links removed");
+    let owner = identity_id_by_email(&user.email)
+        .await
+        .expect("the address has an identity");
+    assert_ne!(owner, id, "the address belongs to a new identity");
+    assert!(credential_kinds(&owner).is_empty());
+    assert!(provider_links(&owner).is_empty());
     assert_eq!(
-        kratos_identity_session_ids(&id).await.len(),
+        kratos_identity_session_ids(&owner).await.len(),
         1,
-        "only the recovery session is left"
+        "only the recovery session exists"
     );
     assert!(
         !whoami_is_active(&user.client).await,
         "the registrant's session is revoked"
     );
-    assert!(whoami_is_active(&anon).await);
-    assert!(address_verified(&id, &user.email).await);
+    assert_eq!(
+        whoami_identity(&anon).await.map(|(i, _)| i),
+        Some(owner.clone())
+    );
+    assert!(address_verified(&owner, &user.email).await);
     let offline: bool = rusqlite::Connection::open(forseti_db_path())
         .expect("db")
         .query_row(
@@ -478,5 +488,6 @@ async fn recovery_of_a_never_verified_account_resets_it() {
         .expect("offline secret lookup");
     assert!(!offline, "offline passphrase removed");
 
+    delete_test_identity(&owner).await.ok();
     user.cleanup().await;
 }

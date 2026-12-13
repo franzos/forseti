@@ -58,6 +58,19 @@ pub(crate) fn canonical_resource(raw: &str) -> Option<String> {
     (!canonical.is_empty()).then(|| canonical.to_string())
 }
 
+/// What a refused [`redirect_scheme_allowed`] says.
+pub(crate) const HTTP_REDIRECT_RULE: &str =
+    "an http redirect URI must be on localhost, 127.0.0.1 or [::1]";
+
+/// RFC 9700 2.6: an `http` redirect URI only on a loopback host, unless `allow_private`
+/// (`[oauth.cimd].allow_private_targets`). The URI's shape is checked elsewhere.
+pub(crate) fn redirect_scheme_allowed(raw: &str, allow_private: bool) -> bool {
+    allow_private
+        || url::Url::parse(raw).ok().is_none_or(|u| {
+            u.scheme() != "http" || u.host_str().is_some_and(cimd::is_loopback_host)
+        })
+}
+
 /// RFC 6749 3.3 `scope-token`: one or more of `%x21 / %x23-5B / %x5D-7E`.
 pub(crate) fn is_scope_token(s: &str) -> bool {
     !s.is_empty()
@@ -123,7 +136,26 @@ fn device_router(oauth_cfg: &OAuthConfig, proxy_cfg: &ProxyConfig) -> Router<App
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_resource, default_scope_description};
+    use super::{canonical_resource, default_scope_description, redirect_scheme_allowed};
+
+    #[test]
+    fn redirect_scheme_table() {
+        for (uri, allow_private, want) in [
+            ("https://app.example/cb", false, true),
+            ("http://localhost:8080/cb", false, true),
+            ("http://127.0.0.1:5555/cb", false, true),
+            ("http://[::1]:9999/cb", false, true),
+            ("http://LocalHost/cb", false, true),
+            ("http://app.example/cb", false, false),
+            ("HTTP://App.Example/cb", false, false),
+            ("http://localhost.evil.example/cb", false, false),
+            ("http://10.0.0.1/cb", false, false),
+            ("http://app.example/cb", true, true),
+            ("com.example.app:/oauth", false, true),
+        ] {
+            assert_eq!(redirect_scheme_allowed(uri, allow_private), want, "{uri}");
+        }
+    }
 
     #[test]
     fn default_scope_description_covers_standard_scopes() {

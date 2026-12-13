@@ -1223,8 +1223,8 @@ fn fresh_login(auth_time: Option<i64>, hop_started_at: i64, now: i64) -> bool {
 
 /// Refresh login through a provider: the provider must be an `oidc` one, its account linked to the
 /// session's identity, and it must report a fresh login. Success advances `authenticated_at`,
-/// restarts the lifespan and moves the same session to a new token, keeping its AAL, as a
-/// password refresh does; anything else leaves the session as it was.
+/// restarts the lifespan of an AAL1 session and moves the same session to a new token, keeping its
+/// AAL, as a password refresh does; anything else leaves the session as it was.
 async fn refresh_callback(
     backend: &NativeBackend,
     mut cb: Callback<'_>,

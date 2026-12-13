@@ -1977,3 +1977,131 @@ async fn a_failed_first_revoke_deletes_nothing_and_a_retry_completes() {
         ]
     );
 }
+
+// --- password removal -------------------------------------------------------------
+
+/// The paths of `seen` after the identity fetch, which asks for no credential config.
+fn after_plain_fetch(seen: &[Seen]) -> Vec<String> {
+    seen[0].assert("GET", "/adm/admin/identities/x", None);
+    seen[1..]
+        .iter()
+        .map(|s| format!("{} {}", s.method, s.path))
+        .collect()
+}
+
+fn with_password() -> String {
+    let id = json!({"identifiers": ["t@x.test"]});
+    identity_with(json!({"password": id, "oidc": id}))
+}
+
+const LAST_FIRST_FACTOR: &str = r#"{"error":{"code":400,"status":"Bad Request","reason":"You cannot remove the last first factor credential.","message":"The request was malformed or contained invalid parameters"}}"#;
+
+#[tokio::test]
+async fn password_removal_ends_all_sessions_around_the_delete() {
+    let stub = Stub::new(vec![
+        ok(&with_password()),
+        no_content(),
+        no_content(),
+        no_content(),
+    ])
+    .await;
+    assert!(admin_remove_password(&stub.clients, "x").await.unwrap());
+    assert_eq!(
+        after_plain_fetch(&stub.seen()),
+        [
+            SESSIONS.to_string(),
+            deleted("password"),
+            SESSIONS.to_string()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_password_removal_names_the_rule_and_leaves_the_identity_signed_out() {
+    let stub = Stub::new(vec![
+        ok(&with_password()),
+        no_content(),
+        reply(400, LAST_FIRST_FACTOR),
+    ])
+    .await;
+    let err = admin_remove_password(&stub.clients, "x").await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("You cannot remove the last first factor credential."),
+        "{err:#}"
+    );
+    assert_eq!(
+        after_plain_fetch(&stub.seen()),
+        [SESSIONS.to_string(), deleted("password")]
+    );
+}
+
+#[tokio::test]
+async fn password_removal_without_a_password_calls_nothing() {
+    let id = json!({"identifiers": ["t@x.test"]});
+    let stub = Stub::new(vec![ok(&identity_with(json!({"oidc": id, "totp": id})))]).await;
+    assert!(!admin_remove_password(&stub.clients, "x").await.unwrap());
+    assert!(after_plain_fetch(&stub.seen()).is_empty());
+
+    let gone = Stub::new(vec![
+        ok(&with_password()),
+        no_content(),
+        reply(404, ERROR_NOT_FOUND),
+    ])
+    .await;
+    assert!(!admin_remove_password(&gone.clients, "x").await.unwrap());
+    assert_eq!(
+        after_plain_fetch(&gone.seen()),
+        [SESSIONS.to_string(), deleted("password")],
+        "no second revoke when nothing went"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_first_revoke_keeps_the_password_and_a_retry_completes() {
+    let stub = Stub::new(vec![ok(&with_password()), reply(500, "{}")]).await;
+    let err = admin_remove_password(&stub.clients, "x").await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "kratos admin delete_identity_sessions failed: error in response: status code 500 Internal Server Error"
+    );
+    assert_eq!(after_plain_fetch(&stub.seen()), [SESSIONS.to_string()]);
+
+    stub.push(vec![
+        ok(&with_password()),
+        no_content(),
+        no_content(),
+        no_content(),
+    ]);
+    assert!(admin_remove_password(&stub.clients, "x").await.unwrap());
+    assert_eq!(
+        after_plain_fetch(&stub.seen()[2..]),
+        [
+            SESSIONS.to_string(),
+            deleted("password"),
+            SESSIONS.to_string()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_second_revoke_names_the_removal() {
+    let stub = Stub::new(vec![
+        ok(&with_password()),
+        no_content(),
+        no_content(),
+        reply(500, "{}"),
+    ])
+    .await;
+    let err = admin_remove_password(&stub.clients, "x").await.unwrap_err();
+    assert_eq!(
+        format!("{err:#}"),
+        "removed [password]: kratos admin delete_identity_sessions failed: error in response: status code 500 Internal Server Error"
+    );
+}
+
+#[test]
+fn the_full_identity_lists_its_password() {
+    let identity = full_identity(decode::<wire::Identity>(IDENTITY_CREDENTIALS));
+    assert!(identity.credentials.unwrap().contains_key("password"));
+}

@@ -27,14 +27,19 @@ pub(super) async fn submit(backend: &NativeBackend, mut s: Submission<'_>) -> Re
     let code = s.form.get("code").map(str::trim).unwrap_or_default();
     let email = s.form.get("email").map(str::trim).unwrap_or_default();
     if !code.is_empty() {
-        return check_code(backend, s.flow, code, s.device).await;
+        return check_code(backend, s.flow, code, s.device, s.session_token.as_deref()).await;
     }
     if let Some(problem) = address_problem(email) {
         s.flow.add_node_message("email", problem);
         return page(backend, s.flow).await;
     }
-    // A mailed code proves the mailbox even on a flow an admin started.
-    s.flow.ctx.admin_code = false;
+    // A mailed code proves the mailbox even on a flow an admin started, so the flag goes first.
+    if s.flow.ctx.admin_code {
+        s.flow.ctx.admin_code = false;
+        if s.flow.save(&backend.db).await? == Saved::Changed {
+            return Ok(SubmitOutcome::Page.into());
+        }
+    }
     request_code(backend, &mut s.flow, email, Purpose::Recovery).await?;
     page(backend, s.flow).await
 }
@@ -44,6 +49,7 @@ async fn check_code(
     mut flow: FlowRecord,
     code: &str,
     device: Device<'_>,
+    presented: Option<&str>,
 ) -> Result<Submitted> {
     let used = if flow.ctx.admin_code {
         backend
@@ -62,12 +68,14 @@ async fn check_code(
         flow.add_message(Message::error(INVALID_CODE.0, INVALID_CODE.1));
         return page(backend, flow).await;
     };
-    let after = reset.map(|_| AfterEffect::AccountReset {
+    let after = reset.as_ref().map(|reset| AfterEffect::AccountReset {
+        previous_id: reset.previous_id.clone(),
         identity_id: row.id.clone(),
+        email: row.email.clone(),
     });
-    let issued = match finish_and_issue(backend, &mut flow, &row, device).await {
+    let issued = match finish_and_issue(backend, &mut flow, &row, device, presented).await {
         Ok(issued) => issued,
-        // The reset is stored, so its audit row and OAuth after-effect must still go out.
+        // The reset is stored, so its audit row and the old identity's deletion must still go out.
         Err(e) if reset.is_some() => {
             tracing::error!(error = ?e, flow_id = %flow.row.id, "recovery session not issued after reset");
             None
@@ -79,7 +87,7 @@ async fn check_code(
         &row,
         &flow.row.id,
         issued.as_ref(),
-        reset,
+        reset.as_ref(),
     );
     let Some(issued) = issued else {
         return Ok(Submitted {
@@ -113,15 +121,20 @@ async fn check_code(
     })
 }
 
-/// Spend the flow and sign the identity in; `None` when the flow changed underneath.
+/// Spend the flow, end the session the browser `presented` and sign the identity in; `None` when
+/// the flow changed underneath.
 async fn finish_and_issue(
     backend: &NativeBackend,
     flow: &mut FlowRecord,
     row: &IdentityRow,
     device: Device<'_>,
+    presented: Option<&str>,
 ) -> Result<Option<Issued>> {
     if !flow.finish(&backend.db).await? {
         return Ok(None);
+    }
+    if let Some(token) = presented {
+        session::revoke_by_token(&backend.db, token).await?;
     }
     let issued = backend
         .issue_session(&row.id, "code_recovery", None, Aal::Aal1, device)
@@ -135,7 +148,7 @@ pub(super) fn recovered_event(
     row: &IdentityRow,
     flow_id: &str,
     issued: Option<&Issued>,
-    reset: Option<store::Reset>,
+    reset: Option<&store::Reset>,
 ) -> AuditEvent {
     let mut pairs = vec![
         ("source", serde_json::json!("native")),
@@ -147,6 +160,7 @@ pub(super) fn recovered_event(
     if let Some(reset) = reset {
         pairs.extend([
             ("unverified_reset", serde_json::json!(true)),
+            ("previous_identity_id", serde_json::json!(reset.previous_id)),
             ("sessions_revoked", serde_json::json!(reset.sessions)),
             ("methods_removed", serde_json::json!(reset.credentials)),
             ("links_removed", serde_json::json!(reset.links)),
@@ -162,12 +176,12 @@ pub(super) fn recovered_event(
         .metadata(crate::audit::SafeMetadata::from_pairs(&pairs))
 }
 
-/// The active identity a used code recovers, still holding the address the code was bound to,
-/// and the reset done to it. A mailed code proved that mailbox, so the address is marked
-/// verified, as Kratos does for self-service recovery codes, a never-verified identity loses
-/// whatever was set up on it before, and `end_sessions` revokes the identity's sessions and clears
-/// its password failure count; an admin-minted code proved nothing and changes nothing but the
-/// failure counts, all of which it clears.
+/// The active identity a used code recovers, holding the address the code was bound to, and the
+/// reset done to get there. A mailed code proved that mailbox, so the address is marked verified,
+/// as Kratos does for self-service recovery codes, a never-verified identity is emptied and its
+/// address moves to a new identity, which is the one returned, and `end_sessions` revokes a
+/// verified identity's sessions and clears its password failure count; an admin-minted code
+/// proved nothing and changes nothing but the failure counts, all of which it clears.
 pub(super) async fn recovered_identity(
     backend: &NativeBackend,
     flow: &FlowRecord,
@@ -458,7 +472,12 @@ mod tests {
         let methods = session.authentication_methods.clone().unwrap();
         assert_eq!(methods.len(), 1);
         assert_eq!(methods[0].method.as_deref(), Some("code_recovery"));
-        assert_eq!(session.identity.unwrap().id, identity);
+        let owner = store::row_by_email(&db, "lost@x.test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(owner.id, identity, "a never-verified identity is reset");
+        assert_eq!(session.identity.unwrap().id, owner.id);
         assert!(
             verified(&db, "lost@x.test").await,
             "the code proved the mailbox"
@@ -824,7 +843,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let lifespan = backend.session_lifespan();
-        let StepUp::Rotated(token) =
+        let StepUp::Rotated(token, _) =
             session::step_up(&db, &held, "totp", None, Aal::Aal2, lifespan)
                 .await
                 .unwrap()
@@ -1077,12 +1096,22 @@ mod tests {
             "the earlier session ended"
         );
         assert_eq!(left(&backend, &identity).await, [false; 6]);
-        let row = store::row_by_id(&db, &identity).await.unwrap().unwrap();
+        let old = store::row_by_id(&db, &identity).await.unwrap().unwrap();
+        assert_eq!(old.email_norm, format!("reset:{identity}"));
+        assert!(!store::is_active(&old));
+        let row = store::row_by_email(&db, "squat@x.test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(row.id, identity, "the owner gets a new id");
         assert!(row.email_verified_at.is_some() && row.first_verified_at.is_some());
+        let new_id = row.id.clone();
         assert_eq!(
             done.after,
             Some(AfterEffect::AccountReset {
-                identity_id: identity.clone()
+                previous_id: identity.clone(),
+                identity_id: new_id.clone(),
+                email: "squat@x.test".to_string(),
             })
         );
         let audit = audit_lines(&done);
@@ -1090,6 +1119,9 @@ mod tests {
         for part in [
             "password.recovered",
             "\"unverified_reset\": Bool(true)",
+            format!("\"previous_identity_id\": String(\"{identity}\")").as_str(),
+            format!("actor_id: Some(\"{new_id}\")").as_str(),
+            format!("target_id: Some(\"{new_id}\")").as_str(),
             "\"sessions_revoked\": Number(1)",
             "\"methods_removed\": Number(3)",
             "\"links_removed\": Number(1)",
@@ -1104,9 +1136,9 @@ mod tests {
         else {
             panic!("the recovery session is live at AAL1, no second factor is left");
         };
-        assert_eq!(session.identity.unwrap().id, identity);
+        assert_eq!(session.identity.unwrap().id, new_id);
         let live: i64 = {
-            let identity = identity.clone();
+            let identity = new_id.clone();
             sql(&db, move |c| {
                 crate::schema::identity_sessions::table
                     .filter(crate::schema::identity_sessions::identity_id.eq(&identity))
@@ -1149,7 +1181,14 @@ mod tests {
         let (_, _, again) = recover(&backend, "squat@x.test").await;
         assert_eq!(again.after, None, "a verified account is reset once");
         assert!(!audit_lines(&again)[0].contains("unverified_reset"));
-        assert!(left(&backend, &identity).await[0], "the new password stays");
+        assert!(left(&backend, &new_id).await[0], "the new password stays");
+        assert_eq!(
+            store::row_by_email(&db, "squat@x.test")
+                .await
+                .unwrap()
+                .map(|r| r.id),
+            Some(new_id)
+        );
     }
 
     #[tokio::test]
@@ -1208,9 +1247,21 @@ mod tests {
             1,
             "no resend"
         );
-        let row = store::row_by_id(&db, &identity).await.unwrap().unwrap();
-        assert_eq!(row.email, "owner@x.test");
+        let old = store::row_by_id(&db, &identity).await.unwrap().unwrap();
+        assert_eq!(old.email_norm, format!("reset:{identity}"));
+        assert!(!store::is_active(&old));
+        let row = store::row_by_email(&db, "owner@x.test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(row.id, identity);
         assert!(row.email_verified_at.is_some());
+        assert!(
+            store::row_by_email(&db, "squatter@x.test")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -1380,5 +1431,181 @@ mod tests {
         assert!(session_cookie(&stale).is_none());
         assert_eq!(messages(&backend, &old_id).await.0, [4_060_006]);
         handoff_id(&enter(&backend, &Browser::new(), &new_id, &new.recovery_code).await);
+    }
+
+    fn flow_of(minted: &RecoveryCode) -> String {
+        minted
+            .recovery_link
+            .rsplit("flow=")
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn code_rows(db: &DbPool, flow_id: &str) -> Vec<(String, String)> {
+        let flow_id = flow_id.to_string();
+        sql(db, move |c| {
+            identity_codes::table
+                .filter(identity_codes::flow_id.eq(&flow_id))
+                .select((identity_codes::id, identity_codes::code_mac))
+                .load(c)
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_address_submit_on_a_stale_admin_flow_sends_nothing() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "stale@x.test", true).await;
+        let minted = backend.admin_create_recovery_code(&identity).await.unwrap();
+        let id = flow_of(&minted);
+        let mut fresh = backend.load_flow(&id).await.unwrap().unwrap();
+        let stale = backend.load_flow(&id).await.unwrap().unwrap();
+        fresh.add_message(Message::error(INVALID_CODE.0, INVALID_CODE.1));
+        assert_eq!(fresh.save(&db).await.unwrap(), Saved::Done);
+        let codes = code_rows(&db, &id).await;
+
+        let form = Form(vec![
+            ("method".to_string(), "code".to_string()),
+            ("email".to_string(), "stale@x.test".to_string()),
+        ]);
+        let done = super::submit(
+            &backend,
+            Submission {
+                flow: stale,
+                form: &form,
+                session: None,
+                device: DEVICE,
+                session_token: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.outcome, SubmitOutcome::Page);
+        assert_eq!(code_rows(&db, &id).await, codes, "no code row replaced");
+        assert_eq!(outbox_rows(&db).await, 0, "nothing is mailed");
+        assert!(
+            backend
+                .load_flow(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .ctx
+                .admin_code
+        );
+        handoff_id(&enter(&backend, &Browser::new(), &id, &minted.recovery_code).await);
+    }
+
+    #[tokio::test]
+    async fn an_address_submit_on_an_admin_flow_drops_the_admin_flag() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "mailed@x.test", true).await;
+        let minted = backend.admin_create_recovery_code(&identity).await.unwrap();
+        let id = flow_of(&minted);
+        let browser = Browser::new();
+        assert_eq!(
+            ask(&backend, &browser, &id, "mailed@x.test").await.outcome,
+            SubmitOutcome::Page
+        );
+        assert!(
+            !backend
+                .load_flow(&id)
+                .await
+                .unwrap()
+                .unwrap()
+                .ctx
+                .admin_code
+        );
+        let mail = backend.mailed("mailed@x.test").await;
+        assert_eq!(mail.len(), 1);
+        let stale = enter(&backend, &browser, &id, &minted.recovery_code).await;
+        assert!(session_cookie(&stale).is_none(), "the admin code is gone");
+        let done = enter(&backend, &browser, &id, &mail[0].code).await;
+        handoff_id(&done);
+        assert!(
+            !audit_lines(&done)[0].contains("unverified_reset"),
+            "a verified identity is not reset"
+        );
+    }
+
+    async fn live(db: &DbPool, token: &str) -> Option<String> {
+        session::find_live_by_token(db, token)
+            .await
+            .unwrap()
+            .map(|s| s.identity_id)
+    }
+
+    #[tokio::test]
+    async fn a_recovery_ends_the_session_the_browser_held() {
+        let (db, backend) = setup().await;
+        let a = identity_with_password(&db, "holder@x.test", true).await;
+        let b = identity_with_password(&db, "target@x.test", true).await;
+        let elsewhere = backend
+            .issue_session(&a, "password", None, Aal::Aal1, DEVICE)
+            .await
+            .unwrap();
+        let mut browser = Browser::new();
+        let id = flow(&backend, &browser).await;
+        let held = backend
+            .issue_session(&a, "password", None, Aal::Aal1, DEVICE)
+            .await
+            .unwrap();
+        browser.session = Some(held.token.clone());
+        ask(&backend, &browser, &id, "target@x.test").await;
+        let code = backend.mailed("target@x.test").await[0].code.clone();
+        let done = enter(&backend, &browser, &id, &code).await;
+        handoff_id(&done);
+        assert_eq!(live(&db, &held.token).await, None, "A's token is revoked");
+        let token = session_cookie(&done).expect("B's session");
+        assert_eq!(live(&db, &token).await, Some(b));
+        assert_eq!(
+            live(&db, &elsewhere.token).await,
+            Some(a),
+            "A's other browsers stay signed in"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_admin_code_recovery_ends_the_presented_session() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "self@x.test", true).await;
+        let held = backend
+            .issue_session(&identity, "password", None, Aal::Aal1, DEVICE)
+            .await
+            .unwrap();
+        let minted = backend.admin_create_recovery_code(&identity).await.unwrap();
+        let id = flow_of(&minted);
+        let browser = Browser {
+            session: Some(held.token.clone()),
+            ..Browser::new()
+        };
+        let done = enter(&backend, &browser, &id, &minted.recovery_code).await;
+        handoff_id(&done);
+        assert_eq!(live(&db, &held.token).await, None);
+        let token = session_cookie(&done).expect("a new session");
+        assert_ne!(token, held.token);
+        assert_eq!(live(&db, &token).await, Some(identity));
+    }
+
+    #[tokio::test]
+    async fn a_recovery_without_a_session_cookie_revokes_nothing_else() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "plain@x.test", true).await;
+        let other = backend
+            .issue_session(&identity, "password", None, Aal::Aal1, DEVICE)
+            .await
+            .unwrap();
+        let minted = backend.admin_create_recovery_code(&identity).await.unwrap();
+        let done = enter(
+            &backend,
+            &Browser::new(),
+            &flow_of(&minted),
+            &minted.recovery_code,
+        )
+        .await;
+        handoff_id(&done);
+        assert_eq!(live(&db, &other.token).await, Some(identity.clone()));
+        let token = session_cookie(&done).expect("a new session");
+        assert_eq!(live(&db, &token).await, Some(identity));
     }
 }

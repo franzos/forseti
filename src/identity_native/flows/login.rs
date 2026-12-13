@@ -51,7 +51,7 @@ const DISABLED: (u64, &str) = (
     "This sign-in method is disabled after too many failed attempts. Recover your account or ask an administrator to reset your second factor.",
 );
 
-/// The answer to a second-factor attempt [`failures::charge`] refused with `reason`.
+/// The answer to a second-factor attempt [`failures::charge_second_factor`] refused with `reason`.
 fn refused_factor(reason: &str) -> (u64, &'static str) {
     if reason == "disabled" {
         DISABLED
@@ -131,10 +131,10 @@ fn signed_in(location: String, set_cookies: Vec<String>, audit: Vec<AuditEvent>)
 }
 
 /// Record a re-authentication with `method` (through `provider`) on `session` and send the browser
-/// to `location` with the session's new token. `started` is the instant the attempt began, read
-/// before its credential was checked. When a concurrent step-up or re-authentication moved the
-/// token first, this one succeeds without a cookie only if that session was authenticated at or
-/// after `started`.
+/// to `location` with the session's new token, kept for the session's remaining lifetime.
+/// `started` is the instant the attempt began, read before its credential was checked. When a
+/// concurrent step-up or re-authentication moved the token first, this one succeeds without a
+/// cookie only if that session was authenticated at or after `started`.
 pub(super) async fn reauthenticated(
     backend: &NativeBackend,
     session: &SessionRow,
@@ -147,9 +147,11 @@ pub(super) async fn reauthenticated(
     let lifespan = backend.session_lifespan();
     Ok(
         match session::refresh(&backend.db, session, method, provider, lifespan).await? {
-            StepUp::Rotated(token) => {
-                signed_in(location, vec![backend.session_set_cookie(&token)], audit)
-            }
+            StepUp::Rotated(token, left) => signed_in(
+                location,
+                vec![session::set_cookie(&token, backend.https, left)],
+                audit,
+            ),
             StepUp::Superseded => {
                 let fresh = session::find_live(&backend.db, &session.id)
                     .await?
@@ -570,8 +572,8 @@ pub(super) async fn verify_current_password(
 }
 
 /// The password of the session's identity again. Success advances `authenticated_at`, restarts
-/// the lifespan and moves the same session to a new token, keeping its AAL; a wrong password
-/// changes nothing.
+/// the lifespan of an AAL1 session and moves the same session to a new token, keeping its AAL; a
+/// wrong password changes nothing.
 async fn refresh(
     backend: &NativeBackend,
     s: Submission<'_>,
@@ -728,7 +730,9 @@ async fn second_factor(
         "lookup_secret" => Factor::Lookup,
         _ => Factor::Webauthn,
     };
-    let charge = match failures::charge(&backend.db, &identity_id, factor).await? {
+    let password_first = session::has_method(&session, "password");
+    let charged = failures::charge_second_factor(&backend.db, &identity_id, factor, password_first);
+    let charge = match charged.await? {
         Ok(charge) => Some(charge),
         Err(reason) => {
             let event = failed_event(&s.flow, Some(&row), method, reason);
@@ -764,9 +768,9 @@ async fn second_factor(
     }
     let lifespan = backend.session_lifespan();
     match session::step_up(&backend.db, &session, method, None, Aal::Aal2, lifespan).await? {
-        StepUp::Rotated(token) => Ok(signed_in(
+        StepUp::Rotated(token, left) => Ok(signed_in(
             return_to(&s.flow),
-            vec![backend.session_set_cookie(&token)],
+            vec![session::set_cookie(&token, backend.https, left)],
             Vec::new(),
         )),
         // A concurrent step-up already rotated the token this browser now holds.
@@ -1003,6 +1007,18 @@ mod tests {
             c.strip_prefix("forseti_session=")
                 .map(|rest| rest.split(';').next().unwrap().to_string())
         })
+    }
+
+    /// The `Max-Age` of the session cookie a successful submit sets.
+    fn max_age(done: &Submitted) -> i64 {
+        let SubmitOutcome::Redirect { set_cookies, .. } = &done.outcome else {
+            panic!("expected a redirect");
+        };
+        let cookie = set_cookies
+            .iter()
+            .find(|c| c.starts_with("forseti_session="))
+            .expect("a session cookie");
+        cookie.rsplit("Max-Age=").next().unwrap().parse().unwrap()
     }
 
     fn location(done: &Submitted) -> &str {
@@ -1650,9 +1666,17 @@ mod tests {
         assert_eq!(after.id, before.id);
         assert_eq!(after.authenticator_assurance_level, Some(Aal::Aal2));
         assert!(after.authenticated_at.as_deref().unwrap() > old);
+        assert_eq!(
+            after.expires_at, before.expires_at,
+            "one factor does not extend an AAL2 session"
+        );
+        let ends =
+            crate::oauth::reauth::parse_rfc3339(after.expires_at.as_deref().unwrap()).unwrap();
+        let left = (ends - chrono::Utc::now()).num_seconds();
+        let max_age = max_age(&done);
         assert!(
-            after.expires_at > before.expires_at,
-            "the lifespan restarts"
+            max_age > 0 && max_age <= left + 1 && max_age > left - 60,
+            "{max_age} {left}"
         );
         let auth_time = crate::oauth::reauth::session_auth_time(&after).unwrap();
         assert!(auth_time > chrono::Utc::now() - chrono::Duration::minutes(1));
@@ -1670,7 +1694,7 @@ mod tests {
         let started = crate::db::now_rfc3339();
         let lifespan = backend.session_lifespan();
         let first = session::refresh(&db, &held, "password", None, lifespan).await;
-        assert!(matches!(first.unwrap(), StepUp::Rotated(_)));
+        assert!(matches!(first.unwrap(), StepUp::Rotated(..)));
         let finish = || {
             let (backend, held, started) = (backend.clone(), held.clone(), started.clone());
             async move {
@@ -2448,6 +2472,93 @@ mod tests {
         ));
     }
 
+    /// Spend the 100th TOTP attempt of `identity` with a wrong code on `browser`'s session.
+    async fn exhaust_totp(backend: &NativeBackend, browser: &Browser, identity: &str) {
+        failures::plant(&backend.db, identity, Factor::Totp, 99).await;
+        failures::expire_wait(&backend.db, identity, Factor::Totp).await;
+        let id = start(backend, browser, aal2()).await;
+        let wrong = [("method", "totp"), ("totp_code", "000000")];
+        submit(backend, browser, &id, &wrong).await;
+        assert_eq!(
+            failures::count_of(&backend.db, identity, Factor::Totp).await,
+            100
+        );
+    }
+
+    /// A password sign-in of `email` from a fresh browser.
+    async fn password_from_elsewhere(backend: &NativeBackend, email: &str) -> Submitted {
+        let browser = Browser::new();
+        let id = start(backend, &browser, InitParams::default()).await;
+        password(backend, &browser, &id, email, PASSWORD).await
+    }
+
+    /// The answer to a correct TOTP code on `browser`'s session.
+    async fn totp_step_up(backend: &NativeBackend, browser: &Browser, secret: &[u8]) -> Vec<u64> {
+        let id = start(backend, browser, aal2()).await;
+        let code = totp_code(secret, totp::unix_now() + totp::STEP_SECS);
+        submit(
+            backend,
+            browser,
+            &id,
+            &[("method", "totp"), ("totp_code", &code)],
+        )
+        .await;
+        messages(backend, &id).await.0
+    }
+
+    #[tokio::test]
+    async fn totp_at_its_limit_after_a_password_sign_in_disables_the_password() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "both@x.test", true).await;
+        let secret = plant_totp(&backend, &identity).await;
+        let browser = sign_in(&backend, "both@x.test").await;
+        exhaust_totp(&backend, &browser, &identity).await;
+
+        assert_eq!(totp_step_up(&backend, &browser, &secret).await, [9_000_003]);
+        let done = password_from_elsewhere(&backend, "both@x.test").await;
+        assert!(session_cookie(&done).is_none());
+        assert!(
+            actions(&done)[0].contains("disabled"),
+            "{}",
+            actions(&done)[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn totp_at_its_limit_after_a_passkey_sign_in_leaves_the_password() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "pkl@x.test", true).await;
+        let mut token = plant_passkey(&backend, &identity).await;
+        let secret = plant_totp(&backend, &identity).await;
+        let browser = passkey_sign_in(&backend, &mut token).await;
+        exhaust_totp(&backend, &browser, &identity).await;
+
+        assert_eq!(totp_step_up(&backend, &browser, &secret).await, [9_000_003]);
+        let done = password_from_elsewhere(&backend, "pkl@x.test").await;
+        assert!(session_cookie(&done).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_mailed_recovery_re_enables_the_password_and_not_the_second_factor() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "rec@x.test", true).await;
+        let secret = plant_totp(&backend, &identity).await;
+        let browser = sign_in(&backend, "rec@x.test").await;
+        exhaust_totp(&backend, &browser, &identity).await;
+
+        store::verify_recovered(&db, &identity, "rec@x.test", true)
+            .await
+            .unwrap()
+            .unwrap();
+        let done = password_from_elsewhere(&backend, "rec@x.test").await;
+        let mut signed_in = Browser::new();
+        signed_in.session = Some(session_cookie(&done).expect("the password works again"));
+        assert_eq!(
+            totp_step_up(&backend, &signed_in, &secret).await,
+            [9_000_003]
+        );
+    }
+
     #[tokio::test]
     async fn a_user_handle_that_is_not_the_credentials_identity_is_refused() {
         let (db, backend) = setup().await;
@@ -2682,6 +2793,7 @@ mod tests {
             after.expires_at > before.expires_at,
             "the lifespan restarts"
         );
+        assert_eq!(max_age(&done), backend.session_lifespan().num_seconds());
         assert_eq!(after.id, before.id);
         assert_eq!(after.authenticator_assurance_level, Some(Aal::Aal1));
         assert!(after.authenticated_at.as_deref().unwrap() > old);
@@ -2797,6 +2909,7 @@ mod tests {
     enum Change {
         Password,
         Recovery,
+        Removal,
     }
 
     /// A password sign-in that has read the credential and waits for a hashing permit while
@@ -2857,6 +2970,10 @@ mod tests {
                     .unwrap();
                 Vec::new()
             }
+            Change::Removal => {
+                assert!(store::remove_password(&db, &identity).await.unwrap());
+                Vec::new()
+            }
         };
         drop(held);
         let done = login.await.unwrap();
@@ -2882,11 +2999,16 @@ mod tests {
 
         // The flow stays usable, like after a wrong password.
         let current = match change {
-            Change::Password => NEW_PASSWORD,
-            Change::Recovery => PASSWORD,
+            Change::Password => Some(NEW_PASSWORD),
+            Change::Recovery => Some(PASSWORD),
+            Change::Removal => None,
         };
-        let done = password(&backend, &browser, &id, &email, current).await;
-        assert!(session_cookie(&done).is_some(), "{change:?}");
+        let done = password(&backend, &browser, &id, &email, current.unwrap_or(PASSWORD)).await;
+        assert_eq!(
+            session_cookie(&done).is_some(),
+            current.is_some(),
+            "{change:?}"
+        );
         store::delete(&db, &identity).await.unwrap();
     }
 
@@ -2900,10 +3022,15 @@ mod tests {
         login_across(crate::db::test_pool().await, Change::Recovery).await;
     }
 
+    #[tokio::test]
+    async fn a_login_that_read_the_hash_gets_no_session_after_an_admin_removed_it() {
+        login_across(crate::db::test_pool().await, Change::Removal).await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
     async fn a_login_that_read_the_old_hash_gets_no_session_on_postgres() {
-        for change in [Change::Password, Change::Recovery] {
+        for change in [Change::Password, Change::Recovery, Change::Removal] {
             login_across(crate::db::test_postgres_pool().await, change).await;
         }
     }

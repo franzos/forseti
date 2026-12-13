@@ -658,6 +658,30 @@ async fn a_replayed_refresh_token_deletes_its_family() {
 }
 
 #[tokio::test]
+async fn a_used_refresh_token_replayed_days_later_ends_its_family() {
+    let o = offline_backend().await;
+    let (_, _, first) = offline_tokens(&o).await;
+    let second = rotate_now(&o, &rotate("app", &first))
+        .await
+        .unwrap()
+        .refresh_token
+        .unwrap();
+    let later = Utc::now() + chrono::Duration::days(10);
+    crate::oauth_native::maintenance::prune(&o.db, later, o.lifetimes.retired_key_grace())
+        .await
+        .unwrap();
+    assert_eq!(refresh_rows(&o.db).await.len(), 2);
+
+    let replay = refresh(&o.db, &rotate("app", &first), &defaults(&o), later).await;
+    assert_eq!(refused(replay), Invalid::Grant);
+    assert!(refresh_rows(&o.db).await.is_empty());
+    assert_eq!(
+        refused(refresh(&o.db, &rotate("app", &second), &defaults(&o), later).await),
+        Invalid::Grant
+    );
+}
+
+#[tokio::test]
 async fn another_client_cannot_refresh_or_consume() {
     let o = offline_backend().await;
     o.create_client(offline_client("other")).await.unwrap();

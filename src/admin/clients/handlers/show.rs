@@ -22,7 +22,7 @@ use crate::state::AppState;
 
 use crate::admin::clients::form::{
     BadLifespanLine, ClientForm, ID_TOKEN_ALG, JWKS, JWKS_URI, REQUEST_URIS, check_keys,
-    lifespans_text, lists_auth_method,
+    check_redirect_uris, lifespans_text, lists_auth_method,
 };
 use crate::admin::clients::projection::{
     ClientRow, project_row, read_client_type, read_require_pkce,
@@ -435,9 +435,11 @@ pub async fn update(
     {
         return render_admin_error(&state, "Client not saved", &msg);
     }
-    // The native store checks the keys itself.
+    // The native store checks the keys and redirect URIs itself.
     if cfg!(feature = "oauth-ory")
-        && let Err(e) = check_keys(&payload, existing_jwks.as_ref())
+        && let Err(e) = check_keys(&payload, existing_jwks.as_ref()).and_then(|()| {
+            check_redirect_uris(&payload, state.cfg.oauth.cimd.allow_private_targets)
+        })
     {
         return render_admin_error(
             &state,

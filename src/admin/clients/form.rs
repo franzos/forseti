@@ -84,6 +84,22 @@ pub(super) fn check_keys(
     }
 }
 
+/// The native store's `http` redirect URI rule, for Hydra builds.
+pub(super) fn check_redirect_uris(
+    c: &OAuthClient,
+    allow_private: bool,
+) -> Result<(), &'static str> {
+    if c.redirect_uris
+        .iter()
+        .flatten()
+        .all(|uri| crate::oauth::redirect_scheme_allowed(uri, allow_private))
+    {
+        Ok(())
+    } else {
+        Err(crate::oauth::HTTP_REDIRECT_RULE)
+    }
+}
+
 /// A token lifespans line that is not `field=value` with a known field, or repeats a field.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct BadLifespanLine(pub(crate) String);
@@ -877,6 +893,27 @@ mod tests {
                 "{set}"
             );
         }
+    }
+
+    #[test]
+    fn hydra_http_redirect_uris_need_a_loopback_host() {
+        let with = |uris: &[&str]| OAuthClient {
+            redirect_uris: Some(uris.iter().map(|u| (*u).to_string()).collect()),
+            post_logout_redirect_uris: Some(vec!["http://app.example/bye".to_string()]),
+            ..OAuthClient::default()
+        };
+        let fine = with(&[
+            "https://app.example/cb",
+            "http://localhost:8080/cb",
+            "http://127.0.0.1/cb",
+            "http://[::1]:9999/cb",
+            "com.example.app:/oauth",
+        ]);
+        assert_eq!(check_redirect_uris(&fine, false), Ok(()));
+        assert_eq!(check_redirect_uris(&OAuthClient::default(), false), Ok(()));
+        let web = with(&["https://app.example/cb", "http://app.example/cb"]);
+        assert!(check_redirect_uris(&web, false).is_err());
+        assert_eq!(check_redirect_uris(&web, true), Ok(()));
     }
 
     /// What the Hydra-build create and update handlers send, and what `check_keys` says of it.

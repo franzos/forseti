@@ -450,7 +450,10 @@ async fn request_errors_at_revocation() {
     ] {
         let r = revoke_by(&a, by, &t.access).await;
         assert_error(&r, StatusCode::UNAUTHORIZED, "invalid_client");
-        assert!(!r.headers.contains_key(header::WWW_AUTHENTICATE));
+        assert_eq!(
+            r.headers[header::WWW_AUTHENTICATE],
+            "Basic realm=\"oauth2\""
+        );
     }
     assert!(denylist(&a.state.db).await.is_empty());
 
@@ -591,6 +594,10 @@ async fn introspection_needs_a_confidential_client() {
     ] {
         let r = post(&a.internal, INTROSPECT_PATH, by, &[("token", &t.access)]).await;
         assert_error(&r, StatusCode::UNAUTHORIZED, "invalid_client");
+        assert_eq!(
+            r.headers[header::WWW_AUTHENTICATE],
+            "Basic realm=\"oauth2\""
+        );
         assert!(r.body.get("active").is_none(), "{}", r.raw);
     }
     let r = post(&a.internal, INTROSPECT_PATH, POST, &[]).await;

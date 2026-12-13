@@ -473,7 +473,7 @@ async fn totp_method(mut c: Change<'_>) -> Result<Submitted> {
     let lifespan = c.backend.session_lifespan();
     let stepped = session::step_up(db, &c.session, "totp", None, Aal::Aal2, lifespan).await?;
     let set_cookies = match stepped {
-        StepUp::Rotated(token) => vec![c.backend.session_set_cookie(&token)],
+        StepUp::Rotated(token, left) => vec![session::set_cookie(&token, c.backend.https, left)],
         // A concurrent step-up already moved this browser to a new token.
         StepUp::Superseded => Vec::new(),
         StepUp::NotLive => {
@@ -651,7 +651,9 @@ async fn add_key(mut c: Change<'_>, kind: KeyKind, response: &str) -> Result<Sub
     if kind == KeyKind::Webauthn && c.session.aal != "aal2" {
         let lifespan = backend.session_lifespan();
         match session::step_up(db, &c.session, "webauthn", None, Aal::Aal2, lifespan).await? {
-            StepUp::Rotated(token) => set_cookies.push(backend.session_set_cookie(&token)),
+            StepUp::Rotated(token, left) => {
+                set_cookies.push(session::set_cookie(&token, backend.https, left));
+            }
             StepUp::Superseded => {}
             StepUp::NotLive => {
                 return Ok(Submitted {
@@ -751,7 +753,7 @@ mod tests {
     async fn stepped_up(backend: &NativeBackend, mut browser: Browser) -> Browser {
         let row = held(backend, &browser).await;
         let lifespan = backend.session_lifespan();
-        let StepUp::Rotated(token) =
+        let StepUp::Rotated(token, _) =
             session::step_up(&backend.db, &row, "totp", None, Aal::Aal2, lifespan)
                 .await
                 .unwrap()
@@ -1508,6 +1510,72 @@ mod tests {
                 .unwrap(),
             FlowFetch::PrivilegedRequired(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn totp_enrolment_on_an_aal2_session_keeps_its_end() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "keep@x.test", true).await;
+        plant_totp(&backend, &identity).await;
+        let mut browser = stepped_up(&backend, signed_in(&backend, &identity).await).await;
+        let session_id = held(&backend, &browser).await.id;
+        let ends = crate::db::rfc3339(chrono::Utc::now() + chrono::Duration::hours(1));
+        let (id, at) = (session_id.clone(), ends.clone());
+        let run = async {
+            Ok::<usize, anyhow::Error>(crate::db_interact!(backend.db, |c| {
+                diesel::update(identity_sessions::table.find(&id))
+                    .set(identity_sessions::expires_at.eq(&at))
+                    .execute(c)
+            })?)
+        };
+        assert_eq!(run.await.unwrap(), 1);
+
+        let id = open(&backend, &browser, TWO_FA).await;
+        let done = change(
+            &backend,
+            &browser,
+            &id,
+            &[("method", "totp"), ("totp_unlink", "true")],
+        )
+        .await;
+        assert_eq!(location(&done), TWO_FA);
+        if let Some(token) = session_cookie(&done) {
+            browser.session = Some(token);
+        }
+        assert!(!has(&backend, &identity, "totp").await);
+
+        let id = open(&backend, &browser, TWO_FA).await;
+        let secret = secret_of(&page(&backend, &browser, &id).await);
+        let code = totp_code(&secret, totp::unix_now());
+        let done = change(
+            &backend,
+            &browser,
+            &id,
+            &[("method", "totp"), ("totp_code", &code)],
+        )
+        .await;
+        assert_eq!(location(&done), TWO_FA);
+        assert!(has(&backend, &identity, "totp").await);
+        let token = session_cookie(&done).expect("the session moves to a new token");
+        browser.session = Some(token);
+        let row = held(&backend, &browser).await;
+        assert_eq!(row.id, session_id);
+        assert_eq!(row.aal, "aal2");
+        assert_eq!(
+            row.expires_at, ends,
+            "enrolment does not extend an AAL2 session"
+        );
+        let SubmitOutcome::Redirect { set_cookies, .. } = &done.outcome else {
+            panic!("expected a redirect");
+        };
+        let max_age: i64 = set_cookies
+            .iter()
+            .find(|c| c.starts_with("forseti_session="))
+            .and_then(|c| c.rsplit("Max-Age=").next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((3540..=3600).contains(&max_age), "{max_age}");
     }
 
     #[tokio::test]

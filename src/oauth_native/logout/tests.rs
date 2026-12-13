@@ -1164,6 +1164,22 @@ async fn a_skipped_grant_older_than_a_day_still_names_its_client_while_the_sessi
     assert_eq!(grant_count(&o.db, "alice").await, 0);
 }
 
+#[tokio::test]
+async fn an_expired_session_outlives_another_login_and_still_announces_its_sid() {
+    let o = hatched().await;
+    let sink = Sink::start(Answer::Status(200)).await;
+    register_with(&o, "app", Some(&sink.url)).await;
+    let sid = signed_in(&o, "alice", &["app"]).await;
+    expire_session(&o.db, &sid).await;
+
+    finish(&o, "app", "bob", true).await;
+    assert!(sessions::find(&o.db, &sid).await.unwrap().is_some());
+
+    end_session(&o, &sid).await.unwrap();
+    assert!(o.drain_deliveries(DELIVERY_DRAIN).await);
+    assert_eq!(announced(&sink), [sid.as_str()]);
+}
+
 // --- back-channel delivery ---------------------------------------------------------------
 
 #[tokio::test]

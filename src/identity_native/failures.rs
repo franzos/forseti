@@ -69,6 +69,10 @@ pub(super) struct Charge {
 struct Counted {
     before: Option<Snapshot>,
     failures: i32,
+    /// The `disabled_at` this charge gave its own row by reaching the limit.
+    disabled: Option<String>,
+    /// The `disabled_at` this charge gave the password.
+    password_disabled: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -106,7 +110,19 @@ pub(super) async fn charge(
     identity_id: &str,
     factor: Factor,
 ) -> Result<Result<Charge, &'static str>> {
-    count(db, identity_id, factor, false).await
+    count(db, identity_id, factor, false, false).await
+}
+
+/// [`charge`] for a second factor. With `password_first`, set when the session's password was
+/// proven, the charge that disables `factor` disables an enabled password too, with the same
+/// stamp (NIST SP 800-63B-4 3.2.2).
+pub(super) async fn charge_second_factor(
+    db: &DbPool,
+    identity_id: &str,
+    factor: Factor,
+    password_first: bool,
+) -> Result<Result<Charge, &'static str>> {
+    count(db, identity_id, factor, false, password_first).await
 }
 
 /// `force` counts whatever the state and whether or not the authenticator is enrolled.
@@ -115,6 +131,7 @@ async fn count(
     identity_id: &str,
     factor: Factor,
     force: bool,
+    password_first: bool,
 ) -> Result<Result<Charge, &'static str>> {
     let id = identity_id.to_string();
     let now = Utc::now();
@@ -166,6 +183,34 @@ async fn count(
                 .as_ref()
                 .and_then(|b| b.disabled_at.clone())
                 .or_else(|| (failures >= DISABLE_AT).then(|| stamp.clone()));
+            let disables_now = disabled_at.as_ref() == Some(&stamp);
+            let mut password_disabled = None;
+            if password_first && disables_now && factor != Factor::Password {
+                let password = identity_auth_failures::table.find((&id, Factor::Password.as_str()));
+                let disabled = password
+                    .select(identity_auth_failures::disabled_at)
+                    .first::<Option<String>>(c)
+                    .optional()?;
+                let stamped = match disabled {
+                    Some(Some(_)) => 0,
+                    Some(None) => diesel::update(password)
+                        .set((
+                            identity_auth_failures::disabled_at.eq(&stamp),
+                            identity_auth_failures::updated_at.eq(&stamp),
+                        ))
+                        .execute(c)?,
+                    None => diesel::insert_into(identity_auth_failures::table)
+                        .values((
+                            identity_auth_failures::identity_id.eq(&id),
+                            identity_auth_failures::authenticator.eq(Factor::Password.as_str()),
+                            identity_auth_failures::failures.eq(0),
+                            identity_auth_failures::disabled_at.eq(&stamp),
+                            identity_auth_failures::updated_at.eq(&stamp),
+                        ))
+                        .execute(c)?,
+                };
+                password_disabled = (stamped > 0).then(|| stamp.clone());
+            }
             let values = (
                 identity_auth_failures::failures.eq(failures),
                 identity_auth_failures::retry_after.eq(retry_after),
@@ -183,7 +228,12 @@ async fn count(
                     ))
                     .execute(c)?;
             }
-            Ok(Ok(Some(Counted { before, failures })))
+            Ok(Ok(Some(Counted {
+                before,
+                failures,
+                disabled: disables_now.then(|| stamp.clone()),
+                password_disabled,
+            })))
         }
     )?;
     Ok(counted.map(|counted| Charge {
@@ -193,13 +243,60 @@ async fn count(
     }))
 }
 
-/// The charged attempt verified: its authenticator's count starts afresh.
+/// The password `disabled_at` a charge set, cleared only while it still holds that stamp.
+#[diesel::dsl::auto_type]
+fn password_disabled_by(identity_id: String, stamp: String) -> _ {
+    let password: &'static str = Factor::Password.as_str();
+    identity_auth_failures::table
+        .filter(identity_auth_failures::identity_id.eq(identity_id))
+        .filter(identity_auth_failures::authenticator.eq(password))
+        .filter(identity_auth_failures::disabled_at.eq(stamp))
+}
+
+/// A `disabled_at` the charge that set `own` must leave in place: one set by another charge.
+fn foreign(current: Option<String>, own: Option<&String>) -> Option<String> {
+    current.filter(|d| Some(d) != own)
+}
+
+/// The charged attempt verified: its authenticator's count starts afresh, and a password the
+/// charge disabled is enabled again. A disable another charge set in the meantime stays.
 pub(super) async fn record_success(db: &DbPool, charge: &Charge) -> Result<()> {
-    clear(db, &charge.identity_id, &[charge.factor]).await
+    let counted = charge.counted.as_ref();
+    let own = counted.and_then(|c| c.disabled.clone());
+    let password = counted.and_then(|c| c.password_disabled.clone());
+    let (id, factor) = (charge.identity_id.clone(), charge.factor);
+    serialized_txn!(db, (), DieselError, |c| {
+        identity_lock(id.clone()).execute(c)?;
+        let key = identity_auth_failures::table.find((&id, factor.as_str()));
+        let current = key
+            .select(identity_auth_failures::disabled_at)
+            .first::<Option<String>>(c)
+            .optional()?
+            .flatten();
+        if foreign(current, own.as_ref()).is_some() {
+            diesel::update(key)
+                .set((
+                    identity_auth_failures::failures.eq(0),
+                    identity_auth_failures::retry_after.eq(None::<String>),
+                ))
+                .execute(c)?;
+        } else {
+            diesel::delete(key).execute(c)?;
+        }
+        if let Some(stamp) = &password {
+            diesel::update(password_disabled_by(id.clone(), stamp.clone()))
+                .set(identity_auth_failures::disabled_at.eq(None::<String>))
+                .execute(c)?;
+        }
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// The charged attempt never reached a verdict: take its count back. When no other attempt was
-/// counted since, the row returns to its state before; otherwise only the count drops by one.
+/// counted since, the row returns to its state before; otherwise only the count drops by one. A
+/// password the charge disabled is enabled again. A disable another charge set in the meantime
+/// stays.
 pub(super) async fn refund(db: &DbPool, charge: Charge) -> Result<()> {
     let Some(counted) = charge.counted else {
         return Ok(());
@@ -207,29 +304,43 @@ pub(super) async fn refund(db: &DbPool, charge: Charge) -> Result<()> {
     let (id, factor) = (charge.identity_id, charge.factor);
     serialized_txn!(db, (), DieselError, |c| {
         identity_lock(id.clone()).execute(c)?;
+        if let Some(stamp) = &counted.password_disabled {
+            diesel::update(password_disabled_by(id.clone(), stamp.clone()))
+                .set(identity_auth_failures::disabled_at.eq(None::<String>))
+                .execute(c)?;
+        }
         let key = identity_auth_failures::table.find((&id, factor.as_str()));
-        let Some(now) = key
-            .select(identity_auth_failures::failures)
-            .first::<i32>(c)
+        let Some((now, current)) = key
+            .select((
+                identity_auth_failures::failures,
+                identity_auth_failures::disabled_at,
+            ))
+            .first::<(i32, Option<String>)>(c)
             .optional()?
         else {
             return Ok(());
         };
+        let kept = foreign(current, counted.disabled.as_ref());
         match &counted.before {
             _ if now != counted.failures => {
                 diesel::update(key)
                     .set(identity_auth_failures::failures.eq(now.saturating_sub(1).max(0)))
                     .execute(c)?;
             }
-            None => {
+            None if kept.is_none() => {
                 diesel::delete(key).execute(c)?;
             }
-            Some(before) => {
+            before => {
+                let before = before.clone().unwrap_or(Snapshot {
+                    failures: 0,
+                    retry_after: None,
+                    disabled_at: None,
+                });
                 diesel::update(key)
                     .set((
                         identity_auth_failures::failures.eq(before.failures),
                         identity_auth_failures::retry_after.eq(&before.retry_after),
-                        identity_auth_failures::disabled_at.eq(&before.disabled_at),
+                        identity_auth_failures::disabled_at.eq(kept.or(before.disabled_at)),
                     ))
                     .execute(c)?;
             }
@@ -269,7 +380,10 @@ where
 #[cfg(test)]
 pub(super) async fn plant(db: &DbPool, identity_id: &str, factor: Factor, times: usize) {
     for _ in 0..times {
-        count(db, identity_id, factor, true).await.unwrap().unwrap();
+        count(db, identity_id, factor, true, false)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
 
@@ -465,6 +579,158 @@ mod tests {
             charge(&db, &id, factor).await.unwrap().unwrap();
             assert!(row(&db, &id, factor).await.is_none(), "{factor:?}");
         }
+    }
+
+    /// An identity with a password and TOTP, TOTP one failure short of the limit and not waiting.
+    async fn totp_at_the_brink(db: &DbPool, email: &str) -> String {
+        let id = identity_with_password(db, email, true).await;
+        let enrolled = crate::identity_native::store::insert_credential(db, &id, "totp", "{}");
+        assert!(enrolled.await.unwrap());
+        plant(db, &id, Factor::Totp, 99).await;
+        expire_wait(db, &id, Factor::Totp).await;
+        id
+    }
+
+    async fn charge_totp(db: &DbPool, id: &str, password_first: bool) -> Charge {
+        charge_second_factor(db, id, Factor::Totp, password_first)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_hundredth_second_factor_failure_after_a_password_disables_both() {
+        let db = test_pool().await;
+        let id = totp_at_the_brink(&db, "b@x.test").await;
+        assert!(row(&db, &id, Factor::Password).await.is_none());
+        charge_totp(&db, &id, true).await;
+        let totp = row(&db, &id, Factor::Totp).await.unwrap();
+        let password = row(&db, &id, Factor::Password).await.unwrap();
+        assert!(totp.2.is_some());
+        assert_eq!(password.2, totp.2, "one stamp, one transaction");
+        assert_eq!((password.0, password.1), (0, None));
+        assert_eq!(refused(&db, &id, Factor::Password).await, Some("disabled"));
+        assert_eq!(
+            charge(&db, &id, Factor::Password)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            "disabled"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_password_first_the_password_is_left_alone() {
+        let db = test_pool().await;
+        let id = totp_at_the_brink(&db, "n@x.test").await;
+        charge_totp(&db, &id, false).await;
+        assert!(row(&db, &id, Factor::Totp).await.unwrap().2.is_some());
+        assert!(row(&db, &id, Factor::Password).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_correct_hundredth_attempt_re_enables_the_password() {
+        let db = test_pool().await;
+        let id = totp_at_the_brink(&db, "c@x.test").await;
+        plant(&db, &id, Factor::Password, 3).await;
+        let before = row(&db, &id, Factor::Password).await.unwrap();
+        let charged = charge_totp(&db, &id, true).await;
+        assert!(row(&db, &id, Factor::Password).await.unwrap().2.is_some());
+        record_success(&db, &charged).await.unwrap();
+        assert!(row(&db, &id, Factor::Totp).await.is_none());
+        let after = row(&db, &id, Factor::Password).await.unwrap();
+        assert_eq!(after.2, None);
+        assert_eq!(
+            (after.0, after.1),
+            (before.0, before.1),
+            "its own count stays"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refunded_hundredth_attempt_re_enables_the_password() {
+        let db = test_pool().await;
+        let id = totp_at_the_brink(&db, "f@x.test").await;
+        let charged = charge_totp(&db, &id, true).await;
+        refund(&db, charged).await.unwrap();
+        let totp = row(&db, &id, Factor::Totp).await.unwrap();
+        assert_eq!((totp.0, totp.2), (99, None));
+        assert_eq!(refused(&db, &id, Factor::Password).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_password_disabled_on_its_own_stays_disabled() {
+        let db = test_pool().await;
+        let id = totp_at_the_brink(&db, "o@x.test").await;
+        plant(&db, &id, Factor::Password, 100).await;
+        let before = row(&db, &id, Factor::Password).await.unwrap();
+        let charged = charge_totp(&db, &id, true).await;
+        assert_eq!(row(&db, &id, Factor::Password).await.unwrap(), before);
+        record_success(&db, &charged).await.unwrap();
+        assert_eq!(row(&db, &id, Factor::Password).await.unwrap(), before);
+    }
+
+    /// A password charge still verifying while the 100th TOTP charge disables the password.
+    async fn password_charge_overtaken(
+        db: &DbPool,
+        email: &str,
+        planted: usize,
+    ) -> (String, Charge) {
+        let id = totp_at_the_brink(db, email).await;
+        plant(db, &id, Factor::Password, planted).await;
+        let password = charge(db, &id, Factor::Password).await.unwrap().unwrap();
+        charge_totp(db, &id, true).await;
+        assert_eq!(refused(db, &id, Factor::Password).await, Some("disabled"));
+        (id, password)
+    }
+
+    #[tokio::test]
+    async fn an_overtaken_password_success_keeps_the_disable() {
+        let db = test_pool().await;
+        for (n, planted) in [0, 3].into_iter().enumerate() {
+            let (id, password) =
+                password_charge_overtaken(&db, &format!("os{n}@x.test"), planted).await;
+            let stamp = row(&db, &id, Factor::Totp).await.unwrap().2;
+            record_success(&db, &password).await.unwrap();
+            let after = row(&db, &id, Factor::Password).await.unwrap();
+            assert_eq!((after.0, after.2), (0, stamp), "planted {planted}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_overtaken_password_refund_keeps_the_disable() {
+        let db = test_pool().await;
+        for (n, planted) in [0, 3].into_iter().enumerate() {
+            let (id, password) =
+                password_charge_overtaken(&db, &format!("or{n}@x.test"), planted).await;
+            let stamp = row(&db, &id, Factor::Totp).await.unwrap().2;
+            refund(&db, password).await.unwrap();
+            let after = row(&db, &id, Factor::Password).await.unwrap();
+            assert_eq!(after.2, stamp, "planted {planted}");
+            assert_eq!(
+                after.0,
+                i32::try_from(planted).unwrap(),
+                "planted {planted}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_passwords_own_hundredth_attempt_settled_re_enables_it() {
+        let db = test_pool().await;
+        let id = identity_with_password(&db, "own@x.test", true).await;
+        plant(&db, &id, Factor::Password, 99).await;
+        expire_wait(&db, &id, Factor::Password).await;
+        let charged = charge(&db, &id, Factor::Password).await.unwrap().unwrap();
+        assert_eq!(refused(&db, &id, Factor::Password).await, Some("disabled"));
+        refund(&db, charged).await.unwrap();
+        let (failures, _, disabled_at, _) = row(&db, &id, Factor::Password).await.unwrap();
+        assert_eq!((failures, disabled_at), (99, None));
+
+        let charged = charge(&db, &id, Factor::Password).await.unwrap().unwrap();
+        assert_eq!(refused(&db, &id, Factor::Password).await, Some("disabled"));
+        record_success(&db, &charged).await.unwrap();
+        assert!(row(&db, &id, Factor::Password).await.is_none());
     }
 
     #[test]

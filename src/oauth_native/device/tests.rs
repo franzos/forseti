@@ -517,6 +517,10 @@ async fn device_authorization_refusals() {
     )
     .await;
     assert_error(&a, StatusCode::UNAUTHORIZED, "invalid_client");
+    assert_eq!(
+        a.headers[header::WWW_AUTHENTICATE],
+        "Basic realm=\"oauth2\""
+    );
     // A confidential client without its secret.
     let a = post(
         &app,
@@ -528,6 +532,10 @@ async fn device_authorization_refusals() {
     assert_error(&a, StatusCode::UNAUTHORIZED, "invalid_client");
     let a = post(&app, DEVICE_AUTHORIZATION_PATH, &[], false).await;
     assert_error(&a, StatusCode::UNAUTHORIZED, "invalid_client");
+    assert_eq!(
+        a.headers[header::WWW_AUTHENTICATE],
+        "Basic realm=\"oauth2\""
+    );
     let a = post(
         &app,
         DEVICE_AUTHORIZATION_PATH,

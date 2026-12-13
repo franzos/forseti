@@ -388,6 +388,7 @@ All admin pages require AAL2 + Forseti-admin allowlist or org ownership.
 - [ ] Confirm pages render and reject without `confirm=yes`
 - [ ] Native build: disabling an identity revokes its sessions (`/admin/sessions` no longer lists them as active), and enabling it again brings none back
 - [ ] "Reset 2FA" shows only for an identity with TOTP or a security key → confirm → TOTP, security keys and backup codes are gone, passkeys stay, the user signs in with the password alone; audit row `admin.identity.second_factors_reset` (critical). Native build: AAL2 sessions stay and a session waiting at the step-up is signed out. Kratos build: every session of the identity is signed out
+- [ ] "Remove password" shows only for an identity with a password → confirm → the password is gone, every session of the identity is signed out, passkeys and provider links stay; audit row `admin.identity.password_removed` (critical). Native build: an account with only a password is accepted, the user gets the password-changed mail, and recovery sets a new password. Kratos build: an account with only a password shows Kratos's refusal, is still signed out, and its password still works
 - [ ] Audit rows: `identity.recovered`, `.disabled`, `.enabled`, `.deleted`
 
 ### 7.5 Sessions (`/admin/sessions`)

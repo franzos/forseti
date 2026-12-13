@@ -160,10 +160,10 @@ async fn check_code(
     Ok(Submitted::new(SubmitOutcome::Page, vec![event]))
 }
 
-/// Spend the flow of a code that reset `row` and send the browser to recovery, signed in to
-/// nothing: any browser may finish this flow, so a session here would sign whoever follows a
-/// mailed link in to the account of whoever mailed it. The owner sets a password through a
-/// recovery flow bound to their own browser.
+/// Spend the flow of a code whose reset gave the address to `row` and send the browser to
+/// recovery, signed in to nothing: any browser may finish this flow, so a session here would sign
+/// whoever follows a mailed link in to the account of whoever mailed it. The owner sets a
+/// password through a recovery flow bound to their own browser.
 async fn reset_to_recovery(
     backend: &NativeBackend,
     mut flow: FlowRecord,
@@ -185,7 +185,7 @@ async fn reset_to_recovery(
         row,
         &flow.row.id,
         None,
-        Some(reset),
+        Some(&reset),
     );
     Ok(Submitted {
         outcome: SubmitOutcome::Redirect {
@@ -194,7 +194,9 @@ async fn reset_to_recovery(
         },
         audit: vec![event],
         after: Some(AfterEffect::AccountReset {
+            previous_id: reset.previous_id,
             identity_id: row.id.clone(),
+            email: row.email.clone(),
         }),
     })
 }
@@ -462,10 +464,19 @@ mod tests {
         assert_eq!(redirect_to(&done), "/recovery");
         assert!(sets_no_cookie(&done) && session_cookie(&done).is_none());
         assert_eq!(live_sessions(&db, &identity).await, 0, "no session at all");
+        let row = store::row_by_email(&db, "owner@x.test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(row.id, identity, "the owner gets a new id");
+        assert!(row.email_verified_at.is_some() && row.first_verified_at.is_some());
+        assert_eq!(live_sessions(&db, &row.id).await, 0, "no session at all");
         assert_eq!(
             done.after,
             Some(AfterEffect::AccountReset {
-                identity_id: identity.clone()
+                previous_id: identity.clone(),
+                identity_id: row.id.clone(),
+                email: "owner@x.test".to_string(),
             })
         );
         assert!(
@@ -486,8 +497,9 @@ mod tests {
                 .is_none(),
             "the registrant's password is gone"
         );
-        let row = store::row_by_id(&db, &identity).await.unwrap().unwrap();
-        assert!(row.email_verified_at.is_some() && row.first_verified_at.is_some());
+        let old = store::row_by_id(&db, &identity).await.unwrap().unwrap();
+        assert_eq!(old.email_norm, format!("reset:{identity}"));
+        assert!(!store::is_active(&old));
 
         let rec = backend.load_flow(&id).await.unwrap().unwrap();
         assert_eq!(rec.row.state, "passed_challenge");
@@ -501,6 +513,9 @@ mod tests {
         for part in [
             "verification.completed",
             "\"unverified_reset\": Bool(true)",
+            format!("\"previous_identity_id\": String(\"{identity}\")").as_str(),
+            format!("actor_id: Some(\"{}\")", row.id).as_str(),
+            format!("target_id: Some(\"{}\")", row.id).as_str(),
             "\"sessions_revoked\": Number(1)",
             "\"methods_removed\": Number(1)",
             id.as_str(),
@@ -562,10 +577,17 @@ mod tests {
         let done = enter(&backend, &browser, &id, &code).await;
         assert_eq!(redirect_to(&done), "/recovery");
         assert!(sets_no_cookie(&done));
+        let owner = store::row_by_email(&db, "two@x.test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(owner.id, identity);
         assert_eq!(
             done.after,
             Some(AfterEffect::AccountReset {
-                identity_id: identity.clone()
+                previous_id: identity.clone(),
+                identity_id: owner.id.clone(),
+                email: "two@x.test".to_string(),
             })
         );
         assert!(
@@ -575,6 +597,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(live_sessions(&db, &identity).await, 0);
+        assert_eq!(live_sessions(&db, &owner.id).await, 0);
         assert!(
             session::find_live(&db, &other_session)
                 .await

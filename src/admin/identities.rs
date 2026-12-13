@@ -105,6 +105,7 @@ struct IdentityShowTemplate {
     sessions: Vec<SessionRow>,
     /// Only while the identity has a second factor.
     can_reset_second_factors: bool,
+    can_remove_password: bool,
     /// One-time recovery code shown after a successful `POST /recovery`.
     recovery_code: Option<String>,
     recovery_link: Option<String>,
@@ -398,6 +399,10 @@ pub async fn show(
 
     let row = project_row(&ctx.locale, &identity);
     let can_reset_second_factors = identity.has_second_factor == Some(true);
+    let can_remove_password = identity
+        .credentials
+        .as_ref()
+        .is_some_and(|c| c.contains_key("password"));
     let traits_json = identity
         .traits
         .as_ref()
@@ -478,6 +483,7 @@ pub async fn show(
         addresses,
         sessions,
         can_reset_second_factors,
+        can_remove_password,
         recovery_code,
         recovery_link,
         flash: flash_msg,
@@ -754,6 +760,84 @@ pub async fn reset_second_factors(
     }
 }
 
+#[cfg(feature = "identity-native")]
+const REMOVE_PASSWORD_BODY: &str = "dialog-remove-password-body-native";
+#[cfg(feature = "identity-ory")]
+const REMOVE_PASSWORD_BODY: &str = "dialog-remove-password-body-kratos";
+
+pub async fn remove_password_confirm(
+    Path(id): Path<String>,
+    admin: RequireAdmin,
+    csrf: Csrf,
+) -> Response {
+    let RequireAdmin { ctx } = admin;
+    let action_url = format!(
+        "/admin/identities/{}/remove-password",
+        crate::web::urlencode(&id)
+    );
+    let cancel_url = format!("/admin/identities/{}", crate::web::urlencode(&id));
+    let chrome = ctx.chrome(&csrf);
+    render(&ConfirmTemplate {
+        chrome,
+        admin_active: AdminSection::Identities,
+        title: format!("Remove the password of identity {id}?"),
+        body: crate::i18n::lookup(&ctx.locale, REMOVE_PASSWORD_BODY),
+        action_url,
+        cancel_url,
+        submit_label: "Remove password".to_string(),
+    })
+}
+
+pub async fn remove_password(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    actx: AuditCtx,
+    admin: RequireAdmin,
+    CsrfForm(form): CsrfForm<ConfirmForm>,
+) -> Response {
+    let RequireAdmin { ctx } = admin;
+    let target = format!("/admin/identities/{}", crate::web::urlencode(&id));
+    if let Some(r) = form.bounce_unless_confirmed(&target) {
+        return r;
+    }
+    match state.identity.admin_remove_password(&id).await {
+        Ok(false) => state.flash_redirect(
+            &target,
+            &crate::i18n::lookup(&ctx.locale, "flash-identity-password-none"),
+        ),
+        Ok(true) => {
+            let _ = audit::log(
+                &state.db,
+                ctx.audit_event(action::ADMIN_IDENTITY_PASSWORD_REMOVED, &actx)
+                    .target(target_kind::IDENTITY, id.clone())
+                    .metadata(crate::audit_metadata!("removed" => ["password"]))
+                    .critical(),
+            )
+            .await;
+            state.flash_redirect(
+                &target,
+                &crate::i18n::lookup(&ctx.locale, "flash-identity-password-removed"),
+            )
+        }
+        Err(e) => {
+            tracing::error!(error = ?e, id, "admin: password removal failed");
+            let _ = audit::log(
+                &state.db,
+                ctx.audit_event(action::ADMIN_IDENTITY_PASSWORD_REMOVED, &actx)
+                    .target(target_kind::IDENTITY, id.clone())
+                    .failed(format!("{e:#}"))
+                    .critical(),
+            )
+            .await;
+            render_admin_error(
+                &state,
+                &crate::i18n::lookup(&ctx.locale, "dialog-remove-password-failed-title"),
+                &format!("Could not remove the password: {e:#}"),
+            )
+        }
+    }
+}
+
 pub async fn delete_confirm(Path(id): Path<String>, admin: RequireAdmin, csrf: Csrf) -> Response {
     let RequireAdmin { ctx } = admin;
     let action_url = format!("/admin/identities/{}/delete", crate::web::urlencode(&id));
@@ -839,10 +923,23 @@ mod tests {
     /// Kratos admin and Hydra admin behind one address, logging `METHOD path?query`. The identity
     /// has a password and TOTP; revoking its sessions answers `revoke`.
     async fn stub(revoke: StatusCode) -> (AppState, Log) {
+        stub_with(
+            revoke,
+            serde_json::json!({
+                "password": {"identifiers": ["t@x.test"]},
+                "totp": {"identifiers": [ID]},
+            }),
+        )
+        .await
+    }
+
+    /// [`stub`] with an identity holding `credentials`.
+    async fn stub_with(revoke: StatusCode, credentials: serde_json::Value) -> (AppState, Log) {
         let log: Log = Arc::default();
         let seen = log.clone();
         let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
             let seen = seen.clone();
+            let credentials = credentials.clone();
             async move {
                 seen.lock().unwrap().push(format!("{method} {uri}"));
                 let identity = format!("/admin/identities/{ID}");
@@ -853,10 +950,7 @@ mod tests {
                         "schema_url": "",
                         "state": "active",
                         "traits": {"email": "t@x.test"},
-                        "credentials": {
-                            "password": {"identifiers": ["t@x.test"]},
-                            "totp": {"identifiers": [ID]},
-                        },
+                        "credentials": credentials,
                     }))
                     .into_response();
                 }
@@ -886,11 +980,16 @@ mod tests {
     }
 
     /// `req` through the admin router as a signed-in AAL2 allowlisted admin.
-    async fn as_admin(state: &AppState, mut req: Request<Body>) -> Response {
+    async fn as_admin(state: &AppState, req: Request<Body>) -> Response {
+        as_admin_at(state, req, Aal::Aal2).await
+    }
+
+    /// [`as_admin`] with a session at `aal`.
+    async fn as_admin_at(state: &AppState, mut req: Request<Body>, aal: Aal) -> Response {
         let session = Session {
             id: "sess-admin".into(),
             active: Some(true),
-            authenticator_assurance_level: Some(Aal::Aal2),
+            authenticator_assurance_level: Some(aal),
             identity: Some(Box::new(Identity {
                 id: "admin-id".into(),
                 traits: Some(serde_json::json!({ "email": EMAIL })),
@@ -1070,6 +1169,117 @@ mod tests {
         let rows = audit_metadata(
             &state.db,
             crate::audit::action::ADMIN_IDENTITY_SECOND_FACTORS_RESET,
+        )
+        .await;
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0]["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("kratos admin delete_identity_sessions failed"),
+            "{}",
+            rows[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn password_removal_ends_every_session_around_the_delete() {
+        let (state, log) = stub(StatusCode::NO_CONTENT).await;
+        let show = format!("/admin/identities/{ID}");
+        let uri = format!("{show}/remove-password");
+        assert!(get(&state, &show).await.contains(&uri));
+        let dialog = get(&state, &uri).await;
+        assert!(dialog.contains(&format!("action=\"{uri}\"")));
+        assert!(dialog.contains("Kratos refuses"), "{dialog}");
+
+        let page = confirm(&state, &uri).await;
+        assert!(page.contains("Password removed."), "{page}");
+        let deletes: Vec<String> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.starts_with(&format!("DELETE {show}/")))
+            .cloned()
+            .collect();
+        assert_eq!(
+            deletes,
+            [
+                format!("DELETE {show}/sessions"),
+                format!("DELETE {show}/credentials/password"),
+                format!("DELETE {show}/sessions"),
+            ]
+        );
+        let rows = audit_metadata(
+            &state.db,
+            crate::audit::action::ADMIN_IDENTITY_PASSWORD_REMOVED,
+        )
+        .await;
+        assert_eq!(rows, [serde_json::json!({"removed": ["password"]})]);
+    }
+
+    #[tokio::test]
+    async fn password_removal_without_a_password_only_flashes() {
+        let (state, log) = stub_with(
+            StatusCode::NO_CONTENT,
+            serde_json::json!({"oidc": {"identifiers": ["t@x.test"]}}),
+        )
+        .await;
+        let show = format!("/admin/identities/{ID}");
+        let uri = format!("{show}/remove-password");
+        assert!(!get(&state, &show).await.contains(&uri));
+        let page = confirm(&state, &uri).await;
+        assert!(
+            page.contains("This identity has no password to remove."),
+            "{page}"
+        );
+        assert!(
+            !log.lock().unwrap().iter().any(|e| e.starts_with("DELETE ")),
+            "{log:?}"
+        );
+        assert!(
+            audit_metadata(
+                &state.db,
+                crate::audit::action::ADMIN_IDENTITY_PASSWORD_REMOVED
+            )
+            .await
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn password_removal_needs_aal2_and_the_csrf_token() {
+        let (state, log) = stub(StatusCode::NO_CONTENT).await;
+        let uri = format!("/admin/identities/{ID}/remove-password");
+        let post = |body: String| {
+            Request::post(&uri)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let resp = as_admin_at(&state, post(format!("_csrf={CSRF}&confirm=yes")), Aal::Aal1).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let to = resp.headers()[header::LOCATION].to_str().unwrap();
+        assert!(to.contains("aal=aal2"), "{to}");
+        let resp = as_admin(&state, post("confirm=yes".into())).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(
+            !log.lock().unwrap().iter().any(|e| e.starts_with("DELETE ")),
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_password_removal_is_audited() {
+        let (state, _) = stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+        let req = Request::post(format!("/admin/identities/{ID}/remove-password"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("_csrf={CSRF}&confirm=yes")))
+            .unwrap();
+        let page = text(as_admin(&state, req).await).await;
+        assert!(page.contains("Could not remove the password"), "{page}");
+        let rows = audit_metadata(
+            &state.db,
+            crate::audit::action::ADMIN_IDENTITY_PASSWORD_REMOVED,
         )
         .await;
         assert_eq!(rows.len(), 1);

@@ -106,6 +106,13 @@ pub(crate) async fn run() -> anyhow::Result<()> {
 
     #[cfg(feature = "identity-ory")]
     check_audit_webhook_token(&cfg);
+    #[cfg(feature = "identity-ory")]
+    if ignores_closed_registration(&cfg) {
+        tracing::warn!(
+            "[identity].registration_enabled = false has no effect on this build; close \
+             registration with selfservice.flows.registration.enabled in Kratos's config."
+        );
+    }
     #[cfg(feature = "identity-native")]
     require_native_mail(&cfg);
     #[cfg(any(feature = "identity-native", feature = "oauth-native"))]
@@ -613,6 +620,12 @@ fn check_audit_webhook_token(cfg: &AppConfig) {
     }
 }
 
+/// Kratos's own config closes registration; Forseti's key has no effect on this build.
+#[cfg(feature = "identity-ory")]
+fn ignores_closed_registration(cfg: &AppConfig) -> bool {
+    !cfg.identity.registration_enabled
+}
+
 /// Codes only reach users by mail, and a disabled mailer reports every send as delivered.
 #[cfg(feature = "identity-native")]
 fn require_native_mail(cfg: &AppConfig) {
@@ -1030,6 +1043,17 @@ mod tests {
         assert!(err.contains("issuer URL must use https://"), "{err}");
         cfg.oauth.cimd.allow_private_targets = true;
         assert!(check_native_identity(&cfg).is_ok());
+    }
+
+    #[cfg(feature = "identity-ory")]
+    #[test]
+    fn closed_registration_warns_on_the_kratos_build() {
+        use super::ignores_closed_registration;
+        use crate::config::AppConfig;
+        let mut cfg = AppConfig::test_fixture();
+        assert!(!ignores_closed_registration(&cfg));
+        cfg.identity.registration_enabled = false;
+        assert!(ignores_closed_registration(&cfg));
     }
 
     #[cfg(feature = "oauth-native")]

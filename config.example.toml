@@ -201,7 +201,9 @@ support_email = "support@example.com"
 # `allow_private_targets` stands the guard down (allows http:// and
 # loopback/private-IP document URLs) so local fixture servers work in
 # development and CI. With `oauth-native` it does the same for back-channel
-# logout delivery. Never enable it in production: Forseti refuses to boot
+# logout delivery. On both builds it also lets a client saved through
+# Forseti register an http redirect URI on a host other than localhost,
+# 127.0.0.1 or [::1]. Never enable it in production: Forseti refuses to boot
 # with it on when `[self].url` is https on a host other than localhost or a
 # loopback/private address.
 #
