@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.2.43] - 2026-12-13
+
+### Added
+- Native identity: `[identity].registration_enabled` closes self-registration
+- Built-in OAuth: introspection answers carry `ext`
+- Notice mail names `[brand].support_email` when set
+
+### Changed
+- Built-in OAuth: `prompt=select_account` is `invalid_request`
+- Built-in OAuth: `prompt=create` is refused while registration is closed
+- Built-in OAuth: a refresh fails once a granted scope leaves the client
+- Upstream ID tokens with more than one audience are refused
+- CIMD: only a `200` response is a document
+- CIMD: a plural auth-method list holding `none` is accepted
+- RFC 9728 metadata URL keeps the resource's query
+- Pending SAML and provider-link cookies use the `__Host-` prefix on https
+- Native identity: a signed-in browser's sign-in submit keeps its session
+
+### Fixed
+- Native identity: over-long registration values were stored on the flow
+- Native identity: the mail worker could spin on rows it didn't claim
+- Slow duplicate-parameter check on authorize and token requests
+
 ## [0.2.42] - 2026-12-12
 
 ### Added
