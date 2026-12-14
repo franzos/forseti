@@ -4,6 +4,7 @@
              (gnu packages commencement)
              (gnu packages databases)
              (gnu packages linux)
+             (gnu packages mold)
              (gnu packages tls)
              (gnu packages base))
 
@@ -34,6 +35,8 @@
        (list rust "cargo")
        rust-analyzer
        gcc-toolchain-with-cc
+       ;; mold-wrapper adds the store rpaths that plain mold leaves out.
+       mold-wrapper
        openssl-with-dir
        ;; libpam: link target for the pam_forseti.so cdylib (-lpam).
        linux-pam
