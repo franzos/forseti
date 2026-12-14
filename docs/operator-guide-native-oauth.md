@@ -8,7 +8,7 @@ The built-in server is an OAuth 2.0 and OpenID Connect authorization server insi
 
 ```bash
 cargo build --release --locked --no-default-features --features identity-native,oauth-native
-make check-matrix         # cargo check + clippy on all four backend combinations
+make check-matrix         # clippy on all four backend combinations
 make run-native-oauth     # debug run with both native backends against config.toml
 ```
 
@@ -331,7 +331,7 @@ There is no Hydra to route. `/oauth2/*`, `/userinfo` and `/.well-known/*` belong
 
 ## Development
 
-- `make check-matrix`: `cargo check` and clippy on all four combinations.
+- `make check-matrix`: clippy on all four combinations.
 - `make stack-up-native-oauth`: Mailcrab and the mock OIDC upstream only, no Kratos and no Hydra.
 - `make run-native-oauth`: Forseti with both native backends.
 - `make seed-admin-native-oauth`: the deterministic admin (password and TOTP) in `forseti.db`, then `posix-init-client` for the `forseti-linux-pam` client; start Forseti once first so the database exists.

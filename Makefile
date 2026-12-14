@@ -60,29 +60,24 @@ build: css ## Release build of forseti and forseti-config (CSS first, then cargo
 
 CONFIG_CRATES := -p forseti-config -p forseti-common
 
-check: ## cargo check + clippy (forseti, forseti-config, forseti-common)
-	cargo check -p forseti $(CONFIG_CRATES)
+check: ## clippy (forseti, forseti-config, forseti-common)
 	cargo clippy --all-targets -p forseti $(CONFIG_CRATES) -- -D warnings
 
 NATIVE_FEATURES := --no-default-features --features identity-native,oauth-ory
 
-check-native: ## cargo check + clippy with the native identity backend
-	cargo check $(NATIVE_FEATURES)
+check-native: ## clippy with the native identity backend
 	cargo clippy --all-targets $(NATIVE_FEATURES) -- -D warnings
 
 FEATURES ?= identity-ory,oauth-ory
 
-check-features: ## cargo check + clippy for one backend pair (FEATURES=identity-ory,oauth-native)
-	cargo check --no-default-features --features $(FEATURES)
+check-features: ## clippy for one backend pair (FEATURES=identity-ory,oauth-native)
 	cargo clippy --all-targets --no-default-features --features $(FEATURES) -- -D warnings
 
 NATIVE_OAUTH_FEATURES := --no-default-features --features identity-ory,oauth-native
 ALL_NATIVE_FEATURES   := --no-default-features --features identity-native,oauth-native
 
-check-matrix: check check-native ## cargo check + clippy on all four backend combinations
-	cargo check $(NATIVE_OAUTH_FEATURES)
+check-matrix: check check-native ## clippy on all four backend combinations
 	cargo clippy --all-targets $(NATIVE_OAUTH_FEATURES) -- -D warnings
-	cargo check $(ALL_NATIVE_FEATURES)
 	cargo clippy --all-targets $(ALL_NATIVE_FEATURES) -- -D warnings
 
 clean:

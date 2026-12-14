@@ -8,7 +8,7 @@ The native build keeps identities, credentials, sessions and the self-service fl
 
 ```bash
 cargo build --release --locked --no-default-features --features identity-native,oauth-ory
-make check-native    # cargo check + clippy with the native feature
+make check-native    # clippy with the native feature
 make run-native      # debug run against config.toml
 ```
 

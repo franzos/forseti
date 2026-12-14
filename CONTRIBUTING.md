@@ -44,7 +44,7 @@ No CLA, no signed paperwork. The sign-off is the agreement.
 
 ## House rules
 
-- `make check` (cargo check + clippy -D warnings) must pass.
+- `make check` (clippy -D warnings) must pass.
 - Integration tests (`make test-integration`) must pass for changes that touch flows, handlers, or the DB layer. Tests drive a live Kratos/Hydra playground — don't mock them.
 - Schema changes need parallel migrations under `migrations/sqlite/` AND `migrations/postgres/` plus a regenerated `src/schema.rs`.
 - Audit metadata never carries credentials, tokens, or recovery codes; rely on `SafeMetadata` to enforce that.
