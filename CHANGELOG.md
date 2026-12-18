@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.45] - 2026-12-18
+
+### Added
+- Forseti standalone: tarballs, `forseti-standalone` packages and a `:standalone` image
+- `forseti --version` names the identity and OAuth backends
+- Standalone quickstart in the docs
+
+### Changed
+- Container image: `/app/data` is writable, for the database and signing key
+
 ## [0.2.44] - 2026-12-13
 
 ### Added
