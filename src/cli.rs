@@ -1,9 +1,30 @@
 use clap::{Parser, Subcommand};
 
+#[cfg(all(feature = "identity-ory", feature = "oauth-ory"))]
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (identity: kratos, oauth: hydra)"
+);
+#[cfg(all(feature = "identity-native", feature = "oauth-ory"))]
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (identity: native, oauth: hydra)"
+);
+#[cfg(all(feature = "identity-ory", feature = "oauth-native"))]
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (identity: kratos, oauth: native)"
+);
+#[cfg(all(feature = "identity-native", feature = "oauth-native"))]
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (identity: native, oauth: native)"
+);
+
 #[derive(Parser)]
 #[command(
     name = "forseti",
-    version,
+    version = VERSION,
     about = "identity + OAuth2/OIDC frontend for Ory Kratos & Hydra"
 )]
 pub struct Cli {

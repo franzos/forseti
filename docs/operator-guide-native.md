@@ -4,7 +4,9 @@ For operators running the native build (`identity-native`), which needs no Krato
 
 The native build keeps identities, credentials, sessions and the self-service flows (login, registration, verification, recovery, settings, logout) in Forseti's own database. OAuth2 and OIDC come from Hydra or from Forseti's built-in server, whichever the build names; with Hydra they work the same as on the Kratos build, and the built-in server has its own guide, [Built-in OAuth server](./operator-guide-native-oauth.md). The choice is made at compile time with cargo features, and a binary carries exactly one identity backend and one OAuth backend.
 
-## Building and running it
+## Getting it
+
+The Forseti standalone release artifacts carry the native identity backend together with the built-in OAuth server; the [Standalone quickstart](./standalone.md) installs one and takes it to a first sign-in. Native identity with Hydra is built from source:
 
 ```bash
 cargo build --release --locked --no-default-features --features identity-native,oauth-ory
@@ -12,7 +14,7 @@ make check-native    # clippy with the native feature
 make run-native      # debug run against config.toml
 ```
 
-For the build without Hydra, use `--features identity-native,oauth-native` and `make run-native-oauth`. `--all-features` does not build: the two identity features exclude each other, as do the two OAuth features. `static/styles.css` is committed, so `make css` is only needed after a template change.
+For the standalone build from source, use `--features identity-native,oauth-native` and `make run-native-oauth`. `--all-features` does not build: the two identity features exclude each other, as do the two OAuth features. `static/styles.css` is committed, so `make css` is only needed after a template change.
 
 ## What it replaces and what it leaves out
 

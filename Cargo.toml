@@ -210,6 +210,7 @@ recovery, MFA - along with the Hydra OAuth2 consent screens and an admin \
 console, in one server-rendered binary.
 It needs a reachable Kratos and Hydra, and a config.toml. forseti-config \
 lints, generates and edits the Kratos, Hydra and Forseti config files."""
+conflicts = "forseti-standalone"
 assets = [
     ["target/release/forseti", "usr/bin/", "755"],
     ["target/release/forseti-config", "usr/bin/", "755"],
@@ -217,13 +218,30 @@ assets = [
     ["README.md", "usr/share/doc/forseti/", "644"],
 ]
 
+# Built with `--features identity-native,oauth-native`; installs the same paths.
+[package.metadata.deb.variants.standalone]
+name = "forseti-standalone"
+conflicts = "forseti"
+extended-description = """
+Forseti standalone is an identity provider in one server-rendered binary: \
+login, registration, recovery, MFA, an OAuth2 and OpenID Connect server and \
+an admin console, with identities and tokens in its own database.
+It needs a config.toml and nothing else: no Ory Kratos, no Ory Hydra. \
+forseti-config lints the config file."""
+
 [package.metadata.generate-rpm]
+conflicts = { forseti-standalone = "*" }
 assets = [
     { source = "target/release/forseti", dest = "/usr/bin/forseti", mode = "755" },
     { source = "target/release/forseti-config", dest = "/usr/bin/forseti-config", mode = "755" },
     { source = "config.example.toml", dest = "/usr/share/doc/forseti/config.example.toml", mode = "644" },
     { source = "README.md", dest = "/usr/share/doc/forseti/README.md", mode = "644" },
 ]
+
+[package.metadata.generate-rpm.variants.standalone]
+name = "forseti-standalone"
+summary = "Identity provider with a built-in OAuth2 and OpenID Connect server"
+conflicts = { forseti = "*" }
 
 [dev-dependencies]
 # Integration test deps. `reqwest` and `tokio` are pulled from the main

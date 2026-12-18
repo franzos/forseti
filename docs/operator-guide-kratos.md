@@ -1,6 +1,6 @@
 # Kratos identity backend
 
-For operators running the Kratos build (`identity-ory`, the default and the one the release artifacts carry). It covers what only that build needs: `[kratos]`, the Kratos audit webhook, 2FA enforcement in `kratos.yml`, the `forseti-config` tooling, Kratos's own configuration and courier, and the Kratos-specific gotchas. Everything both builds share is in the [operator guide](./operator-guide.md); the build without Kratos has its own guide, [Native identity backend](./operator-guide-native.md).
+For operators running the Kratos build (`identity-ory`, the default; the `forseti` release artifacts carry it together with Hydra). It covers what only that build needs: `[kratos]`, the Kratos audit webhook, 2FA enforcement in `kratos.yml`, the `forseti-config` tooling, Kratos's own configuration and courier, and the Kratos-specific gotchas. Everything both builds share is in the [operator guide](./operator-guide.md); the build without Kratos has its own guide, [Native identity backend](./operator-guide-native.md).
 
 ## `[kratos]`
 

@@ -4,7 +4,9 @@ For operators running a build with the built-in OAuth server (`oauth-native`), w
 
 The built-in server is an OAuth 2.0 and OpenID Connect authorization server inside Forseti. Clients, consent grants, login sessions, codes, refresh tokens and signing keys live in Forseti's own database, and the login and consent pages are the same `/oauth/login` and `/oauth/consent` handlers the Hydra build uses. Built together with the native identity backend, an install is one binary and one database. It's for fresh installs: there is no import of Hydra clients, consents or tokens.
 
-## Building and running it
+## Getting it
+
+The Forseti standalone release artifacts carry the built-in OAuth server together with the native identity backend; the [Standalone quickstart](./standalone.md) installs one and takes it to a first sign-in. Kratos with the built-in server (`identity-ory,oauth-native`) is built from source, and so is standalone if you'd rather build it yourself:
 
 ```bash
 cargo build --release --locked --no-default-features --features identity-native,oauth-native

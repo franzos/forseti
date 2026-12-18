@@ -21,40 +21,64 @@ Forseti builds with one identity backend and one OAuth backend, each chosen at c
 | Kratos + built-in OAuth | `identity-ory,oauth-native` | Forseti, Kratos |
 | Native identity + built-in OAuth | `identity-native,oauth-native` | Forseti |
 
-Any other combination doesn't compile. The release artifacts carry the default build; the other three are built from source with `--no-default-features --features <identity>,<oauth>`.
+Any other combination doesn't compile.
+
+Every release carries two of the four, and the docs call them by name:
+
+| | Forseti | Forseti standalone |
+|---|---|---|
+| Features | `identity-ory,oauth-ory` | `identity-native,oauth-native` |
+| Tarballs | `forseti-<target>.tar.gz` | `forseti-standalone-<target>.tar.gz` |
+| Packages | `forseti` | `forseti-standalone` |
+| Container image | `ghcr.io/franzos/forseti:<version>`, `:latest` | `ghcr.io/franzos/forseti:<version>-standalone`, `:standalone` |
+| Start with | this guide, then [Kratos identity backend](./operator-guide-kratos.md) | [Standalone quickstart](./standalone.md) |
+
+The two packages install the same paths and conflict with each other. `forseti --version` prints the backends a binary was built with, for example `forseti 0.2.45 (identity: native, oauth: native)`.
+
+The two mixed pairs, native identity with Hydra and Kratos with the built-in OAuth server, are built from source with `--no-default-features --features <identity>,<oauth>`.
+
+There's no import in either direction: identities don't move between Kratos and the native backend, and clients and consents don't move between Hydra and the built-in server. Pick before the first user registers.
 
 The identity backends compare like this:
 
 | | Kratos backend | Native backend |
 |---|---|---|
 | Services to run | Forseti, Kratos, Hydra | Forseti, Hydra |
-| Self-service flows | login, registration, verification, recovery, settings, logout | the same flows, with [differences](./operator-guide-native.md#differs-from-the-kratos-build) |
+| Self-service flows | login, registration, verification, recovery, settings, logout | the same flows, with [differences](./operator-guide-native.md#differs-from-the-kratos-build): browser flows only (no API clients or session tokens), codes instead of links, same-origin `return_to` only |
 | Second factors | TOTP, backup codes, WebAuthn security keys | the same; backup codes are shown once and only with TOTP or a security key |
 | Passwordless sign-in | passkeys, email codes | passkeys (no email codes) |
-| Upstream sign-in | every provider Kratos supports | OpenID Connect providers and GitHub (no Apple) |
+| Identity schema | yours, with any traits | fixed: one email address, first and last name, language |
+| Upstream sign-in | every provider Kratos supports | OpenID Connect providers and GitHub (no Apple), fewer options per provider |
 | Enterprise SAML SSO | yes | yes |
-| Mail | Kratos courier for flow mail, Forseti mailer for invites and claims | Forseti mailer for everything |
+| Mail | Kratos courier for flow mail, Forseti mailer for invites and claims | Forseti mailer for everything, fixed English plain text |
+| Kratos APIs and flow hooks | Kratos's session and admin APIs, operator-defined flow hooks | none: `/admin`, the `forseti` CLI and fixed flows |
 | Audit of flow events | Kratos webhooks to the internal listener | written directly |
 | Config tooling | `forseti-config` verbs | `forseti-config check` for `config.toml` |
 | Existing Kratos identities | in place | no import; fresh installs |
-| How to get it | release tarballs, packages and the container image | build from source with `--no-default-features --features identity-native,oauth-ory` (or `,oauth-native`) |
+| How to get it | the Forseti release artifacts | the Forseti standalone release artifacts; with Hydra, build from source with `--no-default-features --features identity-native,oauth-ory` |
 
 And the OAuth backends:
 
 | | Hydra | Built-in server |
 |---|---|---|
+| Services to run | Hydra and its database, next to Forseti | none: Forseti serves the OAuth2 endpoints at its root |
 | Issuer | Hydra's `urls.self.issuer`, e.g. `https://accounts.example.com/hydra` | `[self].url`, no path |
-| Flows | authorization code, device grant (Linux PAM sign-in), client credentials | authorization code, device grant (Linux PAM sign-in), client credentials, JWT bearer |
+| Flows | authorization code, device grant (Linux PAM sign-in), client credentials | authorization code with PKCE, device grant (Linux PAM sign-in), client credentials, JWT bearer |
 | Logout | RP-initiated and back-channel | RP-initiated and back-channel (`logout+jwt` token with `exp`) |
 | Revocation, introspection | yes | yes; introspection on the internal listener |
 | CIMD (MCP clients onboarding themselves) | yes | yes |
 | `/hydra` front proxy | yes | no |
 | Signing key rotation | through Hydra | `forseti rotate-oauth-key`, `forseti remove-oauth-key` |
-| Access tokens | JWT, `typ: JWT` | JWT, `typ: at+jwt` (RFC 9068) |
+| Access tokens | JWT, `typ: JWT`, or opaque when Hydra is set to it | JWT only, `typ: at+jwt` (RFC 9068) |
+| Token hooks, Hydra's admin API | yes | no |
+| Request objects | yes; `organization_id`, `idp_hint` and `resource` inside one are not read | signed only (RS256, ES256) |
 | Signing keys | Hydra's JWKS, in Hydra's database | generated on first boot, sealed under `[security].cookie_secret` in Forseti's database |
 | Existing Hydra clients and consents | in place | no import; fresh installs |
+| How to get it | the Forseti release artifacts | the Forseti standalone release artifacts; with Kratos, build from source with `--no-default-features --features identity-ory,oauth-native` |
 
-Build-specific setup is in [Kratos identity backend](./operator-guide-kratos.md), [Native identity backend](./operator-guide-native.md) and [Built-in OAuth server](./operator-guide-native-oauth.md).
+Stay on Kratos if you need sign-in by emailed code, Apple sign-in or another provider that's neither OpenID Connect nor GitHub, your own identity schema, Kratos's APIs or flow hooks, or you already have identities in Kratos. Stay on Hydra if you need opaque access tokens, token hooks, Hydra's admin API or the `/hydra` front proxy, or you already run Hydra.
+
+Build-specific setup is in [Standalone quickstart](./standalone.md), [Kratos identity backend](./operator-guide-kratos.md), [Native identity backend](./operator-guide-native.md) and [Built-in OAuth server](./operator-guide-native-oauth.md).
 
 ## Deployment topology
 

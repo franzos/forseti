@@ -36,7 +36,9 @@ jobs:
           {
             echo '---'
             echo
-            echo "Container image: \`ghcr.io/${GITHUB_REPOSITORY}:$v\`"
+            echo "Container images: \`ghcr.io/${GITHUB_REPOSITORY}:$v\` (with Ory Kratos and Hydra), \`ghcr.io/${GITHUB_REPOSITORY}:$v-standalone\` (standalone)"
+            echo
+            echo "The \`forseti-standalone-*\` tarballs and packages are the standalone build; the rest need Kratos and Hydra."
             echo
             echo 'Verify a download:'
             echo
@@ -60,7 +62,7 @@ jobs:
           body_path: notes.md
 
   build:
-    name: build ${{ matrix.target }}
+    name: build ${{ matrix.name }} ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     needs: notes
     permissions:
@@ -68,7 +70,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        edition: [ory, standalone]
+        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
         include:
+          - edition: ory
+            name: forseti
+            features: identity-ory,oauth-ory
+          - edition: standalone
+            name: forseti-standalone
+            features: identity-native,oauth-native
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             tailwind: tailwindcss-linux-x64
@@ -89,7 +99,7 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.name }}-${{ matrix.target }}
 
       - name: System deps (libpq for diesel postgres)
         run: sudo apt-get update && sudo apt-get install -y libpq-dev
@@ -104,11 +114,11 @@ jobs:
           make css
 
       - name: Build release binaries
-        run: cargo build --release --locked --target ${{ matrix.target }} -p forseti -p forseti-config
+        run: cargo build --release --locked --target ${{ matrix.target }} -p forseti -p forseti-config --no-default-features --features ${{ matrix.features }}
 
       - name: Package tarball
         run: |
-          name="forseti-${{ matrix.target }}"
+          name="${{ matrix.name }}-${{ matrix.target }}"
           mkdir -p "$name"
           cp "target/${{ matrix.target }}/release/forseti" "$name/"
           cp "target/${{ matrix.target }}/release/forseti-config" "$name/"
@@ -120,26 +130,36 @@ jobs:
         uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b # v3
         with:
           files: |
-            forseti-${{ matrix.target }}.tar.gz
-            forseti-${{ matrix.target }}.tar.gz.sha256
+            ${{ matrix.name }}-${{ matrix.target }}.tar.gz
+            ${{ matrix.name }}-${{ matrix.target }}.tar.gz.sha256
 
       # Hand this leg's tarball digest to the provenance job. `.sha256` is already
       # a `sha256sum`-format line, exactly what the SLSA generator's subjects want.
       - name: Upload hash for provenance
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: provenance-hash-${{ matrix.target }}
-          path: forseti-${{ matrix.target }}.tar.gz.sha256
+          name: provenance-hash-${{ matrix.name }}-${{ matrix.target }}
+          path: ${{ matrix.name }}-${{ matrix.target }}.tar.gz.sha256
           if-no-files-found: error
 
   # Debian and RPM packages for x86_64. One build feeds both: cargo-deb
   # runs with --no-build and cargo-generate-rpm reads target/release directly.
   packages:
-    name: deb + rpm
+    name: deb + rpm (${{ matrix.name }})
     runs-on: ubuntu-latest
     needs: notes
     permissions:
       contents: write # upload assets to the release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: forseti
+            features: identity-ory,oauth-ory
+            variant: ""
+          - name: forseti-standalone
+            features: identity-native,oauth-native
+            variant: --variant standalone
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
 
@@ -149,7 +169,7 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          key: packages
+          key: packages-${{ matrix.name }}
 
       - name: System deps (libpq for diesel postgres)
         run: sudo apt-get update && sudo apt-get install -y libpq-dev
@@ -169,12 +189,12 @@ jobs:
           tool: cargo-deb@3.8.0,cargo-generate-rpm@0.21.0
 
       - name: Build release binaries
-        run: cargo build --release --locked -p forseti -p forseti-config
+        run: cargo build --release --locked -p forseti -p forseti-config --no-default-features --features ${{ matrix.features }}
 
       - name: Build packages
         run: |
-          cargo deb --no-build
-          cargo generate-rpm
+          cargo deb --no-build ${{ matrix.variant }}
+          cargo generate-rpm ${{ matrix.variant }}
 
       - name: Checksum packages
         run: |
@@ -194,7 +214,7 @@ jobs:
       - name: Upload hash for provenance
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: provenance-hash-packages
+          name: provenance-hash-packages-${{ matrix.name }}
           path: packages/*.sha256
           if-no-files-found: error
 

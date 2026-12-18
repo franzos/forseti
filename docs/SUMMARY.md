@@ -9,6 +9,7 @@
 # Operating
 
 - [Operator guide](./operator-guide.md)
+- [Standalone quickstart](./standalone.md)
 - [Identity: Kratos](./operator-guide-kratos.md)
 - [Identity: native](./operator-guide-native.md)
 - [OAuth: built in](./operator-guide-native-oauth.md)

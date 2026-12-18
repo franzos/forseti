@@ -46,14 +46,18 @@ COPY --from=css /styles.css ./static/styles.css
 COPY forseti-unix/proto ./forseti-unix/proto
 # The manifest names an example, so cargo needs the file to parse it.
 COPY examples ./examples
-RUN cargo build --release --locked -p forseti -p forseti-config
+# One identity and one OAuth backend; `identity-native,oauth-native` is the standalone image.
+ARG FEATURES=identity-ory,oauth-ory
+RUN cargo build --release --locked -p forseti -p forseti-config \
+    --no-default-features --features "${FEATURES}"
 
 # --- Runtime image.
 FROM debian:trixie-slim@sha256:28de0877c2189802884ccd20f15ee41c203573bd87bb6b883f5f46362d24c5c2 AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libpq5 ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 forseti
+    && useradd --system --uid 10001 forseti \
+    && install -d -o forseti -g forseti /app/data
 WORKDIR /app
 COPY --from=build /src/target/release/forseti /usr/local/bin/forseti
 COPY --from=build /src/target/release/forseti-config /usr/local/bin/forseti-config

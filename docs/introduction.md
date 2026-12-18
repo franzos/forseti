@@ -2,10 +2,13 @@
 
 Forseti is a self-service UI and OAuth2 login / consent / logout bridge. It runs on [Ory Kratos](https://www.ory.sh/kratos/) or on its own native identity backend, and on [Ory Hydra](https://www.ory.sh/hydra/) or its own built-in server for OAuth2 and OIDC. It gives your identity stack the pages it's missing: login, registration, account recovery, MFA, consent, and admin tooling, all server-rendered in Rust.
 
+Every release ships two builds. **Forseti** runs with Kratos and Hydra and is what most of these docs describe. **Forseti standalone** has both native backends, so it's one binary and one database; the [Standalone quickstart](./standalone.md) gets it running. [Choosing the backends](./operator-guide.md#choosing-the-backends) compares them.
+
 These docs are split by what you're here to do:
 
 - [User guide](./user-guide.md) — for people using an account: signing in, registering, recovery, MFA, and account settings.
 - [Operator guide](./operator-guide.md) — deployment topology, shared configuration, Hydra, secrets, backups.
+- [Standalone quickstart](./standalone.md) - installing Forseti standalone, the settings it needs, and the first admin.
 - [Identity: Kratos](./operator-guide-kratos.md) — what only the Kratos build needs: `kratos.yml`, 2FA enforcement, the `forseti-config` tooling.
 - [Identity: native](./operator-guide-native.md) — the build without Kratos: building it, sessions, throttles, upstream providers.
 - [OAuth: built in](./operator-guide-native-oauth.md) - the build without Hydra: the issuer, the signing key, clients, tokens, logout, what it doesn't serve.

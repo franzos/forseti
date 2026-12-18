@@ -41,49 +41,26 @@ Because it's backed by software the giants scale with — OpenAI self-hosts Ory 
 | 🌗 **Light & dark** | A built-in theme toggle (light / dark / follow-system) across every page. |
 | 🛡️ **Production-minded** | CSRF on every form, signed cookies, rate-limited public endpoints, and an account-deletion webhook saga with retries. |
 
-## Backends: Ory or native
+## Two builds: with Ory, or standalone
 
-Forseti builds with one identity backend and one OAuth backend. The defaults talk to Kratos and Hydra, and that's what most of this page describes. Either can be swapped for a native one: native identity keeps identities, credentials, sessions and the self-service flows in Forseti's own database, and the built-in OAuth server issues OAuth2 and OIDC tokens itself, so Hydra isn't part of the deployment. With both native, Forseti is one binary and one database.
+Every release ships two builds of Forseti. The first is what most of this page describes.
 
-The choice is made at compile time with cargo features; a binary carries exactly one backend per side, and all four pairs build.
-
-| | Kratos backend | Native backend |
+| | Forseti | Forseti standalone |
 | --- | --- | --- |
-| **Services to run** | Forseti, Kratos, Hydra (or the built-in OAuth server) | Forseti, Hydra (or the built-in OAuth server) |
-| **Self-service flows** | Login, registration, verification, recovery, settings, logout | The same flows, with [differences](docs/operator-guide-native.md#differs-from-the-kratos-build): 15-minute settings, recovery and verification flows, the current password on a password change, sessions ended at recovery code entry, an address change pending until its code is entered, same-origin `return_to` only, browser flows only (no API clients or session tokens), codes instead of links |
-| **Second factors** | TOTP, backup codes, WebAuthn security keys | The same; backup codes are shown once and only with TOTP or a security key, ten per set; a TOTP code works once; an authenticator is disabled after 100 consecutive failures |
-| **Passwordless sign-in** | Passkeys, email codes | Passkeys (no email codes) |
-| **Identity schema** | Yours, with any traits | Fixed: one email address, first and last name, language |
-| **Upstream sign-in** | Every provider Kratos supports | OpenID Connect providers and GitHub (no Apple), fewer options per provider |
-| **Enterprise SAML SSO** *(licensed)* | Yes | Yes |
-| **Mail** | Kratos courier for flow mail, Forseti for invites | Forseti for everything, fixed English plain text |
-| **Kratos APIs and flow hooks** | Kratos's session and admin APIs, operator-defined flow hooks | None: `/admin`, the `forseti` CLI and fixed flows |
-| **Config tooling** | `forseti-config` lints and edits the Ory config files | Nothing to lint: it's all in `config.toml` |
-| **Existing Kratos identities** | Stay where they are | No import; fresh installs only |
-| **How you get it** | Release tarballs, packages, container image | Build from source: `--no-default-features --features identity-native,oauth-ory` |
-| **OAuth: built-in server** | `--features identity-ory,oauth-native`: Forseti and Kratos, no Hydra | `--features identity-native,oauth-native`: Forseti alone |
+| **Services to run** | Forseti, Kratos, Hydra | Forseti |
+| **Identities and sign-in flows** | Ory Kratos | Forseti's own database |
+| **OAuth2 / OIDC server** | Ory Hydra | Built into Forseti |
+| **Pick it when** | You already run Ory, or you need what only Ory has: your own identity schema, sign-in by emailed code, Apple sign-in, flow hooks, token hooks, opaque access tokens | It's a fresh install and you want one binary and one database |
+| **Tarballs** | `forseti-<target>.tar.gz` | `forseti-standalone-<target>.tar.gz` |
+| **Packages** | `forseti` | `forseti-standalone` |
+| **Container image** | `ghcr.io/franzos/forseti:latest` | `ghcr.io/franzos/forseti:standalone` |
+| **Start here** | [Quickstart](#quickstart) | [Standalone quickstart](docs/standalone.md) |
 
-That table is the identity side. The OAuth side:
+The native backends in the standalone build are new in the 0.2 series, and they're my code, not Ory's. The argument under [Why Forseti](#why-forseti) (your auth load sits on Ory's engines) only holds for the build with Ory. What you get in return is two services less to run, configure and back up.
 
-| | Hydra | Built-in server |
-| --- | --- | --- |
-| **Services to run** | Hydra and its database, next to Forseti | None: Forseti serves the OAuth2 endpoints at its root |
-| **Issuer** | Hydra's own, e.g. `https://accounts.example.com/hydra` | `[self].url`, no path |
-| **Flows** | Authorization code, device grant (Linux PAM sign-in), client credentials | Authorization code with PKCE, device grant (Linux PAM sign-in), client credentials, JWT bearer |
-| **Logout** | RP-initiated and back-channel | The same |
-| **Revocation, introspection** | Yes | Yes; introspection on the internal listener |
-| **CIMD (MCP clients onboarding themselves)** | Yes | Yes |
-| **Signing key rotation** | Through Hydra | `forseti rotate-oauth-key`, `forseti remove-oauth-key` |
-| **Access tokens** | JWT, `typ: JWT`, or opaque when Hydra is set to it | JWT only, `typ: at+jwt` (RFC 9068) |
-| **Token hooks, Hydra's admin API** | Yes | No |
-| **Request objects** | Yes; `organization_id`, `idp_hint` and `resource` inside one are not read | Signed only (RS256, ES256) |
-| **`/hydra` front proxy** | Yes | No |
-| **Existing Hydra clients and consents** | Stay where they are | No import; fresh installs only |
-| **How you get it** | Release tarballs, packages, container image | Build from source: `--no-default-features --features identity-ory,oauth-native` (or `identity-native,oauth-native`) |
+There's no import between the two: identities, clients and consents stay where they were created, so pick before the first user registers. The [operator guide](docs/operator-guide.md#choosing-the-backends) has the full comparison, row by row.
 
-The native backends are new in the 0.2 series, and they're my code, not Ory's. The argument under [Why Forseti](#why-forseti) (your auth load sits on Ory's engines) only holds for the side that stays on Ory. What you get in return is a service less to run, configure and back up per side.
-
-If you need sign-in by emailed code, Apple sign-in or another provider that's neither OpenID Connect nor GitHub, your own identity schema, Kratos's APIs or flow hooks, or you already have identities in Kratos, stay on Kratos. The built-in OAuth server serves the authorization code flow with PKCE, refresh tokens, userinfo, discovery, JWKS, CIMD, the device grant behind Linux PAM sign-in, the `client_credentials` and JWT bearer grants, `private_key_jwt` client authentication, signed request objects, revocation, introspection, RP-initiated and back-channel logout, and signing key rotation (`forseti rotate-oauth-key`). It doesn't have the `/hydra` front proxy, opaque access tokens, token hooks or Hydra's admin API, and it doesn't import Hydra clients or consents. If you need any of those, or already run Hydra, stay on Hydra. Setup for each: [Kratos](docs/operator-guide-kratos.md), [native identity](docs/operator-guide-native.md), [built-in OAuth](docs/operator-guide-native-oauth.md).
+The backends are cargo features, one for identity and one for OAuth, so the two mixed pairs exist too: native identity with Hydra, and Kratos with the built-in OAuth server. They aren't released; build them from source with `--no-default-features --features identity-native,oauth-ory` or `identity-ory,oauth-native`.
 
 ## Authorizing MCP servers
 
@@ -144,19 +121,19 @@ Legend: **✓** built-in · **◐** partial / via add-on / consumes-not-serves �
 | **Admin console (web)** | ✓ | ✓ | ◐ CLI-first | ✓ | ✓ |
 | **End-user self-service UI** | ✓ (the whole point) | ✓ | ✓ | ✓ | ◐ limited |
 | **Datastore** | SQLite / Postgres¹ | Embedded (Hiqlite) / Postgres | Own embedded DB | External RDBMS | 389 DS (LDAP) |
-| **Footprint** | Binary + Ory services, or a single binary with both native backends | Single binary (~50 MB) | Single binary | JVM, ~0.75–2 GB RAM | Heavy, Linux/RPM only |
+| **Footprint** | Binary + Ory services, or a single binary (standalone) | Single binary (~50 MB) | Single binary | JVM, ~0.75–2 GB RAM | Heavy, Linux/RPM only |
 | **License** | AGPL-3.0 + commercial gate | Apache-2.0 | MPL-2.0 | Apache-2.0 | GPLv3 |
 | **Maturity** | Young; built on mature Ory | Pre-1.0, audited | Stable 1.x | Very mature (CNCF/Red Hat) | Very mature (Red Hat) |
 
-¹ Forseti's own data. Kratos and Hydra each bring their own Postgres, so a full deployment runs several services - more moving parts than a single-binary Rauthy or Kanidm. The [native backends](#backends-ory-or-native) drop Kratos, Hydra or both. † Organizations, SAML SSO, and the Prometheus `/metrics` endpoint are commercial features; the AGPL core runs as a fully working single tenant. SCIM, SIEM streaming and bulk-admin are on the roadmap, not shipped. ² Linux host auth (POSIX accounts, NSS, SSH-key distribution, PAM device-auth + offline login) ships as a **preview** - it backs POSIX hosts, but it's not an LDAP/RADIUS/Kerberos directory.
+¹ Forseti's own data. Kratos and Hydra each bring their own Postgres, so a full deployment runs several services - more moving parts than a single-binary Rauthy or Kanidm. [Forseti standalone](#two-builds-with-ory-or-standalone) drops both. † Organizations, SAML SSO, and the Prometheus `/metrics` endpoint are commercial features; the AGPL core runs as a fully working single tenant. SCIM, SIEM streaming and bulk-admin are on the roadmap, not shipped. ² Linux host auth (POSIX accounts, NSS, SSH-key distribution, PAM device-auth + offline login) ships as a **preview** - it backs POSIX hosts, but it's not an LDAP/RADIUS/Kerberos directory.
 
 **Where Forseti wins.** If you've already bet on Ory — or you want a certified OAuth2/OIDC engine rather than a bespoke one — nothing else gives Kratos and Hydra real screens *and* an admin console *and* first-class multi-tenant organizations (members, invites, per-org branding, `org`/`orgs` OIDC claims). Rauthy, Kanidm and FreeIPA have no organizations model at all; only Keycloak does, and it costs you a JVM and a couple of gigs of RAM. You also get governance the others don't bundle: an append-only audit log, CIMD client onboarding for MCP with a default-deny audience registry, and an account-deletion webhook saga that emits signed RISC events.
 
-**Where it doesn't.** Forseti is not a full directory. It now *can* back Linux logins — POSIX accounts, SSH-key distribution, and interactive PAM login for a fleet of hosts (a preview feature) — but if you need an LDAP server, RADIUS, or Kerberos, that's still Kanidm or FreeIPA territory, not this. If you want the absolute smallest footprint and a single self-contained binary with no Ory alongside, Rauthy or Kanidm will be lighter to run. And if you need the full enterprise kitchen sink — UMA, fine-grained authz, every protocol under one roof — Keycloak still does more, at the cost of operating Keycloak. Do take the table with a grain of salt: these projects move, and the facts here are current as of mid-2026.
+**Where it doesn't.** Forseti is not a full directory. It now *can* back Linux logins — POSIX accounts, SSH-key distribution, and interactive PAM login for a fleet of hosts (a preview feature) — but if you need an LDAP server, RADIUS, or Kerberos, that's still Kanidm or FreeIPA territory, not this. If you want the smallest footprint, Rauthy or Kanidm will be lighter to run than Forseti with Ory alongside; Forseti standalone is a single binary too, but its backends are newer than theirs. And if you need the full enterprise kitchen sink — UMA, fine-grained authz, every protocol under one roof — Keycloak still does more, at the cost of operating Keycloak. Do take the table with a grain of salt: these projects move, and the facts here are current as of mid-2026.
 
 ## Quickstart
 
-Every [release](https://github.com/franzos/forseti/releases/latest) carries tarballs for x86_64 and aarch64 Linux (glibc), `.deb` and `.rpm` packages for x86_64, and a container image.
+Every [release](https://github.com/franzos/forseti/releases/latest) carries tarballs for x86_64 and aarch64 Linux (glibc), `.deb` and `.rpm` packages for x86_64, and a container image, each in [two builds](#two-builds-with-ory-or-standalone). This is the one with Ory; standalone is [further down](#standalone).
 
 ```bash
 curl -L -o forseti.tar.gz https://github.com/franzos/forseti/releases/latest/download/forseti-x86_64-unknown-linux-gnu.tar.gz
@@ -169,8 +146,8 @@ cp config.example.toml config.toml   # then edit it
 Debian, Ubuntu and the RPM distros install the same binaries to `/usr/bin/forseti` and `/usr/bin/forseti-config`, with the example config at `/usr/share/doc/forseti/config.example.toml`. Grab the file for the version you want from the release page, then:
 
 ```bash
-sudo apt install ./forseti_0.2.7-1_amd64.deb      # Debian, Ubuntu
-sudo dnf install ./forseti-0.2.7-1.x86_64.rpm     # Fedora, RHEL, openSUSE
+sudo apt install ./forseti_0.2.45-1_amd64.deb      # Debian, Ubuntu
+sudo dnf install ./forseti-0.2.45-1.x86_64.rpm     # Fedora, RHEL, openSUSE
 
 sudo mkdir -p /etc/forseti
 sudo cp /usr/share/doc/forseti/config.example.toml /etc/forseti/config.toml   # then edit it
@@ -183,10 +160,31 @@ Or pull the [container image](https://github.com/franzos/forseti/pkgs/container/
 podman pull ghcr.io/franzos/forseti:latest
 podman run --rm -p 3000:3000 \
   -v ./config.toml:/app/config.toml:ro \
+  -v forseti-data:/app/data \
   ghcr.io/franzos/forseti:latest
 ```
 
-All of them are the Kratos build and need a reachable Kratos and Hydra - see the [operator guide](docs/operator-guide.md). The native identity build needs Hydra only, the built-in OAuth build needs no Hydra, and both are built from source; see [Identity: native](docs/operator-guide-native.md) and [OAuth: built in](docs/operator-guide-native-oauth.md). The binary reads `./config.toml` (override with `FORSETI_CONFIG_PATH`); web assets, translations and database migrations are compiled into it, so there is nothing else to deploy alongside. Next to it sits `forseti-config`, which lints and edits the Kratos, Hydra and Forseti config files; in the container image run it with `--entrypoint forseti-config`.
+In the image only `/app/data` is writable, so keep the volume and set `[database].url = "sqlite://data/forseti.db"` (or a Postgres URL) in `config.toml`.
+
+All of these need a reachable Kratos and Hydra - see the [operator guide](docs/operator-guide.md). The binary reads `./config.toml` (override with `FORSETI_CONFIG_PATH`); web assets, translations and database migrations are compiled into it, so there is nothing else to deploy alongside. Next to it sits `forseti-config`, which lints and edits the Kratos, Hydra and Forseti config files; in the container image run it with `--entrypoint forseti-config`.
+
+### Standalone
+
+The same three routes, with `standalone` in the name:
+
+```bash
+# tarball
+curl -L -o forseti.tar.gz https://github.com/franzos/forseti/releases/latest/download/forseti-standalone-x86_64-unknown-linux-gnu.tar.gz
+
+# package
+sudo apt install ./forseti-standalone_0.2.45-1_amd64.deb      # Debian, Ubuntu
+sudo dnf install ./forseti-standalone-0.2.45-1.x86_64.rpm     # Fedora, RHEL, openSUSE
+
+# container image
+podman pull ghcr.io/franzos/forseti:standalone
+```
+
+There's no Kratos or Hydra to set up, but it won't boot on the example config as it is: it needs a cookie secret and a working mailer, and the first admin registers through the browser. The [standalone quickstart](docs/standalone.md) has the config and the steps. The `forseti` and `forseti-standalone` packages install the same paths, so it's one or the other on a host. `forseti --version` tells you which build a binary is.
 
 > **Runtime note:** the binary links dynamically against `libpq` (the Postgres client). On a bare host install `libpq5` (Debian/Ubuntu) or `libpq` (most other distros); the container image already includes it. SQLite is bundled, so it needs nothing extra.
 
@@ -203,7 +201,7 @@ slsa-verifier verify-artifact forseti-x86_64-unknown-linux-gnu.tar.gz \
   --source-uri github.com/franzos/forseti
 ```
 
-That proves the artifact came out of this repository's release workflow at that tag, not off someone's laptop. The same command works on a `.deb` or `.rpm` — swap the filename.
+That proves the artifact came out of this repository's release workflow at that tag, not off someone's laptop. The same command works on a `.deb` or `.rpm`, and on the standalone files — swap the filename.
 
 ## Status
 
@@ -255,7 +253,7 @@ For the full OAuth2 dance — register a Hydra client, run an auth-code flow, ex
          +--------------+
 ```
 
-The diagram shows the Kratos build. On the native build the Kratos boxes go away and Forseti serves the identity flows from its own database.
+The diagram shows the build with Ory. On the standalone build the Kratos and Hydra boxes go away: Forseti serves the identity flows and the OAuth2 endpoints itself, from its own database.
 
 ## Documentation
 
@@ -263,6 +261,7 @@ Full documentation is published at **<https://franzos.github.io/forseti/>**.
 
 - [User guide](docs/user-guide.md) — for people using an account: signing in, registration, recovery, MFA, account settings
 - [Operator guide](docs/operator-guide.md) — deployment topology, shared config, Hydra, secrets, backups
+- [Standalone quickstart](docs/standalone.md) - installing Forseti standalone, the settings it needs, and the first admin
 - [Operator guide — identity: Kratos](docs/operator-guide-kratos.md) — Kratos config, 2FA enforcement, the `forseti-config` verbs
 - [Operator guide — identity: native](docs/operator-guide-native.md) — building the native backend, upstream providers, sessions, mail
 - [Operator guide - OAuth: built in](docs/operator-guide-native-oauth.md) - the build without Hydra: issuer, signing key and its rotation, clients, CIMD, device sign-in, logout, tokens, what isn't served

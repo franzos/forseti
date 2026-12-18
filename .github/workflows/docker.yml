@@ -10,8 +10,20 @@ permissions:
 
 jobs:
   build:
-    name: build + push image
+    name: build + push image (${{ matrix.edition }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - edition: ory
+            features: identity-ory,oauth-ory
+            suffix: ""
+            floating: latest
+          - edition: standalone
+            features: identity-native,oauth-native
+            suffix: -standalone
+            floating: standalone
     permissions:
       contents: read
       packages: write # push image to ghcr.io
@@ -34,10 +46,12 @@ jobs:
         uses: docker/metadata-action@80c7e94dd9b9319bd5eb7a0e0fe9291e23a2a2e9 # v6
         with:
           images: ghcr.io/${{ github.repository }}
+          # `latest` is the Ory image only; semver tags would otherwise add it to both.
+          flavor: latest=false
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+            type=semver,pattern={{version}},suffix=${{ matrix.suffix }}
+            type=semver,pattern={{major}}.{{minor}},suffix=${{ matrix.suffix }}
+            type=raw,value=${{ matrix.floating }}
 
       - name: Build and push
         id: build
@@ -47,8 +61,9 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          build-args: FEATURES=${{ matrix.features }}
+          cache-from: type=gha,scope=${{ matrix.edition }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.edition }}
 
       # Scan the pushed image by digest and report to the Security tab. Warn,
       # don't block: exit-code 0 so a base-image CVE never fails a release build.
@@ -66,3 +81,4 @@ jobs:
         uses: github/codeql-action/upload-sarif@8aad20d150bbac5944a9f9d289da16a4b0d87c1e # v4
         with:
           sarif_file: trivy-results.sarif
+          category: trivy-${{ matrix.edition }}
