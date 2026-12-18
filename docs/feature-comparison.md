@@ -1,0 +1,84 @@
+# Comparing the builds
+
+For anyone choosing between Forseti (with Ory Kratos and Hydra) and Forseti standalone (native identity backend, built-in OAuth server), and for anyone checking what a build is still missing. Each table compares one backend axis, so it also covers the two mixed builds: native identity with Hydra uses the native column of the identity table and the Hydra column of the OAuth table, and Kratos with the built-in server the other way round. Setup is in the [Standalone quickstart](./standalone.md), [Kratos identity backend](./operator-guide-kratos.md), [Native identity backend](./operator-guide-native.md) and [Built-in OAuth server](./operator-guide-native-oauth.md).
+
+The short version: standalone is one binary and one database, and it covers the browser flows, second factors, passkeys, OIDC and GitHub sign-in, SAML, and the OAuth flows most apps use. Stay on the build with Ory if you need sign-in by emailed code, Apple sign-in or another provider that's neither OpenID Connect nor GitHub, your own identity schema, Kratos's APIs or flow hooks, opaque access tokens, token hooks, Hydra's admin API, or you already have identities in Kratos or clients in Hydra.
+
+Everything not listed here is the same on both builds: organizations and teams, invites, domain verification, the admin console, the audit log, outbound webhooks, CIMD for MCP clients, Linux host sign-in, branding, the ten UI languages, metrics and licensing.
+
+This page lists every known difference. When a gap closes, its row changes in the same release.
+
+## Running it
+
+| | Forseti | Forseti standalone |
+|---|---|---|
+| Services to run | Forseti, Kratos, Hydra, each with its own database | Forseti, with SQLite or Postgres |
+| Where state lives | Identities and sessions in Kratos; clients, consents and signing keys in Hydra | Forseti's database |
+| `[security].cookie_secret` | Signs cookies | Also encrypts stored TOTP secrets and seals the OAuth signing keys; back it up with the database, rotate it with `forseti reseal` |
+| Mail | Kratos's courier sends flow mail; Forseti's `[email]` sends invites and claim-email, and is optional | `[email]` sends everything and is required |
+| Mail templates | Kratos's template overrides and HTTP delivery | Fixed English plain text |
+| Closing self-registration | Kratos's `selfservice.flows.registration.enabled`; `[identity].registration_enabled` has no effect | `[identity].registration_enabled = false`; org landing, join and invite pages offer sign-in only |
+| Flow audit events | Kratos webhooks to the internal listener, with a health card on `/admin/status` | Written directly, with IP and user agent |
+| `forseti-config` | Lints and edits `config.toml`, `kratos.yml` and `hydra.yml` | `check` for `config.toml` only |
+| CLI commands only on this build | none | `rotate-oauth-key`, `remove-oauth-key`, `reseal` |
+| Moving to the other build | No import | No import |
+
+## Identity: Kratos and native
+
+| | Kratos | Native |
+|---|---|---|
+| Login, registration, verification, recovery, settings, logout | Yes | Yes |
+| API flows (`/self-service/*/api`) and session tokens | Yes | No, browser flows only |
+| Kratos's session API (`/sessions/whoami`) and admin API | Yes | No; `/admin` and the `forseti` CLI |
+| Identity schema | Yours, with any traits | Fixed: one email address, first and last name, language |
+| Several addresses, phone numbers, SMS | Yes | No |
+| Password length | Bytes, `min_password_length` (default 8) | Characters after NFC normalisation, `[identity].password_min_length` (default 15) to 256 |
+| Password change asks for the current password | No | Yes |
+| TOTP | Yes | Yes; a code is accepted once (RFC 6238 section 5.2) |
+| Backup codes | 12 codes of 8 characters, shown again on request | 10 codes of 24 characters, shown once, only with TOTP or a security key |
+| WebAuthn security keys | Yes | Yes |
+| Passkeys | Yes, platform authenticator, user verification preferred | Yes, any authenticator, user verification required |
+| Sign-in, registration or second factor by emailed code | Yes | No |
+| Identifier-first login, registration login hints | Yes | No |
+| Recovery and verification | By link or by 6-digit code | By 8-character code; the mailed link only fills the code in |
+| Mail for unknown addresses (`notify_unknown_recipients`) | Yes | No |
+| Repeated-failure throttle | No | Delay from the 10th consecutive failure, authenticator disabled at the 100th |
+| Choice of `required_aal` | Yes | No, always as `highest_available` |
+| AAL2 session lifetime | Renewed by re-authentication | Counted from when the session reached AAL2 |
+| Session cookie that ends with the browser | Yes | No |
+| Email address change | Applies at once, marked unverified | Pending until the new address is verified |
+| Taking back an address someone registered and never verified | claim-email; a recovery code keeps the account and its id | claim-email; a recovery or verification code also does it, giving the address a new account and deleting the old one |
+| Admin removes the only password | Refused | Allowed; the user sets a new one through recovery |
+| Operator-defined flow hooks | Yes | No |
+| `return_to` | Checked against `allowed_return_urls` | Same origin only; logout always lands on `/login` |
+| Upstream sign-in providers | Every provider Kratos supports | OpenID Connect and GitHub; no Apple |
+| Provider options | Jsonnet mappers, UserInfo claims, `pkce`, `subject_source` and the rest | The keys under `[[identity.oidc_providers]]`; claims from the ID token |
+| Verified address from a provider | Apple, and Google for Gmail and Workspace | Any provider that asserts it verified |
+| Unlinked provider sign-in for an admin address | Allowed | Refused until an admin links the provider |
+| Enterprise SAML SSO | Yes | Yes |
+
+## OAuth2 and OIDC: Hydra and the built-in server
+
+| | Hydra | Built-in server |
+|---|---|---|
+| Issuer | Hydra's `urls.self.issuer`, e.g. `https://accounts.example.com/hydra` | `[self].url`, no path |
+| Authorization code | Yes, PKCE as Hydra is configured | Yes, PKCE S256 only, required for public clients |
+| Implicit and hybrid flows, `response_mode=fragment` | Yes | No |
+| Refresh tokens | Yes | Yes, rotated, with replay detection |
+| Device grant (Linux host sign-in) | Yes | Yes |
+| Client credentials | Yes | Yes |
+| JWT bearer grant (RFC 7523) | Through Hydra's admin API; no admin page in Forseti | Yes, managed on `/admin/trusted-issuers` |
+| Access tokens | JWT (`typ: JWT`) or opaque | JWT only (`typ: at+jwt`, RFC 9068) |
+| Pairwise subjects | Yes | No |
+| Signed UserInfo, `rat` claim, `/credentials` | Yes | No |
+| Request objects | Yes; `organization_id`, `idp_hint` and `resource` inside one are not read | Signed RS256 or ES256 only; every parameter is read |
+| Token and refresh hooks | Yes | No |
+| Admin REST API | Hydra's | None; clients are managed on `/admin/clients` |
+| Dynamic client registration | No; Forseti removes it from discovery | No |
+| CIMD (MCP clients onboarding themselves) | Yes | Yes |
+| `/hydra` front proxy | Yes | No |
+| Revocation | Yes | Yes |
+| Introspection | Hydra's admin API | Internal listener, confidential clients only |
+| Logout | RP-initiated, back-channel, front-channel | The same; the back-channel token has `typ: logout+jwt` and `exp` |
+| Signing keys | Hydra's JWKS; import and HSM possible | Generated on first boot, sealed in the database; `forseti rotate-oauth-key` and `remove-oauth-key` |
+| Per-client token lifespans | Yes | Yes, same field names |

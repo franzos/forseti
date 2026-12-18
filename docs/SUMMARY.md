@@ -9,6 +9,7 @@
 # Operating
 
 - [Operator guide](./operator-guide.md)
+- [Comparing the builds](./feature-comparison.md)
 - [Standalone quickstart](./standalone.md)
 - [Identity: Kratos](./operator-guide-kratos.md)
 - [Identity: native](./operator-guide-native.md)

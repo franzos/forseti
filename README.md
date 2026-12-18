@@ -58,7 +58,7 @@ Every release ships two builds of Forseti. The first is what most of this page d
 
 The native backends in the standalone build are new in the 0.2 series, and they're my code, not Ory's. The argument under [Why Forseti](#why-forseti) (your auth load sits on Ory's engines) only holds for the build with Ory. What you get in return is two services less to run, configure and back up.
 
-There's no import between the two: identities, clients and consents stay where they were created, so pick before the first user registers. The [operator guide](docs/operator-guide.md#choosing-the-backends) has the full comparison, row by row.
+There's no import between the two: identities, clients and consents stay where they were created, so pick before the first user registers. [Comparing the builds](docs/feature-comparison.md) lists every feature that differs, row by row.
 
 The backends are cargo features, one for identity and one for OAuth, so the two mixed pairs exist too: native identity with Hydra, and Kratos with the built-in OAuth server. They aren't released; build them from source with `--no-default-features --features identity-native,oauth-ory` or `identity-ory,oauth-native`.
 

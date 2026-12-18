@@ -1,6 +1,6 @@
 # Standalone quickstart
 
-For operators installing Forseti standalone: the build with the native identity backend and the built-in OAuth server, so there's no Kratos and no Hydra to run. It takes a fresh install to a first admin sign-in. What this build does differently from the one with Ory is in [Choosing the backends](./operator-guide.md#choosing-the-backends).
+For operators installing Forseti standalone: the build with the native identity backend and the built-in OAuth server, so there's no Kratos and no Hydra to run. It takes a fresh install to a first admin sign-in. What this build does differently from the one with Ory is in [Comparing the builds](./feature-comparison.md).
 
 The short version: install it, set five things in `config.toml` (the URL, a cookie secret, the brand name, a mailer, the admin's address), start it, then register the admin and enrol a second factor.
 
