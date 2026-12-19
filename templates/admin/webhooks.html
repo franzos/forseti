@@ -30,14 +30,18 @@
           {% for r in rows %}
             <tr class="border-t border-outline-variant hover:bg-surface-container-low">
               <td class="px-4 py-3">
-                {% if r.client_exists %}
-                  <a href="/admin/clients/{{ r.client_id|urlencode_strict }}"
-                     class="font-body-md text-body-md text-primary font-bold hover:underline"
-                     title="{{ r.client_id }}">{{ r.client_name }}</a>
+                {% if let Some(client_id) = r.client_id %}
+                  {% if r.client_exists %}
+                    <a href="/admin/clients/{{ client_id|urlencode_strict }}"
+                       class="font-body-md text-body-md text-primary font-bold hover:underline"
+                       title="{{ client_id }}">{{ r.client_name }}</a>
+                  {% else %}
+                    <span class="font-body-md text-body-md text-on-surface-variant italic"
+                          title="{{ client_id }}">{{ r.client_name }}</span>
+                    <span class="font-label-sm text-label-sm text-on-error-container ms-1">{{ chrome.t("admin-webhooks-deleted") }}</span>
+                  {% endif %}
                 {% else %}
-                  <span class="font-body-md text-body-md text-on-surface-variant italic"
-                        title="{{ r.client_id }}">{{ r.client_name }}</span>
-                  <span class="font-label-sm text-label-sm text-on-error-container ms-1">{{ chrome.t("admin-webhooks-deleted") }}</span>
+                  <span class="font-mono text-xs text-on-surface break-all">{{ r.client_name }}</span>
                 {% endif %}
               </td>
               <td class="px-4 py-3">

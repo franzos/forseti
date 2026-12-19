@@ -1,0 +1,23 @@
+{# Code method: the send-code submit, or the code entry on its own. #}
+{% if !form.groups.code.is_empty() %}
+  <div class="flex flex-col gap-stack-md">
+    {% for node in form.groups.code %}
+      {% if node.input_type == "hidden" || node.input_type == "submit" || node.input_type == "button" %}
+        {% include "partials/flow_node.html" %}
+      {% else %}
+        <div class="flex flex-col gap-stack-sm">
+          {% match node.label %}{% when Some with (l) %}
+          <label for="{{ node.name }}"
+                 class="font-label-md text-label-md text-on-surface">{{ l }}</label>
+          {% when None %}{% endmatch %}
+        {% include "partials/flow_node.html" %}
+        {% for m in node.messages %}
+          <p class="font-body-sm text-body-sm {% if m.severity == "error" %}text-error{% else %}text-on-surface-variant{% endif %}">
+            {{ m.text }}
+          </p>
+        {% endfor %}
+      </div>
+    {% endif %}
+  {% endfor %}
+</div>
+{% endif %}

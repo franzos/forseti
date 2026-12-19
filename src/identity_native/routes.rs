@@ -6,18 +6,18 @@ use std::net::SocketAddr;
 use axum::Extension;
 use axum::Router;
 use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
 
-use super::errors;
 use super::flows::{
     AfterEffect, CallbackQuery, Dispatch, Form, InitOutcome, InitParams, LINK_PATH, Landing,
     LinkRefusal, Logout, SubmitOutcome, clear_link_cookie, clear_state_cookie, kind_from_segment,
     page_url,
 };
 use super::session::{self, Device};
+use super::{RequestMeta, errors};
 use crate::audit::AuditCtx;
 use crate::backend::identity::FlowKind;
 use crate::config::AppConfig;
@@ -178,6 +178,7 @@ fn kept_return_to<'a>(cfg: &AppConfig, return_to: Option<&'a str>) -> Option<&'a
 /// `GET /self-service/{kind}/browser`: create a flow bound to this browser and send it to the page.
 async fn init(
     State(state): State<AppState>,
+    method: Method,
     uri: Uri,
     Query(query): Query<InitQuery>,
     headers: HeaderMap,
@@ -187,6 +188,7 @@ async fn init(
     let Some(kind) = kind_from_segment(segment(&uri)) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let req = RequestMeta::new(&state.cfg, locale, &method, &uri, &headers);
     // An off-site or oversized target is dropped rather than replaced, so the flow keeps no `return_to`.
     let return_to = kept_return_to(&state.cfg, query.return_to.as_deref());
     let params = InitParams {
@@ -197,12 +199,15 @@ async fn init(
     let cookie = crate::cookies::cookie_header(&headers);
     match state
         .identity
-        .init_flow(kind, params, &csrf_token, &cookie)
+        .init_flow(kind, params, &csrf_token, &cookie, &req)
         .await
     {
         Ok(InitOutcome::Created(id)) => Redirect::to(&page_url(kind, &id)).into_response(),
         Ok(InitOutcome::Redirect(to)) => Redirect::to(&to).into_response(),
-        Err(e) => failure(&state, &locale, &e),
+        Ok(InitOutcome::Refused(refusal)) => {
+            crate::auth::error::hook_refusal_page(&state, &req.locale, &refusal)
+        }
+        Err(e) => failure(&state, &req.locale, &e),
     }
 }
 
@@ -210,6 +215,7 @@ async fn init(
 /// (admin recovery link) and `GET /self-service/logout?token=`.
 async fn link(
     State(state): State<AppState>,
+    method: Method,
     uri: Uri,
     Query(query): Query<LinkQuery>,
     headers: HeaderMap,
@@ -217,6 +223,8 @@ async fn link(
     ReqLocale(locale): ReqLocale,
 ) -> Response {
     let cookie = crate::cookies::cookie_header(&headers);
+    let req = RequestMeta::new(&state.cfg, locale, &method, &uri, &headers);
+    let locale = &req.locale;
     match segment(&uri) {
         "verification" => {
             let Some(flow) = query.flow.as_deref().filter(|f| !f.is_empty()) else {
@@ -228,14 +236,14 @@ async fn link(
                 .prefill_verification_code(flow, code, &csrf_token)
                 .await
             {
-                return failure(&state, &locale, &e);
+                return failure(&state, locale, &e);
             }
             // The prefilled code is sealed on the flow for this browser, so it survives the
             // sign-in or second factor without riding on the return URL.
             match state.identity.address_change_detour(flow, &cookie).await {
                 Ok(Some(detour)) => return Redirect::to(&detour).into_response(),
                 Ok(None) => {}
-                Err(e) => return failure(&state, &locale, &e),
+                Err(e) => return failure(&state, locale, &e),
             }
             let mut to = page_url(FlowKind::Verification, flow);
             if !code.is_empty() {
@@ -263,7 +271,7 @@ async fn link(
                 Ok(Logout::BadToken) => {
                     Redirect::to(&errors::url(errors::CSRF_VIOLATION)).into_response()
                 }
-                Err(e) => failure(&state, &locale, &e),
+                Err(e) => failure(&state, locale, &e),
             }
         }
         _ => StatusCode::NOT_FOUND.into_response(),
@@ -271,7 +279,13 @@ async fn link(
 }
 
 /// The response for a handled submit.
-fn respond(kind: FlowKind, id: &str, outcome: SubmitOutcome) -> Response {
+fn respond(
+    state: &AppState,
+    locale: &crate::locale::LanguageIdentifier,
+    kind: FlowKind,
+    id: &str,
+    outcome: SubmitOutcome,
+) -> Response {
     match outcome {
         SubmitOutcome::Page => Redirect::to(&page_url(kind, id)).into_response(),
         SubmitOutcome::Redirect {
@@ -283,6 +297,9 @@ fn respond(kind: FlowKind, id: &str, outcome: SubmitOutcome) -> Response {
                 crate::web::append_set_cookie(&mut resp, Some(c));
             }
             resp
+        }
+        SubmitOutcome::Refused(refusal) => {
+            crate::auth::error::hook_refusal_page(state, locale, &refusal)
         }
     }
 }
@@ -308,6 +325,8 @@ fn device_of<'a>(
 #[allow(clippy::too_many_arguments)]
 async fn callback(
     State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
     Path(provider): Path<String>,
     query: Result<Query<CallbackQuery>, axum::extract::rejection::QueryRejection>,
     headers: HeaderMap,
@@ -318,9 +337,10 @@ async fn callback(
 ) -> Response {
     let query = query.map(|Query(q)| q).unwrap_or_default();
     let device = device_of(&state, &headers, peer);
+    let req = RequestMeta::new(&state.cfg, locale, &method, &uri, &headers);
     let answer = state
         .identity
-        .upstream_callback(&provider, &query, &headers, device, &creation)
+        .upstream_callback(&provider, &query, &headers, device, &creation, &req)
         .await;
     let Some(answer) = answer.transpose() else {
         return Redirect::to(&errors::url(errors::CSRF_VIOLATION)).into_response();
@@ -344,13 +364,16 @@ async fn callback(
                 SubmitOutcome::Page => {
                     Redirect::to(&errors::url(errors::FLOW_EXPIRED)).into_response()
                 }
+                SubmitOutcome::Refused(refusal) => {
+                    crate::auth::error::hook_refusal_page(&state, &req.locale, &refusal)
+                }
             }
         }
         Ok(Dispatch::Expired) => Redirect::to(&errors::url(errors::FLOW_EXPIRED)).into_response(),
         Ok(Dispatch::Forged) => Redirect::to(&errors::url(errors::CSRF_VIOLATION)).into_response(),
         Ok(Dispatch::SignIn(to)) => Redirect::to(&to).into_response(),
         Ok(Dispatch::TooManyRequests(retry_after)) => rate_limit::too_many_requests(retry_after),
-        Err(e) => failure(&state, &locale, &e),
+        Err(e) => failure(&state, &req.locale, &e),
     };
     crate::web::append_set_cookie(
         &mut resp,
@@ -367,17 +390,22 @@ struct LandingQuery {
 /// `GET /self-service/methods/oidc/link`: the return leg of sign-in-to-link. [`RequireSession`]
 /// sends a browser without a session to sign in and an AAL1 session that needs a second factor
 /// to the step-up, each back here. The pending-link cookie is cleared on every answer.
+#[allow(clippy::too_many_arguments)]
 async fn provider_link(
     State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
     Query(query): Query<LandingQuery>,
     headers: HeaderMap,
     ReqLocale(locale): ReqLocale,
     audit: AuditCtx,
     signed_in: RequireSession,
 ) -> Response {
+    let req = RequestMeta::new(&state.cfg, locale, &method, &uri, &headers);
+    let locale = &req.locale;
     let landed = state
         .identity
-        .provider_link_landing(&headers, &signed_in.session)
+        .provider_link_landing(&headers, &signed_in.session, &req)
         .await;
     let mut resp = match landed {
         Ok((landing, events)) => {
@@ -389,10 +417,10 @@ async fn provider_link(
                     let target = kept_return_to(&state.cfg, query.return_to.as_deref());
                     Redirect::to(target.unwrap_or("/")).into_response()
                 }
-                Landing::Refused(refusal) => link_refused(&state, &locale, refusal),
+                Landing::Refused(refusal) => link_refused(&state, locale, refusal),
             }
         }
-        Err(e) => failure(&state, &locale, &e),
+        Err(e) => failure(&state, locale, &e),
     };
     crate::web::append_set_cookie(
         &mut resp,
@@ -428,6 +456,7 @@ fn link_refused(
 #[allow(clippy::too_many_arguments)]
 async fn submit(
     State(state): State<AppState>,
+    method: Method,
     uri: Uri,
     Query(query): Query<SubmitQuery>,
     headers: HeaderMap,
@@ -446,9 +475,10 @@ async fn submit(
     let csrf_valid = crate::csrf::verify_csrf(&headers, form.get("csrf_token").unwrap_or_default());
     let cookie = crate::cookies::cookie_header(&headers);
     let device = device_of(&state, &headers, peer);
+    let req = RequestMeta::new(&state.cfg, locale, &method, &uri, &headers);
     match state
         .identity
-        .submit_flow(kind, &id, &form, &cookie, csrf_valid, device)
+        .submit_flow(kind, &id, &form, &cookie, csrf_valid, device, &req)
         .await
     {
         Ok(Dispatch::Done(done)) => {
@@ -471,13 +501,13 @@ async fn submit(
                 }) => delete_reset_identity(&state, &audit, previous_id, identity_id, email).await,
                 None => {}
             }
-            respond(kind, &id, done.outcome)
+            respond(&state, &req.locale, kind, &id, done.outcome)
         }
         Ok(Dispatch::Expired) => Redirect::to(&errors::url(errors::FLOW_EXPIRED)).into_response(),
         Ok(Dispatch::Forged) => Redirect::to(&errors::url(errors::CSRF_VIOLATION)).into_response(),
         Ok(Dispatch::SignIn(to)) => Redirect::to(&to).into_response(),
         Ok(Dispatch::TooManyRequests(retry_after)) => rate_limit::too_many_requests(retry_after),
-        Err(e) => failure(&state, &locale, &e),
+        Err(e) => failure(&state, &req.locale, &e),
     }
 }
 
@@ -1289,6 +1319,7 @@ mod tests {
             Purpose::Verification,
             &identity,
             "after@x.test",
+            &crate::locale::default_locale(),
         );
         let writer = store::Writer {
             identity_id: &identity,
@@ -1360,6 +1391,7 @@ mod tests {
             Purpose::Verification,
             &identity,
             "totp-after@x.test",
+            &crate::locale::default_locale(),
         );
         let writer = store::Writer {
             identity_id: &identity,
@@ -1804,6 +1836,60 @@ mod tests {
             (row.requested_aal.as_deref(), row.refresh),
             (Some("aal1"), 0)
         );
+    }
+
+    #[tokio::test]
+    async fn with_code_mfa_a_verified_address_needs_aal2_for_settings_and_offers_no_lookup() {
+        let mut cfg = AppConfig::test_fixture();
+        cfg.identity.code_mfa_enabled = true;
+        let app = app_with(cfg).await;
+        let identity = app.user("cm@example.com").await;
+        let (_, cookie, _) = app.signed_in(&identity).await;
+
+        let resp = app.get("/self-service/settings/browser", &cookie).await;
+        assert_eq!(location(&resp), "/login?aal=aal2&return_to=%2Fsettings");
+
+        let resp = app
+            .get("/self-service/login/browser?aal=aal2", &cookie)
+            .await;
+        let id = location(&resp)
+            .strip_prefix("/login?flow=")
+            .unwrap()
+            .to_string();
+        let flow = app.flow(FlowKind::Login, &id, &cookie).await;
+        assert_eq!(flow.requested_aal.as_deref(), Some("aal2"));
+        let names: Vec<&str> = flow.inputs.iter().map(|(_, i)| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["csrf_token", "address"],
+            "the mailed code, no credential factor"
+        );
+        assert_eq!(flow.messages[0].id, 1_010_004);
+
+        store::insert_credential(&app.db, &identity, "lookup_secret", "{}")
+            .await
+            .unwrap();
+        let resp = app
+            .get("/self-service/login/browser?aal=aal2", &cookie)
+            .await;
+        let id = location(&resp)
+            .strip_prefix("/login?flow=")
+            .unwrap()
+            .to_string();
+        let flow = app.flow(FlowKind::Login, &id, &cookie).await;
+        assert!(
+            !flow.has_node("lookup_secret", "lookup_secret"),
+            "lookup codes need TOTP or a security key"
+        );
+
+        let unverified = store::create(&app.db, "cu@example.com", None, None, false)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let (_, cookie, _) = app.signed_in(&unverified).await;
+        let resp = app.get("/self-service/settings/browser", &cookie).await;
+        assert!(location(&resp).starts_with("/settings?flow="));
     }
 
     #[tokio::test]
@@ -2268,8 +2354,576 @@ mod tests {
         assert_eq!(actions, ["auth.login"]);
     }
 
-    #[test]
-    fn a_redirect_outcome_sets_its_cookies() {
+    fn code_sign_in() -> AppConfig {
+        let mut cfg = AppConfig::test_fixture();
+        cfg.identity.code_passwordless_enabled = true;
+        cfg
+    }
+
+    fn code_request_body(token: &str, email: &str) -> String {
+        format!(
+            "csrf_token={token}&method=code&identifier={}",
+            crate::web::urlencode(email)
+        )
+    }
+
+    /// Admits `quota` still has for `key`; spends them.
+    fn remaining(quota: &crate::rate_limit::KeyedQuota, key: &str) -> usize {
+        std::iter::from_fn(|| quota.admit(key).then_some(())).count()
+    }
+
+    /// Every statement the test pool's one connection starts from now on, without its binds.
+    async fn statement_log(db: &DbPool) -> Arc<std::sync::Mutex<Vec<String>>> {
+        use diesel::connection::InstrumentationEvent;
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = log.clone();
+        crate::identity_native::test_support::sql(db, move |c| {
+            c.set_instrumentation(move |event: InstrumentationEvent<'_>| {
+                if let InstrumentationEvent::StartQuery { query, .. } = event {
+                    let sql = query.to_string();
+                    let sql = sql.split(" -- binds:").next().unwrap_or_default();
+                    sink.lock().unwrap().push(sql.trim().to_string());
+                }
+            });
+            Ok(())
+        })
+        .await;
+        log
+    }
+
+    /// The writes of `log`, a transaction as one entry; reads outside a transaction are dropped.
+    fn write_units(log: &[String]) -> Vec<String> {
+        let (mut units, mut open) = (Vec::new(), None::<Vec<&str>>);
+        for sql in log {
+            match (sql.as_str(), open.as_mut()) {
+                (s, None) if s.starts_with("BEGIN") => open = Some(Vec::new()),
+                ("COMMIT", Some(txn)) => {
+                    units.push(format!("TRANSACTION {}", txn.join("; ")));
+                    open = None;
+                }
+                (s, Some(txn)) => txn.push(s),
+                (s, None) if !s.starts_with("SELECT") => units.push(s.to_string()),
+                _ => {}
+            }
+        }
+        units
+    }
+
+    #[tokio::test]
+    async fn sign_in_code_requests_get_one_answer_for_every_address() {
+        let app = app_with(code_sign_in()).await;
+        app.user("known@x.test").await;
+        store::create(&app.db, "unver@x.test", None, None, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let inactive = app.user("inact@x.test").await;
+        store::set_state(
+            &app.db,
+            &inactive,
+            crate::backend::identity::IdentityState::Inactive,
+        )
+        .await
+        .unwrap();
+        let log = statement_log(&app.db).await;
+
+        #[derive(Debug, PartialEq)]
+        struct Answer {
+            status: StatusCode,
+            location: String,
+            cookies: Vec<String>,
+            page: String,
+            reads: Vec<String>,
+            writes: Vec<String>,
+            mail_quota_left: usize,
+            guesses_left: usize,
+            mailed: usize,
+        }
+        let emails = [
+            "known@x.test",
+            "ghost@x.test",
+            "unver@x.test",
+            "inact@x.test",
+        ];
+        let mut answers = Vec::new();
+        for email in emails {
+            let (id, cookie, token) = app.start("login", "").await;
+            log.lock().unwrap().clear();
+            let resp = app
+                .post(
+                    &format!("/self-service/login?flow={id}"),
+                    &cookie,
+                    &code_request_body(&token, email),
+                )
+                .await;
+            let statements = std::mem::take(&mut *log.lock().unwrap());
+            let scrub = |s: &str| {
+                s.replace(&id, "<flow>")
+                    .replace(&token, "<csrf>")
+                    .replace(email, "<email>")
+            };
+            let page = body(app.get(&format!("/login?flow={id}"), &cookie).await).await;
+            let key = store::address_key(email);
+            answers.push(Answer {
+                status: resp.status(),
+                location: scrub(&location(&resp)),
+                cookies: set_cookies(&resp),
+                page: scrub(&page),
+                reads: statements
+                    .iter()
+                    .filter(|s| s.starts_with("SELECT"))
+                    .cloned()
+                    .collect(),
+                writes: write_units(&statements),
+                mail_quota_left: remaining(&app.backend.limiters.recipient, &key),
+                guesses_left: remaining(&app.backend.limiters.code_guesses, &key),
+                mailed: app.backend.mailed(email).await.len(),
+            });
+        }
+
+        let known = &answers[0];
+        assert_eq!(known.status, StatusCode::SEE_OTHER);
+        assert_eq!(known.location, "/login?flow=<flow>");
+        assert!(
+            known
+                .page
+                .contains("A code was sent to the address you provided.")
+        );
+        assert!(known.page.contains(r#"name="code""#));
+        assert_eq!(
+            known.mail_quota_left,
+            crate::identity_native::RECIPIENT_MAILS - 1
+        );
+        assert_eq!(known.guesses_left, crate::identity_native::CODE_GUESSES);
+        assert_eq!(known.mailed, 1);
+        let unknown = &answers[1];
+        for (email, other) in emails.iter().zip(&answers).skip(1) {
+            assert_eq!(
+                (&other.status, &other.location, &other.cookies, &other.page),
+                (&known.status, &known.location, &known.cookies, &known.page),
+                "{email}: the answer"
+            );
+            assert_eq!(other.reads, known.reads, "{email}: the lookup");
+            assert_eq!(
+                (other.mail_quota_left, other.guesses_left),
+                (known.mail_quota_left, known.guesses_left),
+                "{email}: the limiter charges"
+            );
+            assert_eq!(other.writes, unknown.writes, "{email}: the writes");
+            assert_eq!(other.mailed, 0, "{email}");
+        }
+
+        // One write for the code each: the code and its mail in one transaction, or retire_code.
+        let retired = unknown
+            .writes
+            .iter()
+            .position(|w| w.starts_with("DELETE FROM `identity_codes`"))
+            .unwrap_or_else(|| panic!("retire_code: {:?}", unknown.writes));
+        assert_eq!(
+            known.writes.len(),
+            unknown.writes.len(),
+            "{:?}",
+            known.writes
+        );
+        let sent = &known.writes[retired];
+        assert!(
+            sent.starts_with("TRANSACTION DELETE FROM `identity_codes`")
+                && sent.contains("INSERT INTO `identity_codes`")
+                && sent.contains("INSERT INTO `identity_mail_outbox`"),
+            "{sent}"
+        );
+        let others = |writes: &[String]| {
+            writes
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != retired)
+                .map(|(_, w)| w.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(others(&known.writes), others(&unknown.writes));
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_code_over_http_gives_aal1_then_the_totp_step_up() {
+        use crate::identity_native::test_support::{plant_totp, totp_code};
+        let app = app_with(code_sign_in()).await;
+        let identity = app.user("step@x.test").await;
+        let secret = plant_totp(&app.backend, &identity).await;
+        let (id, cookie, token) = app.start("login", "?return_to=%2Fsettings").await;
+        let uri = format!("/self-service/login?flow={id}");
+        let asked = app
+            .post(&uri, &cookie, &code_request_body(&token, "step@x.test"))
+            .await;
+        assert_eq!(location(&asked), format!("/login?flow={id}"));
+        let code = app.backend.mailed("step@x.test").await.remove(0).code;
+        let resp = app
+            .post(
+                &uri,
+                &cookie,
+                &format!("csrf_token={token}&method=code&code={code}"),
+            )
+            .await;
+        assert_eq!(location(&resp), "/settings");
+        let aal1 = format!(
+            "{cookie}; forseti_session={}",
+            session_cookie(&resp).unwrap()
+        );
+        assert!(matches!(
+            app.backend.whoami(Some(&aal1)).await.unwrap(),
+            WhoamiOutcome::InsufficientAal
+        ));
+
+        let resp = app
+            .get(
+                "/self-service/login/browser?aal=aal2&return_to=%2Fsettings",
+                &aal1,
+            )
+            .await;
+        let id = location(&resp)
+            .strip_prefix("/login?flow=")
+            .expect("a second-factor flow")
+            .to_string();
+        let totp = totp_code(&secret, crate::identity_native::totp::unix_now());
+        let resp = app
+            .post(
+                &format!("/self-service/login?flow={id}"),
+                &aal1,
+                &format!("csrf_token={token}&method=totp&totp_code={totp}"),
+            )
+            .await;
+        assert_eq!(location(&resp), "/settings");
+        let aal2 = format!(
+            "{cookie}; forseti_session={}",
+            session_cookie(&resp).unwrap()
+        );
+        let WhoamiOutcome::Ok(session) = app.backend.whoami(Some(&aal2)).await.unwrap() else {
+            panic!("the new cookie carries the session");
+        };
+        assert_eq!(session.authenticator_assurance_level, Some(Aal::Aal2));
+        let methods: Vec<_> = session
+            .authentication_methods
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.method.unwrap(), m.aal.unwrap()))
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                ("code".to_string(), Aal::Aal1),
+                ("totp".to_string(), Aal::Aal2)
+            ]
+        );
+    }
+
+    fn code_mfa() -> AppConfig {
+        let mut cfg = AppConfig::test_fixture();
+        cfg.identity.code_mfa_enabled = true;
+        cfg
+    }
+
+    /// A password sign-in returning to `/settings`: the cookie header holding the AAL1 session,
+    /// and the CSRF token.
+    async fn aal1_by_password(app: &App, email: &str) -> (String, String) {
+        let (id, cookie, token) = app.start("login", "?return_to=%2Fsettings").await;
+        let (resp, aal1) = password_sign_in(app, &id, &cookie, &token, email).await;
+        assert_eq!(location(&resp), "/settings");
+        (aal1, token)
+    }
+
+    /// A second-factor flow for the browser holding `cookie`, returning to `/settings`.
+    async fn step_up_flow(app: &App, cookie: &str) -> String {
+        let resp = app
+            .get(
+                "/self-service/login/browser?aal=aal2&return_to=%2Fsettings",
+                cookie,
+            )
+            .await;
+        location(&resp)
+            .strip_prefix("/login?flow=")
+            .expect("a second-factor flow")
+            .to_string()
+    }
+
+    /// Request a step-up code on flow `id` and enter it: the cookie header holding the AAL2
+    /// session.
+    async fn code_step_up(app: &App, aal1: &str, token: &str, id: &str, email: &str) -> String {
+        let uri = format!("/self-service/login?flow={id}");
+        let asked = app
+            .post(
+                &uri,
+                aal1,
+                &format!(
+                    "csrf_token={token}&address={}",
+                    crate::web::urlencode(email)
+                ),
+            )
+            .await;
+        assert_eq!(location(&asked), format!("/login?flow={id}"));
+        assert!(session_cookie(&asked).is_none());
+        let page = body(app.get(&format!("/login?flow={id}"), aal1).await).await;
+        assert!(
+            page.contains(r#"name="code""#) && page.contains(r#"name="resend""#),
+            "the code entry"
+        );
+        let code = app.backend.mailed(email).await.pop().expect("a code").code;
+        let resp = app
+            .post(
+                &uri,
+                aal1,
+                &format!("csrf_token={token}&method=code&code={code}"),
+            )
+            .await;
+        assert_eq!(location(&resp), "/settings");
+        format!(
+            "forseti_csrf={token}; forseti_session={}",
+            session_cookie(&resp).expect("the AAL2 token")
+        )
+    }
+
+    #[tokio::test]
+    async fn with_code_mfa_a_password_sign_in_reaches_aal2_only_after_the_mailed_code() {
+        use crate::identity_native::test_support::identity_with_password;
+        let app = app_with(code_mfa()).await;
+        identity_with_password(&app.db, "mfa@x.test", true).await;
+        let (aal1, token) = aal1_by_password(&app, "mfa@x.test").await;
+        assert!(matches!(
+            app.backend.whoami(Some(&aal1)).await.unwrap(),
+            WhoamiOutcome::InsufficientAal
+        ));
+        let resp = app.get("/self-service/settings/browser", &aal1).await;
+        assert_eq!(location(&resp), "/login?aal=aal2&return_to=%2Fsettings");
+
+        let id = step_up_flow(&app, &aal1).await;
+        let page = body(app.get(&format!("/login?flow={id}"), &aal1).await).await;
+        assert!(page.contains(r#"name="address""#), "the code offer");
+        assert!(page.contains("Send code to mfa@x.test"));
+        assert!(!page.contains(r#"name="lookup_secret""#));
+        assert!(!page.contains("/settings/2fa"), "not the no-factor card");
+        assert!(
+            app.backend.mailed("mfa@x.test").await.is_empty(),
+            "rendering the page mails nothing"
+        );
+
+        let aal2 = code_step_up(&app, &aal1, &token, &id, "mfa@x.test").await;
+        let WhoamiOutcome::Ok(session) = app.backend.whoami(Some(&aal2)).await.unwrap() else {
+            panic!("the new cookie carries the session");
+        };
+        assert_eq!(session.authenticator_assurance_level, Some(Aal::Aal2));
+        let methods: Vec<_> = session
+            .authentication_methods
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.method.unwrap(), m.aal.unwrap()))
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                ("password".to_string(), Aal::Aal1),
+                ("code".to_string(), Aal::Aal2)
+            ]
+        );
+        let resp = app.get("/self-service/settings/browser", &aal2).await;
+        assert!(location(&resp).starts_with("/settings?flow="));
+    }
+
+    #[tokio::test]
+    async fn the_step_up_page_keeps_totp_ahead_of_the_code_offer() {
+        let app = app_with(code_mfa()).await;
+        let identity = app.user("order@x.test").await;
+        app.add_totp(&identity).await;
+        let (_, cookie, _) = app.signed_in(&identity).await;
+        let id = step_up_flow(&app, &cookie).await;
+        let page = body(app.get(&format!("/login?flow={id}"), &cookie).await).await;
+        let form = page
+            .find(&format!(r#"action="/self-service/login?flow={id}""#))
+            .expect("the login form");
+        let first_submit = form + page[form..].find(r#"type="submit""#).unwrap();
+        let tag = &page[first_submit..first_submit + page[first_submit..].find('>').unwrap()];
+        assert!(
+            tag.contains(r#"value="totp""#),
+            "Enter in the TOTP input presses TOTP's submit: {tag}"
+        );
+        assert!(page[first_submit..].contains(r#"name="address""#));
+    }
+
+    #[tokio::test]
+    async fn ten_wrong_step_up_codes_leave_the_lockout_count_and_second_factor_budget_alone() {
+        use crate::identity_native::codes::CODE_ATTEMPTS;
+        use crate::identity_native::test_support::{identity_with_password, sql, wrong_code};
+        use crate::schema::identity_auth_failures;
+
+        let app = app_with(code_mfa()).await;
+        let identity = identity_with_password(&app.db, "ten@x.test", true).await;
+        let (aal1, token) = aal1_by_password(&app, "ten@x.test").await;
+        let id = step_up_flow(&app, &aal1).await;
+        let uri = format!("/self-service/login?flow={id}");
+        for _ in 0..2 {
+            app.post(
+                &uri,
+                &aal1,
+                &format!("csrf_token={token}&method=code&resend=code"),
+            )
+            .await;
+            let code = app.backend.mailed("ten@x.test").await.pop().unwrap().code;
+            for _ in 0..CODE_ATTEMPTS {
+                let resp = app
+                    .post(
+                        &uri,
+                        &aal1,
+                        &format!("csrf_token={token}&method=code&code={}", wrong_code(&code)),
+                    )
+                    .await;
+                assert_eq!(location(&resp), format!("/login?flow={id}"));
+                assert!(session_cookie(&resp).is_none());
+            }
+        }
+        let owner = identity.clone();
+        let failures: i64 = sql(&app.db, move |c| {
+            identity_auth_failures::table
+                .filter(identity_auth_failures::identity_id.eq(&owner))
+                .count()
+                .get_result(c)
+        })
+        .await;
+        assert_eq!(failures, 0, "no lockout count");
+        assert_eq!(
+            remaining(&app.backend.limiters.second_factor, &identity),
+            crate::identity_native::SECOND_FACTOR_ATTEMPTS
+        );
+        assert_eq!(
+            remaining(
+                &app.backend.limiters.code_guesses,
+                &store::address_key("ten@x.test")
+            ),
+            crate::identity_native::CODE_GUESSES - 2 * CODE_ATTEMPTS as usize
+        );
+        assert!(matches!(
+            app.backend.whoami(Some(&aal1)).await.unwrap(),
+            WhoamiOutcome::InsufficientAal
+        ));
+    }
+
+    #[cfg(feature = "oauth-native")]
+    #[tokio::test]
+    async fn the_oauth_amr_of_a_session_stepped_up_by_code_includes_mfa() {
+        use crate::backend::OAuthBackend as _;
+        use crate::identity_native::test_support::identity_with_password;
+
+        let app = app_with(code_mfa()).await;
+        let identity = identity_with_password(&app.db, "rp@x.test", true).await;
+        let (aal1, token) = aal1_by_password(&app, "rp@x.test").await;
+        let id = step_up_flow(&app, &aal1).await;
+        let aal2 = code_step_up(&app, &aal1, &token, &id, "rp@x.test").await;
+
+        let cfg = code_mfa();
+        let state = AppState::for_test(cfg.clone(), app.db.clone(), app.backend.clone(), SECRET);
+        state.oauth.init().await.unwrap();
+        let redirect = "https://rp.example/cb";
+        state
+            .oauth
+            .create_client(crate::backend::oauth::OAuthClient {
+                client_id: Some("rp".to_string()),
+                redirect_uris: Some(vec![redirect.to_string()]),
+                scope: Some("openid".to_string()),
+                token_endpoint_auth_method: Some("client_secret_basic".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let oauth = crate::oauth::router(&cfg.oauth, &cfg.proxy)
+            .merge(crate::oauth_native::routes::router(&cfg))
+            .with_state(state);
+        let send = |uri: String, cookie: String| {
+            let oauth = oauth.clone();
+            async move {
+                let mut req = Request::get(uri);
+                if !cookie.is_empty() {
+                    req = req.header(header::COOKIE, cookie);
+                }
+                let mut req = req.body(Body::empty()).unwrap();
+                let addr: SocketAddr = format!("{PEER}:443").parse().unwrap();
+                req.extensions_mut().insert(ConnectInfo(addr));
+                oauth.oneshot(req).await.unwrap()
+            }
+        };
+        let resp = send(
+            format!(
+                "/oauth2/authorize?client_id=rp&redirect_uri={}&response_type=code&scope=openid&state=s",
+                crate::web::urlencode(redirect)
+            ),
+            String::new(),
+        )
+        .await;
+        let to = url::Url::parse(&location(&resp)).unwrap();
+        let challenge = to
+            .query_pairs()
+            .find(|(k, _)| k == "login_challenge")
+            .expect("a login challenge")
+            .1
+            .into_owned();
+        let resp = send(
+            format!(
+                "/oauth/login?login_challenge={}",
+                crate::web::urlencode(&challenge)
+            ),
+            aal2,
+        )
+        .await;
+        assert!(
+            location(&resp).contains("/oauth2/auth/resume/"),
+            "the login is accepted: {}",
+            location(&resp)
+        );
+        let subject = identity.clone();
+        let amr: String = crate::identity_native::test_support::sql(&app.db, move |c| {
+            crate::schema::oauth_login_sessions::table
+                .filter(crate::schema::oauth_login_sessions::subject.eq(&subject))
+                .select(crate::schema::oauth_login_sessions::amr)
+                .first(c)
+        })
+        .await;
+        let amr: Vec<String> = serde_json::from_str(&amr).unwrap();
+        assert_eq!(amr, ["pwd", "otp", "mfa"]);
+    }
+
+    #[tokio::test]
+    async fn without_code_sign_in_the_login_page_offers_none_and_refuses_the_method() {
+        let app = app().await;
+        app.user("ann@x.test").await;
+        let (id, cookie, token) = app.start("login", "").await;
+        let page = body(app.get(&format!("/login?flow={id}"), &cookie).await).await;
+        assert!(page.contains(r#"name="password""#));
+        assert!(!page.contains(r#"value="code""#), "no code option");
+        assert!(!page.contains("Send sign in code"));
+        let resp = app
+            .post(
+                &format!("/self-service/login?flow={id}"),
+                &cookie,
+                &code_request_body(&token, "ann@x.test"),
+            )
+            .await;
+        assert_eq!(location(&resp), format!("/login?flow={id}"));
+        assert!(app.backend.mailed("ann@x.test").await.is_empty());
+        let flow = app.flow(FlowKind::Login, &id, &cookie).await;
+        assert_eq!(flow.state, "choose_method");
+        assert_eq!(
+            flow.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [4_010_002]
+        );
+
+        let on = app_with(code_sign_in()).await;
+        let (id, cookie, _) = on.start("login", "").await;
+        let page = body(on.get(&format!("/login?flow={id}"), &cookie).await).await;
+        assert!(page.contains(r#"value="code""#) && page.contains("Send sign in code"));
+    }
+
+    #[tokio::test]
+    async fn a_redirect_outcome_sets_its_cookies() {
+        let (cfg, db) = (AppConfig::test_fixture(), test_pool().await);
+        let backend = NativeBackend::new(&cfg, &db, &crate::secrets::Secrets::single(SECRET));
+        let state = AppState::for_test(cfg, db, backend, SECRET);
+        let en = crate::locale::default_locale();
+        let respond = |kind, id, outcome| respond(&state, &en, kind, id, outcome);
         let resp = respond(
             FlowKind::Login,
             "f",
@@ -2552,6 +3206,69 @@ mod tests {
                 .iter()
                 .all(|c| !c.starts_with("forseti_csrf="))
         );
+    }
+
+    #[tokio::test]
+    async fn mail_is_in_the_identitys_language_else_the_requests_else_english() {
+        use crate::identity_native::test_support::identity_with_password;
+        let app = app().await;
+        let register = |email: &'static str, locale: &'static str| {
+            let app = &app;
+            async move {
+                let (id, cookie, token) = app.start("registration", "").await;
+                let cookie = format!("{cookie}{locale}");
+                let uri = format!("/self-service/registration?flow={id}");
+                let traits = format!("traits.email={}", crate::web::urlencode(email));
+                app.post(
+                    &uri,
+                    &cookie,
+                    &format!("csrf_token={token}&method=profile&{traits}"),
+                )
+                .await;
+                let body = format!(
+                    "csrf_token={token}&method=password&password=violet+staircase+42&{traits}"
+                );
+                app.post(&uri, &cookie, &body).await;
+                let mail = app.backend.mailed(email).await;
+                assert_eq!(mail.len(), 1, "{email}");
+                (mail[0].subject.clone(), mail[0].code.clone())
+            }
+        };
+        let (subject, code) = register("de@x.test", "; forseti_locale=de").await;
+        assert_eq!(
+            subject,
+            format!("Bestätigen Sie Ihr Konto mit dem Code {code}")
+        );
+        let (subject, code) = register("en@x.test", "").await;
+        assert_eq!(subject, format!("Use code {code} to verify your account"));
+
+        let id = identity_with_password(&app.db, "deutsch@x.test", true).await;
+        crate::identity_native::test_support::sql(&app.db, move |c| {
+            use crate::schema::identities;
+            diesel::update(identities::table.find(&id))
+                .set(identities::preferred_language.eq("de"))
+                .execute(c)
+        })
+        .await;
+        let (id, cookie, token) = app.start("recovery", "").await;
+        let resp = app
+            .post(
+                &format!("/self-service/recovery?flow={id}"),
+                &format!("{cookie}; forseti_locale=fr"),
+                &format!("csrf_token={token}&method=code&email=deutsch%40x.test"),
+            )
+            .await;
+        assert_eq!(location(&resp), format!("/recovery?flow={id}"));
+        let mail = app.backend.mailed("deutsch@x.test").await;
+        assert_eq!(
+            mail[0].subject,
+            format!(
+                "Stellen Sie den Zugang zu Ihrem Konto mit dem Code {} wieder her",
+                mail[0].code
+            )
+        );
+        let html = app.backend.html_of("deutsch@x.test").await;
+        assert!(html[0].contains("lang=\"de\""), "{}", html[0]);
     }
 
     #[tokio::test]
@@ -5096,7 +5813,7 @@ mod tests {
 
         let (id, cookie, token) = app.start("verification", "").await;
         app.backend
-            .send_signup_code(&id, "pending@x.test")
+            .send_signup_code(&id, "pending@x.test", &crate::locale::default_locale())
             .await
             .unwrap();
         let code = app.backend.mailed("pending@x.test").await[0].code.clone();
@@ -5119,7 +5836,13 @@ mod tests {
         let verification = signup_verification(&app, &hop, &flow, "fresh@x.test").await;
         let free = identity_with_password(&app.db, "other@x.test", false).await;
         app.backend
-            .send_code(&verification, Purpose::Verification, &free, "fresh@x.test")
+            .send_code(
+                &verification,
+                Purpose::Verification,
+                &free,
+                "fresh@x.test",
+                &crate::locale::default_locale(),
+            )
             .await
             .unwrap();
         let code = app
@@ -6348,7 +7071,11 @@ mod tests {
         assert_eq!(forged.status(), StatusCode::FORBIDDEN);
         let unconfirmed = app.post(&uri, &cookie, &format!("_csrf={csrf}")).await;
         assert_eq!(location(&unconfirmed), show);
-        assert!(keys::has_second_factor(&app.db, &target).await.unwrap());
+        assert!(
+            keys::has_credential_second_factor(&app.db, &target)
+                .await
+                .unwrap()
+        );
 
         let done = app
             .post(&uri, &cookie, &format!("_csrf={csrf}&confirm=yes"))
@@ -6426,7 +7153,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
         assert!(
-            store::keys::has_second_factor(&app.db, &target)
+            store::keys::has_credential_second_factor(&app.db, &target)
                 .await
                 .unwrap()
         );
@@ -6635,4 +7362,6 @@ mod tests {
                 .is_some()
         );
     }
+
+    mod hook_points;
 }

@@ -4,6 +4,7 @@
 
 use anyhow::{Result, anyhow};
 
+use super::completion::{self, Blocking, Gate};
 use super::verification::{address_problem, page, request_code};
 use super::{AfterEffect, Context, FlowRecord, Saved, Submission, SubmitOutcome, Submitted};
 use crate::audit::{AuditEvent, action, target_kind};
@@ -14,7 +15,7 @@ use crate::identity_native::mail::Notice;
 use crate::identity_native::session::{self, Device, Issued};
 use crate::identity_native::store::{self, IdentityRow};
 use crate::identity_native::ui::Message;
-use crate::identity_native::{NativeBackend, errors};
+use crate::identity_native::{NativeBackend, RequestMeta, errors, hooks};
 
 /// Kratos's message for a wrong, used, expired or exhausted recovery code.
 const INVALID_CODE: (u64, &str) = (
@@ -27,7 +28,8 @@ pub(super) async fn submit(backend: &NativeBackend, mut s: Submission<'_>) -> Re
     let code = s.form.get("code").map(str::trim).unwrap_or_default();
     let email = s.form.get("email").map(str::trim).unwrap_or_default();
     if !code.is_empty() {
-        return check_code(backend, s.flow, code, s.device, s.session_token.as_deref()).await;
+        let presented = s.session_token.as_deref();
+        return check_code(backend, s.flow, code, s.device, presented, s.req).await;
     }
     if let Some(problem) = address_problem(email) {
         s.flow.add_node_message("email", problem);
@@ -40,7 +42,7 @@ pub(super) async fn submit(backend: &NativeBackend, mut s: Submission<'_>) -> Re
             return Ok(SubmitOutcome::Page.into());
         }
     }
-    request_code(backend, &mut s.flow, email, Purpose::Recovery).await?;
+    request_code(backend, &mut s.flow, email, Purpose::Recovery, Some(s.req)).await?;
     page(backend, s.flow).await
 }
 
@@ -50,6 +52,7 @@ async fn check_code(
     code: &str,
     device: Device<'_>,
     presented: Option<&str>,
+    req: &RequestMeta,
 ) -> Result<Submitted> {
     let used = if flow.ctx.admin_code {
         backend
@@ -73,6 +76,46 @@ async fn check_code(
         identity_id: row.id.clone(),
         email: row.email.clone(),
     });
+    let ctx = |flow: &_| hooks::ctx::after(flow, req, &row, None);
+    let gate = completion::blocking(
+        backend,
+        &mut flow,
+        FlowKind::Recovery,
+        "code",
+        Blocking::All,
+        ctx,
+    );
+    let stopped = match gate.await {
+        Ok(Gate::Open) => Ok(None),
+        Ok(Gate::Stopped(stop)) => Ok(Some(stop)),
+        Ok(Gate::Passed) => still_recovers(backend, &row)
+            .await
+            .map(|held| (!held).then(expired)),
+        Err(e) => Err(e),
+    };
+    let stopped = match stopped {
+        Ok(stopped) => stopped,
+        Err(e) if reset.is_some() => {
+            tracing::error!(error = ?e, flow_id = %flow.row.id, "recovery hooks not run after reset");
+            Some(completion::failed())
+        }
+        Err(e) => return Err(e),
+    };
+    if let Some(mut stop) = stopped {
+        // A reset is stored, so its audit row and the old identity's deletion still go out.
+        if let Some(reset) = &reset {
+            let event = recovered_event(
+                action::PASSWORD_RECOVERED,
+                &row,
+                &flow.row.id,
+                None,
+                Some(reset),
+            );
+            stop.audit.push(event);
+        }
+        stop.after = after;
+        return Ok(stop);
+    }
     let issued = match finish_and_issue(backend, &mut flow, &row, device, presented).await {
         Ok(issued) => issued,
         // The reset is stored, so its audit row and the old identity's deletion must still go out.
@@ -91,20 +134,22 @@ async fn check_code(
     );
     let Some(issued) = issued else {
         return Ok(Submitted {
-            outcome: SubmitOutcome::Redirect {
-                location: errors::url(errors::FLOW_EXPIRED),
-                set_cookies: Vec::new(),
-            },
             audit: reset.map(|_| event).into_iter().collect(),
             after,
+            ..expired()
         });
     };
     // A reset identity's address was never proven before this code.
     if reset.is_none() {
-        backend.queue_notice(&row, Notice::RecoveryCompleted).await;
+        backend
+            .queue_notice(&row, Notice::RecoveryCompleted, Some(req))
+            .await;
     }
-    let location = match handoff(backend, &issued, &flow.row.id).await {
-        Ok(settings) => format!("/settings?flow={}", crate::web::urlencode(&settings)),
+    completion::queue(backend, &flow.row, FlowKind::Recovery, "code", ctx).await;
+    let location = match handoff(backend, &issued, &flow.row.id, req).await {
+        Ok(Some(settings)) => format!("/settings?flow={}", crate::web::urlencode(&settings)),
+        // The password page starts its own flow, whose `before` hooks decide again.
+        Ok(None) => "/settings/password".to_string(),
         Err(e) => {
             // The session works without the handoff; the password page starts its own flow.
             tracing::error!(error = ?e, flow_id = %flow.row.id, "recovery handoff flow not created");
@@ -119,6 +164,21 @@ async fn check_code(
         audit: vec![event],
         after,
     })
+}
+
+fn expired() -> Submitted {
+    SubmitOutcome::Redirect {
+        location: errors::url(errors::FLOW_EXPIRED),
+        set_cookies: Vec::new(),
+    }
+    .into()
+}
+
+/// Whether `row` is still active and holds its address after the hooks passed.
+async fn still_recovers(backend: &NativeBackend, row: &IdentityRow) -> Result<bool> {
+    Ok(store::row_by_id(&backend.db, &row.id)
+        .await?
+        .is_some_and(|r| store::is_active(&r) && r.email_norm == row.email_norm))
 }
 
 /// Spend the flow, end the session the browser `presented` and sign the identity in; `None` when
@@ -204,8 +264,13 @@ pub(super) async fn recovered_identity(
     store::verify_recovered(&backend.db, &row.id, &row.email, end_sessions).await
 }
 
-/// The settings flow a completed recovery hands over to, on the password page; its id.
-async fn handoff(backend: &NativeBackend, issued: &Issued, recovery_flow: &str) -> Result<String> {
+/// The id of the settings flow a completed recovery hands over to; `None` when a hook refused it.
+async fn handoff(
+    backend: &NativeBackend,
+    issued: &Issued,
+    recovery_flow: &str,
+    req: &RequestMeta,
+) -> Result<Option<String>> {
     let session = session::find_live(&backend.db, &issued.id)
         .await?
         .ok_or_else(|| anyhow!("recovery session {} is not live", issued.id))?;
@@ -215,9 +280,9 @@ async fn handoff(backend: &NativeBackend, issued: &Issued, recovery_flow: &str) 
         crate::web::urlencode(recovery_flow)
     );
     let settings = backend
-        .create_settings_flow(&session, None, request_url, true)
+        .create_settings_flow(&session, None, request_url, true, req)
         .await?;
-    Ok(settings.row.id)
+    Ok(settings.ok().map(|rec| rec.row.id))
 }
 
 /// `admin_create_recovery_code`: an unbound recovery flow waiting for a code, the code (not
@@ -337,7 +402,15 @@ mod tests {
                 .collect(),
         );
         backend
-            .submit_flow(kind, id, &form, &browser.cookie(), true, DEVICE)
+            .submit_flow(
+                kind,
+                id,
+                &form,
+                &browser.cookie(),
+                true,
+                DEVICE,
+                &crate::identity_native::RequestMeta::fixture(),
+            )
             .await
             .unwrap()
     }
@@ -345,7 +418,7 @@ mod tests {
     fn location(done: &Submitted) -> &str {
         match &done.outcome {
             SubmitOutcome::Redirect { location, .. } => location,
-            SubmitOutcome::Page => panic!("expected a redirect"),
+            other => panic!("expected a redirect, got {other:?}"),
         }
     }
 
@@ -968,6 +1041,7 @@ mod tests {
                 &browser.cookie(),
                 false,
                 DEVICE,
+                &crate::identity_native::RequestMeta::fixture(),
             )
             .await
             .unwrap();
@@ -977,7 +1051,15 @@ mod tests {
             None
         );
         let cookieless = backend
-            .submit_flow(FlowKind::Recovery, &id, &form, "", true, DEVICE)
+            .submit_flow(
+                FlowKind::Recovery,
+                &id,
+                &form,
+                "",
+                true,
+                DEVICE,
+                &crate::identity_native::RequestMeta::fixture(),
+            )
             .await
             .unwrap();
         assert!(matches!(cookieless, Dispatch::Expired), "{cookieless:?}");
@@ -1205,6 +1287,7 @@ mod tests {
             Purpose::Verification,
             &identity,
             "squatter@x.test",
+            &crate::locale::default_locale(),
         );
         let writer = store::Writer {
             identity_id: &identity,
@@ -1477,6 +1560,7 @@ mod tests {
                 session: None,
                 device: DEVICE,
                 session_token: None,
+                req: &crate::identity_native::RequestMeta::fixture(),
             },
         )
         .await

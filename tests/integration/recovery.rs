@@ -35,6 +35,7 @@ async fn recovery_email_code_lands_on_settings_password() {
         .to_string();
 
     // 2. Submit recovery email.
+    let seen = mailcrab_ids(&user.email).await;
     let res = anon
         .post(&action)
         .header("Accept", "application/json")
@@ -53,7 +54,7 @@ async fn recovery_email_code_lands_on_settings_password() {
     );
 
     // 3. Wait for the email.
-    let mail = wait_for_mailcrab(&user.email, "recover access", Duration::from_secs(15))
+    let mail = wait_for_code_mail(&user.email, &seen, Duration::from_secs(15))
         .await
         .expect("recovery email arrived");
     let code = extract_code_from_email(&mail.body).expect("recovery code in body");

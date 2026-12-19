@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::backend::IdentityBackend;
 use crate::backend::OAuthBackend;
-use crate::backend::identity::{WhoamiOutcome, address_is_verified};
+use crate::backend::identity::{Aal, WhoamiOutcome, address_is_verified};
 use crate::backend::oauth::{LoginAccept, LoginRequest};
 use crate::db::DbPool;
 use crate::extractors::OptionalSession;
@@ -307,11 +307,11 @@ pub(crate) async fn oauth_login(
 
     // Map Kratos's method names onto RFC 8176 so relying parties reading
     // `amr` get the registered values.
-    let kratos_methods: Vec<String> = session
+    let kratos_methods: Vec<(&str, Option<Aal>)> = session
         .authentication_methods
         .iter()
         .flatten()
-        .filter_map(|m| m.method.clone())
+        .filter_map(|m| Some((m.method.as_deref()?, m.aal)))
         .collect();
     let amr = amr_for(&kratos_methods);
 
@@ -633,9 +633,12 @@ pub(crate) async fn oauth_register(
 
 /// The deduplicated `amr` for a session's Kratos methods. Empty means the
 /// claim is left out (an upstream provider's own methods are unknown here).
-fn amr_for(kratos_methods: &[String]) -> Vec<String> {
+fn amr_for(kratos_methods: &[(&str, Option<Aal>)]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for value in kratos_methods.iter().flat_map(|m| amr_values(m)) {
+    for value in kratos_methods
+        .iter()
+        .flat_map(|&(method, aal)| amr_values(method, aal))
+    {
         if !out.contains(&value) {
             out.push(value);
         }
@@ -643,7 +646,8 @@ fn amr_for(kratos_methods: &[String]) -> Vec<String> {
     out
 }
 
-/// Map a Kratos authentication-method name onto RFC 8176 `amr` values.
+/// Map a Kratos authentication-method name, at the AAL its session entry
+/// reports, onto RFC 8176 `amr` values.
 ///
 /// Kratos's names are its own (`password`, `lookup_secret`, `code`); RFC 8176
 /// defines the registered ones an RP can actually interpret. A method may
@@ -656,7 +660,7 @@ fn amr_for(kratos_methods: &[String]) -> Vec<String> {
 /// `mfa` marks a genuine second factor, and the PAM `force_mfa` allowlist
 /// (`posix::device::SECOND_FACTOR_AMR`) reads these values off the id_token
 /// Forseti mints here — so the two have to move together.
-fn amr_values(kratos_method: &str) -> Vec<String> {
+fn amr_values(kratos_method: &str, aal: Option<Aal>) -> Vec<String> {
     let mapped: &[&str] = match kratos_method {
         "password" => &["pwd"],
         // RFC 8176 has no "federated" value, and the upstream's own methods
@@ -669,6 +673,7 @@ fn amr_values(kratos_method: &str) -> Vec<String> {
         "webauthn" | "webauthn_v2" => &["hwk", "user", "mfa"],
         // A passkey is a primary credential here, not a step-up, so no `mfa`.
         "passkey" => &["hwk", "user"],
+        "code" if aal == Some(Aal::Aal2) => &["otp", "mfa"],
         "code" | "code_recovery" | "link_recovery" => &["otp"],
         _ => return vec![kratos_method.to_string()],
     };
@@ -840,17 +845,25 @@ mod tests {
     #[test]
     fn amr_maps_kratos_methods_onto_rfc_8176() {
         use super::amr_values;
-        assert_eq!(amr_values("password"), vec!["pwd"]);
-        assert!(amr_values("oidc").is_empty());
-        assert_eq!(amr_values("totp"), vec!["otp", "mfa"]);
-        assert_eq!(amr_values("lookup_secret"), vec!["otp", "mfa"]);
-        assert_eq!(amr_values("webauthn"), vec!["hwk", "user", "mfa"]);
+        use crate::backend::identity::Aal;
+        assert_eq!(amr_values("password", None), vec!["pwd"]);
+        assert!(amr_values("oidc", None).is_empty());
+        assert_eq!(amr_values("totp", None), vec!["otp", "mfa"]);
+        assert_eq!(amr_values("lookup_secret", None), vec!["otp", "mfa"]);
+        assert_eq!(amr_values("webauthn", None), vec!["hwk", "user", "mfa"]);
+        assert_eq!(amr_values("code", None), vec!["otp"]);
+        assert_eq!(amr_values("code", Some(Aal::Aal1)), vec!["otp"]);
+        assert_eq!(amr_values("code", Some(Aal::Aal2)), vec!["otp", "mfa"]);
+        assert_eq!(amr_values("code_recovery", Some(Aal::Aal2)), vec!["otp"]);
+        assert_eq!(amr_values("password", Some(Aal::Aal1)), vec!["pwd"]);
+        assert_eq!(amr_values("totp", Some(Aal::Aal2)), vec!["otp", "mfa"]);
     }
 
     #[test]
     fn amr_omitted_for_federated_only() {
         use super::amr_for;
-        let m = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        use crate::backend::identity::Aal;
+        let m = |v: &[&'static str]| v.iter().map(|&s| (s, None)).collect::<Vec<_>>();
         assert!(amr_for(&m(&["oidc"])).is_empty());
         assert!(amr_for(&m(&["saml"])).is_empty());
         assert!(amr_for(&m(&["saml", "oidc"])).is_empty());
@@ -860,6 +873,14 @@ mod tests {
             vec!["pwd", "otp", "mfa"]
         );
         assert_eq!(amr_for(&m(&["oidc", "totp"])), vec!["otp", "mfa"]);
+        assert_eq!(
+            amr_for(&[("code", Some(Aal::Aal1)), ("code", Some(Aal::Aal2))]),
+            vec!["otp", "mfa"]
+        );
+        assert_eq!(
+            amr_for(&[("password", Some(Aal::Aal1)), ("code", Some(Aal::Aal2))]),
+            vec!["pwd", "otp", "mfa"]
+        );
     }
 
     #[test]
@@ -867,33 +888,38 @@ mod tests {
         use super::amr_values;
         // It is a primary credential in this flow; `mfa` would let a passkey
         // login satisfy a `force_mfa` host on its own.
-        assert!(!amr_values("passkey").contains(&"mfa".to_string()));
+        assert!(!amr_values("passkey", None).contains(&"mfa".to_string()));
     }
 
     #[test]
     fn an_unknown_method_passes_through_rather_than_vanishing() {
         use super::amr_values;
-        assert_eq!(amr_values("some_future_method"), vec!["some_future_method"]);
+        assert_eq!(
+            amr_values("some_future_method", None),
+            vec!["some_future_method"]
+        );
     }
 
     #[test]
     fn every_second_factor_method_yields_the_pam_allowlist_marker() {
         use super::amr_values;
+        use crate::backend::identity::Aal;
         // The PAM `force_mfa` allowlist reads these values off the id_token,
         // so the mapping and the allowlist have to agree.
-        for method in [
-            "totp",
-            "totp_v2",
-            "lookup_secret",
-            "webauthn",
-            "webauthn_v2",
+        for (method, aal) in [
+            ("totp", None),
+            ("totp_v2", None),
+            ("lookup_secret", None),
+            ("webauthn", None),
+            ("webauthn_v2", None),
+            ("code", Some(Aal::Aal2)),
         ] {
-            let values = amr_values(method);
+            let values = amr_values(method, aal);
             assert!(
                 values
                     .iter()
                     .any(|v| crate::posix::device_second_factor_amr().contains(&v.as_str())),
-                "{method} -> {values:?} satisfies no entry of SECOND_FACTOR_AMR"
+                "{method} at {aal:?} -> {values:?} satisfies no entry of SECOND_FACTOR_AMR"
             );
         }
     }

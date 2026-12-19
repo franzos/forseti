@@ -107,7 +107,7 @@ support_email = "support@example.com"
 # an auto-derived dark mode); the brand_* colours override the preset. A per-org
 # theme overrides all of this within that org's scope.
 # theme_preset    = "default"
-# brand_primary   = "#3057e1"   # #rrggbb
+# brand_primary   = "#3057e1"   # hex; the native build refuses any other value (HTML mail)
 # brand_on_primary = "#ffffff"  # foreground on top of brand_primary
 # brand_secondary = "#555f73"
 # Operator identity string shown on pre-auth cards (login, consent, device
@@ -346,6 +346,22 @@ support_email = "support@example.com"
 # provider sign-up for an address without an account); accounts then come only
 # from SAML just-in-time sign-in. Register the first admin before turning it
 # off. The Kratos build uses `selfservice.flows.registration.enabled` instead.
+# `mail_template_dir`: native build only. Overrides for the verification,
+# recovery, sign-in code and notice mail, as `<kind>/` and `<kind>/<locale>/`
+# directories of minijinja templates (`email.subject.j2`, `email.body.txt.j2`,
+# optional `email.body.html.j2`); checked and compiled at boot.
+# `hook_header_allowlist`: native build only. Request headers a flow hook
+# receives, matched ignoring case. Default: Kratos's list (accept,
+# accept-encoding, accept-language, content-length, content-type, origin,
+# priority, referer, sec-ch-ua, sec-ch-ua-mobile, sec-ch-ua-platform,
+# sec-fetch-dest, sec-fetch-mode, sec-fetch-site, sec-fetch-user,
+# true-client-ip, user-agent).
+# `code_passwordless_enabled`: native build only. Sign-in by a code mailed to a
+# verified address. Default false.
+# `code_mfa_enabled`: native build only. A code mailed to a verified address
+# counts as a second factor, so every identity with a verified address steps up
+# to AAL2 after signing in, and `/admin` access can rest on control of the
+# mailbox. Default false.
 # [identity]
 # unverified_ttl_days = 7
 # privileged_session_minutes = 15
@@ -356,6 +372,10 @@ support_email = "support@example.com"
 # login_ip_rate_per_hour = 200
 # login_identifier_rate_per_15m = 10
 # registration_enabled = true
+# mail_template_dir = "/etc/forseti/mail"
+# hook_header_allowlist = ["accept-language", "user-agent"]
+# code_passwordless_enabled = false
+# code_mfa_enabled = false
 #
 # Upstream sign-in providers, native build only, at most 16. `id` (A-Z, a-z,
 # 0-9, `.`, `_`, `-`; unique ignoring case) names the provider in the redirect
@@ -381,6 +401,36 @@ support_email = "support@example.com"
 # kind = "github"
 # client_id = "..."
 # client_secret = "..."
+#
+# Flow webhooks, native build only, with the keys of Kratos's `web_hook`.
+# `flow`: registration, login, settings, recovery or verification. `when`:
+# "after" (default, on completion) or "before" (when the flow is created;
+# always blocking, no `methods`, no `response.ignore`). `methods` (after only;
+# empty fires on every method): registration takes password, passkey, oidc,
+# saml; login password, passkey, oidc, saml, code, totp, lookup_secret,
+# webauthn; settings profile, password, totp, lookup_secret, webauthn,
+# passkey, oidc; recovery and verification code. `body`: a Jsonnet template as
+# `file://<path>` or `base64://<base64>`, called as `function(ctx)` (or read
+# `std.extVar("ctx")`); `error "cancel"` skips the call; imports are refused;
+# without `body` the ctx itself is sent as JSON. `auth` is
+# `{ type = "basic_auth", config = { user, password } }` or
+# `{ type = "api_key", config = { name, value, in = "header" | "cookie" } }`;
+# give `password`/`value` inline or as `password_env`/`value_env`, the name of
+# an environment variable read at boot. `headers` of an async hook are stored
+# with its queued row, so secrets belong in `auth`. `response.ignore = true`
+# delivers through the webhook outbox without waiting; `can_interrupt = true`
+# lets a blocking hook stop the flow. `response.parse` is refused. Two hooks
+# may not share flow, when, url, method and methods. Every hook is checked at
+# boot, and each body is evaluated against a sample ctx.
+# [[identity.hooks]]
+# flow = "registration"
+# methods = ["password", "oidc"]
+# url = "https://crm.example.com/hooks/signup"
+# method = "POST"
+# headers = { "X-Source" = "forseti" }
+# body = "file:///etc/forseti/hooks/signup.jsonnet"
+# response = { ignore = true }
+# auth = { type = "api_key", config = { name = "X-Api-Key", value_env = "FORSETI_CRM_HOOK_KEY", in = "header" } }
 
 # Internal HTTP listener for machine-to-machine endpoints (the POSIX resolver,
 # `/metrics`, on the Ory identity build the Kratos audit webhook receiver, and

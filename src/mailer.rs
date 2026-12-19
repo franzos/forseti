@@ -1,5 +1,5 @@
-//! Forseti-owned mail transport for org-invite + claim-email mail (Kratos's courier handles its own
-//! self-service mail). Forseti sends directly because Kratos v26 has no usable one-off
+//! Forseti-owned mail transport for org-invite + claim-email mail, and on the native build for the
+//! self-service mail (Kratos's courier handles it on the Ory build). Forseti sends directly because Kratos v26 has no usable one-off
 //! `POST /admin/courier/messages` (returns 405). Provider selection + credentials come from
 //! polymail's `ProviderConfig`, flattened under `[email]`; see `config::EmailConfig`.
 
@@ -21,6 +21,40 @@ pub async fn send_text(
     recipient: &str,
     subject: &str,
     body: &str,
+) -> Result<()> {
+    send(
+        cfg,
+        self_cfg,
+        recipient,
+        subject,
+        Body::Text(body.to_string()),
+    )
+    .await
+}
+
+/// [`send_text`] with an HTML alternative to the text part.
+#[cfg(feature = "identity-native")]
+pub async fn send_multipart(
+    cfg: Option<&EmailConfig>,
+    self_cfg: &SelfConfig,
+    recipient: &str,
+    subject: &str,
+    text: &str,
+    html: &str,
+) -> Result<()> {
+    let body = Body::Both {
+        html: html.to_string(),
+        text: text.to_string(),
+    };
+    send(cfg, self_cfg, recipient, subject, body).await
+}
+
+async fn send(
+    cfg: Option<&EmailConfig>,
+    self_cfg: &SelfConfig,
+    recipient: &str,
+    subject: &str,
+    body: Body,
 ) -> Result<()> {
     let Some(cfg) = cfg.filter(|c| is_enabled(Some(c))) else {
         tracing::info!(
@@ -44,7 +78,7 @@ pub async fn send_text(
         None => Address::new(from_address),
     };
 
-    let email = Email::builder(from, subject, Body::Text(body.to_string()))
+    let email = Email::builder(from, subject, body)
         .to(recipient)
         .build()
         .map_err(|e| anyhow::anyhow!("compose mail failed: {e}"))?;

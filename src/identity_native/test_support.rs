@@ -155,12 +155,19 @@ pub(super) async fn start(
     params: InitParams<'_>,
 ) -> String {
     match backend
-        .init_flow(kind, params, &browser.csrf, &browser.cookie())
+        .init_flow(
+            kind,
+            params,
+            &browser.csrf,
+            &browser.cookie(),
+            &crate::identity_native::RequestMeta::fixture(),
+        )
         .await
         .unwrap()
     {
         InitOutcome::Created(id) => id,
         InitOutcome::Redirect(to) => panic!("no flow, redirected to {to}"),
+        InitOutcome::Refused(refusal) => panic!("no flow, refused: {refusal:?}"),
     }
 }
 
@@ -179,7 +186,15 @@ pub(super) async fn submit(
             .collect(),
     );
     match backend
-        .submit_flow(kind, id, &form, &browser.cookie(), true, DEVICE)
+        .submit_flow(
+            kind,
+            id,
+            &form,
+            &browser.cookie(),
+            true,
+            DEVICE,
+            &crate::identity_native::RequestMeta::fixture(),
+        )
         .await
         .unwrap()
     {

@@ -12,7 +12,7 @@ diesel::table! {
     webhook_outbox (id) {
         id -> Text,
         event_id -> Text,
-        client_id -> Text,
+        client_id -> Nullable<Text>,
         url -> Text,
         payload -> Text,
         state -> Text,
@@ -21,6 +21,10 @@ diesel::table! {
         last_error -> Nullable<Text>,
         created_at -> Text,
         delivered_at -> Nullable<Text>,
+        kind -> Text,
+        method -> Nullable<Text>,
+        headers -> Nullable<Text>,
+        hook_ref -> Nullable<Text>,
     }
 }
 

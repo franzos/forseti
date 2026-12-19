@@ -1,0 +1,3 @@
+{% set url %}<bdi><a href="{{ recovery_url }}">{{ recovery_url }}</a></bdi>{% endset %}
+{% set support %}<bdi>{{ support_email }}</bdi>{% endset %}
+<p>{% if support_email %}{{ t("mail-notice-closing-recover-support", url=url, support=support) }}{% else %}{{ t("mail-notice-closing-recover", url=url) }}{% endif %}</p>

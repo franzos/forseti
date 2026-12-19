@@ -50,13 +50,13 @@ pub(super) struct SessionRow {
 
 /// One entry of `identity_sessions.methods`.
 #[derive(Serialize, Deserialize)]
-struct StoredMethod {
-    method: String,
+pub(super) struct StoredMethod {
+    pub(super) method: String,
     /// Upstream provider id of an `oidc` method; absent on rows written without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    provider: Option<String>,
-    aal: String,
-    completed_at: String,
+    pub(super) provider: Option<String>,
+    pub(super) aal: String,
+    pub(super) completed_at: String,
 }
 
 /// Where a session was created from.
@@ -128,7 +128,7 @@ fn storable(aal: Aal) -> Result<Aal> {
     }
 }
 
-fn parse_methods(text: &str) -> Result<Vec<StoredMethod>> {
+pub(super) fn parse_methods(text: &str) -> Result<Vec<StoredMethod>> {
     serde_json::from_str(text).map_err(|e| anyhow!("identity_sessions.methods is not valid: {e}"))
 }
 
@@ -196,12 +196,18 @@ pub(super) async fn create(
     device: Device<'_>,
 ) -> Result<Issued> {
     let (row, issued) = new_row(identity_id, method, provider, aal, lifespan, device)?;
+    insert(db, row).await?;
+    Ok(issued)
+}
+
+/// Store a session [`new_row`] built.
+pub(super) async fn insert(db: &DbPool, row: SessionRow) -> Result<()> {
     db_interact!(db, |c| {
         diesel::insert_into(identity_sessions::table)
             .values(&row)
             .execute(c)
     })?;
-    Ok(issued)
+    Ok(())
 }
 
 /// The row [`create`] inserts, and its id and token.
@@ -258,11 +264,47 @@ struct Rotation {
     to: String,
 }
 
+/// `method` at `aal`, completed at `now`, replacing an earlier entry with the same name and AAL.
+fn append_method(
+    methods: &mut Vec<StoredMethod>,
+    method: &str,
+    provider: Option<&str>,
+    aal: Aal,
+    now: &str,
+) {
+    methods.retain(|m| m.method != method || m.aal != aal.as_str());
+    methods.push(StoredMethod {
+        method: method.to_string(),
+        provider: provider.map(str::to_string),
+        aal: aal.as_str().to_string(),
+        completed_at: now.to_string(),
+    });
+}
+
+/// `session` as a [`step_up`] with `method` at `aal` would leave it, without storing anything.
+pub(super) fn stepped(
+    session: &SessionRow,
+    method: &str,
+    provider: Option<&str>,
+    aal: Aal,
+) -> Result<SessionRow> {
+    let aal = storable(aal)?;
+    let now = crate::db::now_rfc3339();
+    let mut methods = parse_methods(&session.methods)?;
+    append_method(&mut methods, method, provider, aal, &now);
+    Ok(SessionRow {
+        aal: parse_aal(&session.aal)?.max(aal).as_str().to_string(),
+        methods: methods_json(&methods),
+        authenticated_at: now,
+        ..session.clone()
+    })
+}
+
 /// Record `method` (through `provider`) on a live session, advance `authenticated_at` and raise
 /// the AAL to `aal` if it is higher; the AAL never drops. An AAL1 session restarts `lifespan` from
 /// now; an AAL2 session keeps its `expires_at` whatever the method (NIST SP 800-63B-4 2.2.3). The
-/// method list keeps the newest entry per method name, oldest first. The session moves to the new
-/// token of `rotation`.
+/// method list keeps the newest entry per method name and AAL, oldest first. The session moves to
+/// the new token of `rotation`.
 async fn record_method(
     db: &DbPool,
     id: &str,
@@ -291,13 +333,7 @@ async fn record_method(
                 return Ok(Recorded::Superseded);
             }
             let mut methods = parse_methods(&row.methods)?;
-            methods.retain(|m| m.method != method);
-            methods.push(StoredMethod {
-                method: method.clone(),
-                provider: provider.clone(),
-                aal: aal.as_str().to_string(),
-                completed_at: now.clone(),
-            });
+            append_method(&mut methods, &method, provider.as_deref(), aal, &now);
             let stored = parse_aal(&row.aal)?;
             let (expires, left) = if stored == Aal::Aal2 {
                 let ends = chrono::DateTime::parse_from_rfc3339(&row.expires_at)
@@ -471,9 +507,9 @@ async fn load_with_identity(
     })?)
 }
 
-/// Kratos's whoami under `highest_available`: a session of an identity with TOTP or a security
-/// key needs AAL2.
-pub(super) async fn whoami(db: &DbPool, token: &str) -> Result<WhoamiOutcome> {
+/// Kratos's whoami under `highest_available`: a session of an identity with a second factor, as
+/// [`store::keys::second_factor_available`] counts it, needs AAL2.
+pub(super) async fn whoami(db: &DbPool, token: &str, code_mfa: bool) -> Result<WhoamiOutcome> {
     let found = load_with_identity(db, By::TokenHash(codes::session_token_hash(token))).await?;
     let now = crate::db::now_rfc3339();
     let Some((session, identity, creds)) = found else {
@@ -489,9 +525,13 @@ pub(super) async fn whoami(db: &DbPool, token: &str) -> Result<WhoamiOutcome> {
             return Ok(WhoamiOutcome::None);
         }
     };
-    let aal2_available = creds
-        .iter()
-        .any(|c| matches!(c.kind.as_str(), "totp" | "webauthn"));
+    let aal2_available = store::keys::second_factor_available(
+        creds
+            .iter()
+            .any(|c| matches!(c.kind.as_str(), "totp" | "webauthn")),
+        identity.email_verified_at.is_some(),
+        code_mfa,
+    );
     if aal2_available && aal < Aal::Aal2 {
         return Ok(WhoamiOutcome::InsufficientAal);
     }
@@ -860,6 +900,24 @@ impl NativeBackend {
             device,
         )
         .await
+    }
+
+    /// The session [`issue_session`](Self::issue_session) would store, not stored yet.
+    pub(super) fn new_session(
+        &self,
+        identity_id: &str,
+        method: &str,
+        provider: Option<&str>,
+        device: Device<'_>,
+    ) -> Result<(SessionRow, Issued)> {
+        new_row(
+            identity_id,
+            method,
+            provider,
+            Aal::Aal1,
+            self.session_lifespan(),
+            device,
+        )
     }
 
     /// `Set-Cookie` value for a session token.
@@ -1478,6 +1536,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn with_code_mfa_a_verified_address_requires_aal2() {
+        let (db, backend) = setup().await;
+        let verified = identity(&db, "cv@x.test").await;
+        let unverified = store::create(&db, "cu@x.test", None, None, false)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        for id in [&verified, &unverified] {
+            add_credential(&db, id, "password").await;
+        }
+        let verified = sign_in(&backend, &verified).await.token;
+        let unverified = sign_in(&backend, &unverified).await.token;
+        assert!(matches!(
+            super::whoami(&db, &verified, true).await.unwrap(),
+            WhoamiOutcome::InsufficientAal
+        ));
+        assert!(matches!(
+            super::whoami(&db, &verified, false).await.unwrap(),
+            WhoamiOutcome::Ok(_)
+        ));
+        assert!(matches!(
+            super::whoami(&db, &unverified, true).await.unwrap(),
+            WhoamiOutcome::Ok(_)
+        ));
+    }
+
+    #[tokio::test]
     async fn a_security_key_requires_aal2_and_a_passkey_does_not() {
         let (db, backend) = setup().await;
         let id = identity(&db, "k@x.test").await;
@@ -1529,9 +1615,14 @@ mod tests {
                 ("totp".to_string(), Aal::Aal2),
                 ("password".to_string(), Aal::Aal1)
             ],
-            "one entry per method, the newest last"
+            "one entry per method and AAL, the newest last"
         );
-        let newest = s.authentication_methods.as_ref().unwrap()[1]
+        let newest = s
+            .authentication_methods
+            .as_ref()
+            .unwrap()
+            .last()
+            .unwrap()
             .completed_at
             .clone();
         assert_eq!(newest, s.authenticated_at);
@@ -1546,6 +1637,35 @@ mod tests {
         assert_eq!(
             auth_time.map(crate::db::rfc3339),
             s.authenticated_at.clone()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_code_at_each_aal_keeps_its_own_entry() {
+        let (db, backend) = setup().await;
+        let id = identity(&db, "c@x.test").await;
+        let issued = backend
+            .issue_session(&id, "code", None, Aal::Aal1, DEVICE)
+            .await
+            .unwrap();
+        let mut token = issued.token;
+        for _ in 0..2 {
+            let held = find_live_by_token(&db, &token).await.unwrap().unwrap();
+            let StepUp::Rotated(next, _) =
+                step_up(&db, &held, "code", None, Aal::Aal2).await.unwrap()
+            else {
+                panic!("a live session rotates");
+            };
+            token = next;
+        }
+        let s = session_of(whoami(&backend, &token).await);
+        assert_eq!(s.authenticator_assurance_level, Some(Aal::Aal2));
+        assert_eq!(
+            method_names(&s),
+            [
+                ("code".to_string(), Aal::Aal1),
+                ("code".to_string(), Aal::Aal2)
+            ]
         );
     }
 
@@ -2050,5 +2170,41 @@ mod tests {
                 issued.token
             )
         );
+    }
+
+    #[tokio::test]
+    async fn stepped_shows_what_a_step_up_stores_and_stores_nothing() {
+        let (db, backend) = setup().await;
+        let id = identity(&db, "stepped@x.test").await;
+        let issued = sign_in(&backend, &id).await;
+        let held = find_live(&db, &issued.id).await.unwrap().unwrap();
+        let raised = stepped(&held, "totp", None, Aal::Aal2).unwrap();
+        let unchanged = find_live(&db, &issued.id).await.unwrap().unwrap();
+        assert_eq!(
+            (unchanged.aal.as_str(), unchanged.methods.as_str()),
+            ("aal1", held.methods.as_str())
+        );
+
+        super::step_up(&db, &held, "totp", None, Aal::Aal2, LIFESPAN)
+            .await
+            .unwrap();
+        let stored = find_live(&db, &issued.id).await.unwrap().unwrap();
+        let shape = |row: &SessionRow| {
+            let methods = parse_methods(&row.methods).unwrap();
+            let methods: Vec<(String, String)> =
+                methods.into_iter().map(|m| (m.method, m.aal)).collect();
+            (
+                row.id.clone(),
+                row.identity_id.clone(),
+                row.aal.clone(),
+                methods,
+            )
+        };
+        assert_eq!(shape(&raised), shape(&stored));
+        assert_eq!(raised.aal, "aal2");
+
+        let again = stepped(&stored, "totp", None, Aal::Aal1).unwrap();
+        assert_eq!(again.aal, "aal2", "the AAL never drops");
+        assert_eq!(parse_methods(&again.methods).unwrap().len(), 3);
     }
 }

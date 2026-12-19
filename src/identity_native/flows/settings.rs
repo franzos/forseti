@@ -4,6 +4,7 @@
 
 use anyhow::{Result, anyhow};
 
+use super::completion::{self, Blocking, Gate};
 use super::login::{self, INVALID_CREDENTIALS, NOT_VERIFIED, PasswordCheck};
 use super::registration::{check_traits, traits_of};
 use super::upstream::LAST_METHOD;
@@ -14,9 +15,9 @@ use super::{
 };
 use crate::argon2_pool::HashError;
 use crate::audit::{AuditEvent, action, target_kind};
-use crate::backend::identity::Aal;
+use crate::backend::identity::{Aal, FlowKind};
 use crate::identity_native::codes::Purpose;
-use crate::identity_native::mail::Notice;
+use crate::identity_native::mail::{Notice, mail_locale};
 use crate::identity_native::password::{self, PasswordConfig, PolicyError};
 use crate::identity_native::session::{self, SessionRow, StepUp};
 use crate::identity_native::store::keys::{self, Key, KeyAdded, KeyKind, KeyRemoved, NewKey};
@@ -26,7 +27,7 @@ use crate::identity_native::store::{
 use crate::identity_native::totp::{self, TotpConfig};
 use crate::identity_native::ui::Message;
 use crate::identity_native::webauthn::{self, PASSKEY_NAME, Slot};
-use crate::identity_native::{NativeBackend, errors, lookup};
+use crate::identity_native::{NativeBackend, RequestMeta, errors, hooks, lookup};
 
 const ACCOUNT_EXISTS: (u64, &str) = (
     4_000_007,
@@ -64,6 +65,7 @@ pub(super) async fn submit(backend: &NativeBackend, mut s: Submission<'_>) -> Re
         form: s.form,
         session,
         row,
+        req: s.req,
     };
     match method.as_str() {
         "profile" => profile(change).await,
@@ -99,6 +101,7 @@ struct Change<'a> {
     form: &'a Form,
     session: SessionRow,
     row: IdentityRow,
+    req: &'a RequestMeta,
 }
 
 /// Whether `session` signed in within the privileged window.
@@ -175,9 +178,117 @@ pub(super) async fn saved(
     })
 }
 
+/// The settings hooks for `method` that can interrupt, run before the change is stored with
+/// `identity` as it will be. `Some` is the answer: a hook stopped the change, or once they passed
+/// the session is no longer live or, when the change `needs_window`, no longer privileged.
+pub(super) async fn before_change(
+    backend: &NativeBackend,
+    flow: &mut FlowRecord,
+    req: &RequestMeta,
+    session: &SessionRow,
+    identity: &IdentityRow,
+    method: &str,
+    needs_window: bool,
+) -> Result<Option<Submitted>> {
+    let ctx = |flow: &_| hooks::ctx::after(flow, req, identity, Some(session));
+    let gate = completion::blocking(
+        backend,
+        flow,
+        FlowKind::Settings,
+        method,
+        Blocking::Interrupting,
+        ctx,
+    );
+    match gate.await? {
+        Gate::Open => Ok(None),
+        Gate::Stopped(stop) => Ok(Some(stop)),
+        Gate::Passed => {
+            let Some(now) = session::find_live(&backend.db, &session.id).await? else {
+                return Ok(Some(signed_out()));
+            };
+            Ok((needs_window && !privileged(backend, &now)).then(|| refresh_required(flow)))
+        }
+    }
+}
+
+/// The other blocking settings hooks for `method` once the change is stored, then the async ones.
+/// `false` when a blocking one failed: the change stays stored and nothing is queued.
+pub(super) async fn after_change(
+    backend: &NativeBackend,
+    flow: &mut FlowRecord,
+    req: &RequestMeta,
+    session: &SessionRow,
+    identity: &IdentityRow,
+    method: &str,
+) -> bool {
+    let ctx = |flow: &_| hooks::ctx::after(flow, req, identity, Some(session));
+    let gate = completion::blocking(
+        backend,
+        flow,
+        FlowKind::Settings,
+        method,
+        Blocking::Others,
+        ctx,
+    );
+    match gate.await {
+        Ok(Gate::Open | Gate::Passed) => {}
+        Ok(Gate::Stopped(_)) => return false,
+        Err(e) => {
+            tracing::error!(error = ?e, flow_id = %flow.row.id, "settings hooks not run");
+            return false;
+        }
+    }
+    completion::queue(backend, &flow.row, FlowKind::Settings, method, ctx).await;
+    true
+}
+
+/// The answer to a stored change after which a blocking hook failed; its cookies still apply.
+pub(super) fn hook_failed(mut done: Submitted) -> Submitted {
+    if let SubmitOutcome::Redirect { location, .. } = &mut done.outcome {
+        *location = errors::url(errors::WEBHOOK_REQUEST_FAILED);
+    }
+    done
+}
+
 impl Change<'_> {
     fn privileged(&self) -> bool {
         privileged(self.backend, &self.session)
+    }
+
+    /// [`before_change`] with the identity as it is.
+    async fn before(&mut self, method: &str, needs_window: bool) -> Result<Option<Submitted>> {
+        before_change(
+            self.backend,
+            &mut self.flow,
+            self.req,
+            &self.session,
+            &self.row,
+            method,
+            needs_window,
+        )
+        .await
+    }
+
+    /// [`Self::saved`] once [`after_change`] ran for `method`.
+    async fn saved_after(
+        mut self,
+        method: &str,
+        clear: fn(&mut Context),
+        audit: AuditEvent,
+        set_cookies: Vec<String>,
+        after: Option<AfterEffect>,
+    ) -> Result<Submitted> {
+        let stored = after_change(
+            self.backend,
+            &mut self.flow,
+            self.req,
+            &self.session,
+            &self.row,
+            method,
+        )
+        .await;
+        let done = self.saved(clear, audit, set_cookies, after).await?;
+        Ok(if stored { done } else { hook_failed(done) })
     }
 
     fn refresh_required(&self) -> Submitted {
@@ -276,6 +387,7 @@ async fn profile(mut c: Change<'_>) -> Result<Submitted> {
             Purpose::Verification,
             &c.row.id,
             &traits.email,
+            &mail_locale(Some(&c.row), Some(c.req)),
         );
         change = Some(store::AddressChange {
             email: traits.email.clone(),
@@ -284,6 +396,12 @@ async fn profile(mut c: Change<'_>) -> Result<Submitted> {
         });
     }
     let new_address = change.is_some();
+    // The address changes only once its code is entered, so the hooks see the current one.
+    c.row.first_name = first.map(str::to_string);
+    c.row.last_name = last.map(str::to_string);
+    if let Some(stop) = c.before("profile", new_address).await? {
+        return Ok(stop);
+    }
     match store::update_profile(&backend.db, c.writer(false), first, last, change).await? {
         ProfileSaved::Saved => {}
         ProfileSaved::Taken => return c.reject(ACCOUNT_EXISTS).await,
@@ -300,7 +418,8 @@ async fn profile(mut c: Change<'_>) -> Result<Submitted> {
             "address_change" => "requested",
         ));
     }
-    c.saved(|_| {}, event, Vec::new(), None).await
+    c.saved_after("profile", |_| {}, event, Vec::new(), None)
+        .await
 }
 
 /// When the identity's password credential was last written; `None` without one.
@@ -392,6 +511,9 @@ async fn change_password(mut c: Change<'_>) -> Result<Submitted> {
     let config = serde_json::to_string(&PasswordConfig {
         hashed_password: phc,
     })?;
+    if let Some(stop) = c.before("password", true).await? {
+        return Ok(stop);
+    }
     let written =
         store::write_credential(&c.backend.db, c.writer(false), "password", &config, true);
     if written.await?.is_err() {
@@ -400,7 +522,7 @@ async fn change_password(mut c: Change<'_>) -> Result<Submitted> {
     // The recovery that opened a handoff flow already sent its notice.
     if !exempt {
         c.backend
-            .queue_notice(&c.row, Notice::PasswordChanged)
+            .queue_notice(&c.row, Notice::PasswordChanged, Some(c.req))
             .await;
     }
     let event = c.event(action::PASSWORD_CHANGED, &c.row.email);
@@ -408,7 +530,8 @@ async fn change_password(mut c: Change<'_>) -> Result<Submitted> {
         identity_id: c.row.id.clone(),
         session_id: c.session.id.clone(),
     };
-    c.saved(
+    c.saved_after(
+        "password",
         |ctx| ctx.recovery_handoff = false,
         event,
         Vec::new(),
@@ -431,9 +554,13 @@ async fn totp_method(mut c: Change<'_>) -> Result<Submitted> {
         if !enrolled {
             return c.reject(NO_STRATEGY).await;
         }
-        if store::keys::remove_totp(db, &c.row.id).await? > 0 {
+        if let Some(stop) = c.before("totp", true).await? {
+            return Ok(stop);
+        }
+        let code_mfa = backend.settings.code_mfa_enabled;
+        if store::keys::remove_totp(db, &c.row.id, code_mfa).await? > 0 {
             backend
-                .queue_notice(&c.row, Notice::SecondFactorRemoved)
+                .queue_notice(&c.row, Notice::SecondFactorRemoved, Some(c.req))
                 .await;
         }
         let event = c.event(action::MFA_TOTP_DISABLED, &c.row.email);
@@ -441,7 +568,7 @@ async fn totp_method(mut c: Change<'_>) -> Result<Submitted> {
             ctx.lookup_codes = None;
             ctx.pending_totp = None;
         };
-        return c.saved(clear, event, Vec::new(), None).await;
+        return c.saved_after("totp", clear, event, Vec::new(), None).await;
     }
     if enrolled {
         return c.reject(NO_STRATEGY).await;
@@ -460,6 +587,9 @@ async fn totp_method(mut c: Change<'_>) -> Result<Submitted> {
     // The enrolment code is spent: login refuses this step and every earlier one.
     config.last_used_step = Some(step);
     let config = serde_json::to_string(&config)?;
+    if let Some(stop) = c.before("totp", true).await? {
+        return Ok(stop);
+    }
     match store::write_credential(db, c.writer(true), "totp", &config, false).await? {
         Ok(true) => {}
         Ok(false) => return c.reject(NO_STRATEGY).await,
@@ -467,7 +597,7 @@ async fn totp_method(mut c: Change<'_>) -> Result<Submitted> {
         Err(Refused::SignedOut) => return Ok(signed_out()),
     }
     backend
-        .queue_notice(&c.row, Notice::SecondFactorAdded)
+        .queue_notice(&c.row, Notice::SecondFactorAdded, Some(c.req))
         .await;
     let event = c.event(action::MFA_TOTP_ENROLLED, &c.row.email);
     let lifespan = c.backend.session_lifespan();
@@ -484,7 +614,7 @@ async fn totp_method(mut c: Change<'_>) -> Result<Submitted> {
         }
     };
     let clear = |ctx: &mut Context| ctx.pending_totp = None;
-    c.saved(clear, event, set_cookies, None).await
+    c.saved_after("totp", clear, event, set_cookies, None).await
 }
 
 /// Lookup codes, offered only with TOTP or a security key: regenerate shows fresh codes on the
@@ -495,7 +625,7 @@ async fn lookup_method(mut c: Change<'_>) -> Result<Submitted> {
     }
     let backend = c.backend;
     let db = &backend.db;
-    if !store::keys::has_second_factor(db, &c.row.id).await? {
+    if !store::keys::has_credential_second_factor(db, &c.row.id).await? {
         return c.reject(NO_STRATEGY).await;
     }
     let generating = c.flag("lookup_secret_regenerate") || c.flag("lookup_secret_confirm");
@@ -512,6 +642,9 @@ async fn lookup_method(mut c: Change<'_>) -> Result<Submitted> {
         let Some(codes) = c.backend.generated_codes(&c.flow) else {
             return c.reject(NO_STRATEGY).await;
         };
+        if let Some(stop) = c.before("lookup_secret", true).await? {
+            return Ok(stop);
+        }
         // The codes leave the flow before they are stored, so one set is stored at most once and
         // a repeated confirm cannot bring back codes already used.
         clear(&mut c.flow.ctx);
@@ -527,19 +660,26 @@ async fn lookup_method(mut c: Change<'_>) -> Result<Submitted> {
             Err(Refused::SignedOut) => return Ok(signed_out()),
         }
         backend
-            .queue_notice(&c.row, Notice::SecondFactorAdded)
+            .queue_notice(&c.row, Notice::SecondFactorAdded, Some(c.req))
             .await;
         let event = c.event(action::MFA_LOOKUP_REGENERATED, &c.row.email);
-        return c.saved(clear, event, Vec::new(), None).await;
+        return c
+            .saved_after("lookup_secret", clear, event, Vec::new(), None)
+            .await;
     }
     if c.flag("lookup_secret_disable") {
+        if let Some(stop) = c.before("lookup_secret", true).await? {
+            return Ok(stop);
+        }
         if store::delete_credentials(db, &c.row.id, &["lookup_secret"]).await? > 0 {
             backend
-                .queue_notice(&c.row, Notice::SecondFactorRemoved)
+                .queue_notice(&c.row, Notice::SecondFactorRemoved, Some(c.req))
                 .await;
         }
         let event = c.event(action::MFA_LOOKUP_DISABLED, &c.row.email);
-        return c.saved(clear, event, Vec::new(), None).await;
+        return c
+            .saved_after("lookup_secret", clear, event, Vec::new(), None)
+            .await;
     }
     c.reject(NO_STRATEGY).await
 }
@@ -633,6 +773,9 @@ async fn add_key(mut c: Change<'_>, kind: KeyKind, response: &str) -> Result<Sub
     let Some(key) = key else {
         return c.reject(NO_STRATEGY).await;
     };
+    if let Some(stop) = c.before(kind.as_str(), true).await? {
+        return Ok(stop);
+    }
     let db = &backend.db;
     match keys::add(db, c.writer(true), NewKey { display_name, key }).await? {
         KeyAdded::Added => {}
@@ -644,7 +787,7 @@ async fn add_key(mut c: Change<'_>, kind: KeyKind, response: &str) -> Result<Sub
         KeyKind::Passkey => Notice::PasskeyAdded,
         KeyKind::Webauthn => Notice::SecondFactorAdded,
     };
-    backend.queue_notice(&c.row, notice).await;
+    backend.queue_notice(&c.row, notice, Some(c.req)).await;
     let event = c.key_event(action::MFA_WEBAUTHN_ADDED, kind);
     let mut set_cookies = Vec::new();
     // An AAL1 session here means the identity had no second factor before this key.
@@ -663,14 +806,27 @@ async fn add_key(mut c: Change<'_>, kind: KeyKind, response: &str) -> Result<Sub
             }
         }
     }
-    c.saved(clear_ceremonies, event, set_cookies, None).await
+    c.saved_after(kind.as_str(), clear_ceremonies, event, set_cookies, None)
+        .await
 }
 
 /// Remove the identity's `kind` key `row_id`; the last way to sign in stays.
-async fn remove_key(c: Change<'_>, kind: KeyKind, row_id: &str) -> Result<Submitted> {
+async fn remove_key(mut c: Change<'_>, kind: KeyKind, row_id: &str) -> Result<Submitted> {
+    if let Some(stop) = c.before(kind.as_str(), true).await? {
+        return Ok(stop);
+    }
     let backend = c.backend;
     let configured: Vec<&str> = backend.upstream.ids().collect();
-    let removed = keys::remove(&backend.db, c.writer(false), kind, row_id, &configured).await?;
+    let code_mfa = backend.settings.code_mfa_enabled;
+    let removed = keys::remove(
+        &backend.db,
+        c.writer(false),
+        kind,
+        row_id,
+        &configured,
+        code_mfa,
+    )
+    .await?;
     match removed {
         KeyRemoved::Removed => {}
         KeyRemoved::NotFound => return c.reject(NO_STRATEGY).await,
@@ -682,7 +838,7 @@ async fn remove_key(c: Change<'_>, kind: KeyKind, row_id: &str) -> Result<Submit
         KeyKind::Passkey => Notice::PasskeyRemoved,
         KeyKind::Webauthn => Notice::SecondFactorRemoved,
     };
-    backend.queue_notice(&c.row, notice).await;
+    backend.queue_notice(&c.row, notice, Some(c.req)).await;
     let event = c.key_event(action::MFA_WEBAUTHN_REMOVED, kind);
     let clear: fn(&mut Context) = match kind {
         KeyKind::Passkey => clear_ceremonies,
@@ -692,7 +848,8 @@ async fn remove_key(c: Change<'_>, kind: KeyKind, row_id: &str) -> Result<Submit
             ctx.lookup_codes = None;
         },
     };
-    c.saved(clear, event, Vec::new(), None).await
+    c.saved_after(kind.as_str(), clear, event, Vec::new(), None)
+        .await
 }
 
 /// The next render mints ceremonies whose exclusion lists match the keys stored now.
@@ -803,6 +960,7 @@ mod tests {
                 &browser.cookie(),
                 true,
                 DEVICE,
+                &crate::identity_native::RequestMeta::fixture(),
             )
             .await
             .unwrap()
@@ -820,7 +978,7 @@ mod tests {
     fn location(done: &Submitted) -> &str {
         match &done.outcome {
             SubmitOutcome::Redirect { location, .. } => location,
-            SubmitOutcome::Page => panic!("expected a redirect"),
+            other => panic!("expected a redirect, got {other:?}"),
         }
     }
 
@@ -979,6 +1137,7 @@ mod tests {
                 Purpose::Verification,
                 &identity,
                 "old@x.test",
+                &crate::locale::default_locale(),
             )
             .await
             .unwrap();
@@ -1338,8 +1497,15 @@ mod tests {
         let session = held(&backend, &browser).await;
         let request_url = format!("{}/self-service/recovery?flow=r", backend.self_url);
         let id = backend
-            .create_settings_flow(&session, None, request_url, true)
+            .create_settings_flow(
+                &session,
+                None,
+                request_url,
+                true,
+                &crate::identity_native::RequestMeta::fixture(),
+            )
             .await
+            .unwrap()
             .unwrap()
             .row
             .id;
@@ -1712,6 +1878,7 @@ mod tests {
             Purpose::Verification,
             identity,
             &moved,
+            &crate::locale::default_locale(),
         );
         let change = store::AddressChange {
             email: moved,
@@ -1949,6 +2116,7 @@ mod tests {
                 &browser.cookie(),
                 true,
                 DEVICE,
+                &crate::identity_native::RequestMeta::fixture(),
             )
             .await
             .unwrap()
@@ -2528,7 +2696,13 @@ mod tests {
             ..InitParams::default()
         };
         let init = backend
-            .init_flow(FlowKind::Settings, params, &browser.csrf, &browser.cookie())
+            .init_flow(
+                FlowKind::Settings,
+                params,
+                &browser.csrf,
+                &browser.cookie(),
+                &crate::identity_native::RequestMeta::fixture(),
+            )
             .await
             .unwrap();
         assert!(
@@ -2833,6 +3007,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
+            req: Box::leak(Box::new(crate::identity_native::RequestMeta::fixture())),
         }
     }
 

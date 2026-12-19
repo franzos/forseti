@@ -38,6 +38,13 @@ pub mod state {
     pub const DEAD: &str = "DEAD";
 }
 
+/// Outbox row kind: `set` is an account-deletion SET for one client, `hook`
+/// an operator hook with no client.
+pub mod kind {
+    pub const SET: &str = "set";
+    pub const HOOK: &str = "hook";
+}
+
 /// Target of a single webhook delivery as recorded at enqueue time.
 #[derive(Debug, Clone)]
 pub struct WebhookTarget {
@@ -56,7 +63,7 @@ pub struct WebhookTarget {
 pub struct OutboxRow {
     pub id: String,
     pub event_id: String,
-    pub client_id: String,
+    pub client_id: Option<String>,
     pub url: String,
     pub payload: String,
     pub state: String,
@@ -65,6 +72,10 @@ pub struct OutboxRow {
     pub last_error: Option<String>,
     pub created_at: String,
     pub delivered_at: Option<String>,
+    pub kind: String,
+    pub method: Option<String>,
+    pub headers: Option<String>,
+    pub hook_ref: Option<String>,
 }
 
 #[derive(Insertable)]
@@ -72,13 +83,14 @@ pub struct OutboxRow {
 struct NewOutboxRow {
     id: String,
     event_id: String,
-    client_id: String,
+    client_id: Option<String>,
     url: String,
     payload: String,
     state: String,
     attempts: i32,
     next_attempt_at: String,
     created_at: String,
+    kind: &'static str,
 }
 
 /// Write one PENDING outbox row per (client, target URL) for a single
@@ -110,13 +122,14 @@ pub async fn enqueue_pending(
         rows.push(NewOutboxRow {
             id: Uuid::new_v4().to_string(),
             event_id: event_id.to_string(),
-            client_id: target.client_id.clone(),
+            client_id: Some(target.client_id.clone()),
             url: target.url.clone(),
             payload,
             state: state::PENDING.to_string(),
             attempts: 0,
             next_attempt_at: now.clone(),
             created_at: now.clone(),
+            kind: kind::SET,
         });
     }
     let row_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
@@ -134,6 +147,7 @@ pub async fn enqueue_pending(
 pub async fn check_queued_kids(db: &DbPool, key: &SigningKey) -> anyhow::Result<()> {
     let payloads: Vec<String> = db_interact!(db, |conn| {
         webhook_outbox::table
+            .filter(webhook_outbox::kind.eq(kind::SET))
             .filter(webhook_outbox::state.eq_any([state::PENDING, state::CONFIRMED]))
             .filter(webhook_outbox::delivered_at.is_null())
             .select(webhook_outbox::payload)
@@ -165,6 +179,7 @@ pub async fn confirm_event(db: &DbPool, event_id: Uuid) -> anyhow::Result<usize>
     let n = db_interact!(db, |conn| {
         diesel::update(
             webhook_outbox::table
+                .filter(webhook_outbox::kind.eq(kind::SET))
                 .filter(webhook_outbox::event_id.eq(&event_id))
                 .filter(webhook_outbox::state.eq(state::PENDING)),
         )
@@ -182,6 +197,7 @@ pub async fn abort_event(db: &DbPool, event_id: Uuid) -> anyhow::Result<usize> {
     let n = db_interact!(db, |conn| {
         diesel::update(
             webhook_outbox::table
+                .filter(webhook_outbox::kind.eq(kind::SET))
                 .filter(webhook_outbox::event_id.eq(&event_id))
                 .filter(webhook_outbox::state.eq(state::PENDING)),
         )
@@ -191,7 +207,8 @@ pub async fn abort_event(db: &DbPool, event_id: Uuid) -> anyhow::Result<usize> {
     Ok(n)
 }
 
-/// Count of rows in `DEAD` state. Drives the banner on `/admin/status`.
+/// Count of `DEAD` rows of every kind. Drives the banner on `/admin/status`, which only
+/// unscoped admins reach.
 pub async fn dead_letter_count(db: &DbPool) -> anyhow::Result<i64> {
     let n: i64 = db_interact!(db, |conn| {
         webhook_outbox::table
@@ -221,8 +238,8 @@ pub async fn find_by_id(db: &DbPool, row_id: &str) -> anyhow::Result<Option<Outb
 /// Hard cap on the dead-letter list (see `orgs::db::MAX_ROWS_PER_LIST`).
 const MAX_ROWS_PER_LIST: i64 = 500;
 
-/// DEAD rows for the `/admin/webhooks` page. Newest first, capped at
-/// [`MAX_ROWS_PER_LIST`].
+/// DEAD rows of every kind for the `/admin/webhooks` page, which filters them by
+/// admin scope. Newest first, capped at [`MAX_ROWS_PER_LIST`].
 pub async fn list_dead(db: &DbPool) -> anyhow::Result<Vec<OutboxRow>> {
     let rows = db_interact!(db, |conn| {
         webhook_outbox::table
@@ -281,6 +298,7 @@ pub async fn reconcile_pending(db: &DbPool, identity: &IdentityImpl) -> anyhow::
     let cutoff = crate::db::rfc3339(Utc::now() - chrono::Duration::minutes(5));
     let stuck = db_interact!(db, |conn| {
         webhook_outbox::table
+            .filter(webhook_outbox::kind.eq(kind::SET))
             .filter(webhook_outbox::state.eq(state::PENDING))
             .filter(webhook_outbox::created_at.lt(&cutoff))
             .select(OutboxRow::as_select())
@@ -338,9 +356,140 @@ pub async fn reconcile_pending(db: &DbPool, identity: &IdentityImpl) -> anyhow::
     Ok(())
 }
 
+/// One operator hook call to queue; see [`insert_hook`].
+#[cfg(feature = "identity-native")]
+pub(crate) struct NewHookRow {
+    pub(crate) trigger_id: String,
+    pub(crate) url: String,
+    pub(crate) method: String,
+    /// The configured static headers as a JSON object; never auth secrets.
+    pub(crate) headers: String,
+    pub(crate) hook_ref: String,
+    pub(crate) body: String,
+}
+
+/// Queue one operator hook call as a `CONFIRMED` row, due now; returns its id.
+#[cfg(feature = "identity-native")]
+pub(crate) async fn insert_hook(db: &DbPool, hook: NewHookRow) -> anyhow::Result<String> {
+    let id = Uuid::new_v4().to_string();
+    let now = crate::db::now_rfc3339();
+    let row_id = id.clone();
+    db_interact!(db, |conn| {
+        diesel::insert_into(webhook_outbox::table)
+            .values((
+                webhook_outbox::id.eq(&row_id),
+                webhook_outbox::event_id.eq(&hook.trigger_id),
+                webhook_outbox::url.eq(&hook.url),
+                webhook_outbox::payload.eq(&hook.body),
+                webhook_outbox::state.eq(state::CONFIRMED),
+                webhook_outbox::attempts.eq(0),
+                webhook_outbox::next_attempt_at.eq(&now),
+                webhook_outbox::created_at.eq(&now),
+                webhook_outbox::kind.eq(kind::HOOK),
+                webhook_outbox::method.eq(&hook.method),
+                webhook_outbox::headers.eq(&hook.headers),
+                webhook_outbox::hook_ref.eq(&hook.hook_ref),
+            ))
+            .execute(conn)
+    })?;
+    Ok(id)
+}
+
+/// Insert an operator hook row to `url` in `state` for `event_id`, due now; returns its id.
+#[cfg(test)]
+pub(crate) async fn insert_test_hook_row(
+    db: &DbPool,
+    row_state: &str,
+    event_id: &str,
+    url: &str,
+) -> String {
+    let id = Uuid::new_v4().to_string();
+    let now = crate::db::now_rfc3339();
+    let (row_id, row_state, event_id) = (id.clone(), row_state.to_string(), event_id.to_string());
+    let url = url.to_string();
+    let insert = async {
+        Ok::<_, anyhow::Error>(db_interact!(db, |conn| {
+            diesel::insert_into(webhook_outbox::table)
+                .values((
+                    webhook_outbox::id.eq(&row_id),
+                    webhook_outbox::event_id.eq(&event_id),
+                    webhook_outbox::url.eq(&url),
+                    webhook_outbox::payload.eq(r#"{"identity_id":"u-1"}"#),
+                    webhook_outbox::state.eq(&row_state),
+                    webhook_outbox::next_attempt_at.eq(&now),
+                    webhook_outbox::created_at.eq("2000-01-01T00:00:00.000000+00:00"),
+                    webhook_outbox::kind.eq(kind::HOOK),
+                    webhook_outbox::method.eq("POST"),
+                    webhook_outbox::headers.eq("{}"),
+                    webhook_outbox::hook_ref.eq("ref"),
+                ))
+                .execute(conn)
+        })?)
+    };
+    insert.await.expect("insert hook row");
+    id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const HOOK_URL: &str = "https://hooks.example.com/after-login";
+
+    async fn state_of(db: &DbPool, row_id: &str) -> String {
+        find_by_id(db, row_id).await.unwrap().unwrap().state
+    }
+
+    #[tokio::test]
+    async fn the_set_paths_leave_hook_rows_alone() {
+        let db = crate::db::test_pool().await;
+        let event_id = Uuid::new_v4();
+        let pending =
+            insert_test_hook_row(&db, state::PENDING, &event_id.to_string(), HOOK_URL).await;
+        let dead = insert_test_hook_row(&db, state::DEAD, &event_id.to_string(), HOOK_URL).await;
+
+        // A hook payload is not a JWS, so a SET-only check would refuse it.
+        check_queued_kids(&db, &SigningKey::ephemeral())
+            .await
+            .unwrap();
+        assert_eq!(confirm_event(&db, event_id).await.unwrap(), 0);
+        assert_eq!(abort_event(&db, event_id).await.unwrap(), 0);
+        assert_eq!(state_of(&db, &pending).await, state::PENDING);
+
+        let row = find_by_id(&db, &dead).await.unwrap().unwrap();
+        assert_eq!(row.client_id, None);
+        assert_eq!(row.kind, "hook");
+        assert_eq!(dead_letter_count(&db).await.unwrap(), 1);
+        assert_eq!(list_dead(&db).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_set_row_is_kind_set_with_its_client() {
+        let db = crate::db::test_pool().await;
+        let target = WebhookTarget {
+            client_id: "rp".into(),
+            url: "https://rp.example.com/hook".into(),
+        };
+        let issuers = SetIssuers {
+            set: "https://forseti.example.com",
+            subject: "https://forseti.example.com/hydra",
+        };
+        let ids = enqueue_pending(
+            &db,
+            &SigningKey::ephemeral(),
+            issuers,
+            Uuid::new_v4(),
+            "u-1",
+            Utc::now(),
+            &[target],
+        )
+        .await
+        .unwrap();
+        let row = find_by_id(&db, &ids[0]).await.unwrap().unwrap();
+        assert_eq!(row.kind, kind::SET);
+        assert_eq!(row.client_id.as_deref(), Some("rp"));
+        assert_eq!((row.method, row.headers, row.hook_ref), (None, None, None));
+    }
     use crate::config::WebhookSigningAlg;
 
     #[tokio::test]

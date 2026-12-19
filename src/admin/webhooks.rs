@@ -26,14 +26,22 @@ use crate::orgs::AdminScope;
 use crate::page_chrome::PageChrome;
 use crate::render::render;
 use crate::state::AppState;
-use crate::webhook;
+use crate::webhook::{self, OutboxRow};
 
 /// Whether `client_id` lives in `scope`. Orphans (no metadata row) default to
 /// the Default org per the `oauth_client_metadata` convention, so an org-scoped
-/// admin never sees an orphan from another org. Forseti scope is a no-op.
-async fn webhook_row_in_scope(state: &AppState, scope: &AdminScope, client_id: &str) -> bool {
+/// admin never sees an orphan from another org. Forseti scope is a no-op. A
+/// row without a client (operator hook) is Forseti-scope only.
+async fn webhook_row_in_scope(
+    state: &AppState,
+    scope: &AdminScope,
+    client_id: Option<&str>,
+) -> bool {
     let AdminScope::Org { id: scope_org, .. } = scope else {
         return true;
+    };
+    let Some(client_id) = client_id else {
+        return false;
     };
     let row = match oauth_client_metadata::get(&state.db, client_id).await {
         Ok(row) => row,
@@ -54,9 +62,10 @@ pub(crate) struct DeadRow {
     /// Short prefix of the event UUID; the full id sits in the `title` attr.
     pub event_id_short: String,
     pub event_id: String,
-    pub client_id: String,
+    /// `None` for an operator hook row.
+    pub client_id: Option<String>,
     /// Resolved via `HydraBackend::get_client`; falls back to `client_id` if the
-    /// client was deleted before the admin opened this page.
+    /// client was deleted before the admin opened this page, and is the URL for a hook row.
     pub client_name: String,
     pub client_exists: bool,
     pub attempts: i32,
@@ -67,7 +76,7 @@ pub(crate) struct DeadRow {
 pub(crate) struct DeadDetail {
     pub id: String,
     pub event_id: String,
-    pub client_id: String,
+    pub client_id: Option<String>,
     pub client_name: String,
     pub client_exists: bool,
     pub url: String,
@@ -97,6 +106,26 @@ struct WebhookShowTemplate {
     row: DeadDetail,
 }
 
+/// DEAD rows visible in `scope`. Filtering in Rust after one SELECT is fine for
+/// a small dead-letter list; a SQL join would need a FK view across tables that
+/// don't reference each other.
+async fn dead_rows_in_scope(
+    state: &AppState,
+    scope: &AdminScope,
+) -> anyhow::Result<Vec<OutboxRow>> {
+    let rows = webhook::list_dead(&state.db).await?;
+    if scope.org_id().is_none() {
+        return Ok(rows);
+    }
+    let mut keep = Vec::with_capacity(rows.len());
+    for r in rows {
+        if webhook_row_in_scope(state, scope, r.client_id.as_deref()).await {
+            keep.push(r);
+        }
+    }
+    Ok(keep)
+}
+
 pub async fn show(
     State(state): State<AppState>,
     admin: RequireAdminScoped,
@@ -104,7 +133,7 @@ pub async fn show(
 ) -> Response {
     let RequireAdminScoped { ctx, scope } = admin;
 
-    let mut outbox_rows = match webhook::list_dead(&state.db).await {
+    let outbox_rows = match dead_rows_in_scope(&state, &scope).await {
         Ok(rows) => rows,
         Err(e) => {
             tracing::error!(error = ?e, "admin: list_dead failed");
@@ -116,24 +145,11 @@ pub async fn show(
         }
     };
 
-    // Org-scoped: keep only rows owned by clients in the active org. Filtering
-    // in Rust after one SELECT is fine for a small dead-letter list; a SQL join
-    // would need a FK view across tables that don't reference each other.
-    if scope.org_id().is_some() {
-        let mut keep = Vec::with_capacity(outbox_rows.len());
-        for r in outbox_rows.into_iter() {
-            if webhook_row_in_scope(&state, &scope, &r.client_id).await {
-                keep.push(r);
-            }
-        }
-        outbox_rows = keep;
-    }
-
     let client_names = resolve_client_names(
         &state,
         outbox_rows
             .iter()
-            .map(|r| r.client_id.as_str())
+            .filter_map(|r| r.client_id.as_deref())
             .collect::<HashSet<_>>(),
     )
     .await;
@@ -141,7 +157,7 @@ pub async fn show(
     let rows: Vec<DeadRow> = outbox_rows
         .into_iter()
         .map(|r| {
-            let (client_name, client_exists) = client_label(&client_names, &r.client_id);
+            let (client_name, client_exists) = client_label(&client_names, &r);
             DeadRow {
                 event_id_short: short_id(&r.event_id),
                 created_at_pretty: humanise_timestamp(&ctx.locale, &r.created_at),
@@ -197,7 +213,7 @@ pub async fn show_one(
         }
     };
 
-    if !webhook_row_in_scope(&state, &scope, &outbox.client_id).await {
+    if !webhook_row_in_scope(&state, &scope, outbox.client_id.as_deref()).await {
         // 404-shape so an org-scoped admin can't probe for sibling-org
         // row IDs by URL-guessing.
         return render_admin_error(
@@ -209,10 +225,14 @@ pub async fn show_one(
 
     let client_names = resolve_client_names(
         &state,
-        std::iter::once(outbox.client_id.as_str()).collect::<HashSet<_>>(),
+        outbox
+            .client_id
+            .as_deref()
+            .into_iter()
+            .collect::<HashSet<_>>(),
     )
     .await;
-    let (client_name, client_exists) = client_label(&client_names, &outbox.client_id);
+    let (client_name, client_exists) = client_label(&client_names, &outbox);
 
     let payload_pretty = match serde_json::from_str::<serde_json::Value>(&outbox.payload) {
         Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_else(|_| outbox.payload.clone()),
@@ -344,7 +364,7 @@ async fn enforce_row_scope(
             ));
         }
     };
-    if webhook_row_in_scope(state, scope, &outbox.client_id).await {
+    if webhook_row_in_scope(state, scope, outbox.client_id.as_deref()).await {
         Ok(())
     } else {
         Err(render_admin_error(
@@ -408,8 +428,12 @@ async fn resolve_client_names(
 }
 
 /// Pull the resolved `(label, exists)` out of [`resolve_client_names`]. When
-/// the client is gone we still show the raw UUID, as plain text not a link.
-fn client_label(names: &HashMap<String, Option<String>>, client_id: &str) -> (String, bool) {
+/// the client is gone we still show the raw UUID, as plain text not a link. A
+/// hook row is labelled with its URL.
+fn client_label(names: &HashMap<String, Option<String>>, row: &OutboxRow) -> (String, bool) {
+    let Some(client_id) = row.client_id.as_deref() else {
+        return (row.url.clone(), false);
+    };
     match names.get(client_id) {
         Some(Some(name)) if !name.is_empty() => (name.clone(), true),
         Some(Some(_)) => (client_id.to_string(), true), // exists but unnamed
@@ -420,4 +444,100 @@ fn client_label(names: &HashMap<String, Option<String>>, client_id: &str) -> (St
 /// First eight chars of a UUID; the full id remains in the `title` attr.
 fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::webhook::insert_test_hook_row;
+
+    async fn state() -> AppState {
+        let cfg = crate::config::AppConfig::test_fixture();
+        let secret = [0x42; 32];
+        let db = crate::db::test_pool().await;
+        let identity =
+            crate::backend::build_identity(&cfg, &db, &crate::secrets::Secrets::single(&secret));
+        AppState::for_test(cfg, db, identity, &secret)
+    }
+
+    async fn insert_dead_set_row(db: &crate::db::DbPool) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let sql = format!(
+            "INSERT INTO webhook_outbox (id, event_id, client_id, url, payload, state, attempts, \
+             next_attempt_at, created_at) VALUES ('{id}', 'e', 'orphan-client', \
+             'https://rp.example.com/hook', 'x.y.z', 'DEAD', 12, '{now}', '{now}')",
+            now = crate::db::now_rfc3339()
+        );
+        let insert = async {
+            Ok::<_, anyhow::Error>(crate::db_interact!(db, |c| {
+                diesel::RunQueryDsl::execute(diesel::sql_query(sql), c)
+            })?)
+        };
+        insert.await.unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn a_hook_row_is_for_unscoped_admins_only() {
+        let state = state().await;
+        let set = insert_dead_set_row(&state.db).await;
+        let hook = insert_test_hook_row(
+            &state.db,
+            "DEAD",
+            "trigger-1",
+            "https://hooks.example.com/after-login",
+        )
+        .await;
+        // An orphan client belongs to the Default org.
+        let scoped = AdminScope::Org {
+            id: crate::orgs::DEFAULT_ORG_ID.into(),
+            slug: "default".into(),
+        };
+
+        let ids = |rows: Vec<OutboxRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        let unscoped = ids(dead_rows_in_scope(&state, &AdminScope::Forseti)
+            .await
+            .unwrap());
+        assert_eq!(unscoped.len(), 2);
+        assert!(unscoped.contains(&hook));
+        assert_eq!(
+            ids(dead_rows_in_scope(&state, &scoped).await.unwrap()),
+            std::slice::from_ref(&set)
+        );
+
+        assert!(!webhook_row_in_scope(&state, &scoped, None).await);
+        assert!(webhook_row_in_scope(&state, &AdminScope::Forseti, None).await);
+        assert!(enforce_row_scope(&state, &scoped, &hook).await.is_err());
+        assert!(enforce_row_scope(&state, &scoped, &set).await.is_ok());
+        assert!(
+            enforce_row_scope(&state, &AdminScope::Forseti, &hook)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_hook_row_is_labelled_with_its_url() {
+        let row = OutboxRow {
+            id: "r".into(),
+            event_id: "e".into(),
+            client_id: None,
+            url: "https://hooks.example.com/after-login".into(),
+            payload: "{}".into(),
+            state: "DEAD".into(),
+            attempts: 1,
+            next_attempt_at: String::new(),
+            last_error: None,
+            created_at: String::new(),
+            delivered_at: None,
+            kind: "hook".into(),
+            method: Some("POST".into()),
+            headers: None,
+            hook_ref: None,
+        };
+        assert_eq!(
+            client_label(&HashMap::new(), &row),
+            ("https://hooks.example.com/after-login".to_string(), false)
+        );
+    }
 }

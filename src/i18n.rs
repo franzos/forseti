@@ -208,6 +208,10 @@ mod tests {
                 1010016,
                 serde_json::json!({ "duplicateIdentifier": "ada@example.com", "provider": "GitHub" }),
             ),
+            (
+                1010023,
+                serde_json::json!({ "address": "ada@example.com", "channel": "email" }),
+            ),
             (1040002, serde_json::json!({ "provider": "GitHub" })),
             (1050002, serde_json::json!({ "provider": "GitLab" })),
             (1050003, serde_json::json!({ "provider": "GitLab" })),

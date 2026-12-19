@@ -32,7 +32,7 @@ pub fn parse_color(input: &str) -> Option<Color> {
     }
 }
 
-fn is_hex(s: &str) -> bool {
+pub(crate) fn is_hex(s: &str) -> bool {
     let Some(rest) = s.strip_prefix('#') else {
         return false;
     };

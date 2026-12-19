@@ -36,7 +36,7 @@ use crate::state::AppState;
 /// Forseti stamped before that mapping landed; they stay so an id_token minted
 /// by the previous build is still honoured during a rolling upgrade, and
 /// because `newest_second_factor_at` matches Kratos session methods by these
-/// same names.
+/// same names (plus `code` at AAL2).
 pub(crate) const SECOND_FACTOR_AMR: &[&str] = &[
     "mfa",
     "totp",
@@ -556,10 +556,10 @@ fn newest_second_factor_at(sessions: &[crate::backend::identity::Session]) -> Op
         .authentication_methods
         .as_ref()?
         .iter()
-        .filter(|m| {
-            m.method
-                .as_deref()
-                .is_some_and(|name| SECOND_FACTOR_AMR.contains(&name))
+        .filter(|m| match m.method.as_deref() {
+            Some("code") => m.aal == Some(crate::backend::identity::Aal::Aal2),
+            Some(name) => SECOND_FACTOR_AMR.contains(&name),
+            None => false,
         })
         .filter_map(|m| {
             m.completed_at
@@ -762,6 +762,30 @@ mod tests {
             newest_second_factor_at(&sessions),
             Some(unix("2026-01-05T12:00:00Z"))
         );
+    }
+
+    #[test]
+    fn second_factor_at_counts_a_code_only_at_aal2() {
+        use crate::backend::identity::Aal;
+        let mut s = session(
+            "s1",
+            true,
+            true,
+            "2026-01-01T10:00:00Z",
+            &[
+                ("code", "2026-01-01T09:00:00Z"),
+                ("code", "2026-01-01T10:00:00Z"),
+            ],
+        );
+        let methods = s.authentication_methods.as_mut().unwrap();
+        methods[0].aal = Some(Aal::Aal1);
+        methods[1].aal = Some(Aal::Aal2);
+        assert_eq!(
+            newest_second_factor_at(std::slice::from_ref(&s)),
+            Some(unix("2026-01-01T10:00:00Z"))
+        );
+        s.authentication_methods.as_mut().unwrap().pop();
+        assert_eq!(newest_second_factor_at(&[s]), None);
     }
 
     #[test]

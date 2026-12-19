@@ -1,0 +1,6 @@
+{% extends "builtin/layout.html.j2" %}
+{% block content %}
+<p>{{ t("mail-address-changed-body", site=site_name, at=changed_at) }}</p>
+{% set support %}<bdi>{{ support_email }}</bdi>{% endset %}
+<p>{% if support_email %}{{ t("mail-notice-closing-support", support=support) }}{% else %}{{ t("mail-notice-closing-admin", site=site_name) }}{% endif %}</p>
+{% endblock %}

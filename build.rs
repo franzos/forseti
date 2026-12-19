@@ -7,6 +7,7 @@ fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     watch(&root.join("static"));
     watch(&root.join("locales"));
+    watch(&root.join("templates").join("mail"));
 }
 
 fn watch(path: &Path) {

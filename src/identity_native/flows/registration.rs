@@ -3,21 +3,22 @@
 
 use anyhow::Result;
 
+use super::completion::{self, Blocking, Gate};
 use super::verification::{address_problem, too_long};
 use super::{FlowRecord, Form, PendingTraits, Submission, SubmitOutcome, Submitted};
 use crate::argon2_pool::HashError;
 use crate::audit::{AuditEvent, action, target_kind};
-use crate::backend::identity::Aal;
-use crate::identity_native::NativeBackend;
+use crate::backend::identity::{Aal, FlowKind};
 use crate::identity_native::codes::Purpose;
+use crate::identity_native::mail::mail_locale;
 use crate::identity_native::password::{self, PasswordConfig, PolicyError};
-use crate::identity_native::session::Issued;
 use crate::identity_native::store::keys::{Key, NewKey};
 use crate::identity_native::store::{
     self, CreateWithCredential, FirstCredential, IdentityRow, NAME_MAX_CHARS,
 };
 use crate::identity_native::ui::Message;
 use crate::identity_native::webauthn::{self, PASSKEY_NAME, Slot};
+use crate::identity_native::{NativeBackend, hooks};
 
 pub(super) const ACCOUNT_EXISTS: (u64, &str) = (
     4_000_007,
@@ -94,12 +95,6 @@ async fn profile(backend: &NativeBackend, mut s: Submission<'_>) -> Result<Submi
     // The passkey registration names the address, which may have changed.
     s.flow.ctx.passkey_ceremony = None;
     page(backend, s.flow).await
-}
-
-/// What [`finish`] managed to set up for a new account.
-struct Created {
-    session: Option<Issued>,
-    verification_flow: Option<String>,
 }
 
 /// The traits step 1 accepted; `None` while the flow is not on step 2.
@@ -188,8 +183,10 @@ async fn credential(backend: &NativeBackend, mut s: Submission<'_>) -> Result<Su
     .await
 }
 
-/// The account from `traits` and its first `credential` in one transaction, then a session for
-/// `method`, the `identity.created` row, and the verification screen.
+/// The account from `traits` and its first `credential` in one transaction, then the
+/// verification screen with its code mailed, a session for `method` and the `identity.created`
+/// row. Interrupting hooks run before the account is stored, the other blocking hooks after the
+/// mail and before the session; a failure there keeps the account and issues no session.
 async fn create_account(
     backend: &NativeBackend,
     mut s: Submission<'_>,
@@ -199,6 +196,21 @@ async fn create_account(
 ) -> Result<Submitted> {
     let first = Some(traits.first.as_str()).filter(|f| !f.is_empty());
     let last = Some(traits.last.as_str()).filter(|l| !l.is_empty());
+    let req = s.req;
+    let unsaved = store::unsaved_row(&traits.email, first, last, false);
+    let unsaved_ctx =
+        |flow: &_| Ok::<_, anyhow::Error>(hooks::ctx::unsaved_registration(flow, req, &unsaved));
+    let gate = completion::blocking(
+        backend,
+        &mut s.flow,
+        FlowKind::Registration,
+        method,
+        Blocking::Interrupting,
+        unsaved_ctx,
+    );
+    if let Gate::Stopped(stop) = gate.await? {
+        return Ok(stop);
+    }
     let created =
         store::create_with_first_credential(&backend.db, &traits.email, first, last, credential)
             .await?;
@@ -216,22 +228,51 @@ async fn create_account(
     if let Err(e) = s.flow.finish(&backend.db).await {
         tracing::error!(error = ?e, flow_id = %s.flow.row.id, "registration flow not marked finished");
     }
-    let created = finish(backend, &s, &row, method).await;
+    let verification_flow = verification(backend, &s, &row).await;
+    let ctx = |flow: &_| hooks::ctx::after(flow, req, &row, None);
+    let gate = completion::blocking(
+        backend,
+        &mut s.flow,
+        FlowKind::Registration,
+        method,
+        Blocking::Others,
+        ctx,
+    );
+    let stopped = match gate.await {
+        Ok(Gate::Stopped(stop)) => Some(stop),
+        Ok(Gate::Open | Gate::Passed) => None,
+        Err(e) => {
+            tracing::error!(error = ?e, identity_id = %row.id, "registration hooks not run");
+            Some(completion::failed())
+        }
+    };
+    let session = match stopped {
+        Some(_) => None,
+        None => backend
+            .issue_session(&row.id, method, None, Aal::Aal1, s.device)
+            .await
+            .inspect_err(|e| tracing::error!(error = ?e, identity_id = %row.id, "session for a new account not issued"))
+            .ok(),
+    };
     let event = AuditEvent::new(action::IDENTITY_CREATED)
         .actor_user(&row.id, &row.email)
         .target(target_kind::IDENTITY, &row.id)
         .metadata(crate::audit_metadata!(
             "source" => "native",
             "flow_id" => s.flow.row.id,
-            "kratos_session_id" => created.session.as_ref().map(|i| i.id.clone()),
+            "kratos_session_id" => session.as_ref().map(|i| i.id.clone()),
             "method" => method,
         ));
-    let location = match &created.verification_flow {
+    if let Some(mut stop) = stopped {
+        stop.audit.push(event);
+        return Ok(stop);
+    }
+    completion::queue(backend, &s.flow.row, FlowKind::Registration, method, ctx).await;
+    let location = match &verification_flow {
         Some(id) => format!("/verification?flow={}", crate::web::urlencode(id)),
         None => "/login".to_string(),
     };
-    let set_cookies = created
-        .session
+    let set_cookies = session
         .iter()
         .map(|i| backend.session_set_cookie(&i.token))
         .collect();
@@ -244,19 +285,13 @@ async fn create_account(
     ))
 }
 
-/// Sign the new identity in and put the verification screen, with its code mailed, in front of it.
-/// Each step that fails is logged and left out; resend on the verification page mails a new code.
-async fn finish(
+/// The verification flow for the new identity, its code mailed; `None` when it could not be
+/// created. A code that is not queued is logged; resend on the verification page mails a new one.
+async fn verification(
     backend: &NativeBackend,
     s: &Submission<'_>,
     row: &IdentityRow,
-    method: &str,
-) -> Created {
-    let session = backend
-        .issue_session(&row.id, method, None, Aal::Aal1, s.device)
-        .await
-        .inspect_err(|e| tracing::error!(error = ?e, identity_id = %row.id, "session for a new account not issued"))
-        .ok();
+) -> Option<String> {
     let verification = backend
         .create_verification_flow(
             &row.email,
@@ -265,18 +300,21 @@ async fn finish(
         )
         .await
         .inspect_err(|e| tracing::error!(error = ?e, identity_id = %row.id, "verification flow for a new account not created"))
-        .ok();
-    if let Some(flow) = &verification
-        && let Err(e) = backend
-            .send_code(&flow.row.id, Purpose::Verification, &row.id, &row.email)
-            .await
+        .ok()?;
+    let locale = mail_locale(Some(row), Some(s.req));
+    if let Err(e) = backend
+        .send_code(
+            &verification.row.id,
+            Purpose::Verification,
+            &row.id,
+            &row.email,
+            &locale,
+        )
+        .await
     {
         tracing::error!(error = ?e, identity_id = %row.id, "verification code for a new account not queued");
     }
-    Created {
-        session,
-        verification_flow: verification.map(|f| f.row.id),
-    }
+    Some(verification.row.id)
 }
 
 #[cfg(test)]
@@ -485,6 +523,7 @@ mod tests {
                 &browser.cookie(),
                 true,
                 crate::identity_native::test_support::DEVICE,
+                &crate::identity_native::RequestMeta::fixture(),
             )
             .await
             .unwrap();

@@ -17,6 +17,7 @@ endif
 
 .PHONY: css css-watch dev build check check-native check-features check-matrix clean run run-native run-native-oauth \
 	run-kratos-native-oauth test-integration test-integration-native test-integration-native-oauth \
+	test-integration-native-codes test-integration-native-saml-hooks \
 	test-integration-kratos-native-oauth fuzz stack-up stack-up-native stack-up-native-oauth \
 	stack-up-kratos-native-oauth stack-up-saml stack-up-native-saml stack-wait stack-down \
 	stack-reset stack-logs seed-admin seed-admin-native seed-admin-native-oauth \
@@ -125,6 +126,18 @@ NATIVE_OAUTH_CONFIG ?= config.ci.native-oauth.toml
 test-integration-native-oauth: ## Rust integration suite against a fully native Forseti (stack-up-native-oauth + run-native-oauth + seed-admin-native-oauth)
 	FORSETI_CONFIG_PATH="$${FORSETI_CONFIG_PATH:-$(NATIVE_OAUTH_CONFIG)}" \
 		cargo test $(ALL_NATIVE_FEATURES) --test integration -- --test-threads=1
+
+NATIVE_CODES_CONFIG ?= config.ci.native-oauth-codes.toml
+
+test-integration-native-codes: ## native_codes:: against a fully native Forseti started on :3000 with config.ci.native-oauth-codes.toml instead of NATIVE_OAUTH_CONFIG (stack-up-native-oauth, fresh forseti.db)
+	FORSETI_CONFIG_PATH="$${FORSETI_CONFIG_PATH:-$(NATIVE_CODES_CONFIG)}" \
+		cargo test $(ALL_NATIVE_FEATURES) --test integration -- --test-threads=1 native_codes::
+
+NATIVE_SAML_HOOKS_CONFIG ?= config.ci.native-saml-hooks.toml
+
+test-integration-native-saml-hooks: ## native_saml_hooks:: against a native Forseti started on :3000 with config.ci.native-saml-hooks.toml instead of NATIVE_CONFIG (stack-up-native-saml, a saml license)
+	FORSETI_CONFIG_PATH="$${FORSETI_CONFIG_PATH:-$(NATIVE_SAML_HOOKS_CONFIG)}" \
+		cargo test $(NATIVE_FEATURES) --test integration -- --test-threads=1 native_saml_hooks::
 
 test-integration-kratos-native-oauth: ## Rust integration suite against Kratos identity and native OAuth (stack-up-kratos-native-oauth + run-kratos-native-oauth + seed-admin-kratos-native-oauth)
 	COMPOSE="$(COMPOSE)" FORSETI_CONFIG_PATH="$${FORSETI_CONFIG_PATH:-$(KRATOS_NATIVE_OAUTH_CONFIG)}" \

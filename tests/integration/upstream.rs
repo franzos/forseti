@@ -71,7 +71,7 @@ async fn provider_sign_up_creates_a_verified_linked_account() {
     assert!(whoami_is_active(&manual).await);
     assert!(audit_row_exists("identity.created", &id));
     assert!(
-        wait_for_mailcrab(&email, "verify your account", Duration::from_secs(2))
+        wait_for_code_mail(&email, &[], Duration::from_secs(2))
             .await
             .is_none(),
         "a provider-verified address gets no verification mail"
@@ -213,7 +213,7 @@ async fn provider_sign_up_without_a_verified_address_needs_the_mailed_code() {
     );
     assert!(provider_link_owner(PLAYGROUND, &sub).is_none());
 
-    let mail = wait_for_mailcrab(&email, "verify your account", Duration::from_secs(15))
+    let mail = wait_for_code_mail(&email, &[], Duration::from_secs(15))
         .await
         .expect("sign-up code mailed");
     let code = extract_code_from_email(&mail.body).expect("code in mail");
@@ -440,8 +440,9 @@ async fn recovery_of_a_never_verified_account_resets_it() {
     let (anon, _, _) = paired_clients();
     let flow = browser_flow_id(&anon, "recovery", "").await;
     let page = format!("{PORTAL}/recovery?flow={flow}");
+    let seen = mailcrab_ids(&user.email).await;
     submit_flow_fields(&anon, &page, &[("email", &user.email), ("method", "code")]).await;
-    let mail = wait_for_mailcrab(&user.email, "recover access", Duration::from_secs(15))
+    let mail = wait_for_code_mail(&user.email, &seen, Duration::from_secs(15))
         .await
         .expect("recovery code mailed");
     let code = extract_code_from_email(&mail.body).expect("code in mail");

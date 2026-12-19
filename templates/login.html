@@ -76,16 +76,9 @@
         </div>
       {% endif %}
 
-      {# Code-method shortcut. Single submit button labelled per Kratos's meta label. #}
-      {% if !form.groups.code.is_empty() %}
-        {% for node in form.groups.code %}
-          {% include "partials/flow_node.html" %}
-        {% endfor %}
-      {% endif %}
-
       {# OR divider — only shown when there's an alternative method above AND a
        credential form below (identifier+password). #}
-      {% if (!form.groups.oidc.is_empty() || !form.groups.code.is_empty()) && (!form.groups.password.is_empty() || form.has_visible_default) %}
+      {% if !form.groups.oidc.is_empty() && (!form.groups.password.is_empty() || form.has_visible_default) %}
         <div class="flex items-center gap-stack-md">
           <div class="flex-grow h-px bg-outline-variant"></div>
           <span class="font-label-sm text-label-sm text-outline uppercase tracking-wider">{{ chrome.t("auth-or-continue-with") }}</span>
@@ -146,6 +139,10 @@
   </div>
 {% endif %}
 
+{% if !step_up %}
+  {% include "partials/login_code_group.html" %}
+{% endif %}
+
 {# Anything Kratos sent that didn't fit a known group — TOTP, lookup_secret, etc. Rendered generically. #}
 {% if !form.groups.other.is_empty() %}
   <div class="flex flex-col gap-stack-md">
@@ -168,6 +165,10 @@
     {% endif %}
   {% endfor %}
 </div>
+{% endif %}
+
+{% if step_up %}
+  {% include "partials/login_code_group.html" %}
 {% endif %}
 </form>
 

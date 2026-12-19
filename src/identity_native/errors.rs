@@ -5,6 +5,8 @@ use crate::backend::identity::SelfServiceError;
 pub(super) const FLOW_EXPIRED: &str = "self_service_flow_expired";
 pub(super) const CSRF_VIOLATION: &str = "security_csrf_violation";
 pub(super) const REGISTRATION_DISABLED: &str = "self_service_flow_disabled";
+/// A blocking flow hook failed. Kratos answers with a generic 502 here; it has no error id for it.
+pub(super) const WEBHOOK_REQUEST_FAILED: &str = "webhook_request_failed";
 
 /// (id, message, reason) in Kratos's wording.
 const ERRORS: &[(&str, &str, &str)] = &[
@@ -22,6 +24,11 @@ const ERRORS: &[(&str, &str, &str)] = &[
         REGISTRATION_DISABLED,
         "registration flow disabled",
         "Registration is not allowed because it was disabled.",
+    ),
+    (
+        WEBHOOK_REQUEST_FAILED,
+        "a third-party upstream service responded improperly",
+        "A third-party upstream service responded improperly. Please try again later.",
     ),
 ];
 
@@ -47,7 +54,12 @@ mod tests {
 
     #[test]
     fn known_ids_resolve_and_others_do_not() {
-        for id in [FLOW_EXPIRED, CSRF_VIOLATION, REGISTRATION_DISABLED] {
+        for id in [
+            FLOW_EXPIRED,
+            CSRF_VIOLATION,
+            REGISTRATION_DISABLED,
+            WEBHOOK_REQUEST_FAILED,
+        ] {
             let e = lookup(id).expect("listed");
             assert_eq!(e.id.as_deref(), Some(id));
             assert!(e.message.is_some_and(|m| !m.is_empty()));
@@ -62,6 +74,15 @@ mod tests {
                 Some("registration flow disabled"),
                 Some("Registration is not allowed because it was disabled.")
             )
+        );
+        assert_eq!(
+            url(WEBHOOK_REQUEST_FAILED),
+            "/error?id=webhook_request_failed"
+        );
+        let failed = lookup("webhook_request_failed").expect("listed");
+        assert_eq!(
+            failed.reason.as_deref(),
+            Some("A third-party upstream service responded improperly. Please try again later.")
         );
     }
 }

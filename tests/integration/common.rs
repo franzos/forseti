@@ -921,15 +921,9 @@ pub async fn read_mailcrab_inbox(to_address: &str) -> Vec<MailItem> {
         if let Ok(r) = body_res
             && let Ok(v) = r.json::<Value>().await
         {
-            // Mailcrab returns plain + html separately. The portal-
-            // generated mail we care about (claim-email code, invite)
-            // is text/plain only; Kratos's verification email is
-            // multipart. Prefer `text` (plain), fall back to `html`.
-            let body = v["text"]
-                .as_str()
-                .or_else(|| v["html"].as_str())
-                .unwrap_or_default()
-                .to_string();
+            // Mailcrab returns the text/plain and text/html parts separately; codes are read from
+            // the text part only.
+            let body = v["text"].as_str().unwrap_or_default().to_string();
             item.body = body;
         }
         out.push(item);
@@ -952,6 +946,38 @@ pub async fn wait_for_mailcrab(
         if let Some(m) = inbox
             .into_iter()
             .find(|m| m.subject.contains(subject_contains))
+        {
+            return Some(m);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Ids of the mail to `to_address` so far, for [`wait_for_code_mail`] to skip.
+pub async fn mailcrab_ids(to_address: &str) -> Vec<String> {
+    read_mailcrab_inbox(to_address)
+        .await
+        .into_iter()
+        .map(|m| m.id)
+        .collect()
+}
+
+/// Poll Mailcrab for the newest mail to `to_address` that is not in `seen` and has a code in its
+/// text part, in any language. Returns `None` on timeout.
+pub async fn wait_for_code_mail(
+    to_address: &str,
+    seen: &[String],
+    timeout: Duration,
+) -> Option<MailItem> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let inbox = read_mailcrab_inbox(to_address).await;
+        if let Some(m) = inbox
+            .into_iter()
+            .find(|m| !seen.contains(&m.id) && extract_code_from_email(&m.body).is_some())
         {
             return Some(m);
         }
@@ -3548,3 +3574,101 @@ pub fn latest_audit_event(action: &str, target_id: &str) -> Option<AuditEventLit
     )
     .ok()
 }
+
+/// The flow hook receiver of the native CI configs that carry hooks.
+#[cfg(feature = "identity-native")]
+mod hook_receiver {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Duration;
+
+    use serde_json::Value;
+
+    /// Where the hooks of the native CI configs with flow hooks call.
+    const HOOK_RECEIVER: &str = "127.0.0.1:4460";
+
+    /// One request the hook receiver got.
+    #[derive(Clone, Debug)]
+    pub struct HookCall {
+        pub path: String,
+        pub method: String,
+        pub headers: HashMap<String, String>,
+        pub body: Value,
+    }
+
+    /// The calls the hook receiver got so far. The receiver starts on first use, once per test
+    /// process, on its own thread: a test's runtime ends with the test. A blocking hook fails
+    /// without it, so every test that reaches one starts it first.
+    pub fn hook_calls() -> Vec<HookCall> {
+        static CALLS: OnceLock<Arc<Mutex<Vec<HookCall>>>> = OnceLock::new();
+        let calls = CALLS.get_or_init(|| {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let listener = std::net::TcpListener::bind(HOOK_RECEIVER)
+                .unwrap_or_else(|e| panic!("bind the hook receiver on {HOOK_RECEIVER}: {e}"));
+            listener
+                .set_nonblocking(true)
+                .expect("non-blocking listener");
+            let sink = calls.clone();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("receiver runtime");
+                runtime.block_on(async move {
+                    let record = move |method: axum::http::Method,
+                                       uri: axum::http::Uri,
+                                       headers: axum::http::HeaderMap,
+                                       body: axum::body::Bytes| {
+                        let sink = sink.clone();
+                        async move {
+                            let call = HookCall {
+                                path: uri.path().to_string(),
+                                method: method.to_string(),
+                                headers: headers
+                                    .iter()
+                                    .map(|(k, v)| {
+                                        (k.to_string(), v.to_str().unwrap_or_default().to_string())
+                                    })
+                                    .collect(),
+                                body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+                            };
+                            sink.lock().expect("receiver lock").push(call);
+                            axum::http::StatusCode::OK
+                        }
+                    };
+                    let listener =
+                        tokio::net::TcpListener::from_std(listener).expect("receiver listener");
+                    axum::serve(listener, axum::Router::new().fallback(record))
+                        .await
+                        .expect("hook receiver");
+                });
+            });
+            calls
+        });
+        calls.lock().expect("receiver lock").clone()
+    }
+
+    /// The first call to `path` that `matches`, polled until `timeout`.
+    pub async fn hook_call(
+        path: &str,
+        matches: impl Fn(&HookCall) -> bool,
+        timeout: Duration,
+    ) -> Option<HookCall> {
+        let until = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(call) = hook_calls()
+                .into_iter()
+                .find(|c| c.path == path && matches(c))
+            {
+                return Some(call);
+            }
+            if tokio::time::Instant::now() >= until {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+}
+
+#[cfg(feature = "identity-native")]
+pub use hook_receiver::{HookCall, hook_call, hook_calls};

@@ -12,7 +12,7 @@
 // No admin env vars needed.
 import { test, expect } from '@playwright/test';
 import { registerUser, logout } from '../../helpers/register';
-import { waitForMail, extractCode } from '../../helpers/mailcrab';
+import { mailIds, waitForCodeMail, extractCode } from '../../helpers/mailcrab';
 
 const NEW_PASSWORD = 'Sup3rSecret-Recovery-Replaced!';
 
@@ -28,6 +28,7 @@ test('forgot-password recovery resets the password and signs back in', async ({
   // 2. Land on /recovery and submit the email. The portal proxies the
   //    code method's `email` input to Kratos which 303s back to
   //    /recovery?flow=<id> with the code input rendered.
+  const seen = await mailIds(request, email);
   await page.goto('/recovery');
   await page.locator('input[name="email"]').fill(email);
   await Promise.all([
@@ -38,10 +39,8 @@ test('forgot-password recovery resets the password and signs back in', async ({
   ]);
   expect(page.url()).toMatch(/\/recovery\?flow=/);
 
-  // 3. Pull the recovery code from Mailcrab. Kratos's default
-  //    courier template subject is "Use code <NNNNNN> to recover access
-  //    to your account" — match on the stable substring.
-  const mail = await waitForMail(request, email, 'recover access', 15_000);
+  // 3. Pull the recovery code from Mailcrab: the first mail with a code since the submit.
+  const mail = await waitForCodeMail(request, email, seen, 15_000);
   const code = extractCode(mail.body);
 
   // 4. Submit the code on the same /recovery?flow= page. Kratos accepts,

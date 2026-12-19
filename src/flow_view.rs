@@ -267,6 +267,15 @@ fn mark_submits_primary(group: &mut [InputView]) {
 
 pub(crate) fn mark_primary_submits(groups: &mut GroupedNodes, kind: FlowKind) {
     let primary_group: &mut Vec<InputView> = match kind {
+        // The code-entry state: its `method` submit checks the code, `resend` stays secondary.
+        FlowKind::Login if groups.password.is_empty() => {
+            for input in &mut groups.code {
+                if input.input_type == "submit" && input.name == "method" {
+                    input.is_primary = true;
+                }
+            }
+            return;
+        }
         FlowKind::Login => &mut groups.password,
         FlowKind::Registration => {
             if !groups.password.is_empty() {
@@ -381,6 +390,35 @@ mod tests {
         assert!(g.password[0].is_primary);
         // Non-submit untouched.
         assert!(!g.password[1].is_primary);
+    }
+
+    #[test]
+    fn mark_primary_submits_login_without_password_flags_the_code_submit_only() {
+        let submit = |name: &str| InputView {
+            name: name.into(),
+            input_type: "submit".into(),
+            value: "code".into(),
+            ..Default::default()
+        };
+        let mut g = GroupedNodes {
+            code: vec![submit("method"), submit("resend")],
+            ..Default::default()
+        };
+        mark_primary_submits(&mut g, FlowKind::Login);
+        assert!(g.code[0].is_primary);
+        assert!(!g.code[1].is_primary);
+
+        let mut g = GroupedNodes {
+            password: vec![submit("method")],
+            code: vec![submit("method")],
+            ..Default::default()
+        };
+        mark_primary_submits(&mut g, FlowKind::Login);
+        assert!(g.password[0].is_primary);
+        assert!(
+            !g.code[0].is_primary,
+            "the sign-in code offer stays secondary"
+        );
     }
 
     // --- return_to_qs ------------------------------------------------------

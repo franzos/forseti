@@ -36,6 +36,9 @@ struct LoginTemplate {
     /// Re-authentication or step-up for a signed-in user: there's no
     /// account to create, so the page doesn't offer it.
     reauth: bool,
+    /// AAL2 step-up: the `code` group renders after TOTP and backup codes, so
+    /// Enter in their inputs doesn't press the submit that mails a code.
+    step_up: bool,
     registration_open: bool,
 }
 
@@ -247,6 +250,7 @@ fn render_login(
         aal2_unavailable,
         continue_to_app,
         reauth,
+        step_up: requested_aal2,
         registration_open,
     })
 }
@@ -373,6 +377,7 @@ mod tests {
             aal2_unavailable: false,
             continue_to_app: None,
             reauth: false,
+            step_up: false,
             registration_open,
         }
         .render()

@@ -3,17 +3,18 @@
 use anyhow::{Result, anyhow};
 use serde_json::json;
 
+use super::completion::{self, Blocking, Gate};
 use super::recovery;
 use super::registration::ACCOUNT_EXISTS;
 use super::{AfterEffect, FlowRecord, SAVE_ATTEMPTS, Saved, Submission, SubmitOutcome, Submitted};
 use crate::audit::{AuditEvent, action, target_kind};
 use crate::backend::identity::FlowKind;
-use crate::identity_native::NativeBackend;
 use crate::identity_native::codes::Purpose;
-use crate::identity_native::mail::Notice;
+use crate::identity_native::mail::{Notice, mail_locale};
 use crate::identity_native::session::SessionRow;
 use crate::identity_native::store;
 use crate::identity_native::ui::Message;
+use crate::identity_native::{NativeBackend, RequestMeta, hooks};
 
 /// Kratos's message for a wrong, used, expired or exhausted code.
 pub(super) const INVALID_CODE: (u64, &str) = (
@@ -28,20 +29,27 @@ pub(super) async fn submit(backend: &NativeBackend, mut s: Submission<'_>) -> Re
     }
     let code = s.form.get("code").map(str::trim).unwrap_or_default();
     if s.flow.ctx.upstream.is_some() {
-        return super::upstream::signup_code_submit(backend, s.flow, code, s.device).await;
+        return super::upstream::signup_code_submit(backend, s.flow, code, s.device, s.req).await;
     }
     if s.flow.ctx.address_change {
         return address_change_submit(backend, s, code).await;
     }
     let email = s.form.get("email").map(str::trim).unwrap_or_default();
     if !code.is_empty() {
-        return check_code(backend, s.flow, code, s.session.as_ref()).await;
+        return check_code(backend, s.flow, code, s.session.as_ref(), s.req).await;
     }
     if let Some(problem) = address_problem(email) {
         s.flow.add_node_message("email", problem);
         return page(backend, s.flow).await;
     }
-    request_code(backend, &mut s.flow, email, Purpose::Verification).await?;
+    request_code(
+        backend,
+        &mut s.flow,
+        email,
+        Purpose::Verification,
+        Some(s.req),
+    )
+    .await?;
     page(backend, s.flow).await
 }
 
@@ -84,19 +92,26 @@ pub(super) async fn page(backend: &NativeBackend, mut flow: FlowRecord) -> Resul
 }
 
 /// Move the flow to `sent_email` for `email` and mail a code when the address belongs to an
-/// active identity that can use it (for verification, one whose address is not verified yet) and
-/// the address is under its mail quota. Every address gets the same answer. A request that mails
-/// nothing retires the flow's earlier code, so a code never outlives the address shown with it.
+/// active identity that can use it (for verification, one whose address is not verified yet; for
+/// sign-in, one whose address is verified) and the address is under its mail quota. Every address
+/// gets the same answer. A request that mails nothing retires the flow's earlier code, so a code
+/// never outlives the address shown with it.
 pub(super) async fn request_code(
     backend: &NativeBackend,
     flow: &mut FlowRecord,
     email: &str,
     purpose: Purpose,
+    req: Option<&RequestMeta>,
 ) -> Result<()> {
     flow.ctx.email = Some(email.to_string());
     flow.set_state("sent_email");
     let wanted = |row: &store::IdentityRow| {
-        store::is_active(row) && (purpose == Purpose::Recovery || row.email_verified_at.is_none())
+        store::is_active(row)
+            && match purpose {
+                Purpose::Verification => row.email_verified_at.is_none(),
+                Purpose::Recovery => true,
+                Purpose::Login => row.email_verified_at.is_some(),
+            }
     };
     let target = if backend.limiters.recipient.admit(&store::address_key(email)) {
         store::row_by_email(&backend.db, email)
@@ -107,8 +122,9 @@ pub(super) async fn request_code(
     };
     match target {
         Some(row) => {
+            let locale = mail_locale(Some(&row), req);
             backend
-                .send_code(&flow.row.id, purpose, &row.id, &row.email)
+                .send_code(&flow.row.id, purpose, &row.id, &row.email, &locale)
                 .await
         }
         None => backend.retire_code(&flow.row.id, purpose).await,
@@ -123,6 +139,7 @@ async fn check_code(
     mut flow: FlowRecord,
     code: &str,
     session: Option<&SessionRow>,
+    req: &RequestMeta,
 ) -> Result<Submitted> {
     let used = backend
         .use_code(&flow.row.id, Purpose::Verification, code)
@@ -139,7 +156,10 @@ async fn check_code(
         store::mark_verified(&backend.db, &identity_id, &used.address).await?
     } else {
         match recovery::recovered_identity(backend, &flow, &used, false).await? {
-            Some((row, Some(reset))) => return reset_to_recovery(backend, flow, &row, reset).await,
+            Some((row, Some(reset))) => {
+                let done = reset_to_recovery(backend, &mut flow, &row, reset).await;
+                return Ok(completed(backend, &mut flow, req, &row, done).await);
+            }
             Some((row, None)) => Some(row),
             None => None,
         }
@@ -148,16 +168,50 @@ async fn check_code(
         flow.add_message(Message::error(INVALID_CODE.0, INVALID_CODE.1));
         return page(backend, flow).await;
     };
-    let flow_id = flow.row.id.clone();
-    passed(backend, flow).await?;
+    passed(backend, &mut flow).await?;
     let event = AuditEvent::new(action::VERIFICATION_COMPLETED)
         .actor_user(&row.id, &row.email)
         .target(target_kind::IDENTITY, &row.id)
         .metadata(crate::audit_metadata!(
             "source" => "native",
-            "flow_id" => flow_id,
+            "flow_id" => flow.row.id,
         ));
-    Ok(Submitted::new(SubmitOutcome::Page, vec![event]))
+    let done = Submitted::new(SubmitOutcome::Page, vec![event]);
+    Ok(completed(backend, &mut flow, req, &row, done).await)
+}
+
+/// The verification hooks once `row`'s address is verified and `done` would answer. The address
+/// stays verified whatever they answer; an interrupt or failure replaces only the answer.
+async fn completed(
+    backend: &NativeBackend,
+    flow: &mut FlowRecord,
+    req: &RequestMeta,
+    row: &store::IdentityRow,
+    done: Submitted,
+) -> Submitted {
+    let ctx = |flow: &_| hooks::ctx::after(flow, req, row, None);
+    let gate = completion::blocking(
+        backend,
+        flow,
+        FlowKind::Verification,
+        "code",
+        Blocking::All,
+        ctx,
+    );
+    let mut stop = match gate.await {
+        Ok(Gate::Open | Gate::Passed) => {
+            completion::queue(backend, &flow.row, FlowKind::Verification, "code", ctx).await;
+            return done;
+        }
+        Ok(Gate::Stopped(stop)) => stop,
+        Err(e) => {
+            tracing::error!(error = ?e, flow_id = %flow.row.id, "verification hooks not run");
+            completion::failed()
+        }
+    };
+    stop.audit = done.audit;
+    stop.after = done.after;
+    stop
 }
 
 /// Spend the flow of a code whose reset gave the address to `row` and send the browser to
@@ -166,10 +220,10 @@ async fn check_code(
 /// password through a recovery flow bound to their own browser.
 async fn reset_to_recovery(
     backend: &NativeBackend,
-    mut flow: FlowRecord,
+    flow: &mut FlowRecord,
     row: &store::IdentityRow,
     reset: store::Reset,
-) -> Result<Submitted> {
+) -> Submitted {
     // The reset is stored, so its audit row and OAuth after-effect go out whatever happens here.
     match flow.finish_without_return_to(&backend.db).await {
         Ok(true) => {}
@@ -187,7 +241,7 @@ async fn reset_to_recovery(
         None,
         Some(&reset),
     );
-    Ok(Submitted {
+    Submitted {
         outcome: SubmitOutcome::Redirect {
             location: "/recovery".to_string(),
             set_cookies: Vec::new(),
@@ -198,7 +252,7 @@ async fn reset_to_recovery(
             identity_id: row.id.clone(),
             email: row.email.clone(),
         }),
-    })
+    }
 }
 
 /// A settings address change's flow, which the dispatcher only lets a live session of its
@@ -215,6 +269,7 @@ async fn address_change_submit(
             s.flow.row.id
         )
     })?;
+    let req = s.req;
     let mut flow = s.flow;
     let (Some(identity_id), Some(pending)) = (flow.row.identity_id.clone(), flow.ctx.email.clone())
     else {
@@ -229,8 +284,16 @@ async fn address_change_submit(
             .recipient
             .admit(&store::address_key(&pending))
         {
+            let row = store::row_by_id(&backend.db, &identity_id).await?;
+            let locale = mail_locale(row.as_ref(), Some(req));
             backend
-                .send_code(&flow.row.id, Purpose::Verification, &identity_id, &pending)
+                .send_code(
+                    &flow.row.id,
+                    Purpose::Verification,
+                    &identity_id,
+                    &pending,
+                    &locale,
+                )
                 .await?;
         }
         return page(backend, flow).await;
@@ -254,7 +317,9 @@ async fn address_change_submit(
     };
     let row = match store::apply_address_change(&backend.db, writer, &pending).await? {
         store::AddressApplied::Applied { before, after } => {
-            backend.queue_notice(&before, Notice::AddressChanged).await;
+            backend
+                .queue_notice(&before, Notice::AddressChanged, Some(req))
+                .await;
             after
         }
         store::AddressApplied::Taken => {
@@ -273,33 +338,33 @@ async fn address_change_submit(
             .into());
         }
     };
-    let flow_id = flow.row.id.clone();
-    if let Err(e) = passed(backend, flow).await {
+    if let Err(e) = passed(backend, &mut flow).await {
         // The address is moved, so the browser and the audit row still get it.
-        tracing::warn!(error = ?e, flow_id = %flow_id, "address change applied; flow state not recorded");
+        tracing::warn!(error = ?e, flow_id = %flow.row.id, "address change applied; flow state not recorded");
     }
     let event = AuditEvent::new(action::VERIFICATION_COMPLETED)
         .actor_user(&row.id, &row.email)
         .target(target_kind::IDENTITY, &row.id)
         .metadata(crate::audit_metadata!(
             "source" => "native",
-            "flow_id" => flow_id,
+            "flow_id" => flow.row.id,
             "kratos_session_id" => session.id,
             "address_change" => "applied",
         ));
-    Ok(Submitted::new(SubmitOutcome::Page, vec![event]))
+    let done = Submitted::new(SubmitOutcome::Page, vec![event]);
+    Ok(completed(backend, &mut flow, req, &row, done).await)
 }
 
 /// The address is verified whatever else changed on the flow, so the state lands even when the
 /// first save lost a race.
-async fn passed(backend: &NativeBackend, mut flow: FlowRecord) -> Result<()> {
+async fn passed(backend: &NativeBackend, flow: &mut FlowRecord) -> Result<()> {
     for _ in 0..SAVE_ATTEMPTS {
         flow.clear_messages();
         flow.set_state("passed_challenge");
         if flow.save(&backend.db).await? == Saved::Done {
             return Ok(());
         }
-        flow = backend
+        *flow = backend
             .load_flow(&flow.row.id)
             .await?
             .ok_or_else(|| anyhow!("verification flow {} disappeared", flow.row.id))?;
@@ -325,7 +390,7 @@ pub(super) async fn request_for_known(
         return Err(anyhow!("flow {flow_id} is not a fresh verification flow"));
     }
     flow.clear_messages();
-    request_code(backend, &mut flow, email, Purpose::Verification).await?;
+    request_code(backend, &mut flow, email, Purpose::Verification, None).await?;
     match flow.save(&backend.db).await? {
         Saved::Done => Ok(()),
         Saved::Changed => Err(anyhow!("verification flow {flow_id} changed concurrently")),
@@ -409,7 +474,7 @@ mod tests {
     fn redirect_to(done: &Submitted) -> &str {
         match &done.outcome {
             SubmitOutcome::Redirect { location, .. } => location,
-            SubmitOutcome::Page => panic!("expected a redirect"),
+            other => panic!("expected a redirect, got {other:?}"),
         }
     }
 
@@ -450,7 +515,7 @@ mod tests {
     fn sets_no_cookie(done: &Submitted) -> bool {
         match &done.outcome {
             SubmitOutcome::Redirect { set_cookies, .. } => set_cookies.is_empty(),
-            SubmitOutcome::Page => true,
+            SubmitOutcome::Page | SubmitOutcome::Refused(_) => true,
         }
     }
 

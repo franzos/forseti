@@ -1150,6 +1150,146 @@ pub struct IdentityConfig {
     #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
     #[serde(default)]
     pub oidc_providers: Vec<OidcProviderConfig>,
+    /// Directory of mail template overrides, `<kind>/` and `<kind>/<locale>/`.
+    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
+    #[serde(default)]
+    pub mail_template_dir: Option<String>,
+    /// Request headers a flow hook receives, matched ignoring case; Kratos's list by default.
+    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
+    #[serde(default = "default_hook_header_allowlist")]
+    pub hook_header_allowlist: Vec<String>,
+    /// Sign-in by a code mailed to a verified address (Kratos `code.passwordless_enabled`).
+    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
+    #[serde(default)]
+    pub code_passwordless_enabled: bool,
+    /// A code mailed to a verified address counts as a second factor (Kratos `code.mfa_enabled`).
+    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
+    #[serde(default)]
+    pub code_mfa_enabled: bool,
+    /// Flow webhooks, `[[identity.hooks]]`, in Kratos's `web_hook` shape.
+    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
+    #[serde(default)]
+    pub hooks: Vec<HookConfig>,
+}
+
+/// One `[[identity.hooks]]` entry; checked at boot by `identity_native::hooks::Hooks::load`.
+#[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookConfig {
+    pub flow: crate::backend::identity::FlowKind,
+    #[serde(default)]
+    pub when: HookWhen,
+    /// Methods an `after` hook fires on; empty fires on every method.
+    #[serde(default)]
+    pub methods: Vec<String>,
+    pub url: String,
+    pub method: String,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// Jsonnet template, `file://` or `base64://`; without one the ctx is sent as JSON.
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub auth: Option<HookAuthConfig>,
+    #[serde(default)]
+    pub response: HookResponseConfig,
+    #[serde(default)]
+    pub can_interrupt: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HookWhen {
+    /// On completion of the flow.
+    #[default]
+    After,
+    /// When the flow is created; always blocking.
+    Before,
+}
+
+#[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookResponseConfig {
+    /// Deliver through the webhook outbox without waiting for the response.
+    #[serde(default)]
+    pub ignore: bool,
+    /// Refused at boot: there are no traits to rewrite.
+    #[serde(default)]
+    pub parse: bool,
+}
+
+/// Kratos's `auth = { type, config }`.
+#[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(
+    tag = "type",
+    content = "config",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum HookAuthConfig {
+    BasicAuth(BasicAuthConfig),
+    ApiKey(ApiKeyConfig),
+}
+
+/// `password` or `password_env`, the name of an environment variable read at boot.
+#[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BasicAuthConfig {
+    pub user: String,
+    #[serde(default)]
+    pub password: Option<Redacted>,
+    #[serde(default)]
+    pub password_env: Option<String>,
+}
+
+/// `value` or `value_env`, the name of an environment variable read at boot.
+#[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiKeyConfig {
+    pub name: String,
+    #[serde(default)]
+    pub value: Option<Redacted>,
+    #[serde(default)]
+    pub value_env: Option<String>,
+    #[serde(rename = "in")]
+    pub in_: ApiKeyIn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApiKeyIn {
+    Header,
+    Cookie,
+}
+
+/// Kratos's `clients.web_hook.header_allowlist` default.
+fn default_hook_header_allowlist() -> Vec<String> {
+    [
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "content-length",
+        "content-type",
+        "origin",
+        "priority",
+        "referer",
+        "sec-ch-ua",
+        "sec-ch-ua-mobile",
+        "sec-ch-ua-platform",
+        "sec-fetch-dest",
+        "sec-fetch-mode",
+        "sec-fetch-site",
+        "sec-fetch-user",
+        "true-client-ip",
+        "user-agent",
+    ]
+    .map(str::to_string)
+    .to_vec()
 }
 
 /// Protocol of an upstream sign-in provider.
@@ -1201,6 +1341,11 @@ impl Default for IdentityConfig {
             login_identifier_rate_per_15m: default_login_identifier_rate_per_15m(),
             registration_enabled: default_registration_enabled(),
             oidc_providers: Vec::new(),
+            mail_template_dir: None,
+            hook_header_allowlist: default_hook_header_allowlist(),
+            code_passwordless_enabled: false,
+            code_mfa_enabled: false,
+            hooks: Vec::new(),
         }
     }
 }
@@ -2444,6 +2589,85 @@ mod tests {
     }
 
     #[test]
+    fn hooks_parse_from_toml_in_kratos_shape() {
+        #[derive(Deserialize)]
+        struct I {
+            identity: IdentityConfig,
+        }
+        let parse = |toml: &str| {
+            Figment::new()
+                .merge(Toml::string(toml))
+                .extract::<I>()
+                .map(|i| i.identity.hooks)
+        };
+        let hooks = parse(
+            r#"
+            [[identity.hooks]]
+            flow = "registration"
+            methods = ["password", "oidc"]
+            url = "https://hooks.example.com/signup"
+            method = "POST"
+            headers = { "X-Source" = "forseti" }
+            body = "file:///etc/forseti/signup.jsonnet"
+            response = { ignore = true }
+            auth = { type = "basic_auth", config = { user = "forseti", password = "s3cret" } }
+
+            [[identity.hooks]]
+            flow = "login"
+            when = "before"
+            url = "http://10.0.0.5/check"
+            method = "PUT"
+            can_interrupt = true
+            [identity.hooks.auth]
+            type = "api_key"
+            config = { name = "X-Api-Key", value_env = "HOOK_KEY", in = "cookie" }
+            "#,
+        )
+        .unwrap();
+        let [signup, check] = &hooks[..] else {
+            panic!("two hooks");
+        };
+        assert_eq!(
+            signup.flow,
+            crate::backend::identity::FlowKind::Registration
+        );
+        assert_eq!(signup.when, HookWhen::After);
+        assert_eq!(signup.methods, ["password", "oidc"]);
+        assert_eq!(signup.headers["X-Source"], "forseti");
+        assert!(signup.response.ignore && !signup.response.parse && !signup.can_interrupt);
+        let Some(HookAuthConfig::BasicAuth(basic)) = &signup.auth else {
+            panic!("basic auth");
+        };
+        assert_eq!(
+            (&*basic.user, basic.password.as_deref()),
+            ("forseti", Some("s3cret"))
+        );
+        assert!(!format!("{signup:?}").contains("s3cret"));
+
+        assert_eq!(check.when, HookWhen::Before);
+        assert!(check.can_interrupt && check.body.is_none());
+        let Some(HookAuthConfig::ApiKey(key)) = &check.auth else {
+            panic!("api key");
+        };
+        assert_eq!(key.value_env.as_deref(), Some("HOOK_KEY"));
+        assert_eq!(key.in_, ApiKeyIn::Cookie);
+
+        let base = "[[identity.hooks]]\nflow = \"login\"\nurl = \"https://h\"\nmethod = \"POST\"\n";
+        assert!(parse(base).is_ok());
+        for extra in [
+            "id = \"x\"",
+            "flow_kind = \"login\"",
+            "response = { ignore = true, retry = 3 }",
+            "auth = { type = \"bearer\", config = { token = \"t\" } }",
+            "auth = { type = \"api_key\", config = { name = \"n\", value = \"v\" } }",
+            "auth = { type = \"basic_auth\", config = { user = \"u\" }, extra = 1 }",
+        ] {
+            assert!(parse(&format!("{base}{extra}\n")).is_err(), "{extra}");
+        }
+        assert!(parse(&base.replace("login", "logout")).is_err());
+    }
+
+    #[test]
     fn oidc_providers_parse_from_toml() {
         #[derive(Deserialize)]
         struct I {
@@ -2948,8 +3172,12 @@ mod tests {
         assert_parses_cleanly("config.ci.toml");
         #[cfg(all(feature = "identity-native", feature = "oauth-ory"))]
         assert_parses_cleanly("config.ci.native.toml");
+        #[cfg(all(feature = "identity-native", feature = "oauth-ory"))]
+        assert_parses_cleanly("config.ci.native-saml-hooks.toml");
         #[cfg(all(feature = "identity-native", feature = "oauth-native"))]
         assert_parses_cleanly("config.ci.native-oauth.toml");
+        #[cfg(all(feature = "identity-native", feature = "oauth-native"))]
+        assert_parses_cleanly("config.ci.native-oauth-codes.toml");
         #[cfg(all(feature = "identity-ory", feature = "oauth-native"))]
         assert_parses_cleanly("config.ci.kratos-native-oauth.toml");
     }

@@ -2,7 +2,8 @@
 //!
 //! Forseti is the OAuth2 client to Jackson; Jackson owns the SAML leg
 //! (assertion validation, XML-DSIG, IdP quirks). The identity backend
-//! hands the browser its session (`IdentityBackend::establish_browser_session`).
+//! hands the browser its session (`IdentityBackend::establish_browser_session`,
+//! or `IdentityBackend::run_flow_hooks` when flow hooks run around the sign-in).
 
 pub mod db;
 pub mod flow;

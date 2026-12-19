@@ -15,14 +15,18 @@ use super::session::{Device, SessionRow};
 use super::store::keys::{Key, KeyKind, KeyRow};
 use super::ui::{self, Message, NodeMessage};
 use super::webauthn::{self, Slot};
-use super::{NativeBackend, errors, store, totp};
+use super::{NativeBackend, RequestMeta, errors, store, totp};
 use crate::audit::AuditEvent;
 use crate::backend::IdentityBackend;
-use crate::backend::identity::{FlowInit, FlowKind, Identity, IdentityState, browser_init_url};
+use crate::backend::identity::{
+    FlowInit, FlowKind, HookRefusal, Identity, IdentityState, browser_init_url,
+};
 use crate::db::DbPool;
 use crate::db_interact;
 use crate::schema::identity_flows;
 
+mod completion;
+mod external;
 mod login;
 mod recovery;
 mod registration;
@@ -382,6 +386,7 @@ pub(super) struct Submission<'a> {
     pub(super) device: Device<'a>,
     /// The session token the request's cookie carries, live or not.
     pub(super) session_token: Option<String>,
+    pub(super) req: &'a RequestMeta,
 }
 
 /// What a per-kind submit asks the route to do.
@@ -394,6 +399,8 @@ pub(super) enum SubmitOutcome {
         location: String,
         set_cookies: Vec<String>,
     },
+    /// A `before` hook refused the flow this step would start: the error page, rendered directly.
+    Refused(HookRefusal),
 }
 
 /// A handled submit: the response to give, the audit rows the route writes with the request's
@@ -500,6 +507,8 @@ pub(super) enum InitOutcome {
     Created(String),
     /// No flow is needed; go here instead.
     Redirect(String),
+    /// A `before` hook refused the flow; none was stored.
+    Refused(HookRefusal),
 }
 
 /// How a browser's request relates to a stored flow.
@@ -551,10 +560,12 @@ struct Person {
     password: bool,
     /// Providers the identity is linked to, configured or not.
     links: std::collections::BTreeSet<String>,
+    verified: bool,
+    code_mfa: bool,
 }
 
 impl Person {
-    fn of(identity: &Identity) -> Self {
+    fn of(identity: &Identity, code_mfa: bool) -> Self {
         let traits = identity.traits.as_ref();
         let text = |ptr: &str| {
             traits
@@ -579,11 +590,26 @@ impl Person {
             lookup: has("lookup_secret"),
             password: has("password"),
             links: crate::settings::linked_providers::linked_provider_ids(identity),
+            verified: identity
+                .verifiable_addresses
+                .as_deref()
+                .is_some_and(|a| a.iter().any(|a| a.verified)),
+            code_mfa,
         }
     }
 
-    fn second_factor(&self) -> bool {
+    /// TOTP or a security key: what lookup codes need.
+    fn credential_second_factor(&self) -> bool {
         self.totp || self.key
+    }
+
+    /// Whether the identity's sessions need AAL2.
+    fn second_factor(&self) -> bool {
+        store::keys::second_factor_available(
+            self.credential_second_factor(),
+            self.verified,
+            self.code_mfa,
+        )
     }
 }
 
@@ -720,43 +746,68 @@ impl NativeBackend {
         Ok(())
     }
 
-    /// A settings flow for the session's identity, holding every group.
+    /// Store `rec` unless a `before` hook of its kind, shown `rec` as stored, refuses it.
+    async fn open_flow(
+        &self,
+        rec: FlowRecord,
+        req: &RequestMeta,
+    ) -> Result<Result<FlowRecord, HookRefusal>> {
+        let hooks: Vec<_> = rec
+            .kind()
+            .map(|kind| self.hooks.before(kind).collect())
+            .unwrap_or_default();
+        if !hooks.is_empty() {
+            let outcome = self
+                .run_hooks(hooks, &super::hooks::ctx::before(&rec.row, req))
+                .await;
+            if let Some(refusal) = completion::refusal(outcome, &rec.row.id) {
+                return Ok(Err(refusal));
+            }
+        }
+        self.store_flow(&rec.row).await?;
+        Ok(Ok(rec))
+    }
+
+    /// A settings flow for the session's identity, holding every group, unless a hook refuses it.
     pub(super) async fn create_settings_flow(
         &self,
         session: &SessionRow,
         return_to: Option<&str>,
         request_url: String,
         recovery_handoff: bool,
-    ) -> Result<FlowRecord> {
+        req: &RequestMeta,
+    ) -> Result<Result<FlowRecord, HookRefusal>> {
         let ctx = Context {
             recovery_handoff,
             ..Context::default()
         };
-        let mut rec = self
-            .insert_flow(
-                FlowKind::Settings,
-                None,
-                Some(session),
-                None,
-                false,
-                return_to,
-                request_url,
-                ctx,
-            )
-            .await?;
+        let rec = new_flow(
+            FlowKind::Settings,
+            None,
+            Some(session),
+            None,
+            false,
+            return_to,
+            request_url,
+            ctx,
+        );
+        let mut rec = match self.open_flow(rec, req).await? {
+            Ok(rec) => rec,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         let has_totp = store::get(&self.db, &session.identity_id)
             .await?
-            .is_some_and(|i| Person::of(&i).totp);
+            .is_some_and(|i| Person::of(&i, self.settings.code_mfa_enabled).totp);
         if !has_totp {
             self.mint_pending_totp(&mut rec);
             // A concurrent change keeps its own state; the document mints a secret if none is stored.
             let _ = rec.save(&self.db).await?;
         }
-        Ok(rec)
+        Ok(Ok(rec))
     }
 
     /// A verification flow in `sent_email` for `email`, as registration and an address change
-    /// start it. The caller sends the code with [`NativeBackend::send_code`].
+    /// start it, with no `before` hook. The caller sends the code: [`NativeBackend::send_code`].
     pub(super) async fn create_verification_flow(
         &self,
         email: &str,
@@ -829,7 +880,7 @@ impl NativeBackend {
             None => Some(sign_in_for(FlowKind::Verification, id)),
             Some((session, identity))
                 if rec.row.identity_id.as_deref() == Some(identity.id.as_str())
-                    && Person::of(&identity).second_factor()
+                    && Person::of(&identity, self.settings.code_mfa_enabled).second_factor()
                     && session.aal != "aal2" =>
             {
                 Some(step_up_for(FlowKind::Verification, id))
@@ -888,6 +939,7 @@ impl NativeBackend {
         params: InitParams<'_>,
         csrf_token: &str,
         cookie: &str,
+        req: &RequestMeta,
     ) -> Result<InitOutcome> {
         let request_url = browser_init_url(
             &self.self_url,
@@ -901,69 +953,38 @@ impl NativeBackend {
         let home = || signed_in_home(params.return_to);
         let session = self.browser_session(cookie).await?;
         let binding = Some(binding_of(csrf_token));
-        let created = |rec: FlowRecord| Ok::<_, anyhow::Error>(InitOutcome::Created(rec.row.id));
-        match kind {
+        let flow = |owner: Option<&SessionRow>, aal: Option<&str>, refresh: bool| {
+            new_flow(
+                kind,
+                binding.clone(),
+                owner,
+                aal,
+                refresh,
+                params.return_to,
+                request_url.clone(),
+                Context::default(),
+            )
+        };
+        let rec = match kind {
             FlowKind::Login => match &session {
-                None => created(
-                    self.insert_flow(
-                        kind,
-                        binding,
-                        None,
-                        Some("aal1"),
-                        false,
-                        params.return_to,
-                        request_url,
-                        Context::default(),
-                    )
-                    .await?,
-                ),
-                Some((s, _)) if params.aal2 && s.aal != "aal2" => created(
-                    self.insert_flow(
-                        kind,
-                        binding,
-                        Some(s),
-                        Some("aal2"),
-                        false,
-                        params.return_to,
-                        request_url,
-                        Context::default(),
-                    )
-                    .await?,
-                ),
-                Some((s, _)) if params.refresh => created(
-                    self.insert_flow(
-                        kind,
-                        binding,
-                        Some(s),
-                        Some("aal1"),
-                        true,
-                        params.return_to,
-                        request_url,
-                        Context::default(),
-                    )
-                    .await?,
-                ),
-                Some(_) => Ok(InitOutcome::Redirect(home())),
+                None => flow(None, Some("aal1"), false),
+                Some((s, _)) if params.aal2 && s.aal != "aal2" => {
+                    flow(Some(s), Some("aal2"), false)
+                }
+                Some((s, _)) if params.refresh => flow(Some(s), Some("aal1"), true),
+                Some(_) => return Ok(InitOutcome::Redirect(home())),
             },
-            FlowKind::Registration if !self.registration_enabled() => Ok(InitOutcome::Redirect(
-                errors::url(errors::REGISTRATION_DISABLED),
-            )),
-            FlowKind::Registration | FlowKind::Recovery if session.is_some() => {
-                Ok(InitOutcome::Redirect(home()))
+            FlowKind::Registration if !self.registration_enabled() => {
+                return Ok(InitOutcome::Redirect(errors::url(
+                    errors::REGISTRATION_DISABLED,
+                )));
             }
-            FlowKind::Registration | FlowKind::Recovery | FlowKind::Verification => created(
-                self.insert_flow(
-                    kind,
-                    binding,
-                    None,
-                    None,
-                    false,
-                    params.return_to,
-                    request_url,
-                    Context::default(),
-                )
-                .await?,
-            ),
+            FlowKind::Registration | FlowKind::Recovery if session.is_some() => {
+                return Ok(InitOutcome::Redirect(home()));
+            }
+            FlowKind::Registration | FlowKind::Recovery | FlowKind::Verification => {
+                flow(None, None, false)
+            }
             FlowKind::Settings => {
                 let target = params.return_to.unwrap_or("/settings");
                 let Some((s, identity)) = &session else {
@@ -972,15 +993,32 @@ impl NativeBackend {
                         crate::web::urlencode(target)
                     )));
                 };
-                if Person::of(identity).second_factor() && s.aal != "aal2" {
+                if Person::of(identity, self.settings.code_mfa_enabled).second_factor()
+                    && s.aal != "aal2"
+                {
                     return Ok(InitOutcome::Redirect(crate::auth::aal2_step_up_url(target)));
                 }
-                created(
-                    self.create_settings_flow(s, params.return_to, request_url, false)
-                        .await?,
-                )
+                let created = self
+                    .create_settings_flow(s, params.return_to, request_url, false, req)
+                    .await?;
+                return Ok(created
+                    .map_or_else(InitOutcome::Refused, |rec| InitOutcome::Created(rec.row.id)));
             }
-        }
+        };
+        Ok(match self.open_flow(rec, req).await? {
+            Ok(rec) => InitOutcome::Created(rec.row.id),
+            Err(refusal) => InitOutcome::Refused(refusal),
+        })
+    }
+
+    /// A login flow waiting for the code it mailed, as the first factor or the second.
+    fn code_entry(&self, row: &FlowRow) -> bool {
+        let enabled = if row.requested_aal.as_deref() == Some("aal2") {
+            self.settings.code_mfa_enabled
+        } else {
+            self.settings.code_passwordless_enabled
+        };
+        enabled && row.state == "sent_email"
     }
 
     /// Where a submit on `rec` goes when the browser holding `cookie` is already signed in:
@@ -1022,7 +1060,9 @@ impl NativeBackend {
                 {
                     return Ok(Checked::Foreign);
                 }
-                if Person::of(&identity).second_factor() && session.aal != "aal2" {
+                if Person::of(&identity, self.settings.code_mfa_enabled).second_factor()
+                    && session.aal != "aal2"
+                {
                     return Ok(Checked::Aal2Required);
                 }
                 Ok(Checked::Ok(Box::new((rec, Some(session)))))
@@ -1036,7 +1076,9 @@ impl NativeBackend {
                 if rec.row.identity_id.as_deref() != Some(identity.id.as_str()) {
                     return Ok(Checked::Foreign);
                 }
-                if Person::of(&identity).second_factor() && session.aal != "aal2" {
+                if Person::of(&identity, self.settings.code_mfa_enabled).second_factor()
+                    && session.aal != "aal2"
+                {
                     return Ok(Checked::Aal2Required);
                 }
                 Ok(Checked::Ok(Box::new((rec, Some(session)))))
@@ -1153,7 +1195,9 @@ impl NativeBackend {
             .ok_or_else(|| anyhow!("identity_flows.kind {:?} is unknown", rec.row.kind))?;
         let csrf = self.csrf_token_of(cookie).unwrap_or_default();
         let person = match &rec.row.identity_id {
-            Some(id) => store::get(&self.db, id).await?.map(|i| Person::of(&i)),
+            Some(id) => store::get(&self.db, id)
+                .await?
+                .map(|i| Person::of(&i, self.settings.code_mfa_enabled)),
             None => None,
         };
         let person = person.unwrap_or(Person {
@@ -1166,6 +1210,8 @@ impl NativeBackend {
             lookup: false,
             password: false,
             links: std::collections::BTreeSet::new(),
+            verified: false,
+            code_mfa: false,
         });
         let current_password = match (kind, &rec.row.identity_id) {
             (FlowKind::Settings, Some(id)) => {
@@ -1260,17 +1306,22 @@ impl NativeBackend {
                 // Without a passkey to offer, the password form stays as the fallback.
                 password: person.password || offered.passkey.is_none(),
             }),
+            FlowKind::Login if self.code_entry(row) => {
+                ui::Screen::Login(ui::Login::Code { identifier: email })
+            }
             FlowKind::Login if row.requested_aal.as_deref() == Some("aal2") => {
                 ui::Screen::Login(ui::Login::SecondFactor {
                     totp: person.totp,
-                    lookup: person.lookup && person.second_factor(),
+                    lookup: person.lookup && person.credential_second_factor(),
                     key: offered.key.as_deref(),
+                    code: (person.code_mfa && person.verified).then_some(person.email.as_str()),
                 })
             }
             FlowKind::Login => ui::Screen::Login(ui::Login::Password {
                 identifier: ctx.identifier.as_deref().unwrap_or_default(),
                 providers: &configured,
                 passkey: offered.passkey.as_deref(),
+                code: self.settings.code_passwordless_enabled,
             }),
             FlowKind::Registration if ctx.email_needed.is_some() => {
                 ui::Screen::Registration(ui::Registration::EmailNeeded {
@@ -1297,7 +1348,7 @@ impl NativeBackend {
                     None => ui::Totp::Enrolled,
                 };
                 let lookup = match &ctx.lookup_codes {
-                    _ if !person.second_factor() => ui::Lookup::Unavailable,
+                    _ if !person.credential_second_factor() => ui::Lookup::Unavailable,
                     Some(_) => ui::Lookup::Generated(&shown_codes),
                     None if person.lookup => ui::Lookup::Confirmed,
                     None => ui::Lookup::Offer,
@@ -1418,6 +1469,7 @@ impl NativeBackend {
                         .pop();
                 }
             }
+            FlowKind::Login if self.code_entry(&rec.row) => {}
             FlowKind::Login if rec.row.requested_aal.as_deref() == Some("aal2") => {
                 let keys: Vec<SecurityKey> = usable(KeyKind::Webauthn)
                     .filter_map(|k| match k {
@@ -1467,6 +1519,7 @@ impl NativeBackend {
     }
 
     /// Check a submit to `/self-service/{kind}?flow=<id>` and hand it to the per-kind function.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn submit_flow(
         &self,
         kind: FlowKind,
@@ -1475,6 +1528,7 @@ impl NativeBackend {
         cookie: &str,
         csrf_valid: bool,
         device: Device<'_>,
+        req: &RequestMeta,
     ) -> Result<Dispatch> {
         if kind == FlowKind::Registration && !self.registration_enabled() {
             return Ok(Dispatch::SignIn(errors::url(errors::REGISTRATION_DISABLED)));
@@ -1498,6 +1552,7 @@ impl NativeBackend {
             session,
             device,
             session_token: self.session_token(cookie),
+            req,
         };
         Ok(Dispatch::Done(dispatch(self, kind, submission).await?))
     }

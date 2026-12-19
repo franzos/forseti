@@ -5,10 +5,12 @@
 
 use askama::Template;
 use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use axum::response::Response;
 use serde::Deserialize;
 
 use crate::backend::IdentityBackend;
+use crate::backend::identity::HookRefusal;
 use crate::page_chrome::{Chrome, PageChrome};
 use crate::render::render;
 use crate::state::AppState;
@@ -91,6 +93,43 @@ pub(crate) async fn error_page(
         cta_href: "/login".to_string(),
         cta_label,
     })
+}
+
+/// The error page of a flow a hook stopped: `403` with its messages, `502` when it failed.
+pub(crate) fn hook_refusal_page(
+    state: &AppState,
+    locale: &crate::locale::LanguageIdentifier,
+    refusal: &HookRefusal,
+) -> Response {
+    let chrome = PageChrome::from_parts(state, String::new(), None, String::new(), locale.clone());
+    let (status, (title, message, reason), error_id) = match refusal {
+        HookRefusal::Interrupted(texts) => (
+            StatusCode::FORBIDDEN,
+            (
+                crate::i18n::lookup(locale, "error-page-generic-title"),
+                texts.join(" "),
+                String::new(),
+            ),
+            String::new(),
+        ),
+        HookRefusal::Failed(err) => (
+            StatusCode::BAD_GATEWAY,
+            error_strings(err, locale),
+            err.id.clone().unwrap_or_default(),
+        ),
+    };
+    let cta_label = chrome.t("error-cta-back-to-sign-in");
+    let mut resp = render(&ErrorTemplate {
+        chrome,
+        error_title: title,
+        error_message: message,
+        error_reason: reason,
+        error_id,
+        cta_href: "/login".to_string(),
+        cta_label,
+    });
+    *resp.status_mut() = status;
+    resp
 }
 
 fn error_strings(

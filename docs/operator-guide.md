@@ -232,7 +232,7 @@ Environment variables override TOML field by field (Figment, `FORSETI_` prefix, 
 
 ### `[webhook]`
 
-Outbound webhook signing (today: account-deletion fan-out, signed as RFC 8417 Security Event Tokens). Receivers verify via the JWKS at `/.well-known/webhook-jwks.json`.
+Outbound webhook signing (today: account-deletion fan-out, signed as RFC 8417 Security Event Tokens). Receivers verify via the JWKS at `/.well-known/webhook-jwks.json`. The delivery keys below also schedule the native build's async [flow hooks](./operator-guide-native.md#async-hooks), which are not signed.
 
 | Key                | Type   | Default                          | Description                                                                                                                                                |
 |--------------------|--------|----------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -284,7 +284,7 @@ A plain swap of the same algorithm, without publishing the new key first:
 3. Replace `data/webhook-signing-key.pem` (mode `0600`, owned by the service user).
 4. Start Forseti. It serves the new public key and its `kid` at `/.well-known/webhook-jwks.json`.
 
-**In-flight deliveries** queued before the swap are already signed with the old `kid` and stay in the outbox; Forseti starts only with the old public JWK in `verification_jwks_path`, or after `webhook_outbox` has drained (`SELECT count(*) FROM webhook_outbox WHERE state IN ('PENDING', 'CONFIRMED') AND delivered_at IS NULL` returns 0; delivered rows keep the `CONFIRMED` state). Receivers that cache JWKS aggressively and don't refetch on a `kid` miss reject SETs under the new `kid` until their cache expires; use the four-step order above for them.
+**In-flight deliveries** queued before the swap are already signed with the old `kid` and stay in the outbox; Forseti starts only with the old public JWK in `verification_jwks_path`, or after `webhook_outbox` has drained (`SELECT count(*) FROM webhook_outbox WHERE kind = 'set' AND state IN ('PENDING', 'CONFIRMED') AND delivered_at IS NULL` returns 0; delivered rows keep the `CONFIRMED` state). Receivers that cache JWKS aggressively and don't refetch on a `kid` miss reject SETs under the new `kid` until their cache expires; use the four-step order above for them.
 
 Keep at least one backup of the previous key for forensic verification of historical SETs. Don't reuse `kid`s.
 
@@ -636,7 +636,7 @@ The two-tier code lives at `src/admin/mod.rs::require_admin` (Tier 1) and `src/a
 | `/admin/sessions`                     | List every active session across all identities. Toggle "active only" and revoke individual sessions. |
 | `/admin/audit`                        | Append-only audit event log. Filter by email substring, action prefix, severity, and `since` timestamp. Backed by the Forseti-owned `audit_events` table (sqlite or Postgres); retention is operator-configured via `[audit].audit_retention_days` and pruning runs through the `forseti audit-prune` CLI subcommand (not auto-run inside the HTTP server). |
 | `/admin/audit/{id}`                   | Full detail page for a single audit row — actor, target, metadata, IP hash, user agent.        |
-| `/admin/webhooks`                     | Dead-lettered account-deletion webhook rows (12 attempts or 72 h exhausted). Per-row "Requeue" and "Discard" actions; a count banner surfaces on `/admin/status` when the table is non-empty. |
+| `/admin/webhooks`                     | Dead-lettered account-deletion webhook rows (12 attempts or 72 h exhausted), and on the native build dead-lettered async [flow hook](./operator-guide-native.md#async-hooks) rows, shown to admins without an org scope only. Per-row "Requeue" and "Discard" actions; a count banner surfaces on `/admin/status` when the table is non-empty. |
 | `/admin/webhooks/{id}`                | Full detail page for a dead-lettered webhook row — payload, attempt history, last error.       |
 | `/admin/webhooks/{id}/requeue`        | POST — flip a `DEAD` row back to `CONFIRMED` so the background worker picks it up again.        |
 | `/admin/webhooks/{id}/discard`        | POST — drop the row without further delivery attempts.                                          |
@@ -866,7 +866,7 @@ A host has to identify itself to the resolver before it can resolve anything.
 
 **Revoking** a host: **Admin → Hosts → the host → Revoke** (`/admin/hosts/{id}/revoke`). The host can no longer resolve anything. Use this when you're decommissioning a box.
 
-**`force_mfa` is enforced on the PAM device-auth login path.** The enroll form captures a `force_mfa` flag against the host, and it's a real control on the [interactive PAM login](#enabling-pam-login-device-auth) — it does *not* gate the NSS resolver (resolving an already-provisioned account is never MFA-gated). For a `force_mfa` host, Forseti only tells the host `approved` when the approving session is a fresh AAL2 login: the id_token's `acr` must be `aal2`, its `amr` must carry a real second factor (TOTP, WebAuthn, or a recovery code — a password alone never counts), and its `auth_time` must fall within `mfa_auth_time_window_secs` (default 300s) so an hours-old MFA can't unlock a login. Forseti also suppresses the one-click `verification_uri_complete` link for these hosts, so the human has to type the user code by hand.
+**`force_mfa` is enforced on the PAM device-auth login path.** The enroll form captures a `force_mfa` flag against the host, and it's a real control on the [interactive PAM login](#enabling-pam-login-device-auth) — it does *not* gate the NSS resolver (resolving an already-provisioned account is never MFA-gated). For a `force_mfa` host, Forseti only tells the host `approved` when the approving session is a fresh AAL2 login: the id_token's `acr` must be `aal2`, its `amr` must carry a real second factor (TOTP, WebAuthn, a recovery code, or an emailed code used as the second factor — a password alone never counts), and its `auth_time` must fall within `mfa_auth_time_window_secs` (default 300s) so an hours-old MFA can't unlock a login. Forseti also suppresses the one-click `verification_uri_complete` link for these hosts, so the human has to type the user code by hand.
 
 ### Provisioning an account
 

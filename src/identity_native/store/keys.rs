@@ -13,7 +13,9 @@ use crate::backend::identity::SecondFactorsReset;
 use crate::db::DbPool;
 use crate::identity_native::failures::{self, Factor};
 use crate::identity_native::session;
-use crate::schema::{identity_credentials, identity_oidc_links, identity_webauthn_keys};
+use crate::schema::{
+    identities, identity_credentials, identity_oidc_links, identity_webauthn_keys,
+};
 use crate::{db_interact, serialized_txn};
 
 /// Read-and-swap rounds before a contended [`apply_use`] gives up.
@@ -226,8 +228,28 @@ fn lookup_delete(identity_id: String) -> _ {
     )
 }
 
-/// Whether the identity has TOTP or a security key, on the caller's connection.
-pub(super) fn second_factor_on<C>(conn: &mut C, identity_id: &str) -> QueryResult<bool>
+#[diesel::dsl::auto_type]
+fn has_verified_address(identity_id: String) -> _ {
+    diesel::dsl::select(diesel::dsl::exists(
+        identities::table
+            .filter(identities::id.eq(identity_id))
+            .filter(identities::email_verified_at.is_not_null()),
+    ))
+}
+
+/// Kratos `highest_available`: an identity has a second factor with TOTP or a security key
+/// (`credential`), or, with `code_mfa`, with a verified address to mail a code to.
+pub(in crate::identity_native) fn second_factor_available(
+    credential: bool,
+    has_verified_address: bool,
+    code_mfa: bool,
+) -> bool {
+    credential || (code_mfa && has_verified_address)
+}
+
+/// Whether the identity has TOTP or a security key, on the caller's connection. Lookup codes
+/// need one of these.
+pub(super) fn credential_second_factor_on<C>(conn: &mut C, identity_id: &str) -> QueryResult<bool>
 where
     C: Connection,
     for<'a> has_totp: LoadQuery<'a, C, bool>,
@@ -237,13 +259,28 @@ where
         || has_security_key(identity_id.to_string()).get_result::<bool>(conn)?)
 }
 
+/// [`second_factor_available`] for the identity, on the caller's connection.
+fn second_factor_on<C>(conn: &mut C, identity_id: &str, code_mfa: bool) -> QueryResult<bool>
+where
+    C: Connection,
+    for<'a> has_totp: LoadQuery<'a, C, bool>,
+    for<'a> has_security_key: LoadQuery<'a, C, bool>,
+    for<'a> has_verified_address: LoadQuery<'a, C, bool>,
+{
+    let credential = credential_second_factor_on(conn, identity_id)?;
+    let verified = code_mfa && has_verified_address(identity_id.to_string()).get_result(conn)?;
+    Ok(second_factor_available(credential, verified, code_mfa))
+}
+
 /// Whether the identity has TOTP or a security key.
-pub(in crate::identity_native) async fn has_second_factor(
+pub(in crate::identity_native) async fn has_credential_second_factor(
     db: &DbPool,
     identity_id: &str,
 ) -> Result<bool> {
     let identity_id = identity_id.to_string();
-    Ok(db_interact!(db, |c| { second_factor_on(c, &identity_id) })?)
+    Ok(db_interact!(db, |c| {
+        credential_second_factor_on(c, &identity_id)
+    })?)
 }
 
 /// Delete the identity's lookup codes once it has neither TOTP nor a security key, on the
@@ -255,21 +292,23 @@ where
     for<'a> has_security_key: LoadQuery<'a, C, bool>,
     lookup_delete: diesel::query_dsl::methods::ExecuteDsl<C>,
 {
-    if second_factor_on(conn, identity_id)? {
+    if credential_second_factor_on(conn, identity_id)? {
         return Ok(0);
     }
     lookup_delete(identity_id.to_string()).execute(conn)
 }
 
 /// Delete the writer's `kind` key `row_id`, behind its [`admit`]. A passkey goes only while the
-/// identity keeps a password, another passkey or a link to one of `configured`; the last second
-/// factor takes the lookup codes and the identity's sessions below AAL2 with it.
+/// identity keeps a password, another passkey or a link to one of `configured`; the last security
+/// key or TOTP takes the lookup codes with it, and the identity's sessions below AAL2 too unless
+/// `code_mfa` keeps a second factor.
 pub(in crate::identity_native) async fn remove(
     db: &DbPool,
     writer: Writer<'_>,
     kind: KeyKind,
     row_id: &str,
     configured: &[&str],
+    code_mfa: bool,
 ) -> Result<KeyRemoved> {
     let writer = OwnedWriter::from(writer);
     let row_id = row_id.to_string();
@@ -317,10 +356,12 @@ pub(in crate::identity_native) async fn remove(
         }
         diesel::delete(own).execute(c)?;
         failures::clear_in(c, identity_id, &[Factor::Webauthn])?;
-        if kind == KeyKind::Webauthn && !second_factor_on(c, identity_id)? {
+        if kind == KeyKind::Webauthn && !credential_second_factor_on(c, identity_id)? {
             lookup_delete(identity_id.clone()).execute(c)?;
             failures::clear_in(c, identity_id, &[Factor::Lookup])?;
-            session::revoke_below_aal2(c, identity_id, &now)?;
+            if !second_factor_on(c, identity_id, code_mfa)? {
+                session::revoke_below_aal2(c, identity_id, &now)?;
+            }
         }
         Ok(KeyRemoved::Removed)
     })?)
@@ -332,6 +373,7 @@ pub(in crate::identity_native) async fn remove(
 pub(in crate::identity_native) async fn remove_totp(
     db: &DbPool,
     identity_id: &str,
+    code_mfa: bool,
 ) -> Result<usize> {
     let identity_id = identity_id.to_string();
     let now = crate::db::now_rfc3339();
@@ -349,7 +391,7 @@ pub(in crate::identity_native) async fn remove_totp(
             gone.push(Factor::Lookup);
         }
         failures::clear_in(c, &identity_id, &gone)?;
-        if totp > 0 && !second_factor_on(c, &identity_id)? {
+        if totp > 0 && !second_factor_on(c, &identity_id, code_mfa)? {
             session::revoke_below_aal2(c, &identity_id, &now)?;
         }
         Ok(totp + lookup)
@@ -357,10 +399,12 @@ pub(in crate::identity_native) async fn remove_totp(
 }
 
 /// Delete the identity's TOTP credential, lookup codes and security keys; passkeys stay. When a
-/// second factor went, the identity's sessions below AAL2 are revoked too.
+/// second factor went and `code_mfa` keeps none, the identity's sessions below AAL2 are revoked
+/// too.
 pub(in crate::identity_native) async fn reset_second_factors(
     db: &DbPool,
     identity_id: &str,
+    code_mfa: bool,
 ) -> Result<SecondFactorsReset> {
     let identity_id = identity_id.to_string();
     let now = crate::db::now_rfc3339();
@@ -382,7 +426,7 @@ pub(in crate::identity_native) async fn reset_second_factors(
                 .filter(identity_webauthn_keys::kind.eq(KeyKind::Webauthn.as_str())),
         )
         .execute(c)?;
-        if totp + security_keys > 0 {
+        if totp + security_keys > 0 && !second_factor_on(c, &identity_id, code_mfa)? {
             session::revoke_below_aal2(c, &identity_id, &now)?;
         }
         failures::clear_in(
@@ -907,21 +951,21 @@ mod tests {
         plant(&db, &id, KeyKind::Webauthn).await;
 
         assert_eq!(
-            remove(&db, me, KeyKind::Webauthn, &first, &[])
+            remove(&db, me, KeyKind::Webauthn, &first, &[], false)
                 .await
                 .unwrap(),
             KeyRemoved::NotFound,
             "a passkey is not removed as a security key"
         );
         assert_eq!(
-            remove(&db, me, KeyKind::Passkey, &first, &[])
+            remove(&db, me, KeyKind::Passkey, &first, &[], false)
                 .await
                 .unwrap(),
             KeyRemoved::Removed,
             "a second passkey remains"
         );
         assert_eq!(
-            remove(&db, me, KeyKind::Passkey, &second, &[])
+            remove(&db, me, KeyKind::Passkey, &second, &[], false)
                 .await
                 .unwrap(),
             KeyRemoved::LastSignIn,
@@ -929,14 +973,14 @@ mod tests {
         );
         store::insert_link(&db, &id, "github", "1").await.unwrap();
         assert_eq!(
-            remove(&db, me, KeyKind::Passkey, &second, &["google"])
+            remove(&db, me, KeyKind::Passkey, &second, &["google"], false)
                 .await
                 .unwrap(),
             KeyRemoved::LastSignIn,
             "a link to a provider no longer configured does not count"
         );
         assert_eq!(
-            remove(&db, me, KeyKind::Passkey, &second, &["github"])
+            remove(&db, me, KeyKind::Passkey, &second, &["github"], false)
                 .await
                 .unwrap(),
             KeyRemoved::Removed
@@ -947,7 +991,7 @@ mod tests {
         credential(&db, &other, "password").await;
         let theirs = plant(&db, &other, KeyKind::Passkey).await;
         assert_eq!(
-            remove(&db, me, KeyKind::Passkey, &theirs, &[])
+            remove(&db, me, KeyKind::Passkey, &theirs, &[], false)
                 .await
                 .unwrap(),
             KeyRemoved::NotFound,
@@ -959,7 +1003,8 @@ mod tests {
                 writer(&other, "revoked"),
                 KeyKind::Passkey,
                 &theirs,
-                &[]
+                &[],
+                false,
             )
             .await
             .unwrap(),
@@ -972,7 +1017,8 @@ mod tests {
                 writer(&other, &other_session),
                 KeyKind::Passkey,
                 &theirs,
-                &[]
+                &[],
+                false,
             )
             .await
             .unwrap(),
@@ -985,7 +1031,8 @@ mod tests {
                 writer(&other, &other_session),
                 KeyKind::Passkey,
                 &theirs,
-                &[]
+                &[],
+                false,
             )
             .await
             .unwrap(),
@@ -1004,13 +1051,13 @@ mod tests {
         let key = plant(&db, &id, KeyKind::Webauthn).await;
         let passkey = plant(&db, &id, KeyKind::Passkey).await;
 
-        assert_eq!(remove_totp(&db, &id).await.unwrap(), 1);
+        assert_eq!(remove_totp(&db, &id, false).await.unwrap(), 1);
         assert_eq!(
             credential_kinds(&db, &id).await,
             ["lookup_secret", "password"]
         );
         assert_eq!(
-            remove(&db, me, KeyKind::Passkey, &passkey, &[])
+            remove(&db, me, KeyKind::Passkey, &passkey, &[], false)
                 .await
                 .unwrap(),
             KeyRemoved::Removed
@@ -1021,7 +1068,9 @@ mod tests {
             "a passkey is no second factor"
         );
         assert_eq!(
-            remove(&db, me, KeyKind::Webauthn, &key, &[]).await.unwrap(),
+            remove(&db, me, KeyKind::Webauthn, &key, &[], false)
+                .await
+                .unwrap(),
             KeyRemoved::Removed
         );
         assert_eq!(credential_kinds(&db, &id).await, ["password"]);
@@ -1030,14 +1079,16 @@ mod tests {
         credential(&db, &id, "lookup_secret").await;
         let key = plant(&db, &id, KeyKind::Webauthn).await;
         assert_eq!(
-            remove(&db, me, KeyKind::Webauthn, &key, &[]).await.unwrap(),
+            remove(&db, me, KeyKind::Webauthn, &key, &[], false)
+                .await
+                .unwrap(),
             KeyRemoved::Removed
         );
         assert_eq!(
             credential_kinds(&db, &id).await,
             ["lookup_secret", "password", "totp"]
         );
-        assert_eq!(remove_totp(&db, &id).await.unwrap(), 2);
+        assert_eq!(remove_totp(&db, &id, false).await.unwrap(), 2);
         assert_eq!(credential_kinds(&db, &id).await, ["password"]);
     }
 
@@ -1058,10 +1109,12 @@ mod tests {
         assert!(credential_kinds(&db, &id).await.is_empty());
 
         let key = plant(&db, &id, KeyKind::Webauthn).await;
-        assert!(has_second_factor(&db, &id).await.unwrap());
+        assert!(has_credential_second_factor(&db, &id).await.unwrap());
         assert_eq!(write().await.unwrap(), Ok(true));
         assert_eq!(
-            remove(&db, me, KeyKind::Webauthn, &key, &[]).await.unwrap(),
+            remove(&db, me, KeyKind::Webauthn, &key, &[], false)
+                .await
+                .unwrap(),
             KeyRemoved::Removed
         );
         assert!(credential_kinds(&db, &id).await.is_empty());
@@ -1086,7 +1139,7 @@ mod tests {
         }
         plant(&db, &id, KeyKind::Webauthn).await;
         assert_eq!(
-            reset_second_factors(&db, &id).await.unwrap(),
+            reset_second_factors(&db, &id, false).await.unwrap(),
             SecondFactorsReset {
                 totp: 1,
                 lookup_secret: 1,
@@ -1097,7 +1150,12 @@ mod tests {
         assert_eq!(key_kinds(&db, &id).await, ["passkey"]);
         assert_eq!(credential_kinds(&db, &other).await.len(), 3);
         assert_eq!(key_kinds(&db, &other).await.len(), 2);
-        assert!(reset_second_factors(&db, &id).await.unwrap().is_empty());
+        assert!(
+            reset_second_factors(&db, &id, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -1110,7 +1168,7 @@ mod tests {
         let parked = session_at(&db, &id, "aal1").await;
         let theirs = session_at(&db, &other, "aal1").await;
 
-        assert_eq!(remove_totp(&db, &id).await.unwrap(), 1);
+        assert_eq!(remove_totp(&db, &id, false).await.unwrap(), 1);
         assert!(!is_live(&db, &parked).await);
         assert!(is_live(&db, &acting).await, "an AAL2 session stays");
         assert!(is_live(&db, &theirs).await);
@@ -1118,9 +1176,16 @@ mod tests {
         let key = plant(&db, &id, KeyKind::Webauthn).await;
         let parked = session_at(&db, &id, "aal1").await;
         assert_eq!(
-            remove(&db, writer(&id, &acting), KeyKind::Webauthn, &key, &[])
-                .await
-                .unwrap(),
+            remove(
+                &db,
+                writer(&id, &acting),
+                KeyKind::Webauthn,
+                &key,
+                &[],
+                false
+            )
+            .await
+            .unwrap(),
             KeyRemoved::Removed
         );
         assert!(!is_live(&db, &parked).await, "the last security key too");
@@ -1135,32 +1200,53 @@ mod tests {
         let key = plant(&db, &id, KeyKind::Webauthn).await;
         let parked = session_at(&db, &id, "aal1").await;
 
-        assert_eq!(remove_totp(&db, &id).await.unwrap(), 1);
+        assert_eq!(remove_totp(&db, &id, false).await.unwrap(), 1);
         assert!(is_live(&db, &parked).await, "a security key remains");
 
         credential(&db, &id, "totp").await;
         assert_eq!(
-            remove(&db, writer(&id, &acting), KeyKind::Webauthn, &key, &[])
-                .await
-                .unwrap(),
+            remove(
+                &db,
+                writer(&id, &acting),
+                KeyKind::Webauthn,
+                &key,
+                &[],
+                false
+            )
+            .await
+            .unwrap(),
             KeyRemoved::Removed
         );
         assert!(is_live(&db, &parked).await, "TOTP remains");
 
         let passkey = plant(&db, &id, KeyKind::Passkey).await;
-        remove_totp(&db, &id).await.unwrap();
+        remove_totp(&db, &id, false).await.unwrap();
         let parked = session_at(&db, &id, "aal1").await;
         assert_eq!(
-            remove(&db, writer(&id, &acting), KeyKind::Passkey, &passkey, &[])
-                .await
-                .unwrap(),
+            remove(
+                &db,
+                writer(&id, &acting),
+                KeyKind::Passkey,
+                &passkey,
+                &[],
+                false
+            )
+            .await
+            .unwrap(),
             KeyRemoved::LastSignIn
         );
         credential(&db, &id, "password").await;
         assert_eq!(
-            remove(&db, writer(&id, &acting), KeyKind::Passkey, &passkey, &[])
-                .await
-                .unwrap(),
+            remove(
+                &db,
+                writer(&id, &acting),
+                KeyKind::Passkey,
+                &passkey,
+                &[],
+                false
+            )
+            .await
+            .unwrap(),
             KeyRemoved::Removed
         );
         assert!(is_live(&db, &parked).await, "a passkey is no second factor");
@@ -1172,16 +1258,28 @@ mod tests {
         let (id, acting) = signed_in(&db, "none@x.test").await;
         let parked = session_at(&db, &id, "aal1").await;
 
-        assert_eq!(remove_totp(&db, &id).await.unwrap(), 0);
+        assert_eq!(remove_totp(&db, &id, false).await.unwrap(), 0);
         assert!(is_live(&db, &parked).await);
         assert_eq!(
-            remove(&db, writer(&id, &acting), KeyKind::Webauthn, "missing", &[])
-                .await
-                .unwrap(),
+            remove(
+                &db,
+                writer(&id, &acting),
+                KeyKind::Webauthn,
+                "missing",
+                &[],
+                false
+            )
+            .await
+            .unwrap(),
             KeyRemoved::NotFound
         );
         assert!(is_live(&db, &parked).await);
-        assert!(reset_second_factors(&db, &id).await.unwrap().is_empty());
+        assert!(
+            reset_second_factors(&db, &id, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(is_live(&db, &parked).await);
     }
 
@@ -1197,7 +1295,12 @@ mod tests {
         let parked = session_at(&db, &id, "aal1").await;
         let theirs = session_at(&db, &other, "aal1").await;
 
-        assert!(!reset_second_factors(&db, &id).await.unwrap().is_empty());
+        assert!(
+            !reset_second_factors(&db, &id, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(!is_live(&db, &parked).await);
         assert!(is_live(&db, &acting).await);
         assert!(is_live(&db, &theirs).await);
@@ -1210,10 +1313,137 @@ mod tests {
         for factor in Factor::ALL {
             failures::plant(&db, &id, factor, 100).await;
         }
-        reset_second_factors(&db, &id).await.unwrap();
+        reset_second_factors(&db, &id, false).await.unwrap();
         for factor in Factor::ALL {
             let left = failures::count_of(&db, &id, factor).await;
             assert_eq!(left, if factor == Factor::Password { 100 } else { 0 });
         }
+    }
+
+    #[test]
+    fn a_verified_address_is_a_second_factor_only_with_code_mfa() {
+        for totp in [false, true] {
+            for key in [false, true] {
+                for verified in [false, true] {
+                    for code_mfa in [false, true] {
+                        assert_eq!(
+                            second_factor_available(totp || key, verified, code_mfa),
+                            totp || key || (verified && code_mfa),
+                            "totp {totp}, key {key}, verified {verified}, code_mfa {code_mfa}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn with_code_mfa_a_verified_address_keeps_aal1_sessions_but_not_lookup_codes() {
+        let db = test_pool().await;
+        let (id, acting) = signed_in(&db, "cm@x.test").await;
+        let me = writer(&id, &acting);
+        for kind in ["password", "totp", "lookup_secret"] {
+            credential(&db, &id, kind).await;
+        }
+        let parked = session_at(&db, &id, "aal1").await;
+
+        assert_eq!(remove_totp(&db, &id, true).await.unwrap(), 2);
+        assert_eq!(credential_kinds(&db, &id).await, ["password"]);
+        assert!(is_live(&db, &parked).await, "the address still steps up");
+        assert_eq!(
+            store::write_credential(&db, me, "lookup_secret", "{}", true)
+                .await
+                .unwrap(),
+            Ok(false),
+            "lookup codes need TOTP or a security key"
+        );
+        assert!(!has_credential_second_factor(&db, &id).await.unwrap());
+
+        credential(&db, &id, "lookup_secret").await;
+        let key = plant(&db, &id, KeyKind::Webauthn).await;
+        assert_eq!(
+            remove(&db, me, KeyKind::Webauthn, &key, &[], true)
+                .await
+                .unwrap(),
+            KeyRemoved::Removed
+        );
+        assert_eq!(credential_kinds(&db, &id).await, ["password"]);
+        assert!(is_live(&db, &parked).await);
+
+        credential(&db, &id, "totp").await;
+        assert!(
+            !reset_second_factors(&db, &id, true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(is_live(&db, &parked).await);
+
+        let passkey = plant(&db, &id, KeyKind::Passkey).await;
+        sql(&db, {
+            let id = id.clone();
+            move |c| {
+                diesel::delete(
+                    identity_credentials::table
+                        .filter(identity_credentials::identity_id.eq(&id))
+                        .filter(identity_credentials::kind.eq("password")),
+                )
+                .execute(c)
+            }
+        })
+        .await;
+        assert_eq!(
+            remove(&db, me, KeyKind::Passkey, &passkey, &[], true)
+                .await
+                .unwrap(),
+            KeyRemoved::LastSignIn,
+            "the address is no way to sign in"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_code_mfa_an_unverified_address_still_revokes_aal1_sessions() {
+        let db = test_pool().await;
+        let (id, acting) = signed_in(&db, "cu@x.test").await;
+        sql(&db, {
+            let id = id.clone();
+            move |c| {
+                diesel::update(identities::table.find(&id))
+                    .set(identities::email_verified_at.eq(None::<String>))
+                    .execute(c)
+            }
+        })
+        .await;
+        credential(&db, &id, "totp").await;
+        let parked = session_at(&db, &id, "aal1").await;
+        assert_eq!(remove_totp(&db, &id, true).await.unwrap(), 1);
+        assert!(!is_live(&db, &parked).await);
+
+        let key = plant(&db, &id, KeyKind::Webauthn).await;
+        let parked = session_at(&db, &id, "aal1").await;
+        assert_eq!(
+            remove(
+                &db,
+                writer(&id, &acting),
+                KeyKind::Webauthn,
+                &key,
+                &[],
+                true
+            )
+            .await
+            .unwrap(),
+            KeyRemoved::Removed
+        );
+        assert!(!is_live(&db, &parked).await);
+
+        credential(&db, &id, "totp").await;
+        let parked = session_at(&db, &id, "aal1").await;
+        assert!(
+            !reset_second_factors(&db, &id, true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!is_live(&db, &parked).await);
     }
 }

@@ -1,0 +1,5 @@
+{% extends "builtin/layout.html.j2" %}
+{% block content %}
+<p>{{ t("mail-recovery-completed-body", site=site_name, at=changed_at) }}</p>
+{% include "builtin/notice_closing.html.j2" %}
+{% endblock %}

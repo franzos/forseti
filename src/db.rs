@@ -400,6 +400,92 @@ pub(crate) async fn test_postgres_pool() -> DbPool {
 mod tests {
     use super::*;
     use chrono::{TimeZone, Timelike};
+    use diesel::Connection;
+    use diesel::migration::{Migration, MigrationSource};
+
+    /// Runs `20261218000000_webhook_hooks` down and up again on `$conn` with a SET and a hook row.
+    macro_rules! webhook_hooks_round_trip {
+        ($conn:ty, $c:expr, $migrations:expr, $indexes:literal) => {{
+            let c: &mut $conn = $c;
+            c.run_pending_migrations($migrations).unwrap();
+            let all = MigrationSource::<<$conn as Connection>::Backend>::migrations(&$migrations)
+                .unwrap();
+            let m = all
+                .iter()
+                .find(|m| m.name().to_string().starts_with("20261218000000"))
+                .expect("webhook_hooks migration");
+            let count = |c: &mut $conn, sql: String| -> i64 {
+                diesel::select(diesel::dsl::sql::<BigInt>(&format!("({sql})")))
+                    .get_result(c)
+                    .unwrap()
+            };
+            let rows = |c: &mut $conn, filter: &str| {
+                count(c, format!("SELECT COUNT(*) FROM webhook_outbox WHERE {filter}"))
+            };
+            let suffix = uuid::Uuid::new_v4();
+            let (set, hook) = (format!("set-{suffix}"), format!("hook-{suffix}"));
+            let now = now_rfc3339();
+            let insert_set = format!(
+                "INSERT INTO webhook_outbox (id, event_id, client_id, url, payload, state, \
+                 next_attempt_at, created_at) VALUES ('{set}', 'e', 'rp', 'https://rp.test/h', \
+                 'x.y.z', 'CONFIRMED', '{now}', '{now}')"
+            );
+            let insert_hook = format!(
+                "INSERT INTO webhook_outbox (id, event_id, url, payload, state, next_attempt_at, \
+                 created_at, kind, method, headers, hook_ref) VALUES ('{hook}', 'e', \
+                 'https://hooks.test/h', '{{}}', 'CONFIRMED', '{now}', '{now}', 'hook', 'POST', \
+                 '{{}}', 'ref')"
+            );
+            diesel::sql_query(insert_set).execute(c).unwrap();
+            diesel::sql_query(&insert_hook).execute(c).unwrap();
+            assert_eq!(rows(c, &format!("id = '{set}' AND kind = 'set'")), 1);
+            assert_eq!(count(c, $indexes.into()), 2);
+
+            c.revert_migration(&**m).unwrap();
+            assert_eq!(rows(c, &format!("id = '{set}' AND client_id = 'rp'")), 1);
+            assert_eq!(rows(c, &format!("id = '{hook}'")), 0);
+            assert_eq!(count(c, $indexes.into()), 2);
+            let null_client = format!(
+                "INSERT INTO webhook_outbox (id, event_id, url, payload, state, next_attempt_at, \
+                 created_at) VALUES ('{hook}', 'e', 'https://hooks.test/h', '{{}}', 'CONFIRMED', \
+                 '{now}', '{now}')"
+            );
+            assert!(diesel::sql_query(null_client).execute(c).is_err());
+
+            c.run_migration(&**m).unwrap();
+            assert_eq!(rows(c, &format!("id = '{set}' AND kind = 'set'")), 1);
+            assert_eq!(count(c, $indexes.into()), 2);
+            diesel::sql_query(format!("DELETE FROM webhook_outbox WHERE id = '{set}'"))
+                .execute(c)
+                .unwrap();
+        }};
+    }
+
+    #[test]
+    fn the_webhook_hooks_migration_goes_down_and_up_on_sqlite() {
+        let mut c = SqliteConnection::establish(":memory:").unwrap();
+        webhook_hooks_round_trip!(
+            SqliteConnection,
+            &mut c,
+            SQLITE_MIGRATIONS,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN \
+             ('idx_webhook_outbox_state_next', 'idx_webhook_outbox_event')"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    fn the_webhook_hooks_migration_goes_down_and_up_on_postgres() {
+        let url = std::env::var("FORSETI_TEST_POSTGRES_URL").expect("FORSETI_TEST_POSTGRES_URL");
+        let mut c = PgConnection::establish(&url).unwrap();
+        webhook_hooks_round_trip!(
+            PgConnection,
+            &mut c,
+            POSTGRES_MIGRATIONS,
+            "SELECT COUNT(*) FROM pg_indexes WHERE tablename = 'webhook_outbox' AND indexname IN \
+             ('idx_webhook_outbox_state_next', 'idx_webhook_outbox_event')"
+        );
+    }
 
     fn at(nanos: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0)

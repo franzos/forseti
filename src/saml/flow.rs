@@ -16,14 +16,16 @@ use std::time::Duration;
 use askama::Template;
 use axum::Extension;
 use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
 use crate::audit::{self, AuditCtx, AuditEvent, action, target_kind};
 use crate::audit_metadata;
 use crate::backend::IdentityBackend;
-use crate::backend::identity::{Identity, SessionOrigin};
+use crate::backend::identity::{
+    FlowHooks, FlowHooksOutcome, HookPoint, HookRefusal, HookRequest, Identity, SessionOrigin,
+};
 use crate::commercial::license::{Feature, FeatureStatus};
 use crate::config::SamlConfig;
 use crate::orgs;
@@ -198,8 +200,11 @@ pub struct CallbackQuery {
     state: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn callback(
     State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
     Query(q): Query<CallbackQuery>,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -218,11 +223,11 @@ pub async fn callback(
         .and_then(|b| serde_json::from_slice(&b).ok());
     let validated = match (payload, q.state.as_deref(), q.code.as_deref()) {
         (Some(p), Some(qs), Some(code)) if p.s == qs && !code.is_empty() => {
-            Some((p.o, code.to_string()))
+            Some((p.o, p.s, code.to_string()))
         }
         _ => None,
     };
-    let Some((org_id, code)) = validated else {
+    let Some((org_id, nonce, code)) = validated else {
         let _ = audit::log(
             &state.db,
             AuditEvent::new(action::SAML_LOGIN_FAILED)
@@ -280,8 +285,23 @@ pub async fn callback(
     }
 
     let subject = profile.id.trim().to_string();
-    let identity = match resolve_identity(&state, cfg, &actx, &org_id, &email, &profile).await {
-        Ok(Resolution::Identity(identity)) => identity,
+    let hooks = |point| FlowHooks {
+        flow_id: &nonce,
+        method: "saml",
+        request: HookRequest {
+            method: &method,
+            uri: &uri,
+            headers: &headers,
+        },
+        point,
+    };
+    let resolved = resolve_identity(&state, cfg, &actx, &org_id, &email, &profile, hooks).await;
+    let (identity, created) = match resolved {
+        Ok(Resolution::Identity(identity)) => (identity, false),
+        Ok(Resolution::Created(identity)) => (identity, true),
+        Ok(Resolution::Refused(refusal)) => {
+            return refused(&state, &actx, &org_id, &refusal, clear).await;
+        }
         // RFC 9700 §4.16: the assertion names an account that already exists
         // here. The IdP's word is not proof the user holds it, so bounce them
         // through their own Kratos credential first. Nothing is written yet;
@@ -386,11 +406,26 @@ pub async fn callback(
             .get(axum::http::header::USER_AGENT)
             .and_then(|v| v.to_str().ok()),
     };
-    let browser = match state
-        .identity
-        .establish_browser_session(&identity_id, "/", origin)
-        .await
-    {
+    let sign_in = HookPoint::SignIn {
+        identity_id: &identity_id,
+        created,
+        origin,
+        return_to: "/",
+    };
+    let browser = match state.identity.run_flow_hooks(hooks(sign_in)).await {
+        Ok(FlowHooksOutcome::SignedIn(b)) => Ok(b),
+        Ok(FlowHooksOutcome::Passed) => {
+            state
+                .identity
+                .establish_browser_session(&identity_id, "/", origin)
+                .await
+        }
+        Ok(FlowHooksOutcome::Refused(refusal)) => {
+            return refused(&state, &actx, &org_id, &refusal, clear).await;
+        }
+        Err(e) => Err(e),
+    };
+    let browser = match browser {
         Ok(b) => b,
         Err(e) => {
             tracing::error!(error = ?e, "saml callback: browser session failed");
@@ -593,6 +628,35 @@ pub async fn confirm(
     resp
 }
 
+/// A flow hook stopped the sign-in: audit, render its error page, clear the state cookie.
+async fn refused(
+    state: &AppState,
+    actx: &AuditCtx,
+    org_id: &str,
+    refusal: &HookRefusal,
+    clear: String,
+) -> Response {
+    let reason = match refusal {
+        HookRefusal::Interrupted(_) => "hook_interrupted",
+        HookRefusal::Failed(_) => "hook_failed",
+    };
+    let _ = audit::log(
+        &state.db,
+        AuditEvent::new(action::SAML_LOGIN_FAILED)
+            .failed(reason)
+            .with_ctx(actx)
+            .metadata(audit_metadata!(
+                "reason" => reason,
+                "org_id" => org_id,
+            )),
+    )
+    .await;
+    let locale = crate::locale::default_locale();
+    let mut resp = crate::auth::error::hook_refusal_page(state, &locale, refusal);
+    append_set_cookie(&mut resp, Some(clear));
+    resp
+}
+
 /// Shared upstream-failure tail: audit, render the retry page, clear the
 /// state cookie.
 async fn fail_upstream(
@@ -702,6 +766,10 @@ pub(crate) fn saml_link_decision(facts: LinkFacts) -> LinkDecision {
 
 enum Resolution {
     Identity(Box<Identity>),
+    /// Created just in time for this sign-in.
+    Created(Box<Identity>),
+    /// A `registration` hook refused the just-in-time creation.
+    Refused(HookRefusal),
     /// A pre-existing identity matched: bounce the user through their own
     /// Kratos login (`refresh=true`) and come back here.
     ConfirmCredential {
@@ -805,13 +873,14 @@ fn stored_subject_usable(stored: Option<&str>, asserted: Option<&str>) -> bool {
 /// first login), then JIT create. The email path backfills a missing
 /// subject. Unverified matches and create-conflicts
 /// fail closed to the blocked page.
-async fn resolve_identity(
+async fn resolve_identity<'a>(
     state: &AppState,
     cfg: &SamlConfig,
     actx: &AuditCtx,
     org_id: &str,
-    email: &str,
-    profile: &jackson::JacksonProfile,
+    email: &'a str,
+    profile: &'a jackson::JacksonProfile,
+    hooks: impl FnOnce(HookPoint<'a>) -> FlowHooks<'a>,
 ) -> anyhow::Result<Resolution> {
     // Opaque subject; empty for transient-NameID IdPs, where the subject
     // branch is skipped and keying stays email-only.
@@ -909,6 +978,16 @@ async fn resolve_identity(
         LinkDecision::JitCreate => {}
     }
 
+    let create = HookPoint::Create {
+        email,
+        first: &profile.first_name,
+        last: &profile.last_name,
+    };
+    if let FlowHooksOutcome::Refused(refusal) = state.identity.run_flow_hooks(hooks(create)).await?
+    {
+        return Ok(Resolution::Refused(refusal));
+    }
+
     match state
         .identity
         .admin_create_identity_verified(
@@ -930,7 +1009,7 @@ async fn resolve_identity(
                     .metadata(audit_metadata!("org_id" => org_id)),
             )
             .await;
-            Ok(Resolution::Identity(Box::new(identity)))
+            Ok(Resolution::Created(Box::new(identity)))
         }
         // 409: the verified-lookup missed a passwordless/imported identity.
         None => Ok(Resolution::Blocked {
@@ -1162,7 +1241,7 @@ mod link_decision_tests {
     fn both_link_fast_paths_rerun_the_link_decision() {
         let src = include_str!("flow.rs");
         let body_start = src
-            .find("async fn resolve_identity(")
+            .find("async fn resolve_identity")
             .expect("resolve_identity");
         let body = &src[body_start..];
         let fresh_match = body
@@ -1500,5 +1579,88 @@ mod native_callback_tests {
             stored_subject(&db).await.as_deref(),
             Some("idp-subject-other")
         );
+    }
+
+    #[tokio::test]
+    async fn a_refusing_saml_login_hook_renders_the_error_page_and_issues_no_session() {
+        use crate::config::{HookConfig, HookResponseConfig, HookWhen};
+        use crate::webhook::test_receiver::{Receiver, Reply};
+        const INTERRUPT: &str = r##"{"messages":[{"instance_ptr":"#/","messages":[{"id":1,"text":"Not <b>today</b>.","type":"error"}]}]}"##;
+        for (reply, can_interrupt, status, reason) in [
+            (
+                Reply::status(403).body(INTERRUPT),
+                true,
+                StatusCode::FORBIDDEN,
+                "hook_interrupted",
+            ),
+            (
+                Reply::status(400),
+                false,
+                StatusCode::BAD_GATEWAY,
+                "hook_failed",
+            ),
+        ] {
+            let receiver = Receiver::start(vec![reply]).await;
+            let mut cfg = AppConfig::test_fixture();
+            cfg.identity.hooks = vec![HookConfig {
+                flow: crate::backend::identity::FlowKind::Login,
+                when: HookWhen::After,
+                methods: vec!["saml".into()],
+                url: receiver.url("/saml"),
+                method: "POST".into(),
+                headers: std::collections::BTreeMap::new(),
+                body: None,
+                auth: None,
+                response: HookResponseConfig::default(),
+                can_interrupt,
+            }];
+            let (resp, _, db, identity) = callback_on(cfg, true, Some(SUBJECT), SUBJECT).await;
+            assert_eq!(resp.status(), status, "{reason}");
+            assert!(!has_session(&resp), "{reason}");
+            assert!(
+                set_cookies(&resp)
+                    .iter()
+                    .any(|c| c.starts_with("forseti_saml_state=;")),
+                "{reason}"
+            );
+            let html = String::from_utf8(
+                axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            if can_interrupt {
+                assert!(html.contains("Not &#60;b&#62;today&#60;/b&#62;."), "{html}");
+            } else {
+                assert!(html.contains("webhook_request_failed"));
+            }
+            let received = receiver.received();
+            let ctx: serde_json::Value = serde_json::from_str(&received[0].body).unwrap();
+            assert_eq!(ctx["identity"]["id"], identity.as_str());
+            assert_eq!(ctx["flow"]["id"], "nonce-1");
+            assert_eq!(
+                ctx["request_url"],
+                "http://localhost:3000/sso/callback?state=nonce-1"
+            );
+            assert_eq!(
+                ctx["session"]["authentication_methods"][0]["method"],
+                "saml"
+            );
+            let (rows, _) = audit::query(&db, audit::AuditFilter::default())
+                .await
+                .unwrap();
+            let actions: Vec<&str> = rows.iter().map(|r| r.action.as_str()).collect();
+            assert!(
+                !actions.contains(&action::SAML_LOGIN_SUCCEEDED),
+                "{actions:?}"
+            );
+            let failed = rows
+                .iter()
+                .find(|r| r.action == action::SAML_LOGIN_FAILED)
+                .expect("a saml.login.failed row");
+            let meta: serde_json::Value = serde_json::from_str(&failed.metadata).unwrap();
+            assert_eq!(meta["reason"], reason);
+        }
     }
 }

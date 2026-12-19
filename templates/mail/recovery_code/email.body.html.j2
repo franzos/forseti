@@ -1,0 +1,5 @@
+{% extends "builtin/layout.html.j2" %}
+{% block content %}
+<p>{{ t("mail-recovery-code-intro", site=site_name) }}</p>
+<p style="margin:16px 0;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:28px;font-weight:600;letter-spacing:4px"><bdi>{{ code }}</bdi></p>
+{% endblock %}

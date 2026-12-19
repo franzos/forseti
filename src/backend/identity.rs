@@ -183,6 +183,67 @@ pub struct BrowserSession {
     pub set_cookies: Vec<String>,
 }
 
+/// The request a flow hook's `ctx` describes.
+#[cfg_attr(feature = "identity-ory", expect(dead_code))]
+#[derive(Clone, Copy, Debug)]
+pub struct HookRequest<'a> {
+    pub method: &'a axum::http::Method,
+    pub uri: &'a axum::http::Uri,
+    pub headers: &'a axum::http::HeaderMap,
+}
+
+/// A sign-in Forseti completes outside the backend's own flows (SAML), at one hook point.
+#[cfg_attr(feature = "identity-ory", expect(dead_code))]
+#[derive(Clone, Copy, Debug)]
+pub struct FlowHooks<'a> {
+    /// `ctx.flow.id`: the id of the sign-in's own round trip.
+    pub flow_id: &'a str,
+    pub method: &'a str,
+    pub request: HookRequest<'a>,
+    pub point: HookPoint<'a>,
+}
+
+#[cfg_attr(feature = "identity-ory", expect(dead_code))]
+#[derive(Clone, Copy, Debug)]
+pub enum HookPoint<'a> {
+    /// Before a just-in-time identity is stored: the `registration` hooks that can interrupt.
+    Create {
+        email: &'a str,
+        first: &'a str,
+        last: &'a str,
+    },
+    /// Sign-in: the other blocking hooks, the session, then the async hooks.
+    SignIn {
+        identity_id: &'a str,
+        created: bool,
+        origin: SessionOrigin<'a>,
+        return_to: &'a str,
+    },
+}
+
+/// How [`crate::backend::IdentityBackend::run_flow_hooks`] ended.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FlowHooksOutcome {
+    /// No hook stopped the sign-in; at [`HookPoint::SignIn`] the caller issues the session.
+    Passed,
+    /// The hooks passed and the backend issued the session.
+    #[cfg_attr(feature = "identity-ory", expect(dead_code))]
+    SignedIn(BrowserSession),
+    #[cfg_attr(feature = "identity-ory", expect(dead_code))]
+    Refused(HookRefusal),
+}
+
+/// Why a flow hook stopped a flow, for the error page that says so.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HookRefusal {
+    /// A hook interrupted; its message texts, shown as sent.
+    #[cfg_attr(feature = "identity-ory", expect(dead_code))]
+    Interrupted(Vec<String>),
+    /// A blocking hook failed.
+    #[cfg_attr(feature = "identity-ory", expect(dead_code))]
+    Failed(SelfServiceError),
+}
+
 /// Courier message status the admin status page counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CourierStatus {
@@ -212,7 +273,8 @@ pub struct FlowInit<'a> {
 
 /// Kind of Kratos self-service flow. Used by the generic fetch/init helpers to
 /// build the right URL path segment (`login`, `registration`, …).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FlowKind {
     Login,
     Registration,

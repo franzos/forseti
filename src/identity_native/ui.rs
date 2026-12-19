@@ -102,12 +102,16 @@ pub(super) enum Screen<'a> {
 
 pub(super) enum Login<'a> {
     /// Sign-in with identifier and password; `identifier` echoes a failed attempt. `providers` are
-    /// the configured upstream providers, `passkey` the options of a discoverable sign-in.
+    /// the configured upstream providers, `passkey` the options of a discoverable sign-in, `code`
+    /// adds the submit that mails a sign-in code to the identifier.
     Password {
         identifier: &'a str,
         providers: &'a [&'a str],
         passkey: Option<&'a str>,
+        code: bool,
     },
+    /// A sign-in code was requested for `identifier`, which rides along hidden for a resend.
+    Code { identifier: &'a str },
     /// Re-authentication of the signed-in identity; `providers` are the configured `oidc` ones it
     /// is linked to, `passkey` the options for one of its passkeys, `password` shows the password
     /// inputs.
@@ -118,12 +122,13 @@ pub(super) enum Login<'a> {
         password: bool,
     },
     /// Second factor; `lookup` only alongside TOTP or a security key, `key` the options for one of
-    /// the identity's security keys. With none of them only the CSRF token and message 1010004
-    /// remain.
+    /// the identity's security keys, `code` the verified address a code can be mailed to. With
+    /// none of them only the CSRF token and message 1010004 remain.
     SecondFactor {
         totp: bool,
         lookup: bool,
         key: Option<&'a str>,
+        code: Option<&'a str>,
     },
 }
 
@@ -228,6 +233,7 @@ impl Screen<'_> {
     /// Kratos's `state` for this screen.
     pub(super) fn state(&self) -> &'static str {
         match self {
+            Screen::Login(Login::Code { .. }) => "sent_email",
             Screen::Login(_) | Screen::Registration(_) => "choose_method",
             Screen::Verification(code) | Screen::Recovery(code) => match code {
                 Code::ChooseMethod => "choose_method",
@@ -274,12 +280,14 @@ pub(super) fn document(meta: &Meta<'_>, screen: &Screen<'_>, notes: Notes<'_>) -
 
     let mut nodes: Vec<Value> = nodes.into_iter().map(Node::into_json).collect();
     for note in notes.nodes {
-        if let Some(node) = nodes
-            .iter_mut()
-            .find(|n| n.pointer("/attributes/name").and_then(Value::as_str) == Some(&note.node))
-            && let Some(list) = node.get_mut("messages").and_then(Value::as_array_mut)
-        {
-            list.push(note.message.to_json());
+        let shown = nodes.iter_mut().find(|n| {
+            n.pointer("/attributes/name").and_then(Value::as_str) == Some(&note.node)
+                && n.pointer("/attributes/type").and_then(Value::as_str) != Some("hidden")
+        });
+        match shown.and_then(|n| n.get_mut("messages").and_then(Value::as_array_mut)) {
+            Some(list) => list.push(note.message.to_json()),
+            // A hook can name a node this screen does not show.
+            None => messages.push(note.message.to_json()),
         }
     }
 
@@ -306,7 +314,7 @@ pub(super) fn document(meta: &Meta<'_>, screen: &Screen<'_>, notes: Notes<'_>) -
 fn login_nodes(login: &Login<'_>, csrf: Node, nodes: &mut Vec<Node>, messages: &mut Vec<Value>) {
     let providers = match login {
         Login::Password { providers, .. } | Login::Refresh { providers, .. } => providers,
-        Login::SecondFactor { .. } => &[][..],
+        Login::SecondFactor { .. } | Login::Code { .. } => &[][..],
     };
     match login {
         Login::Password { passkey, .. } | Login::Refresh { passkey, .. } => {
@@ -319,11 +327,14 @@ fn login_nodes(login: &Login<'_>, csrf: Node, nodes: &mut Vec<Node>, messages: &
                 key_login(options, nodes);
             }
         }
+        Login::Code { .. } => {}
     }
     nodes.extend(providers.iter().map(|id| sign_in(id)));
     nodes.push(csrf);
     match login {
-        Login::Password { identifier, .. } => {
+        Login::Password {
+            identifier, code, ..
+        } => {
             nodes.push(
                 input("default", "identifier", "text")
                     .value(identifier)
@@ -333,6 +344,32 @@ fn login_nodes(login: &Login<'_>, csrf: Node, nodes: &mut Vec<Node>, messages: &
             );
             nodes.push(password("current-password"));
             nodes.push(method("password", 1_010_022, "Sign in with password"));
+            if *code {
+                nodes.push(method("code", 1_010_015, "Send sign in code"));
+            }
+        }
+        Login::Code { identifier } => {
+            messages.push(
+                Message::info(
+                    1_010_014,
+                    "A code was sent to the address you provided. If you didn't receive it, please check the spelling of the address and try again.",
+                )
+                .to_json(),
+            );
+            nodes.push(input("default", "identifier", "hidden").value(identifier));
+            nodes.push(input("code", "method", "hidden").value("code"));
+            nodes.push(
+                input("code", "code", "text")
+                    .required()
+                    .attr("maxlength", 12)
+                    .label(label(1_070_013, "Login code")),
+            );
+            nodes.push(method("code", 1_070_009, "Continue"));
+            nodes.push(
+                input("code", "resend", "submit")
+                    .value("code")
+                    .label(label(1_070_008, "Resend code")),
+            );
         }
         Login::Refresh {
             identifier,
@@ -352,7 +389,9 @@ fn login_nodes(login: &Login<'_>, csrf: Node, nodes: &mut Vec<Node>, messages: &
                 nodes.push(method("password", 1_010_001, "Sign in"));
             }
         }
-        Login::SecondFactor { totp, lookup, .. } => {
+        Login::SecondFactor {
+            totp, lookup, code, ..
+        } => {
             messages.push(
                 Message::info(
                     1_010_004,
@@ -379,6 +418,19 @@ fn login_nodes(login: &Login<'_>, csrf: Node, nodes: &mut Vec<Node>, messages: &
                     1_010_010,
                     "Use backup recovery code",
                 ));
+            }
+            if let Some(address) = code {
+                let context = json!({ "address": address, "channel": "email" });
+                nodes.push(
+                    input("code", "address", "submit")
+                        .value(address)
+                        .label(json!({
+                            "id": 1_010_023,
+                            "text": format!("Send code to {address}"),
+                            "type": "info",
+                            "context": context,
+                        })),
+                );
             }
         }
     }
@@ -1172,6 +1224,7 @@ mod tests {
                     identifier: "",
                     providers: PROVIDERS,
                     passkey: Some(OPTIONS),
+                    code: false,
                 }),
             ),
             (
@@ -1186,6 +1239,7 @@ mod tests {
                     identifier: "ann@example.com",
                     providers: PROVIDERS,
                     passkey: Some(OPTIONS),
+                    code: false,
                 }),
             ),
             (
@@ -1194,6 +1248,7 @@ mod tests {
                     totp: false,
                     lookup: false,
                     key: None,
+                    code: None,
                 }),
             ),
             (
@@ -1202,6 +1257,7 @@ mod tests {
                     totp: true,
                     lookup: false,
                     key: None,
+                    code: None,
                 }),
             ),
             (
@@ -1210,6 +1266,7 @@ mod tests {
                     totp: true,
                     lookup: true,
                     key: None,
+                    code: None,
                 }),
             ),
             (
@@ -1572,6 +1629,7 @@ mod tests {
                 totp: true,
                 lookup: false,
                 key: None,
+                code: None,
             }),
         );
         assert!(oidc_nodes(&doc).is_empty());
@@ -1659,6 +1717,7 @@ mod tests {
                 identifier: "",
                 providers: &[],
                 passkey: Some(OPTIONS),
+                code: false,
             }),
         );
         let scripts = node(&doc, "webauthn_script");
@@ -1706,11 +1765,16 @@ mod tests {
                 identifier: "",
                 providers: &[],
                 passkey: None,
+                code: true,
+            }),
+            Screen::Login(Login::Code {
+                identifier: "ann@example.com",
             }),
             Screen::Login(Login::SecondFactor {
                 totp: true,
                 lookup: false,
                 key: None,
+                code: None,
             }),
             Screen::Registration(super::Registration::Password {
                 traits: TRAITS,
@@ -1739,6 +1803,131 @@ mod tests {
                 .collect();
             assert!(groups.is_empty(), "{groups:?}");
         }
+    }
+
+    /// Kratos v26.2.0 `selfservice/strategy/code` (`populateChooseMethodFlow`,
+    /// `populateEmailSentFlow`, `node.go`); no capture is in the fixtures.
+    #[test]
+    fn code_sign_in_has_kratoss_node_shape() {
+        let tuple = |group: &str, name: &str, ty: &str, label: u64, required: bool| {
+            (
+                group.to_string(),
+                "input".to_string(),
+                name.to_string(),
+                ty.to_string(),
+                label,
+                required,
+            )
+        };
+        let login = case("login", FlowKind::Login);
+        let offer = |code| {
+            native(
+                &login,
+                &Screen::Login(Login::Password {
+                    identifier: "",
+                    providers: &[],
+                    passkey: None,
+                    code,
+                }),
+            )
+        };
+        let (with, without) = (offer(true), offer(false));
+        let added: Vec<_> = tuples(&with, false)
+            .difference(&tuples(&without, false))
+            .cloned()
+            .collect();
+        assert_eq!(added, [tuple("code", "method", "submit", 1_010_015, false)]);
+        assert_eq!(with["state"], "choose_method");
+
+        let screen = Screen::Login(Login::Code {
+            identifier: "ann@example.com",
+        });
+        let doc = native(&login, &screen);
+        assert_eq!(doc["state"], "sent_email");
+        assert_eq!(screen.state(), "sent_email");
+        assert_eq!(message_ids(&doc), [1_010_014]);
+        assert_eq!(
+            tuples(&doc, false),
+            BTreeSet::from([
+                tuple("default", "csrf_token", "hidden", 0, true),
+                tuple("default", "identifier", "hidden", 0, false),
+                tuple("code", "method", "hidden", 0, false),
+                tuple("code", "code", "text", 1_070_013, true),
+                tuple("code", "method", "submit", 1_070_009, false),
+                tuple("code", "resend", "submit", 1_070_008, false),
+            ])
+        );
+        let flow = project(&doc);
+        assert_eq!(flow.state, "sent_email");
+        let code: Vec<_> = flow
+            .inputs("code")
+            .map(|i| (i.name.as_str(), i.input_type.as_str(), i.value.as_str()))
+            .collect();
+        assert_eq!(
+            code,
+            [
+                ("method", "hidden", "code"),
+                ("code", "text", ""),
+                ("method", "submit", "code"),
+                ("resend", "submit", "code"),
+            ]
+        );
+        assert_eq!(
+            flow.default_hidden()
+                .iter()
+                .find(|i| i.name == "identifier")
+                .map(|i| i.value.as_str()),
+            Some("ann@example.com")
+        );
+    }
+
+    /// Kratos v26.2.0 `populateChooseMethodFlow` at AAL2: one `address` submit per address.
+    #[test]
+    fn the_second_factor_offers_a_code_to_the_verified_address() {
+        let login = case("login", FlowKind::Login);
+        let step_up = |code| {
+            native(
+                &login,
+                &Screen::Login(Login::SecondFactor {
+                    totp: true,
+                    lookup: false,
+                    key: None,
+                    code,
+                }),
+            )
+        };
+        let (with, without) = (step_up(Some("ann@example.com")), step_up(None));
+        let added: Vec<_> = tuples(&with, false)
+            .difference(&tuples(&without, false))
+            .cloned()
+            .collect();
+        assert_eq!(
+            added,
+            [(
+                "code".to_string(),
+                "input".to_string(),
+                "address".to_string(),
+                "submit".to_string(),
+                1_010_023,
+                false
+            )]
+        );
+        assert_eq!(message_ids(&with), [1_010_004]);
+        let node = with["ui"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["attributes"]["name"] == "address")
+            .unwrap();
+        assert_eq!(node["attributes"]["value"], "ann@example.com");
+        assert_eq!(
+            node["meta"]["label"]["context"],
+            json!({ "address": "ann@example.com", "channel": "email" })
+        );
+        assert_eq!(
+            node["meta"]["label"]["text"],
+            "Send code to ann@example.com"
+        );
     }
 
     #[test]
@@ -1799,6 +1988,7 @@ mod tests {
                 totp: false,
                 lookup: true,
                 key: Some(OPTIONS),
+                code: None,
             }),
         );
         let trigger = node(&doc, "webauthn_login_trigger");

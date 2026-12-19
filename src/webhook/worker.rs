@@ -13,6 +13,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use futures_util::StreamExt;
+use reqwest::header::{CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue};
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::IdentityImpl;
@@ -20,7 +21,82 @@ use crate::db::DbPool;
 use crate::db_interact;
 use crate::schema::webhook_outbox;
 
-use super::outbox::{OutboxRow, reconcile_pending, state};
+use super::outbox::{OutboxRow, kind, reconcile_pending, state};
+
+/// The auth headers of the configured hook a queued row's `hook_ref` names, or `None` when no
+/// hook has that ref.
+pub type HookAuth = Arc<dyn Fn(&str) -> Option<HeaderMap> + Send + Sync>;
+
+/// One operator hook call, sent as Kratos's `web_hook` sends it.
+pub(crate) struct HookCall<'a> {
+    pub(crate) method: &'a reqwest::Method,
+    pub(crate) url: &'a str,
+    /// Configured static headers.
+    pub(crate) headers: &'a [(String, String)],
+    pub(crate) auth: &'a HeaderMap,
+    /// Same on every attempt of one call.
+    pub(crate) trigger_id: &'a str,
+    pub(crate) body: &'a str,
+}
+
+impl HookCall<'_> {
+    /// One attempt: the static headers, then auth, then `Content-Type: application/json` and the
+    /// `Ory-Webhook-*` ids. The caller sets the timeout.
+    pub(crate) fn request(
+        &self,
+        client: &reqwest::Client,
+        request_id: &str,
+    ) -> Result<reqwest::RequestBuilder, String> {
+        let mut map = HeaderMap::new();
+        for (name, value) in self.headers {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| format!("header {name:?} is not a valid name"))?;
+            let value = HeaderValue::from_str(value)
+                .map_err(|_| format!("header {name} has an invalid value"))?;
+            map.insert(name, value);
+        }
+        for (name, value) in self.auth {
+            let mut value = match map.get(COOKIE) {
+                // Go's `AddCookie` joins a second cookie into the one header.
+                Some(cookie) if name == COOKIE => {
+                    HeaderValue::from_bytes(&[cookie.as_bytes(), b"; ", value.as_bytes()].concat())
+                        .map_err(|_| "the cookie header has an invalid value".to_string())?
+                }
+                _ => value.clone(),
+            };
+            value.set_sensitive(true);
+            map.insert(name.clone(), value);
+        }
+        map.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        for (name, id) in [
+            ("ory-webhook-trigger-id", self.trigger_id),
+            ("ory-webhook-request-id", request_id),
+        ] {
+            let id = HeaderValue::from_str(id).map_err(|_| format!("{name} is not valid"))?;
+            map.insert(HeaderName::from_static(name), id);
+        }
+        let req = client.request(self.method.clone(), self.url).headers(map);
+        // Kratos sends the body with every method but TRACE.
+        Ok(if *self.method == reqwest::Method::TRACE {
+            req
+        } else {
+            req.body(self.body.to_owned())
+        })
+    }
+}
+
+/// A transport error with its causes and without the URL, which may carry userinfo.
+pub(crate) fn transport_error(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut msg = format!("transport: {e}");
+    let mut source = std::error::Error::source(&e);
+    while let Some(s) = source {
+        msg.push_str(": ");
+        msg.push_str(&s.to_string());
+        source = s.source();
+    }
+    msg
+}
 
 /// Heartbeat handle for the webhook worker. Exposes the unix-seconds
 /// timestamp of the worker's last completed tick; `/readyz` reads this to
@@ -114,10 +190,11 @@ pub fn spawn_reconcile(
 /// awaited by `app::run` after the listeners stop so an in-flight drain
 /// finishes its bookkeeping. `drain_once` propagates errors via `anyhow`
 /// and its callees never panic, so a failed tick is logged and the
-/// supervisor keeps looping.
+/// supervisor keeps looping. `hooks` resolves operator hook rows; without it they go to `DEAD`.
 pub fn spawn_worker(
     db: DbPool,
     cfg: crate::config::WebhookConfig,
+    hooks: Option<HookAuth>,
     shutdown: CancellationToken,
 ) -> (WorkerHandle, tokio::task::JoinHandle<()>) {
     // Shared guarded client: no redirects (a 302 to an internal address
@@ -136,7 +213,7 @@ pub fn spawn_worker(
                 tracing::info!("webhook worker: shutdown received, exiting");
                 break;
             }
-            let again = match drain_once(&db, &http, &cfg).await {
+            let again = match drain_once(&db, &http, hooks.as_ref(), &cfg).await {
                 Ok(d) => redrain_immediately(d),
                 Err(e) => {
                     tracing::warn!(error = %e, "webhook worker tick failed");
@@ -169,11 +246,11 @@ const DRAIN_BATCH: usize = 32;
 
 /// What one drain pass saw.
 #[derive(Clone, Copy, Debug)]
-struct Drained {
+pub(crate) struct Drained {
     /// Candidate rows fetched.
-    fetched: usize,
+    pub(crate) fetched: usize,
     /// Rows this worker actually claimed.
-    claimed: usize,
+    pub(crate) claimed: usize,
 }
 
 /// A full batch suggests more backlog, so drain again without sleeping, but
@@ -183,9 +260,11 @@ fn redrain_immediately(d: Drained) -> bool {
     d.fetched >= DRAIN_BATCH && d.claimed > 0
 }
 
-async fn drain_once(
+/// `http` delivers SET rows; hook rows use the unguarded client.
+pub(crate) async fn drain_once(
     db: &DbPool,
     http: &reqwest::Client,
+    hooks: Option<&HookAuth>,
     cfg: &crate::config::WebhookConfig,
 ) -> anyhow::Result<Drained> {
     let now = crate::db::now_rfc3339();
@@ -203,7 +282,7 @@ async fn drain_once(
 
     const DRAIN_CONCURRENCY: usize = 6;
     let claimed = futures_util::stream::iter(candidates)
-        .map(|row| process_outbox_row(db.clone(), http.clone(), row, cfg.clone()))
+        .map(|row| process_outbox_row(db.clone(), http.clone(), row, hooks.cloned(), cfg.clone()))
         .buffer_unordered(DRAIN_CONCURRENCY)
         .filter(|claimed| std::future::ready(*claimed))
         .count()
@@ -218,11 +297,12 @@ async fn process_outbox_row(
     db: DbPool,
     http: reqwest::Client,
     row: OutboxRow,
+    hooks: Option<HookAuth>,
     cfg: crate::config::WebhookConfig,
 ) -> bool {
     match try_claim(&db, &row, &cfg).await {
         Ok(true) => {
-            deliver(&db, &http, row, &cfg).await;
+            deliver(&db, &http, row, hooks.as_ref(), &cfg).await;
             true
         }
         Ok(false) => false,
@@ -266,17 +346,33 @@ async fn deliver(
     db: &DbPool,
     http: &reqwest::Client,
     row: OutboxRow,
+    hooks: Option<&HookAuth>,
     cfg: &crate::config::WebhookConfig,
 ) {
+    let outcome = if row.kind == kind::HOOK {
+        deliver_hook(&row, hooks).await
+    } else {
+        deliver_set(http, &row).await
+    };
+
+    if let Err(e) = record_outcome(db, &row, outcome, cfg).await {
+        // The claim lease expires and `max_age_hours` ageing eventually
+        // DEADs the row, so a failed bookkeeping write is recoverable on a
+        // later tick — log and move on.
+        tracing::error!(error = %e, row_id = %row.id, "webhook bookkeeping failed");
+    }
+}
+
+async fn deliver_set(http: &reqwest::Client, row: &OutboxRow) -> DeliveryOutcome {
     // Re-check the stored target: a URL written straight to the Hydra client's
     // metadata never passed the admin form's guard. The reasons
     // `validate_webhook_url` returns never echo the URL, so a rejected target
     // can't carry userinfo into `last_error` (rendered on /admin/webhooks).
-    let outcome = match super::validate::validate_webhook_url(&row.url) {
+    match super::validate::validate_webhook_url(&row.url) {
         Err(reason) => {
             tracing::warn!(
                 row_id = %row.id,
-                client_id = %row.client_id,
+                client_id = row.client_id.as_deref(),
                 reason = %reason,
                 "webhook target rejected before send"
             );
@@ -301,19 +397,58 @@ async fn deliver(
                 Err(e) => DeliveryOutcome::Failure(format!("transport: {e}")),
             }
         }
-    };
+    }
+}
 
-    if let Err(e) = record_outcome(db, &row, outcome, cfg).await {
-        // The claim lease expires and `max_age_hours` ageing eventually
-        // DEADs the row, so a failed bookkeeping write is recoverable on a
-        // later tick — log and move on.
-        tracing::error!(error = %e, row_id = %row.id, "webhook bookkeeping failed");
+/// An operator hook row, sent to its configured target as stored: the hook URLs are operator
+/// config, so private and loopback targets are allowed and `validate_webhook_url` is skipped.
+async fn deliver_hook(row: &OutboxRow, hooks: Option<&HookAuth>) -> DeliveryOutcome {
+    let Some(auth) = hooks
+        .zip(row.hook_ref.as_deref())
+        .and_then(|(resolve, hook_ref)| resolve(hook_ref))
+    else {
+        return DeliveryOutcome::Dead(
+            "hook is no longer configured: no [[identity.hooks]] entry has this row's flow, when, \
+             url, method and methods"
+                .into(),
+        );
+    };
+    let method = row
+        .method
+        .as_deref()
+        .and_then(|m| reqwest::Method::from_bytes(m.as_bytes()).ok());
+    let headers = row.headers.as_deref().map_or(Ok(Default::default()), |h| {
+        serde_json::from_str::<std::collections::BTreeMap<String, String>>(h)
+    });
+    let (Some(method), Ok(headers)) = (method, headers) else {
+        return DeliveryOutcome::Dead("stored method or headers are not valid".into());
+    };
+    let headers: Vec<(String, String)> = headers.into_iter().collect();
+    let call = HookCall {
+        method: &method,
+        url: &row.url,
+        headers: &headers,
+        auth: &auth,
+        trigger_id: &row.event_id,
+        body: &row.payload,
+    };
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let req = match call.request(crate::outbound::client(true), &request_id) {
+        Ok(req) => req,
+        Err(e) => return DeliveryOutcome::Dead(e),
+    };
+    match req.timeout(DELIVERY_TIMEOUT).send().await {
+        Ok(resp) if resp.status().is_success() => DeliveryOutcome::Success,
+        Ok(resp) => DeliveryOutcome::Failure(format!("HTTP {}", resp.status())),
+        Err(e) => DeliveryOutcome::Failure(transport_error(e)),
     }
 }
 
 enum DeliveryOutcome {
     Success,
     Failure(String),
+    /// Fails for good, without the retries.
+    Dead(String),
 }
 
 async fn record_outcome(
@@ -322,7 +457,7 @@ async fn record_outcome(
     outcome: DeliveryOutcome,
     cfg: &crate::config::WebhookConfig,
 ) -> anyhow::Result<()> {
-    match outcome {
+    let (err, dead) = match outcome {
         DeliveryOutcome::Success => {
             let now = crate::db::now_rfc3339();
             let id = row.id.clone();
@@ -340,65 +475,64 @@ async fn record_outcome(
                 action = "webhook.delivered",
                 row_id = %row.id,
                 event_id = %row.event_id,
-                client_id = %row.client_id,
+                client_id = row.client_id.as_deref(),
                 attempts = row.attempts + 1,
                 "webhook delivered"
             );
+            return Ok(());
         }
-        DeliveryOutcome::Failure(err) => {
-            let attempts = row.attempts + 1;
-            let exhausted = attempts >= cfg.max_attempts
-                || aged_out(&row.id, &row.created_at, cfg.max_age_hours);
-            let id = row.id.clone();
-            if exhausted {
-                let err_for_db = err.clone();
-                db_interact!(db, |conn| {
-                    diesel::update(webhook_outbox::table.filter(webhook_outbox::id.eq(&id)))
-                        .set((
-                            webhook_outbox::state.eq(state::DEAD),
-                            webhook_outbox::attempts.eq(attempts),
-                            webhook_outbox::last_error.eq(Some(err_for_db)),
-                        ))
-                        .execute(conn)
-                })?;
-                tracing::warn!(
-                    action = "webhook.dead_lettered",
-                    row_id = %row.id,
-                    event_id = %row.event_id,
-                    client_id = %row.client_id,
-                    attempts,
-                    error = %err,
-                    "webhook dead-lettered"
-                );
-            } else {
-                let next = crate::db::rfc3339(
-                    Utc::now()
-                        + chrono::Duration::seconds(backoff_seconds(
-                            attempts,
-                            cfg.backoff_cap_seconds,
-                        )),
-                );
-                let err_for_db = err.clone();
-                let next_for_log = next.clone();
-                db_interact!(db, |conn| {
-                    diesel::update(webhook_outbox::table.filter(webhook_outbox::id.eq(&id)))
-                        .set((
-                            webhook_outbox::attempts.eq(attempts),
-                            webhook_outbox::next_attempt_at.eq(&next),
-                            webhook_outbox::last_error.eq(Some(err_for_db)),
-                        ))
-                        .execute(conn)
-                })?;
-                tracing::info!(
-                    action = "webhook.retry_scheduled",
-                    row_id = %row.id,
-                    attempts,
-                    next_attempt_at = %next_for_log,
-                    error = %err,
-                    "webhook retry scheduled"
-                );
-            }
-        }
+        DeliveryOutcome::Failure(err) => (err, false),
+        DeliveryOutcome::Dead(err) => (err, true),
+    };
+    let attempts = row.attempts + 1;
+    let exhausted = dead
+        || attempts >= cfg.max_attempts
+        || aged_out(&row.id, &row.created_at, cfg.max_age_hours);
+    let id = row.id.clone();
+    if exhausted {
+        let err_for_db = err.clone();
+        db_interact!(db, |conn| {
+            diesel::update(webhook_outbox::table.filter(webhook_outbox::id.eq(&id)))
+                .set((
+                    webhook_outbox::state.eq(state::DEAD),
+                    webhook_outbox::attempts.eq(attempts),
+                    webhook_outbox::last_error.eq(Some(err_for_db)),
+                ))
+                .execute(conn)
+        })?;
+        tracing::warn!(
+            action = "webhook.dead_lettered",
+            row_id = %row.id,
+            event_id = %row.event_id,
+            client_id = row.client_id.as_deref(),
+            attempts,
+            error = %err,
+            "webhook dead-lettered"
+        );
+    } else {
+        let next = crate::db::rfc3339(
+            Utc::now()
+                + chrono::Duration::seconds(backoff_seconds(attempts, cfg.backoff_cap_seconds)),
+        );
+        let err_for_db = err.clone();
+        let next_for_log = next.clone();
+        db_interact!(db, |conn| {
+            diesel::update(webhook_outbox::table.filter(webhook_outbox::id.eq(&id)))
+                .set((
+                    webhook_outbox::attempts.eq(attempts),
+                    webhook_outbox::next_attempt_at.eq(&next),
+                    webhook_outbox::last_error.eq(Some(err_for_db)),
+                ))
+                .execute(conn)
+        })?;
+        tracing::info!(
+            action = "webhook.retry_scheduled",
+            row_id = %row.id,
+            attempts,
+            next_attempt_at = %next_for_log,
+            error = %err,
+            "webhook retry scheduled"
+        );
     }
     Ok(())
 }
@@ -443,6 +577,200 @@ fn backoff_seconds(attempt: i32, cap_secs: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::super::test_receiver::{Receiver, Reply};
+    use super::super::{find_by_id, insert_test_hook_row, requeue_dead};
+
+    /// Resolves the ref `"ref"`, which [`insert_test_hook_row`] writes, to a bearer token.
+    fn resolver() -> HookAuth {
+        Arc::new(|hook_ref| {
+            (hook_ref == "ref").then(|| {
+                let mut map = HeaderMap::new();
+                map.insert(
+                    reqwest::header::AUTHORIZATION,
+                    HeaderValue::from_static("Bearer hook-token"),
+                );
+                map
+            })
+        })
+    }
+
+    async fn drain(db: &DbPool, hooks: Option<&HookAuth>) -> Drained {
+        let cfg = crate::config::WebhookConfig::default();
+        drain_once(db, crate::outbound::client(false), hooks, &cfg)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_hook_row_without_its_hook_goes_dead_at_once() {
+        let db = crate::db::test_pool().await;
+        let unresolved: HookAuth = Arc::new(|_| None);
+        for hooks in [None, Some(&unresolved)] {
+            let id = insert_test_hook_row(&db, state::CONFIRMED, "t", "http://127.0.0.1:9/h").await;
+            assert_eq!(drain(&db, hooks).await.claimed, 1);
+            let row = find_by_id(&db, &id).await.unwrap().unwrap();
+            assert_eq!((row.state.as_str(), row.attempts), (state::DEAD, 1));
+            assert!(
+                row.last_error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("hook is no longer configured")),
+                "{:?}",
+                row.last_error
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_loopback_target_is_delivered_for_a_hook_and_refused_for_a_set() {
+        let receiver = Receiver::start(Vec::new()).await;
+        let url = receiver.url("/target");
+        let db = crate::db::test_pool().await;
+        let key = super::super::SigningKey::ephemeral();
+        let issuers = super::super::SetIssuers {
+            set: "https://forseti.example.com",
+            subject: "https://forseti.example.com/hydra",
+        };
+        let event = uuid::Uuid::new_v4();
+        let target = super::super::WebhookTarget {
+            client_id: "rp".into(),
+            url: url.clone(),
+        };
+        let ids =
+            super::super::enqueue_pending(&db, &key, issuers, event, "u-1", Utc::now(), &[target])
+                .await
+                .unwrap();
+        let [set] = &ids[..] else {
+            panic!("one SET row");
+        };
+        super::super::confirm_event(&db, event).await.unwrap();
+        let hook = insert_test_hook_row(&db, state::CONFIRMED, "trigger-1", &url).await;
+
+        let hooks = resolver();
+        assert_eq!(drain(&db, Some(&hooks)).await.claimed, 2);
+
+        let set = find_by_id(&db, set).await.unwrap().unwrap();
+        assert_eq!(set.attempts, 1);
+        assert!(set.delivered_at.is_none());
+        assert!(
+            set.last_error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("rejected target URL: ")),
+            "{:?}",
+            set.last_error
+        );
+
+        let received = receiver.received();
+        let [r] = &received[..] else {
+            panic!("only the hook row is sent: {received:?}");
+        };
+        assert_eq!((r.method.as_str(), r.path.as_str()), ("POST", "/target"));
+        assert_eq!(r.body, r#"{"identity_id":"u-1"}"#);
+        let header = |name: &str| r.headers.get(name).and_then(|v| v.to_str().ok());
+        assert_eq!(header("authorization"), Some("Bearer hook-token"));
+        assert_eq!(header("content-type"), Some("application/json"));
+        assert_eq!(header("ory-webhook-trigger-id"), Some("trigger-1"));
+        assert!(header("ory-webhook-request-id").is_some());
+        assert_eq!(header("x-forseti-event"), None);
+        let hook = find_by_id(&db, &hook).await.unwrap().unwrap();
+        assert!(hook.delivered_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_hook_row_reaches_a_hostname_the_guarded_client_refuses() {
+        let receiver = Receiver::start_on_localhost(Vec::new()).await;
+        let url = receiver.url("/named");
+        let db = crate::db::test_pool().await;
+        let id = insert_test_hook_row(&db, state::CONFIRMED, "t", &url).await;
+        let hooks = resolver();
+        assert_eq!(drain(&db, Some(&hooks)).await.claimed, 1);
+        let row = find_by_id(&db, &id).await.unwrap().unwrap();
+        assert!(row.delivered_at.is_some(), "{:?}", row.last_error);
+        assert_eq!(receiver.received().len(), 1);
+
+        let guarded = crate::outbound::client(false).post(&url).send().await;
+        assert!(guarded.is_err(), "{guarded:?}");
+        assert_eq!(receiver.received().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_hook_row_retries_on_the_worker_schedule() {
+        let receiver = Receiver::start(vec![
+            Reply::status(503).header("Retry-After", "0").body("busy"),
+        ])
+        .await;
+        let db = crate::db::test_pool().await;
+        let id = insert_test_hook_row(&db, state::CONFIRMED, "t", &receiver.url("/h")).await;
+        // The helper's row is old enough to age out; a fresh one is retried.
+        let (fresh, now) = (id.clone(), crate::db::now_rfc3339());
+        let created_at = now.clone();
+        let reset = async {
+            Ok::<_, anyhow::Error>(db_interact!(db, |conn| {
+                diesel::update(webhook_outbox::table.filter(webhook_outbox::id.eq(&fresh)))
+                    .set(webhook_outbox::created_at.eq(&created_at))
+                    .execute(conn)
+            })?)
+        };
+        reset.await.unwrap();
+        let hooks = resolver();
+        drain(&db, Some(&hooks)).await;
+        let row = find_by_id(&db, &id).await.unwrap().unwrap();
+        assert_eq!(
+            (row.state.as_str(), row.attempts, row.last_error.as_deref()),
+            (state::CONFIRMED, 1, Some("HTTP 503 Service Unavailable"))
+        );
+        assert!(row.next_attempt_at > now);
+        assert_eq!(receiver.received().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_requeued_dead_hook_row_is_delivered() {
+        let receiver = Receiver::start(Vec::new()).await;
+        let db = crate::db::test_pool().await;
+        let id = insert_test_hook_row(&db, state::DEAD, "t", &receiver.url("/requeued")).await;
+        let hooks = resolver();
+        assert_eq!(drain(&db, Some(&hooks)).await.fetched, 0);
+        assert!(requeue_dead(&db, &id).await.unwrap());
+        assert_eq!(drain(&db, Some(&hooks)).await.claimed, 1);
+        let row = find_by_id(&db, &id).await.unwrap().unwrap();
+        assert!(row.delivered_at.is_some());
+        assert_eq!(receiver.received().len(), 1);
+    }
+
+    #[test]
+    fn a_hook_request_joins_an_auth_cookie_and_drops_an_invalid_header() {
+        let mut auth = HeaderMap::new();
+        auth.insert(COOKIE, HeaderValue::from_static("k=v"));
+        let headers = [
+            ("Cookie".to_string(), "a=b".to_string()),
+            ("Content-Type".to_string(), "text/plain".to_string()),
+        ];
+        let call = HookCall {
+            method: &reqwest::Method::TRACE,
+            url: "http://127.0.0.1:9/h",
+            headers: &headers,
+            auth: &auth,
+            trigger_id: "t",
+            body: "{}",
+        };
+        let req = call
+            .request(crate::outbound::client(true), "r")
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(req.headers()[COOKIE], "a=b; k=v");
+        assert!(req.headers()[COOKIE].is_sensitive());
+        assert_eq!(req.headers()[CONTENT_TYPE], "application/json");
+        assert!(req.body().is_none());
+
+        let bad = [("X-Bad".to_string(), "a\nb".to_string())];
+        let call = HookCall {
+            headers: &bad,
+            method: &reqwest::Method::POST,
+            ..call
+        };
+        assert!(call.request(crate::outbound::client(true), "r").is_err());
+    }
 
     #[test]
     fn redrains_only_after_a_full_batch_with_a_claim() {

@@ -29,7 +29,7 @@ async fn verification_code_flips_verified_status() {
     let user = register_test_user("verify").await;
 
     // Wait for the verification email to land.
-    let mail = wait_for_mailcrab(&user.email, "verify your account", Duration::from_secs(15))
+    let mail = wait_for_code_mail(&user.email, &[], Duration::from_secs(15))
         .await
         .expect("verification email arrived");
     let code = extract_code_from_email(&mail.body).expect("verification code in body");

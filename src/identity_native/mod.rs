@@ -2,10 +2,12 @@
 
 use std::sync::Arc;
 
+use axum::http::{HeaderMap, Method, Uri};
 use tokio::sync::{Notify, Semaphore};
 
-use crate::config::{AppConfig, IdentityConfig};
+use crate::config::{AppConfig, BrandConfig, IdentityConfig};
 use crate::db::DbPool;
+use crate::locale::LanguageIdentifier;
 use crate::rate_limit::KeyedQuota;
 use crate::seal;
 use crate::seal::random_bytes;
@@ -18,8 +20,10 @@ mod codes;
 mod errors;
 mod failures;
 mod flows;
+pub(crate) mod hooks;
 mod lookup;
 pub(crate) mod mail;
+pub(crate) mod mail_templates;
 pub(crate) mod maintenance;
 pub(crate) mod password;
 pub(crate) mod routes;
@@ -42,10 +46,8 @@ pub struct NativeBackend {
     self_url: String,
     /// `[self].url` is https: session cookies are `Secure` and `__Host-` prefixed.
     https: bool,
-    /// `[brand].name`, or Forseti: the issuer in authenticator apps and the site in notice mail.
+    /// `[brand].name`, or Forseti: the issuer in authenticator apps.
     site_name: String,
-    /// `[brand].support_email`, if set: the contact in the address-change notice.
-    support_email: Option<String>,
     keys: Keys,
     /// Operator cookie secrets; [`crate::signed_cookie::SignedCookie`] derives per-cookie keys from them.
     cookie_secret: Secrets,
@@ -61,6 +63,96 @@ pub struct NativeBackend {
     admin: crate::config::AdminConfig,
     /// `None` when `[self].url` is not a secure context; no WebAuthn is offered then.
     webauthn: Option<webauthn_rs::Webauthn>,
+    mail_templates: Arc<mail_templates::MailTemplates>,
+    hooks: Arc<hooks::Hooks>,
+}
+
+/// The request behind a flow step: the locale of mail it queues for an identity without a
+/// `preferred_language`, and the method, URL and headers a flow hook receives.
+#[derive(Debug)]
+pub(crate) struct RequestMeta {
+    pub(crate) locale: LanguageIdentifier,
+    pub(crate) method: String,
+    /// `[self].url` with the request's path and query.
+    pub(crate) url: String,
+    /// Lowercase names in request order, only those on `[identity].hook_header_allowlist`.
+    pub(crate) headers: Vec<(String, String)>,
+}
+
+impl RequestMeta {
+    pub(crate) fn new(
+        cfg: &AppConfig,
+        locale: LanguageIdentifier,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+    ) -> Self {
+        Self::of(
+            &cfg.self_.url,
+            &cfg.identity.hook_header_allowlist,
+            locale,
+            method,
+            uri,
+            headers,
+        )
+    }
+
+    fn of(
+        self_url: &str,
+        allowed: &[String],
+        locale: LanguageIdentifier,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+    ) -> Self {
+        let headers = headers
+            .iter()
+            .filter(|(name, _)| {
+                allowed
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(name.as_str()))
+            })
+            .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.to_string())))
+            .collect();
+        let path = uri.path_and_query().map_or("/", |p| p.as_str());
+        Self {
+            locale,
+            method: method.to_string(),
+            url: format!("{}{path}", self_url.trim_end_matches('/')),
+            headers,
+        }
+    }
+
+    /// An English `GET` without headers.
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        Self::with_locale("en")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_locale(tag: &str) -> Self {
+        Self {
+            locale: tag.parse().expect("test locale parses"),
+            method: "GET".to_string(),
+            url: "http://localhost:3000/".to_string(),
+            headers: Vec::new(),
+        }
+    }
+}
+
+/// `[brand].name`, or Forseti when it is blank.
+fn site_name(brand: &BrandConfig) -> &str {
+    let name = brand.name.trim();
+    if name.is_empty() { "Forseti" } else { name }
+}
+
+/// `[brand].support_email`, when it is set and not blank.
+fn support_email(brand: &BrandConfig) -> Option<&str> {
+    brand
+        .support_email
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
 }
 
 /// Keys each in-process attempt counter tracks at most; see [`KeyedQuota::bounded`] for a full map.
@@ -74,7 +166,7 @@ const SETTINGS_CHANGES: usize = 10;
 
 const ATTEMPT_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
-/// Codes mailed to one address per [`RECIPIENT_WINDOW`], verification and recovery together.
+/// Codes mailed to one address per [`RECIPIENT_WINDOW`], verification, recovery and sign-in together.
 const RECIPIENT_MAILS: usize = 5;
 
 const RECIPIENT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
@@ -171,21 +263,13 @@ impl NativeBackend {
         cookie_secret: &Secrets,
         hash_permits: Arc<Semaphore>,
     ) -> Self {
-        let brand = cfg.brand.name.trim();
-        let site_name = if brand.is_empty() { "Forseti" } else { brand };
+        let site_name = site_name(&cfg.brand);
         Self {
             db: db.clone(),
             settings: cfg.identity.clone(),
             self_url: cfg.self_.url.trim_end_matches('/').to_string(),
             https: cfg.self_.is_https(),
             site_name: site_name.to_string(),
-            support_email: cfg
-                .brand
-                .support_email
-                .as_deref()
-                .map(str::trim)
-                .filter(|e| !e.is_empty())
-                .map(str::to_string),
             keys: Keys::derive(cookie_secret),
             cookie_secret: cookie_secret.clone(),
             limiters: Limiters::new(&cfg.identity),
@@ -205,6 +289,14 @@ impl NativeBackend {
             .expect("[identity].oidc_providers is checked before the backend is built"),
             admin: cfg.admin.clone(),
             webauthn: webauthn::relying_party(&cfg.self_.url, site_name),
+            mail_templates: Arc::new(
+                mail_templates::MailTemplates::load(&cfg.identity, &cfg.brand)
+                    .expect("mail templates are checked before the backend is built"),
+            ),
+            hooks: Arc::new(
+                hooks::Hooks::load(&cfg.identity)
+                    .expect("[[identity.hooks]] is checked before the backend is built"),
+            ),
         }
     }
 
@@ -249,6 +341,43 @@ impl NativeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_meta_keeps_only_allowlisted_headers() {
+        let mut cfg = AppConfig::test_fixture();
+        assert_eq!(cfg.identity.hook_header_allowlist.len(), 17);
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("user-agent", "UA/1"),
+            ("cookie", "forseti_session=s"),
+            ("authorization", "Bearer t"),
+            ("accept-language", "de"),
+            ("accept-language", "fr;q=0.5"),
+            ("x-custom", "1"),
+        ] {
+            headers.append(name, value.parse().unwrap());
+        }
+        let uri: Uri = "/self-service/login?flow=f".parse().unwrap();
+        let de: LanguageIdentifier = "de".parse().unwrap();
+        let req = RequestMeta::new(&cfg, de.clone(), &Method::POST, &uri, &headers);
+        assert_eq!(req.locale, de);
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.url, "http://localhost:3000/self-service/login?flow=f");
+        let mut kept = req.headers;
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                ("accept-language".to_string(), "de".to_string()),
+                ("accept-language".to_string(), "fr;q=0.5".to_string()),
+                ("user-agent".to_string(), "UA/1".to_string()),
+            ]
+        );
+
+        cfg.identity.hook_header_allowlist = vec!["X-Custom".into()];
+        let req = RequestMeta::new(&cfg, de, &Method::GET, &uri, &headers);
+        assert_eq!(req.headers, [("x-custom".to_string(), "1".to_string())]);
+    }
 
     #[test]
     fn keys_use_their_labels_and_stay_out_of_debug() {

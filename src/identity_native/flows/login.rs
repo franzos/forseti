@@ -1,15 +1,18 @@
-//! Login submits: password or passkey sign-in, refresh of a signed-in session, and the second
-//! factor.
+//! Login submits: password, passkey or emailed-code sign-in, refresh of a signed-in session, and
+//! the second factor.
 
 use anyhow::{Result, anyhow};
 use diesel::prelude::*;
 use diesel::result::Error as DieselError;
 use webauthn_rs::prelude::AuthenticationResult;
 
+use super::completion::{self, Blocking, Gate};
+use super::verification::{address_problem, missing, request_code};
 use super::{FINISHED, FlowRecord, Submission, SubmitOutcome, Submitted};
 use crate::argon2_pool::HashError;
 use crate::audit::{AuditEvent, action, target_kind};
-use crate::backend::identity::Aal;
+use crate::backend::identity::{Aal, FlowKind};
+use crate::identity_native::codes::Purpose;
 use crate::identity_native::failures::{self, Charge, Factor};
 use crate::identity_native::lookup::{self, LookupConfig};
 use crate::identity_native::password::{self, PasswordConfig};
@@ -19,7 +22,7 @@ use crate::identity_native::store::{self, IdentityRow};
 use crate::identity_native::totp::{self, TotpConfig};
 use crate::identity_native::ui::Message;
 use crate::identity_native::webauthn::{self, Refusal, Slot};
-use crate::identity_native::{NativeBackend, errors};
+use crate::identity_native::{NativeBackend, RequestMeta, errors, hooks};
 use crate::schema::{identities, identity_credentials, identity_flows, identity_sessions};
 use crate::serialized_txn;
 
@@ -37,6 +40,10 @@ const INVALID_TOTP: (u64, &str) = (
     "The provided authentication code is invalid, please try again.",
 );
 const INVALID_LOOKUP: (u64, &str) = (4_000_016, "The backup recovery code is not valid.");
+const INVALID_LOGIN_CODE: (u64, &str) = (
+    4_010_008,
+    "The login code is invalid or has already been used. Please try again.",
+);
 const NO_STRATEGY: (u64, &str) = (
     4_010_002,
     "Could not find a strategy to log you in with. Did you fill out the form correctly?",
@@ -69,8 +76,10 @@ pub(super) async fn submit(backend: &NativeBackend, mut s: Submission<'_>) -> Re
     s.flow.clear_messages();
     let form = s.form;
     let passkey = form.get("passkey_login").filter(|v| !v.is_empty());
+    let code = backend.settings.code_passwordless_enabled && form.get("method") == Some("code");
     match (s.session.take(), passkey) {
         (None, Some(response)) => passkey_login(backend, s, response).await,
+        (None, None) if code => code_login(backend, s).await,
         (None, None) => password_login(backend, s).await,
         (Some(session), Some(response)) if s.flow.row.refresh != 0 => {
             refresh_passkey(backend, s, session, response).await
@@ -336,7 +345,28 @@ async fn password_login(backend: &NativeBackend, mut s: Submission<'_>) -> Resul
         let event = failed_event(&s.flow, Some(&row), "password", reason);
         return reject(backend, s.flow, message, vec![event]).await;
     }
-    let issued = issue_after_password(backend, &mut s.flow, &row.id, version, s.device).await;
+    let (session, issued) = backend.new_session(&row.id, "password", None, s.device)?;
+    let req = s.req;
+    let ctx = |flow: &_| hooks::ctx::after(flow, req, &row, Some(&session));
+    let gate = completion::blocking(
+        backend,
+        &mut s.flow,
+        FlowKind::Login,
+        "password",
+        Blocking::All,
+        ctx,
+    )
+    .await;
+    // The password was right: a hook's refusal or error is no failed attempt.
+    if !matches!(gate, Ok(Gate::Open | Gate::Passed))
+        && let Some(charge) = &charge
+    {
+        failures::record_success(&backend.db, charge).await?;
+    }
+    if let Gate::Stopped(stop) = gate? {
+        return Ok(stop);
+    }
+    let issued = issue_after_password(backend, &mut s.flow, version, session.clone(), issued).await;
     // A stale read verified the old hash: neither a failure nor a success.
     let issued = settle(backend, charge, issued, |i| {
         (!matches!(i, PasswordSession::Stale)).then_some(true)
@@ -350,12 +380,158 @@ async fn password_login(backend: &NativeBackend, mut s: Submission<'_>) -> Resul
             return reject(backend, s.flow, INVALID_CREDENTIALS, vec![event]).await;
         }
     };
+    completion::queue(backend, &s.flow.row, FlowKind::Login, "password", ctx).await;
     let event = login_event(&s.flow, &row, &issued.id, "password");
     Ok(signed_in(
         return_to(&s.flow),
         vec![backend.session_set_cookie(&issued.token)],
         vec![event],
     ))
+}
+
+/// `method=code`: an `identifier` asks for a sign-in code and is answered the same whatever the
+/// address ([`request_code`]); a `code` signs its identity in at AAL1 with method `code`.
+async fn code_login(backend: &NativeBackend, mut s: Submission<'_>) -> Result<Submitted> {
+    let code = s.form.get("code").map(str::trim).unwrap_or_default();
+    if !code.is_empty() && s.form.get("resend").is_none() {
+        return check_login_code(backend, s.flow, code, s.device, s.req).await;
+    }
+    let identifier = s.form.get("identifier").map(str::trim).unwrap_or_default();
+    let problem = if identifier.is_empty() {
+        Some(missing("identifier"))
+    } else {
+        address_problem(identifier)
+    };
+    if let Some(problem) = problem {
+        s.flow.set_state("choose_method");
+        s.flow.ctx.identifier =
+            (identifier.chars().count() <= store::EMAIL_MAX_CHARS).then(|| identifier.to_string());
+        s.flow.add_node_message("identifier", problem);
+        return page(backend, s.flow, Vec::new()).await;
+    }
+    request_code(
+        backend,
+        &mut s.flow,
+        identifier,
+        Purpose::Login,
+        Some(s.req),
+    )
+    .await?;
+    page(backend, s.flow, Vec::new()).await
+}
+
+async fn check_login_code(
+    backend: &NativeBackend,
+    flow: FlowRecord,
+    code: &str,
+    device: Device<'_>,
+    req: &RequestMeta,
+) -> Result<Submitted> {
+    let Some(row) = use_login_code(backend, &flow.row.id, code).await? else {
+        let event = failed_event(&flow, None, "code", "invalid_code");
+        return reject(backend, flow, INVALID_LOGIN_CODE, vec![event]).await;
+    };
+    let used = Used::Address(row.email_norm.clone());
+    sign_in(backend, flow, row, "code", used, device, req).await
+}
+
+/// The credential a sign-in or step-up just used; after a blocking hook passed it must still be
+/// the identity's.
+enum Used {
+    /// The verified address a code was mailed to, normalised.
+    Address(String),
+    /// A WebAuthn key row.
+    Key(String),
+    /// A credential kind: `totp` or `lookup_secret`.
+    Credential(&'static str),
+}
+
+/// Whether `identity_id` still holds what `used` names.
+async fn still_held(backend: &NativeBackend, identity_id: &str, used: &Used) -> Result<bool> {
+    Ok(match used {
+        Used::Address(address) => store::row_by_id(&backend.db, identity_id)
+            .await?
+            .is_some_and(|r| r.email_verified_at.is_some() && &r.email_norm == address),
+        Used::Key(id) => keys::of_identity(&backend.db, identity_id)
+            .await?
+            .iter()
+            .any(|k| &k.id == id),
+        Used::Credential(kind) => store::credential(&backend.db, identity_id, kind)
+            .await?
+            .is_some(),
+    })
+}
+
+/// Finish `flow` and sign `row` in at AAL1 with `method`, its credential `used` checked: the login
+/// hooks see the session before it is stored. After a hook passed, the identity must still be
+/// active with a verified address and hold `used`.
+async fn sign_in(
+    backend: &NativeBackend,
+    mut flow: FlowRecord,
+    row: IdentityRow,
+    method: &str,
+    used: Used,
+    device: Device<'_>,
+    req: &RequestMeta,
+) -> Result<Submitted> {
+    let (session, issued) = backend.new_session(&row.id, method, None, device)?;
+    let ctx = |flow: &_| hooks::ctx::after(flow, req, &row, Some(&session));
+    let gate = completion::blocking(
+        backend,
+        &mut flow,
+        FlowKind::Login,
+        method,
+        Blocking::All,
+        ctx,
+    );
+    match gate.await? {
+        Gate::Stopped(stop) => return Ok(stop),
+        Gate::Passed => {
+            let now = store::row_by_id(&backend.db, &row.id).await?;
+            if !now.is_some_and(|r| store::is_active(&r) && r.email_verified_at.is_some()) {
+                let event = failed_event(&flow, Some(&row), method, "invalid_credentials");
+                return reject(backend, flow, INVALID_CREDENTIALS, vec![event]).await;
+            }
+            if !still_held(backend, &row.id, &used).await? {
+                return Ok(expired());
+            }
+        }
+        Gate::Open => {}
+    }
+    if !flow.finish(&backend.db).await? {
+        return Ok(expired());
+    }
+    session::insert(&backend.db, session.clone()).await?;
+    completion::queue(backend, &flow.row, FlowKind::Login, method, ctx).await;
+    let event = login_event(&flow, &row, &issued.id, method);
+    Ok(signed_in(
+        return_to(&flow),
+        vec![backend.session_set_cookie(&issued.token)],
+        vec![event],
+    ))
+}
+
+/// Spend one guess on the sign-in code of flow `flow_id`; the identity it was mailed to when
+/// `code` matches and that identity is still active and holds the address, verified. A wrong code
+/// costs only the code's attempts and its address's `code_guesses` budget.
+pub(super) async fn use_login_code(
+    backend: &NativeBackend,
+    flow_id: &str,
+    code: &str,
+) -> Result<Option<IdentityRow>> {
+    let Some(used) = backend.use_code(flow_id, Purpose::Login, code).await? else {
+        return Ok(None);
+    };
+    let Some(identity_id) = used.identity_id else {
+        return Ok(None);
+    };
+    Ok(store::row_by_id(&backend.db, &identity_id)
+        .await?
+        .filter(|row| {
+            store::is_active(row)
+                && row.email_verified_at.is_some()
+                && row.email_norm == used.address
+        }))
 }
 
 /// How [`issue_after_password`] ended; nothing is written unless `Issued`.
@@ -367,24 +543,16 @@ enum PasswordSession {
     FlowUsed,
 }
 
-/// Finish `flow` and issue the AAL1 password session under the identity row lock, while the
+/// Finish `flow` and store the AAL1 password `session` under the identity row lock, while the
 /// identity is active and its password credential is still at `version`, the one verified.
 async fn issue_after_password(
     backend: &NativeBackend,
     flow: &mut FlowRecord,
-    identity_id: &str,
     version: i32,
-    device: Device<'_>,
+    session: SessionRow,
+    issued: Issued,
 ) -> Result<PasswordSession> {
-    let (session, issued) = session::new_row(
-        identity_id,
-        "password",
-        None,
-        Aal::Aal1,
-        backend.session_lifespan(),
-        device,
-    )?;
-    let (id, flow_id) = (identity_id.to_string(), flow.row.id.clone());
+    let (id, flow_id) = (session.identity_id.clone(), flow.row.id.clone());
     let outcome = serialized_txn!(backend.db, Option<bool>, DieselError, |c| {
         if store::identity_lock(id.clone()).execute(c)? == 0 {
             return Ok(None);
@@ -506,18 +674,8 @@ async fn passkey_login(
         let event = failed_event(&s.flow, Some(&identity), "passkey", "address_not_verified");
         return reject(backend, s.flow, NOT_VERIFIED, vec![event]).await;
     }
-    if !s.flow.finish(&backend.db).await? {
-        return Ok(expired());
-    }
-    let issued = backend
-        .issue_session(&identity.id, "passkey", None, Aal::Aal1, s.device)
-        .await?;
-    let event = login_event(&s.flow, &identity, &issued.id, "passkey");
-    Ok(signed_in(
-        return_to(&s.flow),
-        vec![backend.session_set_cookie(&issued.token)],
-        vec![event],
-    ))
+    let used = Used::Key(row.id.clone());
+    sign_in(backend, s.flow, identity, "passkey", used, s.device, s.req).await
 }
 
 /// How [`verify_current_password`] ended.
@@ -697,9 +855,10 @@ async fn refresh_passkey(
 /// For an identity with TOTP or a security key, a TOTP code, an unused lookup code or one of its
 /// security keys raises the session to AAL2 and moves it to a new token. A filled `webauthn_login`
 /// picks the key whatever `method` says: the ceremony script submits the form without a button.
-/// Like the Ory build, a completed second factor writes no `auth.login` row of its own. A session
-/// already at AAL2 has nothing to prove: a code would only advance `authenticated_at`, standing in
-/// for the password a re-authentication needs.
+/// With `code_mfa_enabled`, `method=code` or Kratos's bare `address` submit goes to
+/// [`code_step_up`]. Like the Ory build, a completed second factor writes no `auth.login` row of
+/// its own. A session already at AAL2 has nothing to prove: a code would only advance
+/// `authenticated_at`, standing in for the password a re-authentication needs.
 async fn second_factor(
     backend: &NativeBackend,
     mut s: Submission<'_>,
@@ -708,12 +867,17 @@ async fn second_factor(
     if session.aal == Aal::Aal2.as_str() {
         return Ok(expired());
     }
+    let key_response = s.form.get("webauthn_login").filter(|v| !v.is_empty());
+    let asked = s.form.get("method").unwrap_or_default();
+    let code = asked == "code" || (asked.is_empty() && s.form.get("address").is_some());
+    if backend.settings.code_mfa_enabled && key_response.is_none() && code {
+        return code_step_up(backend, s, session).await;
+    }
     let identity_id = session.identity_id.clone();
-    if !store::keys::has_second_factor(&backend.db, &identity_id).await? {
+    if !store::keys::has_credential_second_factor(&backend.db, &identity_id).await? {
         return page(backend, s.flow, Vec::new()).await;
     }
-    let key_response = s.form.get("webauthn_login").filter(|v| !v.is_empty());
-    let method = match (key_response, s.form.get("method").unwrap_or_default()) {
+    let method = match (key_response, asked) {
         (Some(_), _) => "webauthn",
         (None, method @ ("totp" | "lookup_secret")) => method,
         _ => return reject(backend, s.flow, NO_STRATEGY, Vec::new()).await,
@@ -739,12 +903,14 @@ async fn second_factor(
             return reject(backend, s.flow, refused_factor(reason), vec![event]).await;
         }
     };
-    if let Some(response) = key_response {
+    let used = if let Some(response) = key_response {
         let used = use_key(backend, &mut s.flow, &identity_id, response).await;
-        let used = settle(backend, charge, used, |u| Some(u.is_ok())).await?;
-        if let Err(refusal) = used {
-            let event = failed_event(&s.flow, Some(&row), method, refusal.reason());
-            return reject(backend, s.flow, INVALID_CREDENTIALS, vec![event]).await;
+        match settle(backend, charge, used, |u| Some(u.is_ok())).await? {
+            Ok(key) => Used::Key(key),
+            Err(refusal) => {
+                let event = failed_event(&s.flow, Some(&row), method, refusal.reason());
+                return reject(backend, s.flow, INVALID_CREDENTIALS, vec![event]).await;
+            }
         }
     } else {
         let (field, invalid) = match method {
@@ -762,24 +928,98 @@ async fn second_factor(
             s.flow.add_node_message(field, error(invalid));
             return page(backend, s.flow, vec![event]).await;
         }
+        Used::Credential(if method == "totp" {
+            "totp"
+        } else {
+            "lookup_secret"
+        })
+    };
+    raise_to_aal2(backend, s.flow, &session, &row, method, used, s.req).await
+}
+
+/// `method=code` on a second-factor flow: a request mails a code to the session identity's
+/// verified address, never to one from the form; a `code` raises the session to AAL2 with method
+/// `code`. Wrong codes cost only the code's attempts and the address's `code_guesses` budget.
+async fn code_step_up(
+    backend: &NativeBackend,
+    mut s: Submission<'_>,
+    session: SessionRow,
+) -> Result<Submitted> {
+    let Some(row) = store::row_by_id(&backend.db, &session.identity_id).await? else {
+        return Ok(expired());
+    };
+    if !store::is_active(&row) || row.email_verified_at.is_none() {
+        return reject(backend, s.flow, NO_STRATEGY, Vec::new()).await;
     }
-    if !s.flow.finish(&backend.db).await? {
+    let code = s.form.get("code").map(str::trim).unwrap_or_default();
+    if code.is_empty() || s.form.get("resend").is_some() {
+        request_code(
+            backend,
+            &mut s.flow,
+            &row.email,
+            Purpose::Login,
+            Some(s.req),
+        )
+        .await?;
+        return page(backend, s.flow, Vec::new()).await;
+    }
+    let mailed_to_this_identity = use_login_code(backend, &s.flow.row.id, code)
+        .await?
+        .is_some_and(|used| used.id == row.id);
+    if !mailed_to_this_identity {
+        let event = failed_event(&s.flow, Some(&row), "code", "invalid_code");
+        return reject(backend, s.flow, INVALID_LOGIN_CODE, vec![event]).await;
+    }
+    let used = Used::Address(row.email_norm.clone());
+    raise_to_aal2(backend, s.flow, &session, &row, "code", used, s.req).await
+}
+
+/// Finish the second-factor `flow` and raise `session` of `row` to AAL2 with `method` on a new
+/// token. The login hooks see the raised session before it is stored.
+async fn raise_to_aal2(
+    backend: &NativeBackend,
+    mut flow: FlowRecord,
+    session: &SessionRow,
+    row: &IdentityRow,
+    method: &str,
+    used: Used,
+    req: &RequestMeta,
+) -> Result<Submitted> {
+    let raised = session::stepped(session, method, None, Aal::Aal2)?;
+    let ctx = |flow: &_| hooks::ctx::after(flow, req, row, Some(&raised));
+    let gate = completion::blocking(
+        backend,
+        &mut flow,
+        FlowKind::Login,
+        method,
+        Blocking::All,
+        ctx,
+    );
+    match gate.await? {
+        Gate::Stopped(stop) => return Ok(stop),
+        Gate::Passed if !still_held(backend, &row.id, &used).await? => return Ok(expired()),
+        Gate::Passed | Gate::Open => {}
+    }
+    if !flow.finish(&backend.db).await? {
         return Ok(expired());
     }
     let lifespan = backend.session_lifespan();
-    match session::step_up(&backend.db, &session, method, None, Aal::Aal2, lifespan).await? {
-        StepUp::Rotated(token, left) => Ok(signed_in(
-            return_to(&s.flow),
-            vec![session::set_cookie(&token, backend.https, left)],
-            Vec::new(),
-        )),
+    match session::step_up(&backend.db, session, method, None, Aal::Aal2, lifespan).await? {
+        StepUp::Rotated(token, left) => {
+            completion::queue(backend, &flow.row, FlowKind::Login, method, ctx).await;
+            Ok(signed_in(
+                return_to(&flow),
+                vec![session::set_cookie(&token, backend.https, left)],
+                Vec::new(),
+            ))
+        }
         // A concurrent step-up already rotated the token this browser now holds.
         StepUp::Superseded => {
             let raised = session::find_live(&backend.db, &session.id)
                 .await?
                 .is_some_and(|now| now.aal == Aal::Aal2.as_str());
             Ok(if raised {
-                signed_in(return_to(&s.flow), Vec::new(), Vec::new())
+                signed_in(return_to(&flow), Vec::new(), Vec::new())
             } else {
                 expired()
             })
@@ -844,7 +1084,7 @@ async fn use_key(
     flow: &mut FlowRecord,
     identity_id: &str,
     response: &str,
-) -> Result<Result<(), Refusal>> {
+) -> Result<Result<String, Refusal>> {
     let Some(rp) = backend.webauthn.as_ref() else {
         return Ok(Err(Refusal::Invalid));
     };
@@ -858,13 +1098,13 @@ async fn use_key(
 }
 
 /// Record the verified use `result` on its key's current row, which must be `identity_id`'s and
-/// of `kind`.
+/// of `kind`; the row's id.
 async fn record_use(
     backend: &NativeBackend,
     identity_id: &str,
     kind: KeyKind,
     result: &AuthenticationResult,
-) -> Result<Result<(), Refusal>> {
+) -> Result<Result<String, Refusal>> {
     // The ceremony holds the keys as they were when the page rendered.
     let row = keys::by_credential_id(&backend.db, result.cred_id().as_slice())
         .await?
@@ -872,7 +1112,7 @@ async fn record_use(
     let Some(row) = row else {
         return Ok(Err(Refusal::Invalid));
     };
-    Ok(applied(keys::apply_use(&backend.db, &row, result).await?))
+    Ok(applied(keys::apply_use(&backend.db, &row, result).await?).map(|()| row.id))
 }
 
 fn applied(used: KeyUsed) -> Result<(), Refusal> {
@@ -939,12 +1179,19 @@ mod tests {
 
     async fn start(backend: &NativeBackend, browser: &Browser, params: InitParams<'_>) -> String {
         match backend
-            .init_flow(FlowKind::Login, params, &browser.csrf, &browser.cookie())
+            .init_flow(
+                FlowKind::Login,
+                params,
+                &browser.csrf,
+                &browser.cookie(),
+                &crate::identity_native::RequestMeta::fixture(),
+            )
             .await
             .unwrap()
         {
             InitOutcome::Created(id) => id,
             InitOutcome::Redirect(to) => panic!("no flow, redirected to {to}"),
+            InitOutcome::Refused(refusal) => panic!("no flow, refused: {refusal:?}"),
         }
     }
 
@@ -961,7 +1208,15 @@ mod tests {
                 .collect(),
         );
         backend
-            .submit_flow(FlowKind::Login, id, &form, &browser.cookie(), true, DEVICE)
+            .submit_flow(
+                FlowKind::Login,
+                id,
+                &form,
+                &browser.cookie(),
+                true,
+                DEVICE,
+                &crate::identity_native::RequestMeta::fixture(),
+            )
             .await
             .unwrap()
     }
@@ -1024,7 +1279,7 @@ mod tests {
     fn location(done: &Submitted) -> &str {
         match &done.outcome {
             SubmitOutcome::Redirect { location, .. } => location,
-            SubmitOutcome::Page => panic!("expected a redirect"),
+            other => panic!("expected a redirect, got {other:?}"),
         }
     }
 
@@ -3033,5 +3288,464 @@ mod tests {
         for change in [Change::Password, Change::Recovery, Change::Removal] {
             login_across(crate::db::test_postgres_pool().await, change).await;
         }
+    }
+
+    fn code_sign_in() -> AppConfig {
+        let mut cfg = AppConfig::test_fixture();
+        cfg.identity.code_passwordless_enabled = true;
+        cfg
+    }
+
+    async fn ask_code(backend: &NativeBackend, browser: &Browser, id: &str, email: &str) {
+        let done = submit(
+            backend,
+            browser,
+            id,
+            &[("method", "code"), ("identifier", email)],
+        )
+        .await;
+        assert_eq!(done.outcome, SubmitOutcome::Page);
+        assert!(done.audit.is_empty());
+    }
+
+    async fn enter_code(
+        backend: &NativeBackend,
+        browser: &Browser,
+        id: &str,
+        code: &str,
+    ) -> Submitted {
+        submit(backend, browser, id, &[("method", "code"), ("code", code)]).await
+    }
+
+    /// Admits `quota` still has for `key`; spends them.
+    fn remaining(quota: &crate::rate_limit::KeyedQuota, key: &str) -> usize {
+        std::iter::from_fn(|| quota.admit(key).then_some(())).count()
+    }
+
+    #[tokio::test]
+    async fn a_mailed_code_signs_in_at_aal1_with_method_code() {
+        let (db, backend) = setup_with(code_sign_in()).await;
+        let identity = identity_with_password(&db, "ann@x.test", true).await;
+        let browser = Browser::new();
+        let id = start(
+            &backend,
+            &browser,
+            InitParams {
+                return_to: Some("/apps"),
+                ..InitParams::default()
+            },
+        )
+        .await;
+        ask_code(&backend, &browser, &id, " Ann@X.test ").await;
+        assert_eq!(
+            backend.load_flow(&id).await.unwrap().unwrap().row.state,
+            "sent_email"
+        );
+        let mail = backend.mailed("ann@x.test").await;
+        assert_eq!(mail.len(), 1);
+        assert!(!mail[0].body.contains("http"), "the mail carries no link");
+
+        let done = enter_code(&backend, &browser, &id, &mail[0].code).await;
+        assert_eq!(location(&done), "/apps");
+        let token = session_cookie(&done).expect("a session cookie");
+        let WhoamiOutcome::Ok(session) = whoami(&backend, &token).await else {
+            panic!("the new session is live");
+        };
+        assert_eq!(session.identity.unwrap().id, identity);
+        assert_eq!(session.authenticator_assurance_level, Some(Aal::Aal1));
+        let methods = session.authentication_methods.unwrap();
+        assert_eq!(methods.len(), 1);
+        assert_eq!(methods[0].method.as_deref(), Some("code"));
+        assert_eq!(methods[0].aal, Some(Aal::Aal1));
+        let audit = actions(&done);
+        assert_eq!(audit.len(), 1);
+        assert!(audit[0].contains("action: \"auth.login\""), "{}", audit[0]);
+        assert!(audit[0].contains("code"), "{}", audit[0]);
+
+        let again = send(
+            &backend,
+            &browser,
+            &id,
+            &[("method", "code"), ("code", &mail[0].code)],
+        )
+        .await;
+        assert!(
+            matches!(again, Dispatch::Expired),
+            "a spent flow: {again:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn five_wrong_codes_burn_the_sign_in_code_and_count_no_failure() {
+        use crate::identity_native::codes::CODE_ATTEMPTS;
+        use crate::identity_native::test_support::{sql, wrong_code};
+        use crate::schema::identity_auth_failures;
+
+        let (db, backend) = setup_with(code_sign_in()).await;
+        let identity = identity_with_password(&db, "bo@x.test", true).await;
+        let browser = Browser::new();
+        let id = start(&backend, &browser, InitParams::default()).await;
+        ask_code(&backend, &browser, &id, "bo@x.test").await;
+        let code = backend.mailed("bo@x.test").await.remove(0).code;
+        for _ in 0..CODE_ATTEMPTS {
+            let done = enter_code(&backend, &browser, &id, &wrong_code(&code)).await;
+            assert!(session_cookie(&done).is_none());
+            assert_eq!(messages(&backend, &id).await.0, [4_010_008]);
+        }
+        let done = enter_code(&backend, &browser, &id, &code).await;
+        assert!(session_cookie(&done).is_none(), "the code is burnt");
+        assert_eq!(messages(&backend, &id).await.0, [4_010_008]);
+
+        let owner = identity.clone();
+        let failures: i64 = sql(&db, move |c| {
+            identity_auth_failures::table
+                .filter(identity_auth_failures::identity_id.eq(&owner))
+                .count()
+                .get_result(c)
+        })
+        .await;
+        assert_eq!(failures, 0, "no lockout count");
+        assert_eq!(
+            remaining(&backend.limiters.second_factor, &identity),
+            crate::identity_native::SECOND_FACTOR_ATTEMPTS
+        );
+        assert_eq!(
+            remaining(
+                &backend.limiters.code_guesses,
+                &store::address_key("bo@x.test")
+            ),
+            crate::identity_native::CODE_GUESSES - CODE_ATTEMPTS as usize
+        );
+    }
+
+    #[tokio::test]
+    async fn unverified_inactive_and_unknown_addresses_get_no_sign_in_code() {
+        let (db, backend) = setup_with(code_sign_in()).await;
+        identity_with_password(&db, "new@x.test", false).await;
+        let off = identity_with_password(&db, "off@x.test", true).await;
+        store::set_state(&db, &off, IdentityState::Inactive)
+            .await
+            .unwrap();
+        for email in ["new@x.test", "off@x.test", "nobody@x.test"] {
+            let browser = Browser::new();
+            let id = start(&backend, &browser, InitParams::default()).await;
+            ask_code(&backend, &browser, &id, email).await;
+            let rec = backend.load_flow(&id).await.unwrap().unwrap();
+            assert_eq!(rec.row.state, "sent_email", "{email}");
+            assert!(backend.mailed(email).await.is_empty(), "{email}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_the_switch_code_sign_in_is_neither_offered_nor_accepted() {
+        let (db, backend) = setup().await;
+        identity_with_password(&db, "ann@x.test", true).await;
+        let browser = Browser::new();
+        let id = start(&backend, &browser, InitParams::default()).await;
+        let FlowFetch::Ok(flow) = backend
+            .get_flow(FlowKind::Login, &id, &browser.cookie())
+            .await
+            .unwrap()
+        else {
+            panic!("the flow is readable");
+        };
+        assert_eq!(flow.inputs("code").count(), 0);
+
+        let done = submit(
+            &backend,
+            &browser,
+            &id,
+            &[("method", "code"), ("identifier", "ann@x.test")],
+        )
+        .await;
+        assert_eq!(done.outcome, SubmitOutcome::Page);
+        assert_eq!(messages(&backend, &id).await.0, [4_010_002]);
+        assert!(backend.mailed("ann@x.test").await.is_empty());
+        let rec = backend.load_flow(&id).await.unwrap().unwrap();
+        assert_eq!(rec.row.state, "choose_method");
+
+        let (_, on) = setup_with(code_sign_in()).await;
+        let id = start(&on, &browser, InitParams::default()).await;
+        let FlowFetch::Ok(flow) = on
+            .get_flow(FlowKind::Login, &id, &browser.cookie())
+            .await
+            .unwrap()
+        else {
+            panic!("the flow is readable");
+        };
+        let offered: Vec<_> = flow
+            .inputs("code")
+            .map(|i| (i.name.as_str(), i.input_type.as_str()))
+            .collect();
+        assert_eq!(offered, [("method", "submit")]);
+    }
+
+    #[tokio::test]
+    async fn a_code_request_without_a_valid_address_stays_on_the_password_form() {
+        let (_, backend) = setup_with(code_sign_in()).await;
+        let browser = Browser::new();
+        let id = start(&backend, &browser, InitParams::default()).await;
+        for typed in ["", "not an address"] {
+            let done = submit(
+                &backend,
+                &browser,
+                &id,
+                &[("method", "code"), ("identifier", typed)],
+            )
+            .await;
+            assert_eq!(done.outcome, SubmitOutcome::Page);
+            let rec = backend.load_flow(&id).await.unwrap().unwrap();
+            assert_eq!(rec.row.state, "choose_method", "{typed:?}");
+            let (_, nodes) = messages(&backend, &id).await;
+            assert_eq!(nodes.len(), 1, "{typed:?}");
+            assert_eq!(nodes[0].0, "identifier");
+        }
+    }
+
+    fn code_mfa(passwordless: bool) -> AppConfig {
+        let mut cfg = AppConfig::test_fixture();
+        cfg.identity.code_mfa_enabled = true;
+        cfg.identity.code_passwordless_enabled = passwordless;
+        cfg
+    }
+
+    /// The `code` group of the flow as (name, type, value).
+    async fn code_group(
+        backend: &NativeBackend,
+        browser: &Browser,
+        id: &str,
+    ) -> Vec<(String, String, String)> {
+        let FlowFetch::Ok(flow) = backend
+            .get_flow(FlowKind::Login, id, &browser.cookie())
+            .await
+            .unwrap()
+        else {
+            panic!("the flow is readable");
+        };
+        flow.inputs("code")
+            .map(|i| (i.name.clone(), i.input_type.clone(), i.value.clone()))
+            .collect()
+    }
+
+    /// (method, aal) of the session behind `token`.
+    async fn methods_of(backend: &NativeBackend, token: &str) -> Vec<(String, Aal)> {
+        let WhoamiOutcome::Ok(session) = whoami(backend, token).await else {
+            panic!("the session is live at AAL2");
+        };
+        session
+            .authentication_methods
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.method.unwrap(), m.aal.unwrap()))
+            .collect()
+    }
+
+    /// Step `browser` up through `id` by the code mailed to `email`; the new session token.
+    async fn step_up_by_code(
+        backend: &NativeBackend,
+        browser: &Browser,
+        id: &str,
+        email: &str,
+    ) -> String {
+        let done = submit(backend, browser, id, &[("address", email)]).await;
+        assert_eq!(done.outcome, SubmitOutcome::Page);
+        assert_eq!(code_group(backend, browser, id).await[0].0, "method");
+        let code = backend
+            .mailed(email)
+            .await
+            .pop()
+            .expect("a mailed code")
+            .code;
+        let done = enter_code(backend, browser, id, &code).await;
+        assert!(done.audit.is_empty(), "the step-up writes no login row");
+        session_cookie(&done).expect("a new cookie")
+    }
+
+    #[tokio::test]
+    async fn a_password_session_steps_up_by_a_code_to_its_own_address() {
+        let (db, backend) = setup_with(code_mfa(false)).await;
+        identity_with_password(&db, "ann@x.test", true).await;
+        let mut browser = sign_in(&backend, "ann@x.test").await;
+        let aal1 = browser.session.clone().unwrap();
+        assert!(matches!(
+            whoami(&backend, &aal1).await,
+            WhoamiOutcome::InsufficientAal
+        ));
+        let id = start(&backend, &browser, aal2()).await;
+        assert_eq!(
+            code_group(&backend, &browser, &id).await,
+            [(
+                "address".to_string(),
+                "submit".to_string(),
+                "ann@x.test".to_string()
+            )]
+        );
+        assert!(
+            backend.mailed("ann@x.test").await.is_empty(),
+            "a page load mails nothing"
+        );
+
+        let token = step_up_by_code(&backend, &browser, &id, "ann@x.test").await;
+        assert!(matches!(whoami(&backend, &aal1).await, WhoamiOutcome::None));
+        assert_eq!(
+            methods_of(&backend, &token).await,
+            [
+                ("password".to_string(), Aal::Aal1),
+                ("code".to_string(), Aal::Aal2)
+            ]
+        );
+        browser.session = Some(token);
+        assert!(
+            matches!(
+                send(
+                    &backend,
+                    &browser,
+                    &id,
+                    &[("method", "code"), ("code", "x")]
+                )
+                .await,
+                Dispatch::Expired
+            ),
+            "the flow is spent"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_code_never_stands_in_for_the_step_up_code() {
+        let (db, backend) = setup_with(code_mfa(true)).await;
+        identity_with_password(&db, "duo@x.test", true).await;
+        let mut browser = Browser::new();
+        let first = start(&backend, &browser, InitParams::default()).await;
+        ask_code(&backend, &browser, &first, "duo@x.test").await;
+        let sign_in_code = backend.mailed("duo@x.test").await.remove(0).code;
+        let done = enter_code(&backend, &browser, &first, &sign_in_code).await;
+        browser.session = Some(session_cookie(&done).expect("signed in by code"));
+        let aal1 = browser.session.clone().unwrap();
+        assert!(matches!(
+            whoami(&backend, &aal1).await,
+            WhoamiOutcome::InsufficientAal
+        ));
+
+        let id = start(&backend, &browser, aal2()).await;
+        let done = enter_code(&backend, &browser, &id, &sign_in_code).await;
+        assert!(session_cookie(&done).is_none(), "the first factor's code");
+        assert_eq!(messages(&backend, &id).await.0, [4_010_008]);
+
+        let token = step_up_by_code(&backend, &browser, &id, "duo@x.test").await;
+        let mailed = backend.mailed("duo@x.test").await;
+        assert_eq!(mailed.len(), 2);
+        assert_ne!(mailed[1].code, sign_in_code);
+        assert_eq!(
+            methods_of(&backend, &token).await,
+            [
+                ("code".to_string(), Aal::Aal1),
+                ("code".to_string(), Aal::Aal2)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_step_up_code_goes_to_the_session_identity_whatever_the_form_names() {
+        let (db, backend) = setup_with(code_mfa(false)).await;
+        identity_with_password(&db, "ann@x.test", true).await;
+        identity_with_password(&db, "eve@x.test", true).await;
+        let browser = sign_in(&backend, "ann@x.test").await;
+        let id = start(&backend, &browser, aal2()).await;
+        submit(&backend, &browser, &id, &[("address", "eve@x.test")]).await;
+        submit(
+            &backend,
+            &browser,
+            &id,
+            &[
+                ("method", "code"),
+                ("identifier", "eve@x.test"),
+                ("resend", "code"),
+            ],
+        )
+        .await;
+        assert_eq!(backend.mailed("ann@x.test").await.len(), 2);
+        assert!(backend.mailed("eve@x.test").await.is_empty());
+        let rec = backend.load_flow(&id).await.unwrap().unwrap();
+        assert_eq!(rec.ctx.email.as_deref(), Some("ann@x.test"));
+    }
+
+    #[tokio::test]
+    async fn without_code_mfa_the_step_up_neither_offers_nor_takes_a_code() {
+        let (db, backend) = setup_with(code_sign_in()).await;
+        let identity = identity_with_password(&db, "t@x.test", true).await;
+        plant_totp(&backend, &identity).await;
+        let browser = sign_in(&backend, "t@x.test").await;
+        let id = start(&backend, &browser, aal2()).await;
+        assert!(code_group(&backend, &browser, &id).await.is_empty());
+        for fields in [
+            &[("method", "code")][..],
+            &[("address", "t@x.test")],
+            &[("method", "code"), ("code", "ABCDEFGH")],
+        ] {
+            let done = submit(&backend, &browser, &id, fields).await;
+            assert_eq!(done.outcome, SubmitOutcome::Page, "{fields:?}");
+            assert_eq!(messages(&backend, &id).await.0, [4_010_002], "{fields:?}");
+        }
+        assert!(backend.mailed("t@x.test").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn step_up_code_requests_stop_at_the_per_address_mail_limit() {
+        let (db, backend) = setup_with(code_mfa(false)).await;
+        identity_with_password(&db, "ann@x.test", true).await;
+        let browser = sign_in(&backend, "ann@x.test").await;
+        let id = start(&backend, &browser, aal2()).await;
+        for _ in 0..crate::identity_native::RECIPIENT_MAILS + 2 {
+            let done = submit(
+                &backend,
+                &browser,
+                &id,
+                &[("method", "code"), ("resend", "code")],
+            )
+            .await;
+            assert_eq!(done.outcome, SubmitOutcome::Page);
+        }
+        assert_eq!(
+            backend.mailed("ann@x.test").await.len(),
+            crate::identity_native::RECIPIENT_MAILS
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recovery_session_steps_up_by_code() {
+        let (db, backend) = setup_with(code_mfa(false)).await;
+        let identity = identity_with_password(&db, "rec@x.test", true).await;
+        let issued = backend
+            .issue_session(&identity, "code_recovery", None, Aal::Aal1, DEVICE)
+            .await
+            .unwrap();
+        let mut browser = Browser::new();
+        browser.session = Some(issued.token);
+        let id = start(&backend, &browser, aal2()).await;
+        let token = step_up_by_code(&backend, &browser, &id, "rec@x.test").await;
+        assert_eq!(
+            methods_of(&backend, &token).await,
+            [
+                ("code_recovery".to_string(), Aal::Aal1),
+                ("code".to_string(), Aal::Aal2)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_identity_without_a_verified_address_has_no_code_factor() {
+        let (db, backend) = setup_with(code_mfa(false)).await;
+        let identity = identity_with_password(&db, "new@x.test", false).await;
+        let issued = backend
+            .issue_session(&identity, "password", None, Aal::Aal1, DEVICE)
+            .await
+            .unwrap();
+        let mut browser = Browser::new();
+        browser.session = Some(issued.token);
+        let id = start(&backend, &browser, aal2()).await;
+        assert!(code_group(&backend, &browser, &id).await.is_empty());
+        submit(&backend, &browser, &id, &[("address", "new@x.test")]).await;
+        assert_eq!(messages(&backend, &id).await.0, [4_010_002]);
+        assert!(backend.mailed("new@x.test").await.is_empty());
     }
 }

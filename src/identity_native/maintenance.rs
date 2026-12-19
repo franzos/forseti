@@ -99,7 +99,13 @@ mod tests {
             .await
             .unwrap();
         backend
-            .send_code(&flow.row.id, Purpose::Verification, &identity, email)
+            .send_code(
+                &flow.row.id,
+                Purpose::Verification,
+                &identity,
+                email,
+                &crate::locale::default_locale(),
+            )
             .await
             .unwrap();
         let id = flow.row.id.clone();
@@ -154,8 +160,14 @@ mod tests {
 
     async fn mail_row(db: &DbPool, backend: &NativeBackend, email: &str, state: &str, age: i64) {
         let identity = identity_with_password(db, email, false).await;
-        let mut row =
-            backend.outbox_row(Purpose::Verification, Some(&identity), email, "f", "123456");
+        let mut row = backend.outbox_row(
+            Purpose::Verification,
+            Some(&identity),
+            email,
+            "f",
+            "123456",
+            &crate::locale::default_locale(),
+        );
         row.state = state.to_string();
         row.created_at = days_ago(age);
         sql(db, move |c| {

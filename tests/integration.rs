@@ -129,6 +129,14 @@ mod settings;
 #[path = "integration/upstream.rs"]
 mod upstream;
 
+#[cfg(feature = "identity-native")]
+#[path = "integration/native_codes.rs"]
+mod native_codes;
+
+#[cfg(feature = "identity-native")]
+#[path = "integration/native_saml_hooks.rs"]
+mod native_saml_hooks;
+
 #[path = "integration/verification.rs"]
 mod verification;
 

@@ -9,6 +9,7 @@ use sha2::Sha256;
 use subtle::{Choice, ConstantTimeEq};
 
 use super::{NativeBackend, random_bytes};
+use crate::locale::LanguageIdentifier;
 use crate::schema::{identity_codes, identity_mail_outbox};
 use crate::secrets::Secrets;
 use crate::signed_cookie::derive_subkey;
@@ -17,7 +18,7 @@ use crate::{db_interact, short_code};
 /// Guesses one code allows; the submit after the last one fails even with the right code.
 pub(super) const CODE_ATTEMPTS: i32 = 5;
 
-/// How long a verification or recovery code works.
+/// How long a verification, recovery or sign-in code works.
 pub(super) fn code_lifespan() -> chrono::Duration {
     chrono::Duration::minutes(15)
 }
@@ -27,6 +28,8 @@ pub(super) fn code_lifespan() -> chrono::Duration {
 pub(super) enum Purpose {
     Verification,
     Recovery,
+    /// Sign-in by a code mailed to a verified address, bound to the login flow.
+    Login,
 }
 
 impl Purpose {
@@ -34,11 +37,12 @@ impl Purpose {
         match self {
             Self::Verification => "verification",
             Self::Recovery => "recovery",
+            Self::Login => "login",
         }
     }
 
     pub(super) fn parse(s: &str) -> Option<Self> {
-        [Self::Verification, Self::Recovery]
+        [Self::Verification, Self::Recovery, Self::Login]
             .into_iter()
             .find(|p| p.as_str() == s)
     }
@@ -79,15 +83,16 @@ pub(super) struct UsedCode {
 
 impl NativeBackend {
     /// A fresh code for `purpose` on the flow, replacing the flow's earlier one, and the mail that
-    /// carries it to `recipient`, written in one transaction. Wakes the mail worker.
+    /// carries it to `recipient` in `locale`, written in one transaction. Wakes the mail worker.
     pub(super) async fn send_code(
         &self,
         flow_id: &str,
         purpose: Purpose,
         identity_id: &str,
         recipient: &str,
+        locale: &LanguageIdentifier,
     ) -> Result<()> {
-        self.store_code(flow_id, purpose, Some(identity_id), recipient, true)
+        self.store_code(flow_id, purpose, Some(identity_id), recipient, Some(locale))
             .await?;
         self.wake_mail();
         Ok(())
@@ -95,9 +100,20 @@ impl NativeBackend {
 
     /// [`send_code`](Self::send_code) for a provider sign-up: a verification code to `recipient`
     /// with no identity behind it yet.
-    pub(super) async fn send_signup_code(&self, flow_id: &str, recipient: &str) -> Result<()> {
-        self.store_code(flow_id, Purpose::Verification, None, recipient, true)
-            .await?;
+    pub(super) async fn send_signup_code(
+        &self,
+        flow_id: &str,
+        recipient: &str,
+        locale: &LanguageIdentifier,
+    ) -> Result<()> {
+        self.store_code(
+            flow_id,
+            Purpose::Verification,
+            None,
+            recipient,
+            Some(locale),
+        )
+        .await?;
         self.wake_mail();
         Ok(())
     }
@@ -111,7 +127,7 @@ impl NativeBackend {
         identity_id: &str,
         address: &str,
     ) -> Result<String> {
-        self.store_code(flow_id, purpose, Some(identity_id), address, false)
+        self.store_code(flow_id, purpose, Some(identity_id), address, None)
             .await
     }
 
@@ -123,10 +139,18 @@ impl NativeBackend {
         purpose: Purpose,
         identity_id: &str,
         recipient: &str,
+        locale: &LanguageIdentifier,
     ) -> MailedCode {
         let (code, row) = self.code_row(flow_id, purpose, Some(identity_id), recipient);
         MailedCode {
-            mail: self.outbox_row(purpose, Some(identity_id), recipient, flow_id, &code),
+            mail: self.outbox_row(
+                purpose,
+                Some(identity_id),
+                recipient,
+                flow_id,
+                &code,
+                locale,
+            ),
             code: row,
         }
     }
@@ -159,16 +183,18 @@ impl NativeBackend {
         (code, row)
     }
 
+    /// A fresh code on the flow, and with `mail` its mail in that locale.
     async fn store_code(
         &self,
         flow_id: &str,
         purpose: Purpose,
         identity_id: Option<&str>,
         recipient: &str,
-        mail: bool,
+        mail: Option<&LanguageIdentifier>,
     ) -> Result<String> {
         let (code, row) = self.code_row(flow_id, purpose, identity_id, recipient);
-        let mail = mail.then(|| self.outbox_row(purpose, identity_id, recipient, flow_id, &code));
+        let mail = mail
+            .map(|locale| self.outbox_row(purpose, identity_id, recipient, flow_id, &code, locale));
         db_interact!(self.db, |c| {
             c.transaction::<_, diesel::result::Error, _>(|c| {
                 diesel::delete(
@@ -508,7 +534,7 @@ mod tests {
         .await;
         let purpose = Purpose::Verification;
         backend
-            .store_code(&flow, purpose, None, "dee@x.test", false)
+            .store_code(&flow, purpose, None, "dee@x.test", None)
             .await
             .unwrap();
         let stored = code_mac(&backend.keys.code_mac, &flow, purpose.as_str(), "012345");
@@ -617,7 +643,7 @@ mod tests {
 
         for _ in 0..3 {
             let code = backend
-                .store_code(&flow, purpose, None, "Ann@x.test", false)
+                .store_code(&flow, purpose, None, "Ann@x.test", None)
                 .await
                 .unwrap();
             for _ in 0..CODE_ATTEMPTS {
@@ -630,7 +656,7 @@ mod tests {
         }
 
         let code = backend
-            .store_code(&flow, purpose, None, "ann@x.test", false)
+            .store_code(&flow, purpose, None, "ann@x.test", None)
             .await
             .unwrap();
         assert_eq!(backend.use_code(&flow, purpose, &code).await.unwrap(), None);
@@ -652,7 +678,7 @@ mod tests {
         )
         .await;
         let code = backend
-            .store_code(&other, purpose, None, "bob@x.test", false)
+            .store_code(&other, purpose, None, "bob@x.test", None)
             .await
             .unwrap();
         assert_eq!(
@@ -682,7 +708,7 @@ mod tests {
         let purpose = Purpose::Verification;
 
         let code = backend
-            .store_code(&flow, purpose, None, "cy@x.test", false)
+            .store_code(&flow, purpose, None, "cy@x.test", None)
             .await
             .unwrap();
         let wrong = wrong_code(&code);
@@ -694,7 +720,7 @@ mod tests {
         }
 
         let code = backend
-            .store_code(&flow, purpose, None, "cy@x.test", false)
+            .store_code(&flow, purpose, None, "cy@x.test", None)
             .await
             .unwrap();
         assert!(

@@ -7,9 +7,9 @@ use super::flows::Found;
 use super::{NativeBackend, errors, mail, session, store};
 use crate::backend::IdentityBackend;
 use crate::backend::identity::{
-    Aal, BrowserSession, CourierStatus, FlowFetch, FlowInit, FlowKind, Identity, IdentityState,
-    PrivilegedReason, RecoveryCode, SecondFactorsReset, SelfServiceError, Session, SessionOrigin,
-    WhoamiOutcome, browser_init_url,
+    Aal, BrowserSession, CourierStatus, FlowFetch, FlowHooks, FlowHooksOutcome, FlowInit, FlowKind,
+    Identity, IdentityState, PrivilegedReason, RecoveryCode, SecondFactorsReset, SelfServiceError,
+    Session, SessionOrigin, WhoamiOutcome, browser_init_url,
 };
 use crate::flow_view::Flow;
 
@@ -39,7 +39,7 @@ impl NativeBackend {
 impl IdentityBackend for NativeBackend {
     async fn whoami(&self, cookie: Option<&str>) -> Result<WhoamiOutcome> {
         match cookie.and_then(|c| self.session_token(c)) {
-            Some(token) => session::whoami(&self.db, &token).await,
+            Some(token) => session::whoami(&self.db, &token, self.settings.code_mfa_enabled).await,
             None => Ok(WhoamiOutcome::None),
         }
     }
@@ -271,15 +271,16 @@ impl IdentityBackend for NativeBackend {
         }
     }
 
-    /// Also revokes the identity's sessions below AAL2. The identity's address gets a notice when
-    /// anything went.
+    /// Also revokes the identity's sessions below AAL2 unless a code to a verified address remains
+    /// a second factor. The identity's address gets a notice when anything went.
     async fn admin_reset_second_factors(&self, id: &str) -> Result<SecondFactorsReset> {
         let row = store::row_by_id(&self.db, id).await?;
-        let reset = store::keys::reset_second_factors(&self.db, id).await?;
+        let code_mfa = self.settings.code_mfa_enabled;
+        let reset = store::keys::reset_second_factors(&self.db, id, code_mfa).await?;
         if let Some(row) = row
             && !reset.is_empty()
         {
-            self.queue_notice(&row, mail::Notice::SecondFactorRemoved)
+            self.queue_notice(&row, mail::Notice::SecondFactorRemoved, None)
                 .await;
         }
         Ok(reset)
@@ -289,7 +290,8 @@ impl IdentityBackend for NativeBackend {
     async fn admin_remove_password(&self, id: &str) -> Result<bool> {
         let removed = store::remove_password(&self.db, id).await?;
         if removed && let Some(row) = store::row_by_id(&self.db, id).await? {
-            self.queue_notice(&row, mail::Notice::PasswordChanged).await;
+            self.queue_notice(&row, mail::Notice::PasswordChanged, None)
+                .await;
         }
         Ok(removed)
     }
@@ -327,6 +329,10 @@ impl IdentityBackend for NativeBackend {
 
     async fn list_identity_schemas(&self) -> Result<Vec<String>> {
         Ok(vec!["default".to_string()])
+    }
+
+    async fn run_flow_hooks(&self, hooks: FlowHooks<'_>) -> Result<FlowHooksOutcome> {
+        self.run_external_hooks(hooks).await
     }
 
     // Capped at `page_size` like Kratos's first-page count.
@@ -412,6 +418,28 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(badges().await, (true, false));
+    }
+
+    #[tokio::test]
+    async fn with_code_mfa_a_password_only_identity_steps_up_without_a_second_factor_badge() {
+        use crate::dashboard::second_factor_badges;
+        let db = crate::db::test_pool().await;
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.identity.code_mfa_enabled = true;
+        let backend = NativeBackend::new(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
+        let id = super::super::test_support::identity_with_password(&db, "cm@x.test", true).await;
+        let established = backend
+            .establish_browser_session(&id, "/", ORIGIN)
+            .await
+            .unwrap();
+        let cookie = cookie_header(&established.set_cookies[0]);
+        assert!(matches!(
+            backend.whoami(Some(&cookie)).await.unwrap(),
+            WhoamiOutcome::InsufficientAal
+        ));
+        let identity = backend.admin_get_identity_full(&id).await.unwrap();
+        assert_eq!(identity.has_second_factor, Some(false));
+        assert_eq!(second_factor_badges(&identity), (false, false));
     }
 
     #[tokio::test]

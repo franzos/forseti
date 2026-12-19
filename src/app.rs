@@ -213,8 +213,12 @@ pub(crate) async fn run() -> anyhow::Result<()> {
     // the listeners stop so an in-flight tick (a webhook drain in particular)
     // finishes its bookkeeping instead of being dropped with the runtime.
     let mut background: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    #[cfg(feature = "identity-native")]
+    let hook_auth = Some(identity.hook_auth());
+    #[cfg(not(feature = "identity-native"))]
+    let hook_auth = None;
     let (webhook_worker, worker_task) =
-        webhook::spawn_worker(db.clone(), cfg.webhook.clone(), shutdown.clone());
+        webhook::spawn_worker(db.clone(), cfg.webhook.clone(), hook_auth, shutdown.clone());
     background.push(worker_task);
     // Periodic reconcile (every 60s, rows older than 5 minutes) so stuck PENDING rows don't wait for the next restart.
     background.push(webhook::spawn_reconcile(
@@ -662,6 +666,8 @@ pub(crate) fn check_native_identity(cfg: &AppConfig) -> Result<(), String> {
         &cfg.self_.url,
         cfg.oauth.cimd.allow_private_targets,
     )?;
+    crate::identity_native::mail_templates::MailTemplates::load(identity, &cfg.brand)?;
+    crate::identity_native::hooks::Hooks::load(identity)?;
     Ok(())
 }
 
@@ -1043,6 +1049,110 @@ mod tests {
         assert!(err.contains("issuer URL must use https://"), "{err}");
         cfg.oauth.cimd.allow_private_targets = true;
         assert!(check_native_identity(&cfg).is_ok());
+    }
+
+    #[cfg(feature = "identity-native")]
+    #[test]
+    fn native_identity_checks_the_mail_templates() {
+        use super::check_native_identity;
+        use crate::config::AppConfig;
+        let root = crate::identity_native::mail_templates::Scratch::new();
+        let level = root.0.join("password_changed");
+        std::fs::create_dir_all(&level).unwrap();
+        std::fs::write(
+            level.join("email.subject.j2"),
+            "{{ t(\"mail-password-changed-subject\") }}",
+        )
+        .unwrap();
+        std::fs::write(level.join("email.body.txt.j2"), "{% if %}").unwrap();
+        let mut cfg = AppConfig::test_fixture();
+        cfg.identity.mail_template_dir = Some(root.0.display().to_string());
+        let err = check_native_identity(&cfg).unwrap_err();
+        assert!(
+            err.contains("[identity].mail_template_dir")
+                && err.contains("password_changed/email.body.txt.j2"),
+            "{err}"
+        );
+        std::fs::write(level.join("email.body.txt.j2"), "{{ link }}").unwrap();
+        let err = check_native_identity(&cfg).unwrap_err();
+        assert!(
+            err.starts_with("[identity].mail_template_dir: the password_changed mail in en")
+                && err.contains("undefined"),
+            "{err}"
+        );
+        std::fs::write(level.join("email.body.txt.j2"), "{{ changed_at }}").unwrap();
+        assert!(check_native_identity(&cfg).is_ok());
+
+        cfg.identity.mail_template_dir = None;
+        cfg.brand.brand_primary = Some("rgb(48, 87, 225)".into());
+        let err = check_native_identity(&cfg).unwrap_err();
+        assert!(err.contains("[brand].brand_primary"), "{err}");
+    }
+
+    #[cfg(feature = "identity-native")]
+    #[test]
+    fn native_identity_checks_the_hooks() {
+        use super::check_native_identity;
+        use crate::backend::identity::FlowKind;
+        use crate::config::{AppConfig, HookConfig, HookWhen};
+        let hook = HookConfig {
+            flow: FlowKind::Login,
+            when: HookWhen::After,
+            methods: Vec::new(),
+            url: "http://127.0.0.1:4460/hooks".into(),
+            method: "POST".into(),
+            headers: std::collections::BTreeMap::new(),
+            body: Some("base64://ZnVuY3Rpb24oY3R4KSBjdHgubm9wZQ==".into()),
+            auth: None,
+            response: Default::default(),
+            can_interrupt: false,
+        };
+        let mut cfg = AppConfig::test_fixture();
+        cfg.identity.hooks = vec![
+            HookConfig {
+                body: None,
+                ..hook.clone()
+            },
+            hook,
+        ];
+        let err = check_native_identity(&cfg).unwrap_err();
+        assert!(
+            err.starts_with("identity.hooks[1]: body fails on a sample ctx: ")
+                && err.contains("nope"),
+            "{err}"
+        );
+        cfg.identity.hooks.pop();
+        assert!(check_native_identity(&cfg).is_ok());
+    }
+
+    #[cfg(all(feature = "identity-native", feature = "oauth-native"))]
+    #[test]
+    fn the_codes_ci_config_passes_the_native_boot_checks() {
+        use figment::Figment;
+        use figment::providers::{Format as _, Toml};
+        let path = format!(
+            "{}/config.ci.native-oauth-codes.toml",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let cfg: crate::config::AppConfig =
+            Figment::new().merge(Toml::file(&path)).extract().unwrap();
+        assert_eq!(cfg.identity.hooks.len(), 2);
+        super::check_native_identity(&cfg).unwrap();
+    }
+
+    #[cfg(all(feature = "identity-native", feature = "oauth-ory"))]
+    #[test]
+    fn the_saml_hooks_ci_config_passes_the_native_boot_checks() {
+        use figment::Figment;
+        use figment::providers::{Format as _, Toml};
+        let path = format!(
+            "{}/config.ci.native-saml-hooks.toml",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let cfg: crate::config::AppConfig =
+            Figment::new().merge(Toml::file(&path)).extract().unwrap();
+        assert_eq!(cfg.identity.hooks.len(), 2);
+        super::check_native_identity(&cfg).unwrap();
     }
 
     #[cfg(feature = "identity-ory")]

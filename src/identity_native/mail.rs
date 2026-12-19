@@ -1,5 +1,6 @@
-//! Verification and recovery mail: outbox rows queued with their code, and the worker that sends
-//! them through [`crate::mailer::send_text`].
+//! Verification, recovery and notice mail: outbox rows queued with their code and locale, and the
+//! worker that renders them through [`MailTemplates`](super::mail_templates::MailTemplates) and
+//! sends them through [`crate::mailer`].
 
 use std::future::Future;
 use std::sync::Arc;
@@ -13,12 +14,14 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use super::NativeBackend;
 use super::codes::Purpose;
+use super::mail_templates::{Mail, Rendered};
 use super::store::IdentityRow;
+use super::{NativeBackend, RequestMeta};
 use crate::config::{AppConfig, EmailConfig, SelfConfig};
 use crate::db::DbPool;
 use crate::db_interact;
+use crate::locale::{LanguageIdentifier, SUPPORTED};
 use crate::schema::identity_mail_outbox;
 use crate::seal::{SealKey, Tally};
 
@@ -51,13 +54,16 @@ struct Payload {
     code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     link: Option<String>,
+    /// `None` renders in `en`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    locale: Option<String>,
 }
 
 /// `identity_mail_outbox.kind` of a notice.
 const NOTICE: &str = "notice";
 
 /// A change to an account that its owner is told about by mail.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Notice {
     PasswordChanged,
@@ -71,10 +77,79 @@ pub(super) enum Notice {
     ProviderUnlinked,
 }
 
+impl Notice {
+    pub(super) const ALL: [Notice; 9] = [
+        Notice::PasswordChanged,
+        Notice::SecondFactorAdded,
+        Notice::SecondFactorRemoved,
+        Notice::PasskeyAdded,
+        Notice::PasskeyRemoved,
+        Notice::RecoveryCompleted,
+        Notice::AddressChanged,
+        Notice::ProviderLinked,
+        Notice::ProviderUnlinked,
+    ];
+
+    /// The serde name, which is also the mail template directory.
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Notice::PasswordChanged => "password_changed",
+            Notice::SecondFactorAdded => "second_factor_added",
+            Notice::SecondFactorRemoved => "second_factor_removed",
+            Notice::PasskeyAdded => "passkey_added",
+            Notice::PasskeyRemoved => "passkey_removed",
+            Notice::RecoveryCompleted => "recovery_completed",
+            Notice::AddressChanged => "address_changed",
+            Notice::ProviderLinked => "provider_linked",
+            Notice::ProviderUnlinked => "provider_unlinked",
+        }
+    }
+}
+
+/// `created_at` as `YYYY-MM-DD HH:MM` in UTC, or unchanged when it does not parse.
+pub(super) fn changed_at(created_at: &str) -> String {
+    DateTime::parse_from_rfc3339(created_at).map_or_else(
+        |_| created_at.to_string(),
+        |t| t.with_timezone(&Utc).format("%Y-%m-%d %H:%M").to_string(),
+    )
+}
+
 /// The sealed payload of a notice.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct NoticePayload {
     notice: Notice,
+    /// `None` renders in `en`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    locale: Option<String>,
+}
+
+/// One mail as it goes out; without `html` it is text only.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Message {
+    pub(crate) to: String,
+    pub(crate) subject: String,
+    pub(crate) text: String,
+    pub(crate) html: Option<String>,
+}
+
+/// The locale of a mail: the identity's `preferred_language`, else the locale of the request that
+/// queues it, else `en`.
+pub(super) fn mail_locale(
+    identity: Option<&IdentityRow>,
+    req: Option<&RequestMeta>,
+) -> LanguageIdentifier {
+    identity
+        .and_then(|row| row.preferred_language.as_deref())
+        .and_then(|tag| tag.parse::<LanguageIdentifier>().ok())
+        .filter(|tag| SUPPORTED.contains(&tag.language.as_str()))
+        .or_else(|| req.map(|r| r.locale.clone()))
+        .unwrap_or_else(crate::locale::default_locale)
+}
+
+/// The locale sealed with a mail.
+fn sealed_locale(tag: Option<&str>) -> LanguageIdentifier {
+    tag.and_then(|t| t.parse().ok())
+        .unwrap_or_else(crate::locale::default_locale)
 }
 
 #[derive(Queryable, Selectable, Insertable, Debug, Clone)]
@@ -120,87 +195,9 @@ pub(super) async fn reseal_queued(db: &DbPool, key: &SealKey) -> Result<Tally> {
     Ok(tally)
 }
 
-fn subject(purpose: Purpose, code: &str) -> String {
-    match purpose {
-        Purpose::Verification => format!("Use code {code} to verify your account"),
-        Purpose::Recovery => format!("Use code {code} to recover access to your account"),
-    }
-}
-
-/// The code on its own line, then the link when there is one.
-fn body(payload: &Payload) -> String {
-    match &payload.link {
-        Some(link) => format!("{}\n\n{link}\n", payload.code),
-        None => format!("{}\n", payload.code),
-    }
-}
-
-/// Subject and body of `notice` for a change at `created_at`. `support` is `[brand].support_email`.
-fn notice_mail(
-    notice: Notice,
-    site: &str,
-    self_url: &str,
-    support: Option<&str>,
-    created_at: &str,
-) -> (String, String) {
-    let (subject, what) = match notice {
-        Notice::PasswordChanged => (
-            "Your password was changed",
-            format!("The password of your {site} account was changed"),
-        ),
-        Notice::SecondFactorAdded => (
-            "A second factor was added to your account",
-            format!("A second factor was added to your {site} account"),
-        ),
-        Notice::SecondFactorRemoved => (
-            "A second factor was removed from your account",
-            format!("A second factor was removed from your {site} account"),
-        ),
-        Notice::PasskeyAdded => (
-            "A passkey was added to your account",
-            format!("A passkey was added to your {site} account"),
-        ),
-        Notice::PasskeyRemoved => (
-            "A passkey was removed from your account",
-            format!("A passkey was removed from your {site} account"),
-        ),
-        Notice::RecoveryCompleted => (
-            "Your account was recovered",
-            format!("Your {site} account was recovered with a recovery code"),
-        ),
-        Notice::AddressChanged => (
-            "Your email address was changed",
-            format!("The email address of your {site} account was changed from this address"),
-        ),
-        Notice::ProviderLinked => (
-            "A sign-in provider was linked to your account",
-            format!("A sign-in provider was linked to your {site} account"),
-        ),
-        Notice::ProviderUnlinked => (
-            "A sign-in provider was unlinked from your account",
-            format!("A sign-in provider was unlinked from your {site} account"),
-        ),
-    };
-    let at = DateTime::parse_from_rfc3339(created_at).map_or_else(
-        |_| created_at.to_string(),
-        |t| t.with_timezone(&Utc).format("%Y-%m-%d %H:%M").to_string(),
-    );
-    // The address-change notice goes to the old address; recovery would mail the new one.
-    let closing = match (notice, support) {
-        (Notice::AddressChanged, Some(support)) => format!("contact {support}."),
-        (Notice::AddressChanged, None) => format!("contact the administrator of {site}."),
-        (_, Some(support)) => {
-            format!("recover your account at {self_url}/recovery, or contact {support}.")
-        }
-        (_, None) => format!("recover your account at {self_url}/recovery"),
-    };
-    let body = format!("{what} at {at} UTC.\n\nIf this was not you, {closing}\n");
-    (subject.to_string(), body)
-}
-
 impl NativeBackend {
     /// The queued mail for `code`. Verification mail links to the flow with the code; recovery
-    /// mail carries the code only.
+    /// and sign-in mail carry the code only.
     pub(super) fn outbox_row(
         &self,
         purpose: Purpose,
@@ -208,6 +205,7 @@ impl NativeBackend {
         recipient: &str,
         flow_id: &str,
         code: &str,
+        locale: &LanguageIdentifier,
     ) -> OutboxRow {
         let id = uuid::Uuid::new_v4().to_string();
         let link = (purpose == Purpose::Verification).then(|| {
@@ -220,6 +218,7 @@ impl NativeBackend {
         let payload = Payload {
             code: code.to_string(),
             link,
+            locale: Some(locale.to_string()),
         };
         let plain = serde_json::to_vec(&payload).expect("mail payload serialises");
         let now = crate::db::now_rfc3339();
@@ -238,14 +237,24 @@ impl NativeBackend {
         }
     }
 
-    /// Queue `notice` to the address `row` holds, when that address is verified. Runs after the
-    /// change is stored; a failure is logged and not returned.
-    pub(super) async fn queue_notice(&self, row: &IdentityRow, notice: Notice) {
+    /// Queue `notice` to the address `row` holds, when that address is verified, in the
+    /// [`mail_locale`] of `row` and `req`. Runs after the change is stored; a failure is logged and
+    /// not returned.
+    pub(super) async fn queue_notice(
+        &self,
+        row: &IdentityRow,
+        notice: Notice,
+        req: Option<&RequestMeta>,
+    ) {
         if row.email_verified_at.is_none() {
             return;
         }
         let id = uuid::Uuid::new_v4().to_string();
-        let plain = serde_json::to_vec(&NoticePayload { notice }).expect("notice serialises");
+        let payload = NoticePayload {
+            notice,
+            locale: Some(mail_locale(Some(row), req).to_string()),
+        };
+        let plain = serde_json::to_vec(&payload).expect("notice serialises");
         let now = crate::db::now_rfc3339();
         let mail = OutboxRow {
             payload: self.keys.seal.seal(SEAL_PAYLOAD, &id, &plain),
@@ -280,11 +289,37 @@ impl NativeBackend {
         serde_json::from_slice(&plain).ok()
     }
 
-    fn open_notice(&self, row: &OutboxRow) -> Option<Notice> {
+    fn open_notice(&self, row: &OutboxRow) -> Option<NoticePayload> {
         let plain = self.keys.seal.open(SEAL_PAYLOAD, &row.id, &row.payload)?;
-        serde_json::from_slice::<NoticePayload>(&plain)
-            .ok()
-            .map(|p| p.notice)
+        serde_json::from_slice(&plain).ok()
+    }
+
+    /// `row` rendered in the locale sealed with it, or why it cannot be.
+    fn render(&self, row: &OutboxRow) -> Result<Rendered, Outcome> {
+        let rendered = if row.kind == NOTICE {
+            let payload = self.open_notice(row).ok_or(Outcome::Unreadable)?;
+            let recovery_url = format!("{}/recovery", self.self_url);
+            let mail = Mail::Notice {
+                notice: payload.notice,
+                created_at: &row.created_at,
+                recovery_url: &recovery_url,
+            };
+            let locale = sealed_locale(payload.locale.as_deref());
+            self.mail_templates.render(&mail, &locale)
+        } else {
+            let purpose = Purpose::parse(&row.kind).ok_or(Outcome::Unreadable)?;
+            let payload = self.open_payload(row).ok_or(Outcome::Unreadable)?;
+            let code = payload.code.as_str();
+            let mail = match (purpose, payload.link.as_deref()) {
+                (Purpose::Verification, Some(link)) => Mail::VerificationCode { code, link },
+                (Purpose::Verification, None) => return Err(Outcome::Unreadable),
+                (Purpose::Recovery, _) => Mail::RecoveryCode { code },
+                (Purpose::Login, _) => Mail::LoginCode { code },
+            };
+            let locale = sealed_locale(payload.locale.as_deref());
+            self.mail_templates.render(&mail, &locale)
+        };
+        rendered.map_err(|e| Outcome::Failed(format!("mail template: {e}")))
     }
 
     /// Outbox rows in `state`, at most `cap`.
@@ -301,12 +336,7 @@ impl NativeBackend {
 
 /// Delivers one mail; the worker's only way out of the process.
 pub(crate) trait Sender: Send + Sync + 'static {
-    fn send(
-        &self,
-        recipient: &str,
-        subject: &str,
-        body: &str,
-    ) -> impl Future<Output = Result<()>> + Send;
+    fn send(&self, message: &Message) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// [`Sender`] over the `[email]` transport.
@@ -325,19 +355,28 @@ impl Smtp {
 }
 
 impl Sender for Smtp {
-    async fn send(&self, recipient: &str, subject: &str, body: &str) -> Result<()> {
-        // `send_text` logs the subject, which holds the code, when mail is off.
+    async fn send(&self, message: &Message) -> Result<()> {
+        // The mailer logs the subject, which can hold the code, when mail is off.
         if !self.email.as_ref().is_some_and(|e| e.enabled) {
             anyhow::bail!("[email] is disabled");
         }
-        crate::mailer::send_text(
-            self.email.as_ref(),
-            &self.self_cfg,
-            recipient,
-            subject,
-            body,
-        )
-        .await
+        let (email, to, subject) = (self.email.as_ref(), &message.to, &message.subject);
+        match &message.html {
+            Some(html) => {
+                crate::mailer::send_multipart(
+                    email,
+                    &self.self_cfg,
+                    to,
+                    subject,
+                    &message.text,
+                    html,
+                )
+                .await
+            }
+            None => {
+                crate::mailer::send_text(email, &self.self_cfg, to, subject, &message.text).await
+            }
+        }
     }
 }
 
@@ -422,6 +461,7 @@ async fn claim(db: &DbPool, row: &OutboxRow) -> Result<Option<String>> {
     Ok((n > 0).then_some(lease))
 }
 
+#[derive(Debug)]
 enum Outcome {
     Sent,
     Failed(String),
@@ -439,8 +479,8 @@ async fn deliver<S: Sender>(
     send_timeout: Duration,
 ) {
     let outcome = match compose(backend, &row) {
-        Ok((subject, body)) => {
-            let send = sender.send(&row.recipient, &subject, &body);
+        Ok(message) => {
+            let send = sender.send(&message);
             match tokio::time::timeout(send_timeout, send).await {
                 Ok(Ok(())) => Outcome::Sent,
                 Ok(Err(e)) => Outcome::Failed(format!("{e:#}")),
@@ -455,26 +495,18 @@ async fn deliver<S: Sender>(
     }
 }
 
-/// Subject and body of `row`, or why it cannot go out. A notice carries no code, so it does not
-/// expire.
-fn compose(backend: &NativeBackend, row: &OutboxRow) -> Result<(String, String), Outcome> {
-    if row.kind == NOTICE {
-        let notice = backend.open_notice(row).ok_or(Outcome::Unreadable)?;
-        return Ok(notice_mail(
-            notice,
-            &backend.site_name,
-            &backend.self_url,
-            backend.support_email.as_deref(),
-            &row.created_at,
-        ));
-    }
-    if aged_out(&row.created_at, Utc::now()) {
+/// The mail `row` sends, or why it cannot go out. A notice carries no code, so it does not expire.
+fn compose(backend: &NativeBackend, row: &OutboxRow) -> Result<Message, Outcome> {
+    if row.kind != NOTICE && aged_out(&row.created_at, Utc::now()) {
         return Err(Outcome::Expired);
     }
-    match (Purpose::parse(&row.kind), backend.open_payload(row)) {
-        (Some(purpose), Some(payload)) => Ok((subject(purpose, &payload.code), body(&payload))),
-        _ => Err(Outcome::Unreadable),
-    }
+    let rendered = backend.render(row)?;
+    Ok(Message {
+        to: row.recipient.clone(),
+        subject: rendered.subject,
+        text: rendered.text,
+        html: rendered.html,
+    })
 }
 
 /// Write the outcome of a send under `lease`. Nothing is written when the row is no longer
@@ -589,14 +621,26 @@ impl NativeBackend {
             .expect("outbox readable")
             .iter()
             .filter_map(|row| {
-                let purpose = Purpose::parse(&row.kind)?;
-                let payload = self.open_payload(row)?;
+                Purpose::parse(&row.kind)?;
+                let code = self.open_payload(row)?.code;
+                let rendered = self.render(row).ok()?;
                 Some(Mailed {
-                    subject: subject(purpose, &payload.code),
-                    body: body(&payload),
-                    code: payload.code,
+                    subject: rendered.subject,
+                    body: rendered.text,
+                    code,
                 })
             })
+            .collect()
+    }
+
+    /// The HTML part of each mail to `recipient` whose payload still opens, oldest first; text-only
+    /// mail is left out.
+    pub(super) async fn html_of(&self, recipient: &str) -> Vec<String> {
+        self.outbox_for(recipient)
+            .await
+            .expect("outbox readable")
+            .iter()
+            .filter_map(|row| self.render(row).ok()?.html)
             .collect()
     }
 
@@ -607,7 +651,7 @@ impl NativeBackend {
             .expect("outbox readable")
             .iter()
             .filter(|row| row.kind == NOTICE)
-            .filter_map(|row| self.open_notice(row))
+            .filter_map(|row| self.open_notice(row).map(|p| p.notice))
             .collect()
     }
 
@@ -638,20 +682,16 @@ mod tests {
     /// Records every send; fails while `fail` is set.
     #[derive(Default)]
     struct Recorder {
-        sent: Mutex<Vec<(String, String, String)>>,
+        sent: Mutex<Vec<Message>>,
         fail: AtomicBool,
     }
 
     impl Sender for Arc<Recorder> {
-        async fn send(&self, recipient: &str, subject: &str, body: &str) -> Result<()> {
+        async fn send(&self, message: &Message) -> Result<()> {
             if self.fail.load(Ordering::SeqCst) {
                 anyhow::bail!("smtp: 451 try again later");
             }
-            self.sent.lock().unwrap().push((
-                recipient.to_string(),
-                subject.to_string(),
-                body.to_string(),
-            ));
+            self.sent.lock().unwrap().push(message.clone());
             Ok(())
         }
     }
@@ -675,8 +715,9 @@ mod tests {
             .create_verification_flow(email, None, None)
             .await
             .unwrap();
+        let en = crate::locale::default_locale();
         backend
-            .send_code(&flow.row.id, Purpose::Verification, &id, email)
+            .send_code(&flow.row.id, Purpose::Verification, &id, email, &en)
             .await
             .unwrap();
         (email.to_string(), flow.row.id)
@@ -720,27 +761,30 @@ mod tests {
     #[tokio::test]
     async fn verification_and_recovery_mail_have_the_agreed_shape() {
         let (_, backend, _) = setup().await;
+        let en = crate::locale::default_locale();
         let row = backend.outbox_row(
             Purpose::Verification,
             Some("i-1"),
             "a@x.test",
             "flow 1",
             "7K3M9QXA",
+            &en,
         );
         assert!(!row.payload.contains("7K3M9QXA"), "the payload is sealed");
         assert_eq!((row.state.as_str(), row.attempts), ("queued", 0));
-        let payload = backend.open_payload(&row).unwrap();
         assert_eq!(
-            subject(Purpose::Verification, &payload.code),
-            "Use code 7K3M9QXA to verify your account"
+            backend.open_payload(&row).unwrap().locale.as_deref(),
+            Some("en")
         );
-        let text = body(&payload);
+        let mail = compose(&backend, &row).unwrap();
+        assert_eq!(mail.to, "a@x.test");
+        assert_eq!(mail.subject, "Use code 7K3M9QXA to verify your account");
         assert_eq!(
-            text,
+            mail.text,
             "7K3M9QXA\n\nhttp://localhost:3000/self-service/verification?flow=flow+1&code=7K3M9QXA\n"
         );
-        assert_eq!(text.lines().next(), Some("7K3M9QXA"));
-        assert_eq!(first_code(&text), Some("7K3M9QXA"));
+        assert_eq!(first_code(&mail.text), Some("7K3M9QXA"));
+        assert!(mail.html.unwrap().contains("<bdi>7K3M9QXA</bdi>"));
 
         let row = backend.outbox_row(
             Purpose::Recovery,
@@ -748,17 +792,12 @@ mod tests {
             "a@x.test",
             "flow-2",
             "R4ND0MZ9",
+            &"de".parse().unwrap(),
         );
-        let payload = backend.open_payload(&row).unwrap();
-        assert_eq!(
-            subject(Purpose::Recovery, &payload.code),
-            "Use code R4ND0MZ9 to recover access to your account"
-        );
-        assert_eq!(
-            body(&payload),
-            "R4ND0MZ9\n",
-            "recovery mail carries no link"
-        );
+        let mail = compose(&backend, &row).unwrap();
+        assert_eq!(mail.text.lines().next(), Some("R4ND0MZ9"));
+        assert!(!mail.text.contains("http"), "recovery mail carries no link");
+        assert!(mail.html.unwrap().contains("lang=\"de\""));
 
         let mut moved = row.clone();
         moved.id = "another-row".into();
@@ -770,12 +809,19 @@ mod tests {
         let (_, backend, sender) = setup().await;
         let (email, _) = queued(&backend, "sent@x.test").await;
         let code = backend.mailed(&email).await[0].code.clone();
+        let html = backend.html_of(&email).await;
+        assert_eq!(html.len(), 1);
+        assert!(html[0].contains(&format!("<bdi>{code}</bdi>")));
         assert_eq!(drain_once(&backend, &sender).await.unwrap(), 1);
         let sent = sender.sent.lock().unwrap().clone();
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].0, email);
-        assert_eq!(sent[0].1, format!("Use code {code} to verify your account"));
-        assert!(sent[0].2.starts_with(&format!("{code}\n\n")));
+        assert_eq!(sent[0].to, email);
+        assert_eq!(
+            sent[0].subject,
+            format!("Use code {code} to verify your account")
+        );
+        assert!(sent[0].text.starts_with(&format!("{code}\n\n")));
+        assert_eq!(sent[0].html.as_ref(), Some(&html[0]), "multipart");
 
         let row = only_row(&backend, &email).await;
         assert_eq!((row.state.as_str(), row.attempts), ("sent", 1));
@@ -845,14 +891,14 @@ mod tests {
         assert_eq!(only_row(&backend, &fresh).await.state, "sent");
         let sent = sender.sent.lock().unwrap().clone();
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].0, fresh, "the expired code never went out");
+        assert_eq!(sent[0].to, fresh, "the expired code never went out");
     }
 
     /// Never answers.
     struct Hung;
 
     impl Sender for Hung {
-        async fn send(&self, _: &str, _: &str, _: &str) -> Result<()> {
+        async fn send(&self, _: &Message) -> Result<()> {
             std::future::pending().await
         }
     }
@@ -906,20 +952,21 @@ mod tests {
     async fn the_smtp_sender_refuses_when_mail_is_disabled() {
         let mut cfg = AppConfig::test_fixture();
         cfg.email = None;
-        let err = Smtp::new(&cfg)
-            .send(
-                "a@x.test",
-                "Use code H8CV2PW5 to verify your account",
-                "H8CV2PW5\n",
-            )
-            .await
-            .unwrap_err();
+        let mut message = Message {
+            to: "a@x.test".into(),
+            subject: "Use code H8CV2PW5 to verify your account".into(),
+            text: "H8CV2PW5\n".into(),
+            html: Some("<bdi>H8CV2PW5</bdi>".into()),
+        };
+        let err = Smtp::new(&cfg).send(&message).await.unwrap_err();
         assert!(!format!("{err:#}").contains("H8CV2PW5"));
         cfg.email = Some(
             serde_json::from_str(r#"{"enabled":false,"provider":"sendgrid","api_key":""}"#)
                 .unwrap(),
         );
-        assert!(Smtp::new(&cfg).send("a@x.test", "s", "b").await.is_err());
+        assert!(Smtp::new(&cfg).send(&message).await.is_err());
+        message.html = None;
+        assert!(Smtp::new(&cfg).send(&message).await.is_err());
     }
 
     #[tokio::test]
@@ -1043,17 +1090,7 @@ mod tests {
         );
     }
 
-    const EVERY_NOTICE: [Notice; 9] = [
-        Notice::PasswordChanged,
-        Notice::SecondFactorAdded,
-        Notice::SecondFactorRemoved,
-        Notice::PasskeyAdded,
-        Notice::PasskeyRemoved,
-        Notice::RecoveryCompleted,
-        Notice::AddressChanged,
-        Notice::ProviderLinked,
-        Notice::ProviderUnlinked,
-    ];
+    const EVERY_NOTICE: [Notice; 9] = Notice::ALL;
 
     async fn verified_row(backend: &NativeBackend, email: &str) -> IdentityRow {
         let id = identity_with_password(&backend.db, email, true).await;
@@ -1068,7 +1105,7 @@ mod tests {
         let (_, backend, sender) = setup().await;
         let row = verified_row(&backend, "note@x.test").await;
         for notice in EVERY_NOTICE {
-            backend.queue_notice(&row, notice).await;
+            backend.queue_notice(&row, notice, None).await;
         }
         let rows = backend.outbox_for("note@x.test").await.unwrap();
         assert_eq!(rows.len(), EVERY_NOTICE.len());
@@ -1089,7 +1126,13 @@ mod tests {
         let sent = sender.sent.lock().unwrap().clone();
         assert_eq!(sent.len(), EVERY_NOTICE.len());
         let mut subjects = Vec::new();
-        for (to, subject, body) in &sent {
+        for Message {
+            to,
+            subject,
+            text: body,
+            ..
+        } in &sent
+        {
             assert_eq!(to, "note@x.test");
             assert_eq!(first_code(subject), None, "{subject}");
             assert_eq!(first_code(body), None, "{body}");
@@ -1116,31 +1159,6 @@ mod tests {
         subjects.sort();
         subjects.dedup();
         assert_eq!(subjects.len(), EVERY_NOTICE.len(), "one subject per event");
-
-        let (subject, body) = notice_mail(
-            Notice::PasswordChanged,
-            "Test",
-            "http://localhost:3000",
-            None,
-            "2026-12-09T14:03:27.123456+00:00",
-        );
-        assert_eq!(subject, "Your password was changed");
-        assert_eq!(
-            body,
-            "The password of your Test account was changed at 2026-12-09 14:03 UTC.\n\nIf this was not you, recover your account at http://localhost:3000/recovery\n"
-        );
-        let (subject, body) = notice_mail(
-            Notice::ProviderLinked,
-            "Test",
-            "http://localhost:3000",
-            None,
-            "2026-12-09T14:03:27.123456+00:00",
-        );
-        assert_eq!(subject, "A sign-in provider was linked to your account");
-        assert_eq!(
-            body,
-            "A sign-in provider was linked to your Test account at 2026-12-09 14:03 UTC.\n\nIf this was not you, recover your account at http://localhost:3000/recovery\n"
-        );
     }
 
     #[tokio::test]
@@ -1151,11 +1169,20 @@ mod tests {
         let backend = NativeBackend::new(&cfg, &db, &Secrets::single(&[0x42; 32]));
         let sender: Arc<Recorder> = Arc::default();
         let row = verified_row(&backend, "moved@x.test").await;
-        backend.queue_notice(&row, Notice::AddressChanged).await;
-        backend.queue_notice(&row, Notice::PasswordChanged).await;
+        backend
+            .queue_notice(&row, Notice::AddressChanged, None)
+            .await;
+        backend
+            .queue_notice(&row, Notice::PasswordChanged, None)
+            .await;
         drain_once(&backend, &sender).await.unwrap();
         let sent = sender.sent.lock().unwrap().clone();
-        for (_, subject, body) in &sent {
+        for Message {
+            subject,
+            text: body,
+            ..
+        } in &sent
+        {
             let closing = if subject == "Your email address was changed" {
                 "If this was not you, contact help@x.test.\n"
             } else {
@@ -1164,36 +1191,15 @@ mod tests {
             assert!(body.ends_with(closing), "{body}");
         }
         assert_eq!(sent.len(), 2);
-
-        let (_, body) = notice_mail(
-            Notice::PasswordChanged,
-            "Test",
-            "http://localhost:3000",
-            Some("help@x.test"),
-            "2026-12-09T14:03:27.123456+00:00",
-        );
-        assert_eq!(
-            body,
-            "The password of your Test account was changed at 2026-12-09 14:03 UTC.\n\nIf this was not you, recover your account at http://localhost:3000/recovery, or contact help@x.test.\n"
-        );
-        let (_, body) = notice_mail(
-            Notice::PasskeyRemoved,
-            "Test",
-            "http://localhost:3000",
-            Some("help@x.test"),
-            "2026-12-09T14:03:27.123456+00:00",
-        );
-        assert_eq!(
-            body,
-            "A passkey was removed from your Test account at 2026-12-09 14:03 UTC.\n\nIf this was not you, recover your account at http://localhost:3000/recovery, or contact help@x.test.\n"
-        );
     }
 
     #[tokio::test]
     async fn notice_is_not_expired_after_15_minutes() {
         let (db, backend, sender) = setup().await;
         let row = verified_row(&backend, "slow@x.test").await;
-        backend.queue_notice(&row, Notice::PasswordChanged).await;
+        backend
+            .queue_notice(&row, Notice::PasswordChanged, None)
+            .await;
         let queued = only_row(&backend, "slow@x.test").await;
         set(&db, &queued.id, 0, &ago(1), &ago(60)).await;
 
@@ -1220,7 +1226,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        backend.queue_notice(&row, Notice::PasswordChanged).await;
+        backend
+            .queue_notice(&row, Notice::PasswordChanged, None)
+            .await;
         assert!(
             backend
                 .outbox_for("unproven@x.test")
@@ -1237,7 +1245,7 @@ mod tests {
         let cfg = AppConfig::test_fixture();
         let before = NativeBackend::new(&cfg, &db, &Secrets::single(&old));
         let row = verified_row(&before, "reseal@x.test").await;
-        before.queue_notice(&row, Notice::PasskeyAdded).await;
+        before.queue_notice(&row, Notice::PasskeyAdded, None).await;
 
         let both = Secrets::new(vec![new.as_slice().into(), old.as_slice().into()]);
         let tally = super::super::reseal_mail(&db, &both).await.unwrap();
@@ -1245,6 +1253,85 @@ mod tests {
         let after = NativeBackend::new(&cfg, &db, &Secrets::single(&new));
         assert_eq!(after.notices("reseal@x.test").await, [Notice::PasskeyAdded]);
         assert!(before.notices("reseal@x.test").await.is_empty());
+    }
+
+    /// Replace the sealed payload of `id` with `plain`.
+    async fn reseal_as(backend: &NativeBackend, id: &str, plain: &serde_json::Value) {
+        let sealed = backend
+            .keys
+            .seal
+            .seal(SEAL_PAYLOAD, id, &serde_json::to_vec(plain).unwrap());
+        let id = id.to_string();
+        let run = async {
+            Ok::<_, anyhow::Error>(db_interact!(backend.db, |c| {
+                diesel::update(identity_mail_outbox::table.find(&id))
+                    .set(identity_mail_outbox::payload.eq(&sealed))
+                    .execute(c)
+            })?)
+        };
+        run.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_payload_sealed_without_a_locale_goes_out_in_english() {
+        let (_, backend, sender) = setup().await;
+        let (email, _) = queued(&backend, "old@x.test").await;
+        let code = only_row(&backend, &email).await;
+        reseal_as(
+            &backend,
+            &code.id,
+            &serde_json::json!({
+                "code": "7K3M9QXA",
+                "link": "http://localhost:3000/self-service/verification?flow=f&code=7K3M9QXA",
+            }),
+        )
+        .await;
+        let mut row = verified_row(&backend, "oldnote@x.test").await;
+        row.preferred_language = Some("de".into());
+        backend
+            .queue_notice(&row, Notice::PasswordChanged, None)
+            .await;
+        let notice = only_row(&backend, "oldnote@x.test").await;
+        reseal_as(
+            &backend,
+            &notice.id,
+            &serde_json::json!({ "notice": "password_changed" }),
+        )
+        .await;
+
+        assert_eq!(drain_once(&backend, &sender).await.unwrap(), 2);
+        let mut subjects: Vec<String> = sender
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|m| m.subject.clone())
+            .collect();
+        subjects.sort();
+        assert_eq!(
+            subjects,
+            [
+                "Use code 7K3M9QXA to verify your account",
+                "Your password was changed"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_mail_locale_is_the_identitys_then_the_requests_then_english() {
+        let (_, backend, _) = setup().await;
+        let mut row = verified_row(&backend, "lang@x.test").await;
+        let fr = RequestMeta::with_locale("fr");
+        let locale = |row: Option<&IdentityRow>, req| mail_locale(row, req).to_string();
+        row.preferred_language = Some("de".into());
+        assert_eq!(locale(Some(&row), Some(&fr)), "de");
+        row.preferred_language = Some("ja".into());
+        assert_eq!(locale(Some(&row), Some(&fr)), "fr", "unsupported");
+        row.preferred_language = None;
+        assert_eq!(locale(Some(&row), Some(&fr)), "fr");
+        assert_eq!(locale(None, Some(&fr)), "fr");
+        assert_eq!(locale(Some(&row), None), "en");
+        assert_eq!(locale(None, None), "en");
     }
 
     #[test]

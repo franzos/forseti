@@ -1,6 +1,6 @@
 # Native identity backend
 
-For operators running the native build (`identity-native`), which needs no Kratos. It covers what differs from the Kratos build: building it, its required settings, sessions, WebAuthn, throttles, mail, upstream providers and SAML. Everything both builds share is in the [operator guide](./operator-guide.md); the Kratos build has its own guide, [Kratos identity backend](./operator-guide-kratos.md).
+For operators running the native build (`identity-native`), which needs no Kratos. It covers what differs from the Kratos build: building it, its required settings, sessions, WebAuthn, emailed codes, throttles, mail, flow hooks, upstream providers and SAML. Everything both builds share is in the [operator guide](./operator-guide.md); the Kratos build has its own guide, [Kratos identity backend](./operator-guide-kratos.md).
 
 The native build keeps identities, credentials, sessions and the self-service flows (login, registration, verification, recovery, settings, logout) in Forseti's own database. OAuth2 and OIDC come from Hydra or from Forseti's built-in server, whichever the build names; with Hydra they work the same as on the Kratos build, and the built-in server has its own guide, [Built-in OAuth server](./operator-guide-native-oauth.md). The choice is made at compile time with cargo features, and a binary carries exactly one identity backend and one OAuth backend.
 
@@ -18,14 +18,14 @@ For the standalone build from source, use `--features identity-native,oauth-nati
 
 ## What it replaces and what it leaves out
 
-There is no Kratos container, no Kratos config file, no Kratos courier and no audit webhook. Forseti serves `/self-service/*` itself, sends verification and recovery codes and [notice mail](#notice-mail) through `[email]`, and writes the flow audit rows (`identity.created`, `auth.login`, `password.changed`, `password.recovered`, `verification.completed`, `profile.updated`, `mfa.*`, `identity.oidc.linked`, `identity.oidc.unlinked`) directly, with the request's IP and user agent. A password change revokes the identity's other sessions and ends the OP sessions and grants of its other browsers in-process, as the `password.changed` webhook does on the Ory build. A grant whose login session had already ended, for example by signing out, stays until the user revokes the app at `/settings/authorized-apps` or its refresh tokens expire.
+There is no Kratos container, no Kratos config file, no Kratos courier and no audit webhook. Forseti serves `/self-service/*` itself, sends verification, recovery and sign-in codes and [notice mail](#notice-mail) through `[email]`, and writes the flow audit rows (`identity.created`, `auth.login`, `password.changed`, `password.recovered`, `verification.completed`, `profile.updated`, `mfa.*`, `identity.oidc.linked`, `identity.oidc.unlinked`) directly, with the request's IP and user agent. A password change revokes the identity's other sessions and ends the OP sessions and grants of its other browsers in-process, as the `password.changed` webhook does on the Ory build. A grant whose login session had already ended, for example by signing out, stays until the user revokes the app at `/settings/authorized-apps` or its refresh tokens expire.
 
 Upstream sign-in runs against the providers listed in `[[identity.oidc_providers]]` (see [Upstream sign-in providers](#upstream-sign-in-providers)), and Enterprise SAML SSO works as on the Ory build (see [SAML SSO](#saml-sso)).
 
 Not available on the native build:
 
 - Apple sign-in and any other provider that is neither OpenID Connect nor GitHub.
-- Sign-in, registration and a second factor by emailed code (Kratos's `code` method with `passwordless_enabled` or `mfa_enabled`). Passwordless sign-in is by passkey (see [Passkeys and security keys](#passkeys-and-security-keys)).
+- Registration by emailed code (Kratos's `code` method on the registration flow). Sign-in and a second factor by emailed code are under [Emailed codes](#emailed-codes).
 - `forseti-config`: there are no Kratos or Hydra files to lint or edit. `forseti-config check` lints `config.toml` on its own.
 - Moving existing Kratos identities over. The native build is for fresh installs.
 - API-client flows (`/self-service/*/api`) and session tokens: the flows are browser flows, and a session is its cookie.
@@ -34,20 +34,21 @@ Not available on the native build:
 - Recovery and verification by link (Kratos's `link` method): the mail carries a code, and its link only fills the code in.
 - `notify_unknown_recipients`: a recovery or verification request for an address without an account mails nothing.
 - A session cookie that ends with the browser (`session.cookie.persistent: false`): the cookie always carries `Max-Age`.
-- A choice of `required_aal`: an identity with TOTP or a security key always needs AAL2, as under Kratos's `highest_available`.
+- A choice of `required_aal`: an identity with a second factor always needs AAL2, as under Kratos's `highest_available`. TOTP and security keys count, and with `code_mfa_enabled` a verified address does too.
 - Kratos's public session API (`/sessions/whoami`, `/sessions` and `tokenize_as`): apps learn about the user through OAuth.
 - Kratos's admin HTTP API (identities, sessions, courier messages, schemas): accounts are managed on `/admin` and with the `forseti` CLI.
 - Custom identity schemas and traits: an account has an email address, a first and last name and a language.
 - More than one address per account, phone numbers and SMS: one email address receives the codes and the notices. NIST SP 800-63B-4 asks for at least two recovery addresses (4.2.1.2) and two notification addresses (4.6).
 - Provider options beyond the keys under [`[identity]` configuration](#identity-configuration), such as Kratos's Jsonnet mappers (`mapper_url`), `pkce`, `subject_source`, `requested_claims`, `additional_id_token_audiences`, `microsoft_tenant`, `auth_url` and `token_url`, `label` and `account_linking_mode`.
-- Operator-defined flow hooks (`selfservice.flows.*.before` and `after`, such as `web_hook`, `require_verified_address` and `revoke_active_sessions`): what each flow does on completion is fixed.
-- Kratos's HTTP mail delivery (`courier.delivery_strategy: http`, a request to any URL with a Jsonnet body) and template overrides (`courier.templates`, `template_override_path`): mail goes through the `[email]` provider, as fixed English plain text.
+- The `require_verified_address` and `revoke_active_sessions` flow hooks: every sign-in already needs a verified address, and a password change or a mailed recovery code revokes sessions on its own. `web_hook` is available as [flow hooks](#flow-hooks).
+- `response.parse` on a flow hook, and Kratos's `webhook_response_directives`: the fixed schema has no traits for a hook to rewrite, and Forseti refuses the key at boot.
+- Kratos's HTTP mail delivery (`courier.delivery_strategy: http`, a request to any URL with a Jsonnet body): mail goes through the `[email]` provider. Template overrides are under [Mail templates](#mail-templates).
 - A `return_to` on logout: signing out always lands on `/login`.
 
 ### Differs from the Kratos build
 
 - Backup codes are shown once, when they are generated, and only an account with TOTP or a security key gets them. A set is ten codes of 24 characters; Kratos's is 12 codes of 8 (see [Sessions](#sessions)).
-- Mailed verification, recovery and address-change codes are 8 characters of Crockford base32; Kratos's are 6 digits.
+- Mailed verification, recovery, address-change and sign-in codes are 8 characters of Crockford base32; Kratos's are 6 digits.
 - From the 10th consecutive failure of a password, TOTP, backup code set or WebAuthn key each attempt waits, and at the 100th the authenticator is disabled, together with the password when the second factor's session used it (see [Consecutive failures](#consecutive-failures)). Kratos keeps no such count.
 - A TOTP code is accepted once: a code for the same or an earlier 30-second step than the last accepted one is refused (RFC 6238 section 5.2).
 - Stepping up to the second factor and re-authenticating move the session to a new token; the session id stays. On the Kratos build the token stays.
@@ -73,11 +74,13 @@ Not available on the native build:
 - `[security].cookie_secret`, as key material (below).
 - `[email]` with `enabled = true`. A disabled mailer would mark every code as sent while nothing leaves the host, so new accounts could never verify.
 
+`[brand].brand_primary`, when set, must be a hex colour (`#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`, such as `#3057e1`) on the native build, which puts it into HTML mail; Forseti refuses to boot with any other value, where the Ory build ignores an invalid one. Unset, mail uses the theme preset's primary colour.
+
 The native settings live under `[identity]`; see [`[identity]` configuration](#identity-configuration) below for the native keys and their defaults. `privileged_session_minutes` applies to both builds and is in the [operator guide](./operator-guide.md#identity-configuration).
 
 ### `[identity]` configuration
 
-Keys only the native build reads. The Ory build parses and ignores them, as the native build does `[kratos]` and `[audit].webhook_token`; a value of the wrong type or an unknown key in an `[[identity.oidc_providers]]` table fails the load on either build. `unverified_ttl_days` and `privileged_session_minutes`, which both builds read, are in the [operator guide](./operator-guide.md#identity-configuration).
+Keys only the native build reads. The Ory build parses and ignores them, as the native build does `[kratos]` and `[audit].webhook_token`; a value of the wrong type, or an unknown key or value in an `[[identity.oidc_providers]]` or `[[identity.hooks]]` table, fails the load on either build. `unverified_ttl_days` and `privileged_session_minutes`, which both builds read, are in the [operator guide](./operator-guide.md#identity-configuration).
 
 ```toml
 [identity]
@@ -88,6 +91,10 @@ login_ip_rate_per_minute = 20
 login_ip_rate_per_hour = 200
 login_identifier_rate_per_15m = 10
 registration_enabled = true
+code_passwordless_enabled = false
+code_mfa_enabled = false
+# mail_template_dir = "/etc/forseti/mail"
+# hook_header_allowlist = ["accept-language", "user-agent"]
 
 [[identity.oidc_providers]]
 id = "google"
@@ -112,6 +119,11 @@ client_secret_env = "FORSETI_GOOGLE_CLIENT_SECRET"
   - `client_secret` or `client_secret_env`: exactly one. `client_secret_env` is the name of an environment variable holding the secret; the resolved secret must be non-empty.
   - `scopes`: list of scope tokens. Default `["openid", "email", "profile"]` for `oidc`, which must include `openid`; `["read:user", "user:email"]` for `github`.
   - `id_token_signed_response_alg`: `oidc` only, optional. The one ID token signing algorithm accepted from this provider, one of `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`; Forseti refuses to boot with any other value. Unset accepts all of them except `ES256`, which is accepted only when pinned here.
+- `code_passwordless_enabled`: native build only. Sign-in by a code mailed to a verified address, Kratos's `selfservice.methods.code.passwordless_enabled`. Default `false`. See [Emailed codes](#emailed-codes).
+- `code_mfa_enabled`: native build only. A code mailed to a verified address counts as a second factor, Kratos's `selfservice.methods.code.mfa_enabled`. Default `false`. Every identity with a verified address then steps up to AAL2 on each sign-in, and `/admin` access can rest on control of the mailbox. See [Emailed codes](#emailed-codes).
+- `mail_template_dir`: native build only. A directory of mail template overrides; unset sends the built-in templates. See [Mail templates](#mail-templates).
+- `hook_header_allowlist`: native build only. Request headers a [flow hook](#flow-hooks) gets in `ctx.request_headers`, matched ignoring case. Default Kratos's list: `accept`, `accept-encoding`, `accept-language`, `content-length`, `content-type`, `origin`, `priority`, `referer`, `sec-ch-ua`, `sec-ch-ua-mobile`, `sec-ch-ua-platform`, `sec-fetch-dest`, `sec-fetch-mode`, `sec-fetch-site`, `sec-fetch-user`, `true-client-ip`, `user-agent`. Adding `cookie` or `authorization` hands the browser's session cookie or credentials to the receiver.
+- `hooks`: native build only. Flow webhooks, one `[[identity.hooks]]` table each; none by default. See [Flow hooks](#flow-hooks).
 
 Passwords are hashed with Argon2id, version 19, 19456 KiB of memory, 2 iterations, parallelism 1, a 32-byte output and a 16-byte random salt. No key changes them.
 
@@ -148,7 +160,7 @@ The upstream sign-in PKCE verifier and the resource-claim link PKCE pair are der
 
 ## Mail and the first admin
 
-Mail is a hard requirement, and it shapes the bootstrap. There is no admin seeding verb on the native build: the first admin registers through `/registration` like anyone else, with an address listed in `[admin].allowed_emails`. Registration signs the new account in and shows the verification screen, but the admin surface requires a verified address and AAL2, and a later password sign-in with an unverified address is refused. So the first admin must receive the verification mail, verify, then enrol TOTP or a security key at `/settings/2fa` before `/admin` opens. Check that `[email]` delivers before handing out the URL. The first admin needs `[identity].registration_enabled` on, its default, to register.
+Mail is a hard requirement, and it shapes the bootstrap. There is no admin seeding verb on the native build: the first admin registers through `/registration` like anyone else, with an address listed in `[admin].allowed_emails`. Registration signs the new account in and shows the verification screen, but the admin surface requires a verified address and AAL2, and a later password sign-in with an unverified address is refused. So the first admin must receive the verification mail, verify, then enrol TOTP or a security key at `/settings/2fa` before `/admin` opens; with `code_mfa_enabled`, a code mailed at the step-up reaches AAL2 instead (see [Emailed codes](#emailed-codes)). Check that `[email]` delivers before handing out the URL. The first admin needs `[identity].registration_enabled` on, its default, to register.
 
 ### Closing self-registration
 
@@ -165,9 +177,9 @@ The Kratos build ignores this key; Kratos closes registration with `selfservice.
 
 ### Notice mail
 
-Besides codes, the native build mails a plain-text notice with no code and no sign-in link when an account changes: a password change, a TOTP, security key or backup code set added or removed (including an admin [second-factor reset](#second-factor-reset)), a passkey added or removed, a sign-in provider linked or unlinked at `/settings/linked-providers` or linked by [signing in to link](#upstream-sign-in-providers), a completed recovery (mailed or admin code), and an address change. The notice goes to the account's address at the time of the change; for an address change it goes to the old address, once the new one is confirmed. The text is English and names the change, `[brand].name`, the time in UTC and `<[self].url>/recovery` for an owner who did not make the change, followed by `[brand].support_email` when it is set. The address-change notice, which goes to the old address while recovery mails the new one, names `[brand].support_email` instead, or the administrator of `[brand].name` when that is not set.
+Besides codes, the native build mails a notice with no code and no sign-in link when an account changes: a password change, a TOTP, security key or backup code set added or removed (including an admin [second-factor reset](#second-factor-reset)), a passkey added or removed, a sign-in provider linked or unlinked at `/settings/linked-providers` or linked by [signing in to link](#upstream-sign-in-providers), a completed recovery (mailed or admin code), and an address change. The notice goes to the account's address at the time of the change; for an address change it goes to the old address, once the new one is confirmed. It goes out in the mail's language (see [Mail templates](#mail-templates)) and names the change, `[brand].name`, the time in UTC and `<[self].url>/recovery` for an owner who did not make the change, followed by `[brand].support_email` when it is set. The address-change notice, which goes to the old address while recovery mails the new one, names `[brand].support_email` instead, or the administrator of `[brand].name` when that is not set.
 
-| Change | Subject |
+| Change | Subject in English |
 |---|---|
 | Password | Your password was changed |
 | TOTP, security key or backup codes added | A second factor was added to your account |
@@ -181,6 +193,38 @@ Besides codes, the native build mails a plain-text notice with no code and no si
 
 A new backup code set that replaces an earlier one sends one "added" notice. Removing the last TOTP or security key also deletes the backup codes and sends one "removed" notice. The provider notices do not name the provider. No notice goes to an address that is not verified, and none for a never-verified account reset by recovery, or an account deletion. A password set on the recovery handoff page sends no second notice after the recovery one. A notice is queued after the change is stored; when queueing fails, the change stands and the failure is logged at `warn`. Notices go through the same outbox and retries as codes but do not expire.
 
+### Mail templates
+
+Code and notice mail goes out as HTML plus text, in the identity's `preferred_language`, else the language of the page that queued it (a provider sign-up's address check, or an account without a language), else English. Mail an admin action queues (a second-factor reset, a removed password) uses the identity's language or English. The languages are the UI's ten: `en`, `de`, `fr`, `es`, `it`, `pt`, `ru`, `th`, `ar`, `zh`; any other renders in English. The built-in templates take their strings from `locales/<lang>/mail.ftl`. The HTML part carries `dir="rtl"` for Arabic, `<bdi>` around codes and links, and the brand name or `[brand].logo_url`, in `[brand].brand_primary` (see [Configuration](#configuration) for the hex rule). The built-in text parts put the code alone on the first line.
+
+`[identity].mail_template_dir` overrides them, in Kratos's per-template layout but with [minijinja](https://docs.rs/minijinja) (Jinja syntax) instead of Go templates:
+
+```
+<mail_template_dir>/
+  login_code/
+    email.subject.j2
+    email.body.txt.j2
+    email.body.html.j2
+    de/
+      email.subject.j2
+      email.body.txt.j2
+```
+
+For each kind and language, Forseti uses `<kind>/<lang>/` if it holds templates, else `<kind>/`, else the built-in. A level needs `email.subject.j2` and `email.body.txt.j2`; `email.body.html.j2` is optional, and a level without it sends text only, even when a lower level has HTML. In the example, German sign-in codes go out as text only and every other language as the `login_code/` HTML and text.
+
+The kinds are `verification_code`, `recovery_code`, `login_code` and one per [notice](#notice-mail): `password_changed`, `second_factor_added`, `second_factor_removed`, `passkey_added`, `passkey_removed`, `recovery_completed`, `address_changed`, `provider_linked`, `provider_unlinked`.
+
+| Kind | Variables |
+|---|---|
+| every kind | `lang` (the language code), `dir` (`ltr` or `rtl`), `site_name` (`[brand].name`, "Forseti" when empty), `support_email` and `logo_url` (from `[brand]`, unset when not configured), `brand_primary` |
+| `verification_code` | `code`, `link` (the verification page with the code filled in) |
+| `recovery_code`, `login_code` | `code` |
+| notices | `changed_at` (`YYYY-MM-DD HH:MM`, UTC), `recovery_url` (`<[self].url>/recovery`) |
+
+`t(key, name=value, ...)` returns the `mail.ftl` string `key` in the mail's language with its arguments; in an HTML template the arguments are escaped. HTML templates escape every value; text templates don't. The subject is trimmed and control characters in it become spaces. Overrides can extend `builtin/layout.html.j2` and include `builtin/notice_closing.txt.j2` or `builtin/notice_closing.html.j2`, as the built-in templates do.
+
+Everything is compiled at boot, and every kind is rendered once in every language, with and without `support_email` and `logo_url`. Forseti refuses to boot with `config error: [identity].mail_template_dir: ...` when the directory or a file can't be read, a subdirectory is not a kind or a kind's subdirectory not one of the ten languages, a level holds any of the three files but not both subject and text, a template doesn't parse, or one fails to render: an unknown variable (undefined values are errors) or a `t` key missing from a language's `mail.ftl`.
+
 ## Sessions
 
 | Property | Value |
@@ -189,7 +233,7 @@ A new backup code set that replaces an earlier one sends one "added" notice. Rem
 | Lifespan | `[identity].session_lifespan_hours` (default 24), absolute, not extended by use. An AAL1 session counts it from the last sign-in or re-authentication; an AAL2 session from the step-up that raised it to AAL2, and nothing after that (re-authentication, enrolling a second factor) moves its end. The cookie's `Max-Age` is what's left of it |
 | Privileged window | `[identity].privileged_session_minutes` (default 15). Changing the email address, password, TOTP or backup codes, adding or removing a passkey or security key, or linking or unlinking a provider, after it lapses sends the browser to a re-authentication first, with the password, a passkey or a linked `oidc` provider; a name change does not need it. A re-authentication reopens the window; on an AAL2 session it leaves the session's end where it was (NIST SP 800-63B-4 2.2.3) |
 | Current password | A password change on an account that has a password also asks for the current password (ASVS 5.0 6.2.3), inside the privileged window. A missing or wrong one answers as a wrong password at re-authentication does (message `4000006`, on the field) and counts against the same per-address limit and [consecutive-failure](#consecutive-failures) count; the audit row is `password.changed`, marked failed, with the reason. An account without a password sets its first one without it, and so does the recovery handoff page until a password is saved on it. The Ory build does not ask for it |
-| Second factor | An identity with TOTP or a security key gets AAL2 only after a TOTP code, a security key or a backup code; until then pages that need a session send it to the step-up. A passkey sign-in is AAL1 and does not replace it. Stepping up, and a re-authentication, move the session to a new token; the session id stays. A backup code set is ten single-use codes of 24 characters (120 bits), shown as six groups of four; case, spaces and dashes are ignored when one is entered |
+| Second factor | An identity with TOTP or a security key gets AAL2 only after a TOTP code, a security key or a backup code; with `code_mfa_enabled`, an identity with a verified address also has a second factor and can use a mailed code (see [Emailed codes](#emailed-codes)). Until then pages that need a session send it to the step-up. A passkey sign-in is AAL1 and does not replace it. Stepping up, and a re-authentication, move the session to a new token; the session id stays. A backup code set is ten single-use codes of 24 characters (120 bits), shown as six groups of four; case, spaces and dashes are ignored when one is entered |
 
 The session token is 32 random bytes; the database keeps its SHA-256 hash. Each session records its AAL, the methods used with their times, and the client IP (resolved through `[proxy]`) and user agent seen at sign-in. Revoking a session at `/settings/sessions` or `/admin/sessions` takes effect on the next request. Disabling an identity at `/admin/identities/{id}` revokes its sessions in the same step, and enabling it again restores none of them.
 
@@ -197,7 +241,7 @@ Three changes revoke sessions in the same database transaction as the change its
 
 - A password change revokes every other session of the identity; the browser that made the change stays signed in.
 - Entering a mailed recovery code revokes every session of the identity before the recovering browser gets its own. A recovery code an admin minted revokes none of them.
-- Removing the last second factor (TOTP or the last security key at `/settings/2fa`, or a [second-factor reset](#second-factor-reset)) revokes the identity's AAL1 sessions, the ones waiting at the step-up. AAL2 sessions, including the one that removed the factor, stay. Removing a passkey, or a factor while another one remains, revokes nothing.
+- Removing the last second factor (TOTP or the last security key at `/settings/2fa`, or a [second-factor reset](#second-factor-reset)) revokes the identity's AAL1 sessions, the ones waiting at the step-up. AAL2 sessions, including the one that removed the factor, stay. Removing a passkey, or a factor while another one remains, revokes nothing; with `code_mfa_enabled`, a verified address is such a factor.
 
 A recovery, by mailed or admin code, also ends the session the recovering browser held, whichever identity it belonged to, before the browser gets the new one (ASVS 5.0 7.2.4).
 
@@ -234,6 +278,21 @@ A passkey sign-in does not satisfy AAL2: an account with TOTP or a security key 
 
 **Audit.** `mfa.webauthn.added` and `mfa.webauthn.removed` carry `kind` (`passkey` or `webauthn`). A passkey sign-in writes `auth.login` with method `passkey`; a refused one writes `auth.login_failed` with method `passkey` or `webauthn` and a reason (`invalid_credentials`, `throttled`, `disabled`, `counter`, `address_not_verified`). No row carries key material.
 
+## Emailed codes
+
+Two `[identity]` switches turn on Kratos's `code` method, both off by default. Registration by code is not available.
+
+- **`code_passwordless_enabled`: sign-in by code.** The sign-in page gets a "Send sign in code" button under the password. Every address typed there gets the same answer, the code-entry page; a code is mailed only when the address belongs to an active identity whose address is verified. The `login_code` mail carries the code and no link, so a mail scanner that follows links can't sign anyone in. A matching code signs in at AAL1 with method `code`, and an identity with a second factor then steps up as after a password. An identity whose password was disabled after 100 failures can still sign in by code, as it can recover.
+- **`code_mfa_enabled`: a code as the second factor.** This follows Kratos's `mfa_enabled` under `highest_available`: every identity with a verified address has a second factor, so every sign-in of it, by any method, must step up to AAL2. The step-up page offers "Send code to" the address next to TOTP, backup codes and security keys, or on its own. The code goes to the identity's own verified address, never one typed into the form, and loading the page mails nothing. A recovery session steps up the same way, so with this switch a lost authenticator no longer needs backup codes or a [second-factor reset](#second-factor-reset).
+
+With both switches on, control of the mailbox alone reaches AAL2: a sign-in code, then a second code at the step-up. That includes `/admin` for an address on `[admin].allowed_emails`, which may use both methods like any account. With `code_mfa_enabled` alone, `/admin` rests on a password, passkey or provider sign-in plus the mailbox. Keep it off where an admin's mailbox is weaker than a TOTP or a security key.
+
+Codes are the 8-character codes verification and recovery use: 5 guesses each, 15 minutes. A sign-in code is bound to its flow, so it can't be replayed at a step-up. Requests count against the per-address mail limit (5 per hour, shared with verification and recovery) and the sign-in form's per-IP buckets; wrong codes count against the code's guesses and the per-address guess limit (15 per hour) only, not the second-factor limit or the [consecutive-failure](#consecutive-failures) count. See [Throttles](#throttles).
+
+- Backup codes still need TOTP or a security key; an identity whose only second factor is the mailbox gets none.
+- The admin badges and "Reset 2FA" count TOTP and security keys only, not the mailbox. A reset or a removal of the last TOTP or security key leaves AAL1 sessions alone when the verified address keeps a second factor.
+- `amr`: a code used as the first factor gives `otp`, a code used as the second factor `otp` and `mfa` (and AAL2). The second mapping also applies on the Ory build when Kratos reports a code at AAL2, so a `force_mfa` Linux host accepts it.
+
 ## Throttles
 
 Per-IP limits answer with a plain `429` and `Retry-After`; per-address and per-account limits answer on the form with "Too many sign-in attempts right now" (message `9000001`), except the code-guess limit, which answers like a wrong code. All counters live in the Forseti process, so several instances each allow their own share.
@@ -248,15 +307,15 @@ Per-IP limits answer with a plain `429` and `Retry-After`; per-address and per-a
 | Flow starts (`/self-service/{login,recovery,verification,settings}/browser`) and verification mail links (`GET /self-service/verification`) per client IP, shared | 60 per minute, 600 per hour |
 | Provider callbacks (`/self-service/methods/oidc/callback/<id>`) per client IP | 60 per minute, 600 per hour, a bucket of its own |
 | Verification and recovery submits per client IP, shared | 5 per minute, 30 per hour |
-| Codes mailed per address, verification and recovery together | 5 per hour |
+| Codes mailed per address, verification, recovery and sign-in together | 5 per hour |
 | Guesses per code | 5; a code lives 15 minutes |
-| Code guesses per address, across every code mailed to it (verification, recovery, address change, provider sign-up) | 15 per hour; a refused guess gets the wrong-code answer |
+| Code guesses per address, across every code mailed to it (verification, recovery, address change, provider sign-up, sign-in and step-up) | 15 per hour; a refused guess gets the wrong-code answer |
 | Settings submits per client IP | 30 per minute, 300 per hour |
 | Email address, password, passkey and security-key changes per account | 10 per 15 minutes, shared |
 
 The per-address password limit is the lockout trade-off: anyone who knows an address can spend its attempts and keep its owner out of password sign-in for 15 minutes, whether or not they know the password. Raising `login_identifier_rate_per_15m` loosens that and gives a password guesser more room; `0` turns it off and leaves only the per-IP buckets.
 
-The per-address code-guess limit has the same property: anyone who can start a verification, recovery or provider sign-up flow for an address can spend its guesses, and the owner's mailed codes for that address fail until guesses fall out of the one-hour window. Someone who keeps spending them keeps the address locked; an admin recovery code is not counted against this limit and still works.
+The per-address code-guess limit has the same property: anyone who can start a verification, recovery, provider sign-up or, with `code_passwordless_enabled`, sign-in-by-code flow for an address can spend its guesses, and the owner's mailed codes for that address fail until guesses fall out of the one-hour window. Someone who keeps spending them keeps the address locked; an admin recovery code is not counted against this limit and still works.
 
 ### Consecutive failures
 
@@ -273,6 +332,191 @@ The database also counts consecutive failed attempts per account and authenticat
 
 A recovery by mailed code clears the password count only; that is the way back from a disabled password, also one disabled together with a second factor. A disabled TOTP, backup code set or WebAuthn count stays disabled through it (NIST SP 800-63B-4 3.2.2): the user signs in with another second factor of the account, or an admin issues an [admin recovery code](#admin-recovery-codes), which clears every count of the identity, or runs a [second-factor reset](#second-factor-reset), which clears the TOTP, backup-code and WebAuthn counts. Anyone who knows an address can run its password count to 100 and keep password sign-in disabled until the owner recovers; passkeys and provider sign-in keep working meanwhile.
 
+## Flow hooks
+
+`[[identity.hooks]]` is Kratos's `web_hook` hook: an HTTP call when a self-service flow completes (`after`) or is created (`before`), either queued and delivered later (async) or made while the request waits (blocking), in which case it can stop the flow. Every hook is checked at boot, and hooks run in config order. The Ory build parses the tables and ignores them; Kratos's own hooks live in its config.
+
+```toml
+[[identity.hooks]]
+flow = "registration"
+methods = ["password", "passkey", "oidc"]
+url = "https://crm.example.com/hooks/signup"
+method = "POST"
+headers = { "X-Source" = "forseti" }
+body = "file:///etc/forseti/hooks/signup.jsonnet"
+response = { ignore = true }
+auth = { type = "api_key", config = { name = "X-Api-Key", value_env = "FORSETI_CRM_HOOK_KEY", in = "header" } }
+
+[[identity.hooks]]
+flow = "registration"
+url = "http://10.0.0.5:8080/allow-signup"
+method = "POST"
+can_interrupt = true
+auth = { type = "basic_auth", config = { user = "forseti", password_env = "FORSETI_SIGNUP_CHECK_PASSWORD" } }
+```
+
+`/etc/forseti/hooks/signup.jsonnet`:
+
+```jsonnet
+function(ctx)
+  if std.endsWith(ctx.identity.traits.email, '@example.com') then error 'cancel'
+  else {
+    identity_id: ctx.identity.id,
+    email: ctx.identity.traits.email,
+    language: if std.objectHas(ctx.identity.traits, 'preferred_language')
+      then ctx.identity.traits.preferred_language else null,
+  }
+```
+
+| Key | Type and default | Meaning |
+|---|---|---|
+| `flow` | string, required | `registration`, `login`, `settings`, `recovery` or `verification` |
+| `when` | `"after"` (default) or `"before"` | `after` fires on completion, `before` when the flow is created (see [`before` hooks](#before-hooks)) |
+| `methods` | list of strings, default `[]` | `after` only. The methods the hook fires on, from the flow's list under [When hooks fire](#when-hooks-fire); empty fires on every method |
+| `url` | string, required | `http` or `https` with a host. Private and loopback addresses are allowed: hook URLs are operator config |
+| `method` | string, required | Any HTTP method, sent uppercase |
+| `headers` | table of strings, default none | Static request headers. An async hook's are stored in plain text with its queued row, so secrets belong in `auth` |
+| `body` | string, default none | A Jsonnet template as `file://<path>` or `base64://<standard base64>`, read at boot, so a changed file takes a restart. Without one, the ctx itself is sent as JSON |
+| `auth` | table, default none | `{ type = "basic_auth", config = { user, password } }` sends `Authorization: Basic`; `{ type = "api_key", config = { name, value, in } }` sends `name: value` as a header (`in = "header"`) or `name=value` in the `Cookie` header (`in = "cookie"`). Give `password` or `value` inline, or as `password_env` or `value_env`, the name of an environment variable read once at boot. Auth headers are never stored and replace a static header of the same name; an API key cookie is appended to a static `Cookie` header |
+| `response.ignore` | bool, default `false` | `true` makes the hook async |
+| `response.parse` | bool | Refused at boot |
+| `can_interrupt` | bool, default `false` | A blocking hook may stop the flow with messages |
+
+Forseti refuses to boot with `config error: identity.hooks[<n>]: ...` for:
+
+- `response.parse`; `can_interrupt` with `response.ignore`; a `before` hook with `methods` or `response.ignore`;
+- a method in `methods` that is not one of the flow's;
+- a `url` that isn't `http` or `https` with a host, or a `method` that isn't an HTTP method;
+- a header name or value that isn't valid HTTP;
+- an `auth` secret given both inline and as `_env`, or neither, an empty one, or an `_env` naming an unset or empty variable; a `basic_auth` user with a colon or control characters, or a password with control characters; an `api_key` name that isn't a valid header name, or a value that isn't a valid header value (`in = "header"`) or cookie value (`in = "cookie"`);
+- a `body` that doesn't start with `file://` or `base64://`, can't be read, isn't valid base64 or UTF-8, is empty, or fails on a sample ctx (see [Jsonnet bodies](#jsonnet-bodies));
+- a second hook with the same `flow`, `when`, `url`, `method` (ignoring case) and `methods` (in any order) as an earlier one. One endpoint can take a hook per `methods` filter.
+
+A table with an unknown key, an unknown `flow`, `when`, `auth` type or `in` value, or no `flow`, `url` or `method`, fails the load on either build.
+
+### The ctx
+
+The body template gets `ctx`, shaped like Kratos's. An `after` login hook sees:
+
+```json
+{
+  "flow": {
+    "id": "6f1c...",
+    "type": "browser",
+    "issued_at": "2026-12-19T09:14:02.123456+00:00",
+    "expires_at": "2026-12-19T09:24:02.123456+00:00",
+    "request_url": "https://id.example.com/self-service/login/browser?return_to=..."
+  },
+  "request_headers": { "Accept-Language": ["de"], "User-Agent": ["Mozilla/5.0 ..."] },
+  "request_method": "POST",
+  "request_url": "https://id.example.com/self-service/login?flow=6f1c...",
+  "identity": {
+    "id": "0b7e...",
+    "state": "active",
+    "state_changed_at": "...",
+    "traits": { "email": "ada@example.com", "name": { "first": "Ada", "last": "Lovelace" }, "preferred_language": "de" },
+    "verifiable_addresses": [
+      { "value": "ada@example.com", "verified": true, "via": "email", "status": "completed", "verified_at": "...", "created_at": "...", "updated_at": "..." }
+    ],
+    "metadata_public": null,
+    "created_at": "...",
+    "updated_at": "..."
+  },
+  "session": {
+    "id": "9a2d...",
+    "authenticator_assurance_level": "aal1",
+    "authentication_methods": [{ "method": "password", "aal": "aal1", "completed_at": "..." }]
+  }
+}
+```
+
+- `request_url` is `[self].url` plus the path and query of the request that fired the hook; `flow.request_url` is the URL the flow was created from. Both lose any `code` query parameter. `request_headers` holds the headers on `hook_header_allowlist`, names in Go's canonical form, each with a list of values.
+- `traits.name` and its keys, and `preferred_language`, are absent when not set. An `oidc` entry in `authentication_methods` carries `provider`.
+- `session` is there for login and settings only. A login hook sees the session as it will be stored, at AAL2 with the new method for a step-up; a settings hook sees the session making the change.
+- Registration: a `can_interrupt` hook runs before the account exists and sees `00000000-0000-0000-0000-000000000000` as `identity.id`, as in Kratos; the others see the stored identity.
+- Settings: a profile save shows the new names and the current address; a requested address change isn't in it until it's verified.
+- Recovery: after a never-verified account is reset, the identity is the new account.
+- SAML: `flow.id` is the SSO round trip's state value, and both URLs are the callback URL.
+- A `before` hook gets `flow`, `request_headers`, `request_method` and `request_url` only, for the flow about to be created.
+- Never included: admin metadata, credentials, cookies (Kratos's `request_cookies`) and the `code` query parameter.
+
+### When hooks fire
+
+| `flow` | `methods` | Fires when | Can a blocking hook stop it? | What stands when one refuses or fails |
+|---|---|---|---|---|
+| `registration` | `password`, `passkey`, `oidc`, `saml` | A password or passkey sign-up, a provider sign-up (also from a sign-in page, and after the address check), a SAML just-in-time account | `can_interrupt` hooks run before the account is created and can stop it. The others run after the account and its verification mail, before the session | Before creation: nothing. After: the account and its mail; no session |
+| `login` | `password`, `passkey`, `oidc`, `saml`, `code`; at the step-up `totp`, `lookup_secret`, `webauthn`, `code` | A credential check passes, before the session is stored or raised. A step-up fires again with the second factor | Yes | No session, or the session stays at AAL1. The credential stays spent (TOTP step, backup code, mailed code), and a correct password's failure count is cleared |
+| `settings` | `profile`, `password`, `totp`, `lookup_secret`, `webauthn`, `passkey`, `oidc` | Saving names or requesting an address change, a password change, enrolling or removing TOTP, confirming or removing a backup code set, adding or removing a security key or passkey, linking or unlinking a provider | `can_interrupt` hooks run before the change and can veto it. The others run after the change and its notice | Vetoed: nothing. After: the change, its notice, audit row and any new cookie |
+| `recovery` | `code` | A mailed or admin recovery code is accepted, before the session | Yes, the session | The spent code, the verified address, the revoked sessions and a never-verified reset. No session, no recovery notice |
+| `verification` | `code` | A code verifies an address: after sign-up, an address change, or the reset of a never-verified account | No | The verified address; the hook replaces only the answer |
+
+Hooks run after the credential or code check, so a hook isn't called for a wrong password. A settings hook runs before Forseti checks that a key or provider link to remove exists, so it can fire for a change that then stores nothing. A provider sign-in on a registration page fires login hooks, and a sign-in that links a provider fires the login hooks of the method used, not settings ones. SAML refusals show on the error page, as `before` refusals do (below); `/sso/callback` has no Forseti rate limit in front of its hooks.
+
+Nothing fires for: re-authentication (`/login?refresh=true`) by any method; admin and CLI actions, including admin recovery codes being minted, second-factor resets and password removal; account deletion; showing a new backup code set before it's confirmed; requesting a code, including the dashboard's verify button (a code fires hooks when it's entered); opening the mailed verification link, which only fills the code in.
+
+### Blocking hooks
+
+A blocking hook (`response.ignore = false`, the default) is called while the request waits, with no database connection held:
+
+- Up to 3 attempts of 30 seconds each (3 seconds to connect), with a wait of 1 second, then 2, in between. A 429 or 503 with `Retry-After` (seconds or an HTTP date) waits that long instead, capped at 30 seconds.
+- Retried: connection errors and timeouts, 429, and every 5xx except 501. A 2xx passes, and its body is ignored. Redirects are not followed, so a 3xx is a failure. No proxy from the environment is used.
+- Every request carries `Content-Type: application/json`, replacing a configured one, `Ory-Webhook-Trigger-Id` (the same on every attempt) and `Ory-Webhook-Request-Id` (new per attempt). The body goes out with every method but `TRACE`.
+- Worst case, one hook holds the user's request about 150 seconds (three 30-second attempts and two capped waits) plus up to 5 seconds of template evaluation. Blocking hooks on one point run one after another, so their times add up.
+
+**Interrupts.** With `can_interrupt`, a final 4xx other than 429, or a 501, whose body carries Kratos's messages stops the flow:
+
+```json
+{
+  "messages": [
+    {
+      "instance_ptr": "#/traits/email",
+      "messages": [{ "id": 4000001, "text": "Sign-up is closed for this domain.", "type": "error" }]
+    }
+  ]
+}
+```
+
+The flow page shows each message under the field `instance_ptr` names (`#/traits/email` on registration, `#/identifier` on sign-in), or at the top of the form for `#/`, an empty pointer or a field the page doesn't show. Texts are shown as sent, not translated; the `id` is dropped, and `type` `error` shows as an error, anything else as information. Up to 64 KiB of the body is read. A 4xx or 501 without messages, or one from a hook without `can_interrupt`, is a failure.
+
+**Failures.** Any other final answer, retries running out, or a body template that fails, times out or finds no free evaluation slot, ends the request on the error page with `webhook_request_failed` ("A third-party upstream service responded improperly. Please try again later."); the reason is logged at `warn`. A template that raises `error "cancel"` skips the call and the flow goes on. The first hook that interrupts or fails stops the rest.
+
+### Async hooks
+
+An async hook (`response.ignore = true`) renders its body during the request and is queued in the webhook outbox, the table that carries account-deletion webhooks, once the flow's writes are stored. A completion a blocking hook stopped queues nothing. The webhook worker delivers it on the `[webhook]` schedule (see the [operator guide](./operator-guide.md#webhook)): 10 seconds per attempt, any non-2xx or error retried with exponential backoff up to `backoff_cap_seconds`, dead-lettered after `max_attempts` (12) or `max_age_hours` (72). It sends the same headers as a blocking call, with the auth headers looked up from the hook's current config at each send. Dead letters show on `/admin/webhooks` with Requeue and Discard, for admins without an org scope only; an org-scoped admin neither sees nor counts them.
+
+- A queued row keeps the URL, method, static headers and body it was queued with. Changing a hook's `flow`, `when`, `url`, `method` or `methods`, or removing it, dead-letters its queued rows at their next attempt ("hook is no longer configured"); a changed `auth` applies to them, changed headers or body don't.
+- A crash between the flow's commit and the enqueue loses the hook. A failed enqueue (a database error, a template error, no free evaluation slot) is logged at `warn` and the hook is lost; the flow carries on.
+
+### `before` hooks
+
+A `before` hook runs when a flow is created: a login flow (also for re-authentication and the step-up page), registration, recovery, verification and settings, plus the settings flow behind the recovery password page, the login flow of a sign-in to link, and the registration flow a provider sign-up opens to ask for an address. It doesn't run for verification flows Forseti opens itself (after a sign-up, an address change or a provider sign-up's address check), for admin recovery code flows, for a flow request that only redirects, for a provider sign-up started from the sign-in page (no registration flow is created there), or for SAML.
+
+It's always blocking, takes no `methods`, and gets the `before` ctx: no identity, no session. A pass creates the flow. An interrupt (with `can_interrupt`) creates no flow and renders the error page with HTTP 403 and the messages' texts; a failure renders it with HTTP 502 and `webhook_request_failed`. On the recovery password page, a refusal keeps the recovery session and shows the refusal each time the page is opened.
+
+A `before` hook runs on an unauthenticated page load: anyone who opens the sign-in page makes the call, and a slow receiver holds that page for as long as the worst case above. The per-IP flow-start limits bound it (60 per minute, 600 per hour; registration uses the `[auth].registration_*` values), see [Throttles](#throttles).
+
+### Jsonnet bodies
+
+- Each call parses and evaluates the template again, with `ctx` as the top-level argument (`function(ctx) ...`, how Kratos calls templates) and as `std.extVar("ctx")`. The result is sent as JSON.
+- `error "cancel"`, exactly, skips the call. Any other error fails the hook.
+- `import` and `importstr` are refused. `std.parseJson` parses JSON only, up to 128 levels deep.
+- Limits: 200 stack frames, 256 KiB (262144 bytes) of output, 5 seconds of wall clock, 16 evaluations at once in the process. An evaluation past 5 seconds is abandoned but keeps running until it ends, holding its slot; with all 16 slots taken, a call fails at once.
+- The frame limit counts function calls. A template that builds very deep nesting without function calls can exhaust the native stack and stop the server, so keep templates simple.
+- At boot each template is evaluated against a sample ctx for its `flow` and `when`: reading `ctx.session` in a registration, recovery or verification hook, or `ctx.identity` in a `before` hook, fails the boot. The sample identity has every trait set, so read `name` and `preferred_language` through `std.objectHas`, or a user without them fails the hook.
+
+### Porting from Kratos
+
+The keys and the ctx follow Kratos v26.2.0. What differs:
+
+- `response.parse` is refused; there are no `webhook_response_directives`, `require_verified_address` or `revoke_active_sessions` hooks.
+- No hooks fire on re-authentication.
+- `Retry-After` is capped at 30 seconds, every connection error is retried, redirects are not followed, and `Content-Type: application/json` replaces a configured one.
+- The ctx has no `request_cookies`, and the `code` query parameter is stripped from both URLs.
+- Interrupt message ids are dropped and the text shown as sent; an interrupt body without messages is a failure, where Kratos interrupts with nothing to show. A failure always shows `webhook_request_failed`.
+- Async hooks are queued only after the flow's writes commit and are delivered on the webhook outbox's schedule. A registration hook without `can_interrupt` that fails leaves the account in place without a session.
+- `before` hooks don't fire for a provider sign-up from the sign-in page or for SAML, and their refusals render the error page (403 or 502) instead of a redirect.
+- Body templates are evaluated at boot against a sample ctx.
+
 ## Background workers and `/readyz`
 
 Two workers run next to the webhook worker and stop with it on shutdown:
@@ -288,11 +532,11 @@ The native backend owns nine tables in Forseti's database: `identities`, `identi
 
 ## Admin recovery codes
 
-On `/admin/identities/{id}`, an admin can mint a recovery code (`POST /admin/identities/{id}/recovery`). On the native build this creates a recovery flow that no browser holds yet and an 8-character code for it; nothing is mailed, and the identity's earlier recovery codes stop working. A disabled identity gets no code: enable it first. The admin hands over the link (`<self>/self-service/recovery?flow=<id>`) and the code out of band. Opening the link takes nothing, so a chat preview or mail scanner that fetches it leaves it usable, and the page shows no account data. The first browser to submit on the page takes the flow; any other browser gets the expired-flow page. Asking for a mailed code on that page replaces the admin code, and the recovery is then a mailed one. Entering the code (5 guesses, 15 minutes; the per-address code-guess limit does not apply) signs the user in at AAL1 and opens the password page within the privileged window. An identity with a second factor still steps up before settings open, with TOTP, a security key or a backup code, so a recovery code does not get a user past a lost authenticator without backup codes. That case needs a second-factor reset (below). Entering the code clears every [consecutive-failure](#consecutive-failures) count of the identity, so a second factor disabled after 100 failures works again; a mailed recovery code clears only the password count.
+On `/admin/identities/{id}`, an admin can mint a recovery code (`POST /admin/identities/{id}/recovery`). On the native build this creates a recovery flow that no browser holds yet and an 8-character code for it; nothing is mailed, and the identity's earlier recovery codes stop working. A disabled identity gets no code: enable it first. The admin hands over the link (`<self>/self-service/recovery?flow=<id>`) and the code out of band. Opening the link takes nothing, so a chat preview or mail scanner that fetches it leaves it usable, and the page shows no account data. The first browser to submit on the page takes the flow; any other browser gets the expired-flow page. Asking for a mailed code on that page replaces the admin code, and the recovery is then a mailed one. Entering the code (5 guesses, 15 minutes; the per-address code-guess limit does not apply) signs the user in at AAL1 and opens the password page within the privileged window. An identity with a second factor still steps up before settings open, with TOTP, a security key or a backup code, so a recovery code does not get a user past a lost authenticator without backup codes. That case needs a second-factor reset (below), unless `code_mfa_enabled` lets the user step up with a mailed code. Entering the code clears every [consecutive-failure](#consecutive-failures) count of the identity, so a second factor disabled after 100 failures works again; a mailed recovery code clears only the password count.
 
 ## Second-factor reset
 
-A user who lost their authenticator and their backup codes cannot pass the step-up, and a recovery code does not help. On `/admin/identities/{id}`, "Reset 2FA" shows for an identity with TOTP or a security key. After a confirm page it deletes the identity's TOTP secret, security keys and backup codes, clears their [consecutive-failure](#consecutive-failures) counts and revokes the identity's AAL1 sessions; passkeys, the password and AAL2 sessions stay. A user whose second factor was disabled after 100 failures enrols a new one after the reset. The audit row is `admin.identity.second_factors_reset` (critical) with the kinds removed and the number of security keys; a reset that fails writes the same row marked failed, with the error. On the Kratos build the same button ends every session of the identity instead (see [Break-glass and recovery](./operator-guide-kratos.md#break-glass-and-recovery)).
+A user who lost their authenticator and their backup codes cannot pass the step-up, and a recovery code does not help; with `code_mfa_enabled` and a verified address, a mailed code does. On `/admin/identities/{id}`, "Reset 2FA" shows for an identity with TOTP or a security key. After a confirm page it deletes the identity's TOTP secret, security keys and backup codes, clears their [consecutive-failure](#consecutive-failures) counts and revokes the identity's AAL1 sessions; passkeys, the password and AAL2 sessions stay. A user whose second factor was disabled after 100 failures enrols a new one after the reset. The audit row is `admin.identity.second_factors_reset` (critical) with the kinds removed and the number of security keys; a reset that fails writes the same row marked failed, with the error. On the Kratos build the same button ends every session of the identity instead (see [Break-glass and recovery](./operator-guide-kratos.md#break-glass-and-recovery)).
 
 A session that was waiting at the step-up is revoked rather than becoming a full session. Whoever knows the password can still sign in afterwards and enrol a factor of their own, so check who is asking before you reset. An admin can reset their own second factors; `/admin` stays open for that AAL2 session and needs a newly enrolled factor after the next sign-in.
 
@@ -344,4 +588,4 @@ An account counts as never verified until a code mailed to its address has been 
 
 ## SAML SSO
 
-With `[saml]` configured and a license with the `saml` feature, `/sso/*` and `/admin/saml` work as on the Ory build; see [Enterprise SAML SSO](./commercial/saml.md). The session is issued directly: an AAL1 session with method `saml` and no `amr` claim in ID tokens, with no Kratos recovery link involved, so none of the Kratos `link` method setup applies. A disabled account, or one whose address was never verified, gets no session. `[saml].identity_schema_id` is not read. When the assertion names an existing account, the confirm step goes through the re-authentication page, with the account's password, a passkey or a linked `oidc` provider.
+With `[saml]` configured and a license with the `saml` feature, `/sso/*` and `/admin/saml` work as on the Ory build; see [Enterprise SAML SSO](./commercial/saml.md). The session is issued directly: an AAL1 session with method `saml` and no `amr` claim in ID tokens, with no Kratos recovery link involved, so none of the Kratos `link` method setup applies. A disabled account, or one whose address was never verified, gets no session. `[saml].identity_schema_id` is not read. When the assertion names an existing account, the confirm step goes through the re-authentication page, with the account's password, a passkey or a linked `oidc` provider. A SAML sign-in fires the `login` [flow hooks](#flow-hooks) with method `saml`, and a just-in-time account the `registration` ones; a refusal shows the error page, and an account created before a refusal stays.

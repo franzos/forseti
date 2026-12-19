@@ -7,6 +7,7 @@ use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
+use super::completion::{self, Blocking, Gate};
 use super::login::{INVALID_CREDENTIALS, NOT_VERIFIED, reauthenticated};
 use super::registration::{ACCOUNT_EXISTS, traits_of};
 use super::settings::{self, NO_STRATEGY as SETTINGS_NO_STRATEGY};
@@ -18,17 +19,17 @@ use super::{
 };
 use crate::audit::{AuditEvent, action, target_kind};
 use crate::backend::IdentityBackend;
-use crate::backend::identity::{Aal, FlowInit, FlowKind, Session, browser_init_url};
+use crate::backend::identity::{Aal, FlowInit, FlowKind, HookRefusal, Session, browser_init_url};
 use crate::identity_native::codes::Purpose;
-use crate::identity_native::mail::Notice;
+use crate::identity_native::mail::{Notice, mail_locale};
 use crate::identity_native::routes::RETURN_TO_MAX_BYTES;
-use crate::identity_native::session::{Device, SessionRow};
+use crate::identity_native::session::{self, Device, SessionRow};
 use crate::identity_native::store::{
     self, CreateWithLink, IdentityRow, LinkDeleted, LinkInserted, NAME_MAX_CHARS,
 };
 use crate::identity_native::ui::Message;
 use crate::identity_native::upstream::{CALLBACK_PATH, UpstreamUser};
-use crate::identity_native::{NativeBackend, errors};
+use crate::identity_native::{NativeBackend, RequestMeta, errors, hooks};
 use crate::rate_limit::SharedBuckets;
 use crate::signed_cookie::{SignedCookie, unix_seconds_now};
 
@@ -317,7 +318,7 @@ async fn email_needed_submit(backend: &NativeBackend, mut s: Submission<'_>) -> 
         return Ok(expired());
     }
     backend.store_flow(&verification.row).await?;
-    send_signup_code(backend, &verification.row.id, &email).await?;
+    send_signup_code(backend, &verification.row.id, &email, s.req).await?;
     Ok(SubmitOutcome::Redirect {
         location: page_url(FlowKind::Verification, &verification.row.id),
         set_cookies: Vec::new(),
@@ -326,9 +327,15 @@ async fn email_needed_submit(backend: &NativeBackend, mut s: Submission<'_>) -> 
 }
 
 /// Mail a sign-up code to `email` unless the address is over its mail quota.
-async fn send_signup_code(backend: &NativeBackend, flow_id: &str, email: &str) -> Result<()> {
+async fn send_signup_code(
+    backend: &NativeBackend,
+    flow_id: &str,
+    email: &str,
+    req: &RequestMeta,
+) -> Result<()> {
     if backend.limiters.recipient.admit(&store::address_key(email)) {
-        backend.send_signup_code(flow_id, email).await?;
+        let locale = mail_locale(None, Some(req));
+        backend.send_signup_code(flow_id, email, &locale).await?;
     }
     Ok(())
 }
@@ -338,20 +345,21 @@ async fn send_signup_code(backend: &NativeBackend, flow_id: &str, email: &str) -
 /// a correct code creates the identity with its link and signs it in.
 pub(super) async fn signup_code_submit(
     backend: &NativeBackend,
-    flow: FlowRecord,
+    mut flow: FlowRecord,
     code: &str,
     device: Device<'_>,
+    req: &RequestMeta,
 ) -> Result<Submitted> {
     let (Some(account), Some(email)) = (pending_account(backend, &flow), flow.ctx.email.clone())
     else {
         return page(backend, flow, Some(PROVIDER_FAILED), Vec::new()).await;
     };
     if !backend.registration_enabled() {
-        return refuse(backend, flow, &account.provider, REGISTRATION_DISABLED).await;
+        return refuse(backend, flow, &account.provider, REGISTRATION_DISABLED, req).await;
     }
     if code.is_empty() {
         if store::row_by_email(&backend.db, &email).await?.is_none() {
-            send_signup_code(backend, &flow.row.id, &email).await?;
+            send_signup_code(backend, &flow.row.id, &email, req).await?;
         }
         return page(backend, flow, None, Vec::new()).await;
     }
@@ -368,6 +376,9 @@ pub(super) async fn signup_code_submit(
         let event = failed_event(&flow, provider, None, "admin_allowlisted_email");
         return page(backend, flow, Some(ACCOUNT_EXISTS), vec![event]).await;
     }
+    if let Some(stop) = before_sign_up(backend, &mut flow, &email, &account, req).await? {
+        return Ok(stop);
+    }
     let created = store::create_with_link(
         &backend.db,
         &email,
@@ -378,7 +389,7 @@ pub(super) async fn signup_code_submit(
     )
     .await?;
     match created {
-        CreateWithLink::Created(row) => signed_up(backend, flow, provider, &row, device).await,
+        CreateWithLink::Created(row) => signed_up(backend, flow, provider, &row, device, req).await,
         CreateWithLink::EmailTaken => {
             let event = failed_event(&flow, provider, None, "account_exists");
             page(backend, flow, Some(ACCOUNT_EXISTS), vec![event]).await
@@ -416,10 +427,16 @@ async fn settings_start(backend: &NativeBackend, mut s: Submission<'_>) -> Resul
     if backend.upstream.kind(provider).is_none() {
         return page(backend, s.flow, Some(SETTINGS_NO_STRATEGY), Vec::new()).await;
     }
+    let before = settings::before_change(backend, &mut s.flow, s.req, &session, &row, "oidc", true);
+    if let Some(stop) = before.await? {
+        return Ok(stop);
+    }
     let configured: Vec<&str> = backend.upstream.ids().collect();
     match store::delete_link(&backend.db, &row.id, provider, &configured).await? {
         LinkDeleted::Deleted => {
-            backend.queue_notice(&row, Notice::ProviderUnlinked).await;
+            backend
+                .queue_notice(&row, Notice::ProviderUnlinked, Some(s.req))
+                .await;
             let event = provider_event(
                 action::IDENTITY_OIDC_UNLINKED,
                 &s.flow,
@@ -427,7 +444,14 @@ async fn settings_start(backend: &NativeBackend, mut s: Submission<'_>) -> Resul
                 &row,
                 provider,
             );
-            settings::saved(backend, s.flow, |_| {}, event, Vec::new(), None).await
+            let stored =
+                settings::after_change(backend, &mut s.flow, s.req, &session, &row, "oidc").await;
+            let done = settings::saved(backend, s.flow, |_| {}, event, Vec::new(), None).await?;
+            Ok(if stored {
+                done
+            } else {
+                settings::hook_failed(done)
+            })
         }
         LinkDeleted::LastMethod => page(backend, s.flow, Some(LAST_METHOD), Vec::new()).await,
         LinkDeleted::NotLinked => {
@@ -540,6 +564,7 @@ struct Callback<'a> {
     hop_started_at: i64,
     /// The registration buckets a sign-up spends.
     creation: &'a SharedBuckets,
+    req: &'a RequestMeta,
 }
 
 /// `Set-Cookie` that clears the state cookie.
@@ -572,6 +597,7 @@ impl NativeBackend {
         headers: &HeaderMap,
         device: Device<'_>,
         creation: &SharedBuckets,
+        req: &RequestMeta,
     ) -> Result<Option<Dispatch>> {
         if self.upstream.kind(provider).is_none() {
             return Ok(None);
@@ -628,6 +654,7 @@ impl NativeBackend {
             device,
             hop_started_at,
             creation,
+            req,
         };
         Ok(Some(self.answer(cb, query).await?))
     }
@@ -738,12 +765,33 @@ async fn linked_sign_in(
         let event = failed_event(&cb.flow, provider, Some(&row), "address_not_verified");
         return page(backend, cb.flow, Some(NOT_VERIFIED), vec![event]).await;
     }
+    let (session, issued) = backend.new_session(&row.id, "oidc", Some(provider), cb.device)?;
+    let req = cb.req;
+    let ctx = |flow: &_| hooks::ctx::after(flow, req, &row, Some(&session));
+    let gate = completion::blocking(
+        backend,
+        &mut cb.flow,
+        FlowKind::Login,
+        "oidc",
+        Blocking::All,
+        ctx,
+    );
+    match gate.await? {
+        Gate::Stopped(stop) => return Ok(stop),
+        Gate::Passed => {
+            let now = store::row_by_id(&backend.db, &row.id).await?;
+            if !now.is_some_and(|r| store::is_active(&r) && r.first_verified_at.is_some()) {
+                let event = failed_event(&cb.flow, provider, Some(&row), "invalid_credentials");
+                return page(backend, cb.flow, Some(INVALID_CREDENTIALS), vec![event]).await;
+            }
+        }
+        Gate::Open => {}
+    }
     if !cb.flow.finish(&backend.db).await? {
         return Ok(expired());
     }
-    let issued = backend
-        .issue_session(&row.id, "oidc", Some(provider), Aal::Aal1, cb.device)
-        .await?;
+    session::insert(&backend.db, session.clone()).await?;
+    completion::queue(backend, &cb.flow.row, FlowKind::Login, "oidc", ctx).await;
     let event = login_event(&cb.flow, provider, &row, &issued.id);
     Ok(Submitted::new(
         SubmitOutcome::Redirect {
@@ -762,7 +810,7 @@ async fn linked_sign_in(
 /// registration closed only sign-in-to-link remains; everything else is a refusal.
 async fn unlinked_sign_in(
     backend: &NativeBackend,
-    cb: Callback<'_>,
+    mut cb: Callback<'_>,
     user: UpstreamUser,
 ) -> Result<Dispatch> {
     let provider = cb.provider;
@@ -775,25 +823,32 @@ async fn unlinked_sign_in(
     let open = backend.registration_enabled();
     let Some(email) = user.email else {
         if !open {
-            return refuse(backend, cb.flow, provider, REGISTRATION_DISABLED)
+            return refuse(backend, cb.flow, provider, REGISTRATION_DISABLED, cb.req)
                 .await
                 .map(Dispatch::Done);
         }
-        return email_needed(backend, cb.flow, &account)
+        return email_needed(backend, cb.flow, &account, cb.req)
             .await
             .map(Dispatch::Done);
     };
     if backend.on_admin_allowlist(&email) {
-        return refuse(backend, cb.flow, provider, "admin_allowlisted_email")
-            .await
-            .map(Dispatch::Done);
+        return refuse(
+            backend,
+            cb.flow,
+            provider,
+            "admin_allowlisted_email",
+            cb.req,
+        )
+        .await
+        .map(Dispatch::Done);
     }
     if !open {
         let done = match store::row_by_email(&backend.db, &email).await? {
             Some(holder) => {
-                held_address(backend, cb.flow, provider, &account, &email, Some(holder)).await?
+                let holder = Some(holder);
+                held_address(backend, cb.flow, provider, &account, &email, holder, cb.req).await?
             }
-            None => refuse(backend, cb.flow, provider, REGISTRATION_DISABLED).await?,
+            None => refuse(backend, cb.flow, provider, REGISTRATION_DISABLED, cb.req).await?,
         };
         return Ok(Dispatch::Done(done));
     }
@@ -803,6 +858,9 @@ async fn unlinked_sign_in(
     {
         tracing::warn!(provider, flow_id = %cb.flow.row.id, "upstream: sign-up over the registration limit");
         return Ok(Dispatch::TooManyRequests(retry_after));
+    }
+    if let Some(stop) = before_sign_up(backend, &mut cb.flow, &email, &account, cb.req).await? {
+        return Ok(Dispatch::Done(stop));
     }
     let created = store::create_with_link(
         &backend.db,
@@ -815,11 +873,11 @@ async fn unlinked_sign_in(
     .await?;
     let done = match created {
         CreateWithLink::Created(row) => {
-            signed_up(backend, cb.flow, provider, &row, cb.device).await?
+            signed_up(backend, cb.flow, provider, &row, cb.device, cb.req).await?
         }
         CreateWithLink::EmailTaken => {
             let holder = store::row_by_email(&backend.db, &email).await?;
-            held_address(backend, cb.flow, provider, &account, &email, holder).await?
+            held_address(backend, cb.flow, provider, &account, &email, holder, cb.req).await?
         }
         // A concurrent callback linked this provider account first.
         CreateWithLink::LinkTaken => {
@@ -838,11 +896,12 @@ async fn held_address(
     account: &PendingAccount,
     email: &str,
     holder: Option<IdentityRow>,
+    req: &RequestMeta,
 ) -> Result<Submitted> {
     let linkable = holder.is_some_and(|r| store::is_active(&r) && r.email_verified_at.is_some());
     match linkable.then(|| pending_link_cookie(backend, provider, &account.subject, email)) {
-        Some(Some(cookie)) => sign_in_to_link(backend, flow, provider, email, cookie).await,
-        _ => refuse(backend, flow, provider, "account_exists").await,
+        Some(Some(cookie)) => sign_in_to_link(backend, flow, provider, email, cookie, req).await,
+        _ => refuse(backend, flow, provider, "account_exists", req).await,
     }
 }
 
@@ -883,7 +942,8 @@ async fn registration_after(
     backend: &NativeBackend,
     from: &FlowRecord,
     fill: impl FnOnce(&mut FlowRecord),
-) -> Result<FlowRecord> {
+    req: &RequestMeta,
+) -> Result<Result<FlowRecord, HookRefusal>> {
     let return_to = from.row.return_to.as_deref();
     let request_url = browser_init_url(
         &backend.self_url,
@@ -905,8 +965,7 @@ async fn registration_after(
     );
     fill(&mut rec);
     rec.row.context = serde_json::to_string(&rec.ctx).expect("flow context serialises");
-    backend.store_flow(&rec.row).await?;
-    Ok(rec)
+    backend.open_flow(rec, req).await
 }
 
 /// Spend `flow` and send the browser to a new registration flow prepared by `fill`.
@@ -915,18 +974,19 @@ async fn move_to_registration(
     mut flow: FlowRecord,
     fill: impl FnOnce(&mut FlowRecord),
     audit: Vec<AuditEvent>,
+    req: &RequestMeta,
 ) -> Result<Submitted> {
     if !flow.finish(&backend.db).await? {
         return Ok(expired());
     }
-    let next = registration_after(backend, &flow, fill).await?;
-    Ok(Submitted::new(
-        SubmitOutcome::Redirect {
+    let outcome = match registration_after(backend, &flow, fill, req).await? {
+        Ok(next) => SubmitOutcome::Redirect {
             location: page_url(FlowKind::Registration, &next.row.id),
             set_cookies: Vec::new(),
         },
-        audit,
-    ))
+        Err(refusal) => SubmitOutcome::Refused(refusal),
+    };
+    Ok(Submitted::new(outcome, audit))
 }
 
 /// The address is taken or an admin's: a new registration flow showing 4000007, nothing created.
@@ -936,6 +996,7 @@ async fn refuse(
     flow: FlowRecord,
     provider: &str,
     reason: &str,
+    req: &RequestMeta,
 ) -> Result<Submitted> {
     let event = failed_event(&flow, provider, None, reason);
     if !backend.registration_enabled() {
@@ -948,7 +1009,7 @@ async fn refuse(
         ));
     }
     let fill = |next: &mut FlowRecord| next.add_message(error(ACCOUNT_EXISTS));
-    move_to_registration(backend, flow, fill, vec![event]).await
+    move_to_registration(backend, flow, fill, vec![event], req).await
 }
 
 /// `Set-Cookie` of the pending link; `None` when the account is too large to carry.
@@ -984,13 +1045,14 @@ fn link_landing(return_to: Option<&str>) -> String {
 
 /// An account holds the address the provider verified: spend `flow` and send the browser to a
 /// login flow for that address, showing 1010016 and returning to the link landing, with the
-/// pending-link cookie set. Nothing is linked here.
+/// pending-link cookie set, unless a `before` login hook refuses that flow. Nothing is linked here.
 async fn sign_in_to_link(
     backend: &NativeBackend,
     mut flow: FlowRecord,
     provider: &str,
     address: &str,
     cookie: String,
+    req: &RequestMeta,
 ) -> Result<Submitted> {
     if !flow.finish(&backend.db).await? {
         return Ok(expired());
@@ -1022,7 +1084,10 @@ async fn sign_in_to_link(
         request_url,
         ctx,
     );
-    backend.store_flow(&next.row).await?;
+    let next = match backend.open_flow(next, req).await? {
+        Ok(next) => next,
+        Err(refusal) => return Ok(SubmitOutcome::Refused(refusal).into()),
+    };
     Ok(SubmitOutcome::Redirect {
         location: page_url(FlowKind::Login, &next.row.id),
         set_cookies: vec![cookie],
@@ -1092,6 +1157,7 @@ impl NativeBackend {
         &self,
         headers: &HeaderMap,
         session: &Session,
+        req: &RequestMeta,
     ) -> Result<(Landing, Vec<AuditEvent>)> {
         let Some((minted_at, pending)) = link_cookie(self.https)
             .decode_with_issued_at(&self.cookie_secret, headers, unix_seconds_now())
@@ -1132,7 +1198,8 @@ impl NativeBackend {
         };
         match store::link_for(&self.db, writer, provider, &pending.s).await? {
             Ok(LinkInserted::Linked) => {
-                self.queue_notice(&row, Notice::ProviderLinked).await;
+                self.queue_notice(&row, Notice::ProviderLinked, Some(req))
+                    .await;
                 Ok((Landing::Continue, vec![landing_event(session, provider)]))
             }
             Ok(LinkInserted::Taken) => {
@@ -1155,31 +1222,82 @@ async fn email_needed(
     backend: &NativeBackend,
     flow: FlowRecord,
     account: &PendingAccount,
+    req: &RequestMeta,
 ) -> Result<Submitted> {
     let fill = |next: &mut FlowRecord| {
         next.ctx.email_needed = Some(account.provider.clone());
         seal_account(backend, next, account);
     };
-    move_to_registration(backend, flow, fill, Vec::new()).await
+    move_to_registration(backend, flow, fill, Vec::new(), req).await
 }
 
-/// A new identity with its link exists: spend the flow, sign it in, audit both.
+/// The registration hooks that may interrupt, before the provider account's identity for `email`
+/// is stored; `Some` is the answer when one stopped the sign-up.
+async fn before_sign_up(
+    backend: &NativeBackend,
+    flow: &mut FlowRecord,
+    email: &str,
+    account: &PendingAccount,
+    req: &RequestMeta,
+) -> Result<Option<Submitted>> {
+    let (first, last) = (account.first.as_deref(), account.last.as_deref());
+    let unsaved = store::unsaved_row(email, first, last, true);
+    let ctx =
+        |flow: &_| Ok::<_, anyhow::Error>(hooks::ctx::unsaved_registration(flow, req, &unsaved));
+    let gate = completion::blocking(
+        backend,
+        flow,
+        FlowKind::Registration,
+        "oidc",
+        Blocking::Interrupting,
+        ctx,
+    );
+    Ok(match gate.await? {
+        Gate::Stopped(stop) => Some(stop),
+        Gate::Open | Gate::Passed => None,
+    })
+}
+
+/// A new identity with its link exists: spend the flow, run the other blocking registration
+/// hooks, sign it in, audit both and queue the async hooks. A failed hook keeps the identity and
+/// issues no session.
 async fn signed_up(
     backend: &NativeBackend,
     mut flow: FlowRecord,
     provider: &str,
     row: &IdentityRow,
     device: Device<'_>,
+    req: &RequestMeta,
 ) -> Result<Submitted> {
     // The identity exists from here on, so later steps are best effort and the audit row is kept.
     if let Err(e) = flow.finish(&backend.db).await {
         tracing::error!(error = ?e, flow_id = %flow.row.id, "sign-up flow not marked finished");
     }
-    let issued = backend
-        .issue_session(&row.id, "oidc", Some(provider), Aal::Aal1, device)
-        .await
-        .inspect_err(|e| tracing::error!(error = ?e, identity_id = %row.id, "session for a new account not issued"))
-        .ok();
+    let ctx = |flow: &_| hooks::ctx::after(flow, req, row, None);
+    let gate = completion::blocking(
+        backend,
+        &mut flow,
+        FlowKind::Registration,
+        "oidc",
+        Blocking::Others,
+        ctx,
+    );
+    let stopped = match gate.await {
+        Ok(Gate::Stopped(stop)) => Some(stop),
+        Ok(Gate::Open | Gate::Passed) => None,
+        Err(e) => {
+            tracing::error!(error = ?e, identity_id = %row.id, "registration hooks not run");
+            Some(completion::failed())
+        }
+    };
+    let issued = match stopped {
+        Some(_) => None,
+        None => backend
+            .issue_session(&row.id, "oidc", Some(provider), Aal::Aal1, device)
+            .await
+            .inspect_err(|e| tracing::error!(error = ?e, identity_id = %row.id, "session for a new account not issued"))
+            .ok(),
+    };
     let mut audit = vec![
         AuditEvent::new(action::IDENTITY_CREATED)
             .actor_user(&row.id, &row.email)
@@ -1192,6 +1310,11 @@ async fn signed_up(
                 "provider" => provider,
             )),
     ];
+    if let Some(mut stop) = stopped {
+        stop.audit.append(&mut audit);
+        return Ok(stop);
+    }
+    completion::queue(backend, &flow.row, FlowKind::Registration, "oidc", ctx).await;
     let Some(issued) = issued else {
         return Ok(Submitted::new(
             SubmitOutcome::Redirect {
@@ -1302,6 +1425,11 @@ async fn settings_callback(
     if row.first_verified_at.is_none() {
         return page(backend, cb.flow, Some(NOT_VERIFIED), Vec::new()).await;
     }
+    let before =
+        settings::before_change(backend, &mut cb.flow, cb.req, &session, &row, "oidc", true);
+    if let Some(stop) = before.await? {
+        return Ok(stop);
+    }
     let writer = store::Writer {
         identity_id: &row.id,
         session_id: &session.id,
@@ -1309,7 +1437,9 @@ async fn settings_callback(
     };
     match store::link_for(&backend.db, writer, provider, &user.subject).await? {
         Ok(LinkInserted::Linked) => {
-            backend.queue_notice(&row, Notice::ProviderLinked).await;
+            backend
+                .queue_notice(&row, Notice::ProviderLinked, Some(cb.req))
+                .await;
             let event = provider_event(
                 action::IDENTITY_OIDC_LINKED,
                 &cb.flow,
@@ -1317,7 +1447,14 @@ async fn settings_callback(
                 &row,
                 provider,
             );
-            settings::saved(backend, cb.flow, |_| {}, event, Vec::new(), None).await
+            let stored =
+                settings::after_change(backend, &mut cb.flow, cb.req, &session, &row, "oidc").await;
+            let done = settings::saved(backend, cb.flow, |_| {}, event, Vec::new(), None).await?;
+            Ok(if stored {
+                done
+            } else {
+                settings::hook_failed(done)
+            })
         }
         Ok(LinkInserted::Taken) => page(backend, cb.flow, Some(ACCOUNT_EXISTS), Vec::new()).await,
         Err(store::Refused::NotVerified) => {
@@ -1489,6 +1626,7 @@ mod tests {
             device: DEVICE,
             hop_started_at: 0,
             creation: &unlimited,
+            req: &crate::identity_native::RequestMeta::fixture(),
         };
         let user = UpstreamUser {
             subject: "s".into(),
@@ -1560,6 +1698,7 @@ mod tests {
             device: DEVICE,
             hop_started_at: now,
             creation: &unlimited,
+            req: &crate::identity_native::RequestMeta::fixture(),
         };
         let user = UpstreamUser {
             subject: "4242".into(),
@@ -1650,7 +1789,11 @@ mod tests {
                 link_cookie(secure).encode(&backend.cookie_secret, &payload, unix_seconds_now());
             let headers = cookie_headers(&format!("{name}={value}"));
             backend
-                .provider_link_landing(&headers, &Session::default())
+                .provider_link_landing(
+                    &headers,
+                    &Session::default(),
+                    &crate::identity_native::RequestMeta::fixture(),
+                )
                 .await
                 .unwrap()
                 .0

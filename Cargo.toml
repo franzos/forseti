@@ -31,7 +31,7 @@ result_large_err = "allow"
 [features]
 default = ["identity-ory", "oauth-ory"]
 identity-ory = []
-identity-native = ["dep:qrcode", "dep:base32", "dep:webauthn-rs"]
+identity-native = ["dep:qrcode", "dep:base32", "dep:webauthn-rs", "dep:minijinja", "dep:jrsonnet-evaluator", "dep:jrsonnet-gc", "dep:jrsonnet-parser"]
 oauth-ory = []
 oauth-native = []
 
@@ -182,6 +182,13 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"], optio
 base32 = { version = "0.5", optional = true }
 # `conditional-ui` gates `start_discoverable_authentication`.
 webauthn-rs = { version = "0.6", optional = true, default-features = false, features = ["conditional-ui", "danger-allow-state-serialisation"] }
+# Mail templates on `identity-native`: operator overrides are runtime files, which Askama can't load.
+minijinja = { version = "3", optional = true }
+# Jsonnet bodies for `[[identity.hooks]]`. No `serialized-stdlib`: it pulls in bincode 1.
+jrsonnet-evaluator = { version = "0.4", optional = true, default-features = false, features = ["serde-json", "explaining-traces"] }
+# The `std.parseJson` replacement is a native callback, which needs both to declare.
+jrsonnet-gc = { version = "0.4", optional = true, features = ["derive"] }
+jrsonnet-parser = { version = "0.4", optional = true, default-features = false }
 
 # Debuginfo is what the dev link spends its time on: keep it out of the linker
 # and off the dependencies.

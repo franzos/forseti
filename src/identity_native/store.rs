@@ -255,7 +255,8 @@ fn parse_json(field: &str, text: Option<&str>) -> Result<Option<Value>> {
     .transpose()
 }
 
-pub(super) fn to_identity(row: IdentityRow, creds: Vec<CredentialSummary>) -> Result<Identity> {
+/// Kratos's default-schema traits: `email`, `name.first`, `name.last`, `preferred_language`.
+pub(super) fn traits(row: &IdentityRow) -> Value {
     let mut traits = Map::new();
     traits.insert("email".into(), json!(row.email));
     let mut name = Map::new();
@@ -271,7 +272,11 @@ pub(super) fn to_identity(row: IdentityRow, creds: Vec<CredentialSummary>) -> Re
     if let Some(lang) = &row.preferred_language {
         traits.insert("preferred_language".into(), json!(lang));
     }
+    Value::Object(traits)
+}
 
+pub(super) fn to_identity(row: IdentityRow, creds: Vec<CredentialSummary>) -> Result<Identity> {
+    let traits = traits(&row);
     let has_second_factor = creds
         .iter()
         .any(|c| matches!(c.kind.as_str(), "totp" | "webauthn"));
@@ -299,7 +304,7 @@ pub(super) fn to_identity(row: IdentityRow, creds: Vec<CredentialSummary>) -> Re
     let verified = row.email_verified_at.is_some();
     Ok(Identity {
         schema_id: "default".to_string(),
-        traits: Some(Value::Object(traits)),
+        traits: Some(traits),
         state: Some(parse_state(&row.state)),
         state_changed_at: Some(row.state_changed_at),
         external_id: None,
@@ -476,6 +481,34 @@ impl From<DieselError> for CredentialAbort {
     }
 }
 
+/// An active identity with a new id as a sign-up stores it, its address verified now when
+/// `verified`; nothing is written.
+pub(super) fn unsaved_row(
+    email: &str,
+    first_name: Option<&str>,
+    last_name: Option<&str>,
+    verified: bool,
+) -> IdentityRow {
+    let now = crate::db::now_rfc3339();
+    let verified_at = verified.then(|| now.clone());
+    IdentityRow {
+        id: uuid::Uuid::new_v4().to_string(),
+        email: email.to_string(),
+        email_norm: email_norm(email),
+        email_verified_at: verified_at.clone(),
+        first_name: first_name.map(str::to_string),
+        last_name: last_name.map(str::to_string),
+        preferred_language: None,
+        state: state_str(IdentityState::Active).to_string(),
+        state_changed_at: now.clone(),
+        created_at: now.clone(),
+        updated_at: now,
+        metadata_public: None,
+        metadata_admin: None,
+        first_verified_at: verified_at,
+    }
+}
+
 /// Insert an active, unverified identity and its first credential in one transaction. A
 /// password identity gets a new id, a passkey identity the passkey's user handle.
 pub(super) async fn create_with_first_credential(
@@ -486,27 +519,11 @@ pub(super) async fn create_with_first_credential(
     credential: FirstCredential,
 ) -> Result<CreateWithCredential> {
     ensure_mailable(email)?;
-    let now = crate::db::now_rfc3339();
-    let id = match &credential {
-        FirstCredential::Password(_) => uuid::Uuid::new_v4(),
-        FirstCredential::Passkey { user, .. } => *user,
-    };
-    let row = IdentityRow {
-        id: id.to_string(),
-        email: email.to_string(),
-        email_norm: email_norm(email),
-        email_verified_at: None,
-        first_name: first_name.map(str::to_string),
-        last_name: last_name.map(str::to_string),
-        preferred_language: None,
-        state: state_str(IdentityState::Active).to_string(),
-        state_changed_at: now.clone(),
-        created_at: now.clone(),
-        updated_at: now.clone(),
-        metadata_public: None,
-        metadata_admin: None,
-        first_verified_at: None,
-    };
+    let mut row = unsaved_row(email, first_name, last_name, false);
+    let now = row.created_at.clone();
+    if let FirstCredential::Passkey { user, .. } = &credential {
+        row.id = user.to_string();
+    }
     let (config, key) = match credential {
         FirstCredential::Password(config) => (Some(config), None),
         FirstCredential::Passkey { key, .. } => (None, Some(keys::new_row(&row.id, *key)?)),
@@ -817,7 +834,7 @@ pub(super) async fn write_credential(
                 return Ok(Err(refused));
             }
             // Under the identity lock, so a concurrent removal of the last factor is seen.
-            if kind == "lookup_secret" && !keys::second_factor_on(c, &writer.identity_id)? {
+            if kind == "lookup_secret" && !keys::credential_second_factor_on(c, &writer.identity_id)? {
                 return Ok(Ok(false));
             }
             let own = identity_credentials::table
@@ -1362,23 +1379,8 @@ pub(super) async fn create_with_link(
     subject: &str,
 ) -> Result<CreateWithLink> {
     ensure_mailable(email)?;
-    let now = crate::db::now_rfc3339();
-    let row = IdentityRow {
-        id: uuid::Uuid::new_v4().to_string(),
-        email: email.to_string(),
-        email_norm: email_norm(email),
-        email_verified_at: Some(now.clone()),
-        first_name: first_name.map(str::to_string),
-        last_name: last_name.map(str::to_string),
-        preferred_language: None,
-        state: state_str(IdentityState::Active).to_string(),
-        state_changed_at: now.clone(),
-        created_at: now.clone(),
-        updated_at: now.clone(),
-        metadata_public: None,
-        metadata_admin: None,
-        first_verified_at: Some(now.clone()),
-    };
+    let row = unsaved_row(email, first_name, last_name, true);
+    let now = row.created_at.clone();
     let insert = row.clone();
     let link = new_link(provider, subject, &row.id, &now);
     let outcome = db_interact!(db, |conn| {
@@ -2709,7 +2711,7 @@ mod tests {
         let id = verified(&db, "rt@x.test").await;
         add_credential(&db, &id, "totp").await;
         failures::plant(&db, &id, Factor::Totp, 100).await;
-        assert_eq!(keys::remove_totp(&db, &id).await.unwrap(), 1);
+        assert_eq!(keys::remove_totp(&db, &id, false).await.unwrap(), 1);
         assert_eq!(counted(&db, &id, Factor::Totp).await, 0);
         failures::plant(&db, &id, Factor::Totp, 100).await;
         let acting = open_session(&db, &id).await;

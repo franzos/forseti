@@ -13,9 +13,9 @@ use crate::flow_view::Flow;
 use crate::secrets::Secrets;
 
 use identity::{
-    BrowserSession, CourierStatus, FlowFetch, FlowInit, FlowKind, FlowOutcome, Identity,
-    IdentityState, RecoveryCode, SecondFactorsReset, SelfServiceError, Session, SessionOrigin,
-    WhoamiOutcome,
+    BrowserSession, CourierStatus, FlowFetch, FlowHooks, FlowHooksOutcome, FlowInit, FlowKind,
+    FlowOutcome, Identity, IdentityState, RecoveryCode, SecondFactorsReset, SelfServiceError,
+    Session, SessionOrigin, WhoamiOutcome,
 };
 use oauth::{
     ConsentRequest, ConsentSession, DeviceAuthorization, DeviceTokenOutcome, GrantPath,
@@ -194,6 +194,10 @@ pub trait IdentityBackend: Send + Sync + 'static {
         origin: SessionOrigin<'_>,
     ) -> Result<BrowserSession>;
     async fn list_identity_schemas(&self) -> Result<Vec<String>>;
+    /// Run the flow hooks of a sign-in Forseti completes itself (SAML); without hooks all pass.
+    async fn run_flow_hooks(&self, _hooks: FlowHooks<'_>) -> Result<FlowHooksOutcome> {
+        Ok(FlowHooksOutcome::Passed)
+    }
 
     async fn courier_backlog(&self, status: CourierStatus, page_size: i64) -> Result<u64>;
     async fn health_alive(&self) -> Result<()>;

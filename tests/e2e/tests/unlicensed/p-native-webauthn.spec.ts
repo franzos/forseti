@@ -10,7 +10,7 @@
 // leak between tests; signing out and in again keeps the page and its keys.
 import { test, expect, type Page } from '@playwright/test';
 import { backdateSignIn, isNative, liveSession, markEmailVerified } from '../../helpers/identity';
-import { extractCode, waitForMail } from '../../helpers/mailcrab';
+import { extractCode, waitForCodeMail } from '../../helpers/mailcrab';
 import { logout, registerUser, uniqueEmail } from '../../helpers/register';
 import {
   addPasskeyAuthenticator,
@@ -43,7 +43,7 @@ async function signUpWithPasskey(page: Page, prefix: string): Promise<string> {
   await trigger.click();
 
   await page.waitForURL(/\/verification\?flow=/, { timeout: 15_000 });
-  const mail = await waitForMail(page.request, email, 'verify your account');
+  const mail = await waitForCodeMail(page.request, email);
   await page.locator('input[name="code"]').fill(extractCode(mail.body));
   await page.locator('button[name="method"][value="code"]').click();
   await expect(page.locator('input[name="code"]')).toHaveCount(0, { timeout: 15_000 });

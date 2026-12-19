@@ -1,0 +1,3 @@
+{{ t("mail-address-changed-body", site=site_name, at=changed_at) }}
+
+{% if support_email %}{{ t("mail-notice-closing-support", support=support_email) }}{% else %}{{ t("mail-notice-closing-admin", site=site_name) }}{% endif %}

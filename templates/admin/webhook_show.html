@@ -43,13 +43,17 @@
       <div>
         <dt class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-webhook-field-client") }}</dt>
         <dd class="font-body-md text-body-md mt-1">
-          {% if row.client_exists %}
-            <a href="/admin/clients/{{ row.client_id|urlencode_strict }}"
-               class="text-primary font-bold hover:underline">{{ row.client_name }}</a>
-            <p class="font-label-sm text-label-sm text-outline mt-1 font-mono">{{ row.client_id }}</p>
+          {% if let Some(client_id) = row.client_id %}
+            {% if row.client_exists %}
+              <a href="/admin/clients/{{ client_id|urlencode_strict }}"
+                 class="text-primary font-bold hover:underline">{{ row.client_name }}</a>
+              <p class="font-label-sm text-label-sm text-outline mt-1 font-mono">{{ client_id }}</p>
+            {% else %}
+              <span class="text-on-surface-variant italic font-mono">{{ row.client_name }}</span>
+              <span class="font-label-sm text-label-sm text-on-error-container ms-1">{{ chrome.t("admin-webhook-deleted") }}</span>
+            {% endif %}
           {% else %}
-            <span class="text-on-surface-variant italic font-mono">{{ row.client_name }}</span>
-            <span class="font-label-sm text-label-sm text-on-error-container ms-1">{{ chrome.t("admin-webhook-deleted") }}</span>
+            <span class="text-on-surface-variant font-mono">&mdash;</span>
           {% endif %}
         </dd>
       </div>
