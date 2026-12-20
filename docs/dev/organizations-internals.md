@@ -127,7 +127,7 @@ Both `/join/confirm` and `/oauth/consent` carry a strict `frame-ancestors 'none'
 
 Full flow in `src/orgs/invite.rs`. Owner-only, and (for named orgs) license-gated.
 
-1. **Mint** — an owner POSTs the members page (`/settings/organization/members/invite` for Default, `/settings/organizations/{slug}/members/invite` for named). The handler checks owner role + CSRF + the license gate, inserts a 48-hex token row, and sends the invite email via Forseti's own SMTP transport (`src/mailer.rs`) — **not** Kratos's courier.
+1. **Mint** — an owner POSTs the members page (`/settings/organization/members/invite` for Default, `/settings/organizations/{slug}/members/invite` for named). The handler checks owner role + CSRF + the license gate (a named org needs `Allowed`; in grace it redirects to the members page with the `org-invite-license-grace` flash), inserts a 48-hex token row, and sends the invite email via Forseti's own SMTP transport (`src/mailer.rs`) — **not** Kratos's courier.
 2. **Accept** — the invitee opens `GET /invite/accept?token=…`, which branches three ways:
    - anonymous → bounce through Kratos registration with `return_to=/invite/finalize`,
    - signed in with the matching email → render a CSRF-protected accept form,
@@ -192,7 +192,7 @@ Every org **write** path funnels through one helper, `gate_orgs_feature_or_upsel
 
 ### The `max_orgs` cap
 
-The license blob carries an optional `max_orgs` (`src/commercial/license.rs:83`): `None` = unlimited, `Some(n)` = hard cap. Enforced by `org_cap_allows(cap, current)` (`src/commercial/license.rs:67-69`) against a live `count_orgs()`. With no license the effective cap is `Some(0)` (`list_create.rs:62`), so the create path is closed and only the seeded Default org survives.
+The license blob carries an optional `max_orgs` (`src/commercial/license.rs:83`): `None` = unlimited, `Some(n)` = hard cap. Enforced by `org_cap_allows(cap, current)` (`src/commercial/license.rs:67-69`) against a live `count_orgs()`. With no license the effective cap is `Some(0)` (`list_create.rs:62`), so the create path is closed and only the seeded Default org survives. When `count_orgs()` errors, the create POST renders the upsell rather than reading the count as zero.
 
 ## Teams and the POSIX surface
 
@@ -208,7 +208,7 @@ Two tables, mirrored across `migrations/sqlite/` and `migrations/postgres/`, die
 |---|---|
 | `id` | TEXT PK. UUIDv4. Teams are referenced everywhere by this uuid, never by gid or name (no gid-reuse hazard on rename/delete). |
 | `org_id` | TEXT. Owning org. `(org_id, slug)` is unique, so a name collides only within one org. |
-| `name`, `slug` | human label + `slugify()`'d identifier. The POSIX group name is the slug, or `team-<id>` when the slug is not a valid POSIX name or is reserved (`posix::allocate::posix_group_name`). |
+| `name`, `slug` | human label + `slugify()`'d identifier. The POSIX group name is the slug, or `team-<id>` when the slug is not a valid POSIX name, is reserved, or equals a POSIX username (`posix::allocate::group_name`). |
 | `gid` | NULLABLE Integer. Allocated lazily the first time the team is attached to a host scope (`find_or_create_team_gid`, `src/posix/db.rs:182`); NULL until then. |
 | `parent_id` | NULLABLE self-reference. Reserved for nested teams; unused this phase. |
 | `created_at`, `created_by` | provenance. |
@@ -309,6 +309,13 @@ Internal orgs can admit users whose **verified** email is at a domain the org ha
 - **The join.** `POST /orgs/domain-join` (`src/orgs/domain_prompt.rs`, in the CSRF router group) re-resolves the org from the session email at POST time (TOCTOU-safe — a form-supplied slug must match), re-checks the address is verified off the live session, then joins via `join_org_race_safe(.., Role::Member, drop_default)` and audits `via=domain_autojoin`. There is no user-controlled `return_to` (redirects to `/`).
 
 This is why scenario "unverified corporate registrant" resolves cleanly: the floor puts them in Default while unverified; once they verify, the prompt appears and one click moves them to their company org (dropping Default).
+
+### Org delete and domain policy audit
+
+| Route | Handler | Audit action |
+|---|---|---|
+| `POST /settings/organizations/{slug}/delete` | `named_delete` (with `[saml]` configured and a connection on the org, first calls `jackson::delete_connection`; a failure is logged and the delete goes on) | `org.deleted` with `org_id`, `org_slug`, after `delete_org` succeeds |
+| `POST …/domains/policy` | `domains_set_policy` | `org.domain.policy_changed` with `from` / `to` (none when the posted policy equals the stored one) |
 
 ### Rate limiting
 

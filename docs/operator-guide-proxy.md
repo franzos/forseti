@@ -192,6 +192,8 @@ Fine — it's a navigation, not an XHR. Token/userinfo CORS is per-client via `a
 
 **Offer the hybrid post-quantum key exchange.** Add `ssl-default-bind-curves X25519MLKEM768:X25519:P-256` to the `global` section so browsers that support X25519MLKEM768 get it and the rest fall back to X25519 or P-256. It needs HAProxy built against OpenSSL 3.5 or later, or AWS-LC.
 
+**Send `Strict-Transport-Security` from the proxy.** Forseti never sets it, so the TLS frontend has to add it to every response.
+
 ### Shape (1) — path-prefixed
 
 ```haproxy

@@ -524,7 +524,7 @@ async fn unknown_issuer_is_invalid_grant() {
     let hs256 = {
         let mut header = Header::new(jsonwebtoken::Algorithm::HS256);
         header.kid = Some(rs_kid.clone());
-        jsonwebtoken::encode(&header, &c(), &EncodingKey::from_secret(b"secret")).unwrap()
+        jsonwebtoken::encode(&header, &c(), &EncodingKey::from_secret(b"secret").unwrap()).unwrap()
     };
     let none = format!(
         "{}.{}.",

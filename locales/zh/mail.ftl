@@ -26,6 +26,8 @@ mail-provider-linked-subject = 你的账号已关联一个登录方式
 mail-provider-linked-body = 你的 { $site } 账号已于 { $at } UTC 关联一个登录方式。
 mail-provider-unlinked-subject = 你的账号已解除关联一个登录方式
 mail-provider-unlinked-body = 你的 { $site } 账号已于 { $at } UTC 解除关联一个登录方式。
+mail-password-disabled-subject = 你的密码已被停用
+mail-password-disabled-body = 由于登录失败次数过多，你的 { $site } 账号密码已于 { $at } UTC 被停用。如需再次使用，请恢复你的账号。
 
 mail-notice-closing-recover = 如果这不是你本人操作，请在此恢复你的账号：{ $url }
 mail-notice-closing-recover-support = 如果这不是你本人操作，请在此恢复你的账号：{ $url }，或联系 { $support }。

@@ -91,6 +91,7 @@ orgs-members-invites-heading = الدعوات المعلّقة
 orgs-members-invites-col-sent = أُرسلت
 orgs-members-invites-col-expires = تنتهي
 org-invite-send-failed = تعذّر إرسال بريد الدعوة
+org-invite-license-grace = الترخيص في فترة السماح. الدعوات إلى هذه المؤسسة متوقفة حتى يُجدَّد الترخيص.
 org-invite-revoke = إبطال
 org-members-page-of = الصفحة { $page } من { $pages }
 org-members-load-failed = تعذّر تحميل الأعضاء. حاول مرة أخرى لاحقًا.

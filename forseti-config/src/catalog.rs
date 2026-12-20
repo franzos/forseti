@@ -64,8 +64,8 @@ pub(crate) const SETTINGS: &[Setting] = &[
     Setting {
         key: "kratos.secrets",
         group: "Secrets & delivery",
-        title: "Kratos secrets (cookie / cipher)",
-        description: "`secrets.cookie` signs Kratos's session and CSRF cookies (at least 16 random characters); `secrets.cipher` encrypts values at rest with xchacha20-poly1305 and must be exactly 32 characters — the algorithm's key size, not a style preference. Kratos's rotation convention applies to both: prepend the new secret as the first list entry and keep the old one(s) in place, since the first entry signs/encrypts new values while every entry remains valid to verify/decrypt older ones. Once nothing references an old secret anymore, prune it from the list.",
+        title: "Kratos secrets (cookie / cipher / pagination)",
+        description: "`secrets.cookie` signs Kratos's session and CSRF cookies (at least 16 random characters); `secrets.cipher` encrypts values at rest with xchacha20-poly1305 and must be exactly 32 characters — the algorithm's key size, not a style preference. `secrets.pagination` encrypts Kratos's pagination tokens (at least 16 random characters); unset, Kratos falls back to a built-in default, so the status warns. Kratos's rotation convention applies to cookie and cipher: prepend the new secret as the first list entry and keep the old one(s) in place, since the first entry signs/encrypts new values while every entry remains valid to verify/decrypt older ones. Once nothing references an old secret anymore, prune it from the list.",
         targets: &["kratos.yml"],
     },
     Setting {
@@ -286,6 +286,25 @@ fn kratos_secrets_status(kratos: &Value) -> (String, String) {
             "length requirement not met (cookie >=16 chars, cipher ==32 chars)".to_string(),
         );
     }
+    let pagination = secret_entries(kratos, &["secrets", "pagination"]);
+    if pagination.is_empty() {
+        return (
+            "warn".to_string(),
+            "secrets.pagination unset; Kratos uses its built-in default".to_string(),
+        );
+    }
+    if pagination.iter().any(|s| is_placeholder(s)) {
+        return (
+            "warn".to_string(),
+            "secrets.pagination still carries a placeholder value".to_string(),
+        );
+    }
+    if pagination.iter().any(|s| s.len() < 16) {
+        return (
+            "warn".to_string(),
+            "secrets.pagination entry shorter than 16 chars".to_string(),
+        );
+    }
     if cookie.len() > 3 || cipher.len() > 3 {
         return (
             "warn".to_string(),
@@ -386,6 +405,8 @@ secrets:
     - aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   cipher:
     - bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  pagination:
+    - eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
 courier:
   smtp:
     connection_uri: smtps://user:pass@smtp.example.com:465
@@ -427,6 +448,28 @@ oidc:
             "expected ok or placeholder, got {}",
             webhook.state
         );
+    }
+
+    #[test]
+    fn init_like_kratos_secrets_are_ok() {
+        let kratos: Value = crate::yamlutil::parse_yaml(INIT_LIKE_KRATOS).unwrap();
+        assert_eq!(kratos_secrets_status(&kratos).0, "ok");
+    }
+
+    #[test]
+    fn kratos_secrets_warn_on_unset_short_or_placeholder_pagination() {
+        let base = "secrets:\n  cookie:\n    - aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  cipher:\n    - bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";
+        for pagination in [
+            "",
+            "  pagination:\n    - too-short\n",
+            "  pagination:\n    - please-change-me-32-chars-long-xx\n",
+        ] {
+            let kratos: Value =
+                crate::yamlutil::parse_yaml(&format!("{base}{pagination}")).unwrap();
+            let (state, detail) = kratos_secrets_status(&kratos);
+            assert_eq!(state, "warn", "{pagination}");
+            assert!(detail.contains("secrets.pagination"), "{detail}");
+        }
     }
 
     #[test]

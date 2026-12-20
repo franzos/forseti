@@ -199,6 +199,7 @@ pub mod action {
     pub const ORG_INVITE_CREATED: &str = "org.invite.created";
     pub const ORG_INVITE_ACCEPTED: &str = "org.invite.accepted";
     pub const ORG_INVITE_REVOKED: &str = "org.invite.revoked";
+    pub const ORG_DELETED: &str = "org.deleted";
     pub const ORG_MEMBER_ADDED: &str = "org.member.added";
     pub const ORG_MEMBER_REMOVED: &str = "org.member.removed";
     pub const ORG_MEMBER_ROLE_CHANGED: &str = "org.member.role_changed";
@@ -221,6 +222,7 @@ pub mod action {
     pub const ORG_DOMAIN_ADDED: &str = "org.domain.added";
     pub const ORG_DOMAIN_VERIFIED: &str = "org.domain.verified";
     pub const ORG_DOMAIN_REMOVED: &str = "org.domain.removed";
+    pub const ORG_DOMAIN_POLICY_CHANGED: &str = "org.domain.policy_changed";
     // self-service resource claims (`src/settings/resource_claims.rs`)
     pub const RESOURCE_CLAIM_LINKED: &str = "resource.claim.linked";
     pub const RESOURCE_CLAIM_LINK_FAILED: &str = "resource.claim.link_failed";

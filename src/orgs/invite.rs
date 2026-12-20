@@ -113,11 +113,16 @@ async fn post_invite_for(
         return (StatusCode::FORBIDDEN, "owner role required").into_response();
     }
     // Named orgs require the license; Default org is OSS.
-    if org_id != orgs::DEFAULT_ORG_ID
-        && let Err(r) =
-            crate::extractors::gate_orgs_feature_or_upsell(&state, &csrf_token, &email_for_upsell)
-    {
-        return r;
+    if org_id != orgs::DEFAULT_ORG_ID {
+        match crate::extractors::gate_orgs_feature_or_upsell(&state, &csrf_token, &email_for_upsell)
+        {
+            Ok(crate::commercial::FeatureStatus::Allowed) => {}
+            Ok(_) => {
+                let msg = crate::i18n::lookup(&locale, "org-invite-license-grace");
+                return back_to_members(&state, &org_id, &msg).await;
+            }
+            Err(r) => return r,
+        }
     }
 
     let email = form.email.trim().to_lowercase();
@@ -1055,6 +1060,74 @@ mod invite_post_tests {
         for _ in 0..orgs_cfg.invites_per_org_per_hour {
             assert!(h.state.limits.invite_org.admit("org-mailoff"));
         }
+    }
+
+    #[tokio::test]
+    async fn a_grace_license_refuses_a_named_org_invite() {
+        use crate::commercial::license::{Feature, License, LicenseStatus};
+        let license = crate::commercial::LicenseHandle::new(
+            LicenseStatus::Grace(License {
+                license_id: "test".into(),
+                customer: "Test Co".into(),
+                email: "t@example.com".into(),
+                issued_at: chrono::Utc::now() - chrono::Duration::days(40),
+                expires_at: Some(chrono::Utc::now() - chrono::Duration::days(1)),
+                features: vec![Feature::Orgs],
+                max_orgs: None,
+                max_seats: None,
+            }),
+            crate::commercial::GRACE_DAYS,
+        );
+        let h = OrgHarness::with_license(AppConfig::test_fixture(), license).await;
+        let owner = owned_org(&h, "org-grace", "grace").await;
+        let resp = h
+            .post_form(
+                "/settings/organizations/grace/members/invite",
+                &owner,
+                &[("email", "new@grace.test"), ("role", "member")],
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+        assert_eq!(
+            resp.location(),
+            Some("/settings/organizations/grace/members")
+        );
+        assert!(
+            orgs::list_org_invites(h.db(), "org-grace")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let page = h.follow(&resp, &owner).await;
+        assert!(
+            page.body
+                .contains("Invites to this organization are paused"),
+            "{}",
+            page.body
+        );
+
+        // The Default org is OSS: grace does not gate its invites.
+        orgs::db::add_member_race_safe(
+            h.db(),
+            &owner.identity_id,
+            orgs::DEFAULT_ORG_ID,
+            Role::Owner,
+        )
+        .await
+        .unwrap();
+        let default = h
+            .post_form(
+                "/settings/organization/members/invite",
+                &owner,
+                &[("email", "not-an-address"), ("role", "member")],
+            )
+            .await;
+        let page = h.follow(&default, &owner).await;
+        assert!(
+            page.body.contains("Enter a valid email address"),
+            "{}",
+            page.body
+        );
     }
 
     #[tokio::test]

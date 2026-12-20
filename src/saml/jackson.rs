@@ -61,6 +61,28 @@ pub struct JacksonProfile {
     pub first_name: String,
     #[serde(default, rename = "lastName")]
     pub last_name: String,
+    #[serde(default)]
+    pub requested: Option<Requested>,
+}
+
+/// The authorize request Jackson bound the code to.
+#[derive(Debug, Deserialize)]
+pub struct Requested {
+    #[serde(default)]
+    pub tenant: String,
+    #[serde(default)]
+    pub product: String,
+    #[serde(default, rename = "isIdPFlow")]
+    pub is_idp_flow: bool,
+}
+
+impl JacksonProfile {
+    /// Polis skips its token-endpoint tenant check for IdP-initiated codes.
+    pub fn belongs_to(&self, org_id: &str) -> bool {
+        self.requested
+            .as_ref()
+            .is_some_and(|r| r.tenant == org_id && r.product == PRODUCT && !r.is_idp_flow)
+    }
 }
 
 pub async fn exchange_code(
@@ -247,6 +269,46 @@ mod tests {
     #[test]
     fn dyn_client_id_raw_format() {
         assert_eq!(dyn_client_id("acme"), "tenant=acme&product=forseti");
+    }
+
+    #[test]
+    fn belongs_to_needs_the_org_the_product_and_an_sp_initiated_flow() {
+        let with = |requested: Option<serde_json::Value>| {
+            let mut v = serde_json::json!({ "id": "s1", "email": "a@acme.test" });
+            if let Some(r) = requested {
+                v["requested"] = r;
+            }
+            serde_json::from_value::<JacksonProfile>(v).unwrap()
+        };
+        // As Polis v26.2.0 returns it for an SP-initiated login.
+        let ok = serde_json::json!({
+            "client_id": "tenant=o1&product=forseti",
+            "state": "st4te",
+            "redirect_uri": "http://localhost:3000/sso/callback",
+            "protocol": "saml",
+            "login_type": "sp-initiated",
+            "providerName": "saml.example.com",
+            "tenant": "o1",
+            "product": "forseti",
+            "scope": [],
+        });
+        assert!(with(Some(ok)).belongs_to("o1"));
+        assert!(
+            with(Some(
+                serde_json::json!({ "tenant": "o1", "product": "forseti", "isIdPFlow": false })
+            ))
+            .belongs_to("o1")
+        );
+        for refused in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!({ "product": "forseti" })),
+            Some(serde_json::json!({ "tenant": "o2", "product": "forseti" })),
+            Some(serde_json::json!({ "tenant": "o1", "product": "other" })),
+            Some(serde_json::json!({ "tenant": "o1", "product": "forseti", "isIdPFlow": true })),
+        ] {
+            assert!(!with(refused.clone()).belongs_to("o1"), "{refused:?}");
+        }
     }
 
     #[test]

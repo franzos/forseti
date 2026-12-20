@@ -26,6 +26,8 @@ mail-provider-linked-subject = تم ربط مزوّد تسجيل دخول بحس
 mail-provider-linked-body = تم ربط مزوّد تسجيل دخول بحسابك على { $site } في { $at } UTC.
 mail-provider-unlinked-subject = تم إلغاء ربط مزوّد تسجيل دخول من حسابك
 mail-provider-unlinked-body = تم إلغاء ربط مزوّد تسجيل دخول من حسابك على { $site } في { $at } UTC.
+mail-password-disabled-subject = تم تعطيل كلمة المرور الخاصة بك
+mail-password-disabled-body = بعد محاولات تسجيل دخول فاشلة كثيرة جدًا، تم تعطيل كلمة مرور حسابك على { $site } في { $at } UTC. لاستخدامها مرة أخرى، استعِد حسابك.
 
 mail-notice-closing-recover = إذا لم تكن أنت من قام بذلك، فاستعد حسابك من هنا: { $url }
 mail-notice-closing-recover-support = إذا لم تكن أنت من قام بذلك، فاستعد حسابك من هنا: { $url }، أو تواصل مع { $support }.

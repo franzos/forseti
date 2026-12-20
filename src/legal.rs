@@ -232,6 +232,18 @@ mod tests {
         assert!(html.contains("<!-- raw HTML omitted -->"));
     }
 
+    #[test]
+    fn tables_and_bare_urls_render() {
+        let html =
+            render_html("| a | b |\n|---|---|\n| 1 | 2 |\n\nSee https://example.com/terms\n");
+        assert!(html.contains("<table>"), "{html}");
+        assert!(html.contains("<td>1</td>"), "{html}");
+        assert!(
+            html.contains(r#"<a href="https://example.com/terms">https://example.com/terms</a>"#),
+            "{html}"
+        );
+    }
+
     // Exercises the real render pipeline: legal.html -> base.html -> the footer
     // partial, with i18n lookups on a live PageChrome. Catches template/i18n
     // wiring breakage a resolver-only test can't.

@@ -91,6 +91,7 @@ orgs-members-invites-heading = คำเชิญที่รอดำเนิ�
 orgs-members-invites-col-sent = ส่งเมื่อ
 orgs-members-invites-col-expires = หมดอายุ
 org-invite-send-failed = ไม่สามารถส่งอีเมลคำเชิญได้
+org-invite-license-grace = ใบอนุญาตอยู่ในช่วงผ่อนผัน การเชิญเข้าองค์กรนี้ถูกระงับไว้จนกว่าจะต่ออายุใบอนุญาต
 org-invite-revoke = เพิกถอน
 org-members-page-of = หน้า { $page } จาก { $pages }
 org-members-load-failed = ไม่สามารถโหลดรายชื่อสมาชิกได้ โปรดลองใหม่ภายหลัง

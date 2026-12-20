@@ -26,6 +26,8 @@ mail-provider-linked-subject = Mit Ihrem Konto wurde ein Anmeldeanbieter verknü
 mail-provider-linked-body = Mit Ihrem { $site }-Konto wurde am { $at } UTC ein Anmeldeanbieter verknüpft.
 mail-provider-unlinked-subject = Von Ihrem Konto wurde ein Anmeldeanbieter getrennt
 mail-provider-unlinked-body = Von Ihrem { $site }-Konto wurde am { $at } UTC ein Anmeldeanbieter getrennt.
+mail-password-disabled-subject = Ihr Passwort wurde deaktiviert
+mail-password-disabled-body = Nach zu vielen fehlgeschlagenen Anmeldeversuchen wurde das Passwort Ihres { $site }-Kontos am { $at } UTC deaktiviert. Um es wieder zu verwenden, stellen Sie Ihr Konto wieder her.
 
 mail-notice-closing-recover = Falls Sie das nicht waren, stellen Sie Ihr Konto hier wieder her: { $url }
 mail-notice-closing-recover-support = Falls Sie das nicht waren, stellen Sie Ihr Konto hier wieder her: { $url }, oder wenden Sie sich an { $support }.

@@ -285,28 +285,14 @@ fn project_identity(identity: &Identity) -> Value {
     })
 }
 
-/// Every address the identity is known by, lowercased and de-duplicated.
+/// The identity's verified addresses, lowercased and de-duplicated.
 fn identity_emails(identity: &Identity) -> Vec<String> {
     let mut emails: Vec<String> = identity
         .verifiable_addresses
         .iter()
         .flatten()
-        .map(|a| a.value.as_str())
-        .chain(
-            identity
-                .recovery_addresses
-                .iter()
-                .flatten()
-                .map(|a| a.value.as_str()),
-        )
-        .chain(
-            identity
-                .traits
-                .as_ref()
-                .and_then(|t| t.get("email"))
-                .and_then(Value::as_str),
-        )
-        .map(str::to_lowercase)
+        .filter(|a| a.verified)
+        .map(|a| a.value.to_lowercase())
         .filter(|e| !e.is_empty())
         .collect();
     emails.sort();
@@ -669,10 +655,7 @@ mod tests {
         assert_eq!(ids[0]["first_seen_at"], "2026-02-01T00:00:00Z");
         assert_no_secret_keys(&Value::Array(ids));
 
-        assert_eq!(
-            identity_emails(&identity),
-            vec!["a@example.com".to_string()]
-        );
+        assert!(identity_emails(&identity).is_empty());
     }
 
     fn credential(
@@ -911,6 +894,14 @@ mod tests {
             project_identity(&sparse_identity()),
         ]);
         assert_eq!(pretty(&out), EXPECTED_IDENTITY);
+    }
+
+    #[test]
+    fn identity_emails_keeps_verified_addresses_only() {
+        assert_eq!(
+            identity_emails(&rich_identity()),
+            vec!["ada@example.com".to_string()]
+        );
     }
 
     #[test]

@@ -548,15 +548,14 @@ async fn serve(
 
     tokio::try_join!(public_fut, internal_fut)?;
 
-    // Requests that ended sessions have finished; their back-channel logout tokens are in flight.
+    // Both listeners drained their connections; wait out the back-channel logout deliveries they spawned.
     #[cfg(feature = "oauth-native")]
     state
         .oauth
         .drain_deliveries(crate::oauth_native::DELIVERY_DRAIN)
         .await;
 
-    // Listeners are down; give the background tasks a bounded window to
-    // finish their current tick before the runtime drops them.
+    // Already cancelled (the listeners only stop on it); background tasks get BACKGROUND_GRACE to exit.
     shutdown.cancel();
     let drained =
         tokio::time::timeout(BACKGROUND_GRACE, futures_util::future::join_all(background)).await;

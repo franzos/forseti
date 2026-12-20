@@ -212,6 +212,7 @@ pub async fn dead_letter_count(db: &DbPool) -> anyhow::Result<i64> {
     let n: i64 = db_interact!(db, |conn| {
         webhook_outbox::table
             .filter(webhook_outbox::state.eq(state::DEAD))
+            .filter(webhook_outbox::delivered_at.is_null())
             .count()
             .get_result(conn)
     })?;
@@ -243,6 +244,7 @@ pub async fn list_dead(db: &DbPool) -> anyhow::Result<Vec<OutboxRow>> {
     let rows = db_interact!(db, |conn| {
         webhook_outbox::table
             .filter(webhook_outbox::state.eq(state::DEAD))
+            .filter(webhook_outbox::delivered_at.is_null())
             .order(webhook_outbox::created_at.desc())
             .limit(MAX_ROWS_PER_LIST)
             .select(OutboxRow::as_select())
@@ -288,6 +290,40 @@ pub async fn discard_dead(db: &DbPool, row_id: &str) -> anyhow::Result<bool> {
     Ok(n > 0)
 }
 
+/// Days a delivered or aborted row is kept.
+pub const RETENTION_DAYS: i64 = 30;
+
+/// Delete rows delivered, and `ABORTED` rows created, more than [`RETENTION_DAYS`] ago; `DEAD`
+/// rows stay for requeue. Returns the number of rows deleted.
+pub async fn prune_finished(db: &DbPool) -> anyhow::Result<usize> {
+    let cutoff = crate::db::rfc3339(Utc::now() - chrono::Duration::days(RETENTION_DAYS));
+    let n = db_interact!(db, |conn| {
+        diesel::delete(
+            webhook_outbox::table.filter(
+                webhook_outbox::delivered_at
+                    .lt(&cutoff)
+                    .or(webhook_outbox::state
+                        .eq(state::ABORTED)
+                        .and(webhook_outbox::created_at.lt(&cutoff))),
+            ),
+        )
+        .execute(conn)
+    })?;
+    Ok(n)
+}
+
+/// `PENDING` SET rows created before `cutoff`.
+#[diesel::dsl::auto_type]
+fn stuck_pending<'a>(cutoff: &'a str) -> _ {
+    let set: &'static str = kind::SET;
+    let pending: &'static str = state::PENDING;
+    webhook_outbox::table
+        .filter(webhook_outbox::kind.eq(set))
+        .filter(webhook_outbox::state.eq(pending))
+        .filter(webhook_outbox::delivered_at.is_null())
+        .filter(webhook_outbox::created_at.lt(cutoff))
+}
+
 /// Crash recovery: if Forseti died between writing PENDING rows and
 /// flipping them (saga step 4 → step 6), reconcile against Kratos. If the
 /// identity is gone, flip to CONFIRMED; if it still exists, flip to
@@ -296,10 +332,7 @@ pub async fn discard_dead(db: &DbPool, row_id: &str) -> anyhow::Result<bool> {
 pub async fn reconcile_pending(db: &DbPool, identity: &IdentityImpl) -> anyhow::Result<()> {
     let cutoff = crate::db::rfc3339(Utc::now() - chrono::Duration::minutes(5));
     let stuck = db_interact!(db, |conn| {
-        webhook_outbox::table
-            .filter(webhook_outbox::kind.eq(kind::SET))
-            .filter(webhook_outbox::state.eq(state::PENDING))
-            .filter(webhook_outbox::created_at.lt(&cutoff))
+        stuck_pending(&cutoff)
             .select(OutboxRow::as_select())
             .load(conn)
     })?;
@@ -426,10 +459,139 @@ pub(crate) async fn insert_test_hook_row(
 }
 
 #[cfg(test)]
+#[derive(QueryableByName)]
+struct PlanStep {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    detail: String,
+}
+
+/// The `EXPLAIN QUERY PLAN` details of `query` as diesel builds it for sqlite, run with the
+/// values `bind` adds.
+#[cfg(test)]
+pub(crate) async fn sqlite_plan<Q>(
+    db: &DbPool,
+    query: Q,
+    bind: impl FnOnce(
+        diesel::query_builder::BoxedSqlQuery<
+            'static,
+            diesel::sqlite::Sqlite,
+            diesel::query_builder::SqlQuery,
+        >,
+    ) -> diesel::query_builder::BoxedSqlQuery<
+        'static,
+        diesel::sqlite::Sqlite,
+        diesel::query_builder::SqlQuery,
+    > + Send
+    + 'static,
+) -> String
+where
+    Q: diesel::query_builder::QueryFragment<diesel::sqlite::Sqlite>,
+{
+    let sql = diesel::debug_query::<diesel::sqlite::Sqlite, _>(&query).to_string();
+    let sql = sql
+        .split_once(" -- binds: ")
+        .map_or(sql.as_str(), |(s, _)| s);
+    let stmt = format!("EXPLAIN QUERY PLAN {sql}");
+    let DbPool::Sqlite(pool) = db else {
+        panic!("sqlite_plan needs a sqlite pool");
+    };
+    let steps = pool
+        .get()
+        .await
+        .expect("sqlite conn")
+        .interact(move |c| bind(diesel::sql_query(stmt).into_boxed()).load::<PlanStep>(c))
+        .await
+        .expect("interact")
+        .expect("explain query plan");
+    steps
+        .into_iter()
+        .map(|s| s.detail)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use diesel::sql_types::Text;
 
     const HOOK_URL: &str = "https://hooks.example.com/after-login";
+
+    #[tokio::test]
+    async fn the_reconcile_query_uses_the_drain_index() {
+        let db = crate::db::test_pool().await;
+        let cutoff = crate::db::now_rfc3339();
+        let bound = cutoff.clone();
+        let plan = sqlite_plan(
+            &db,
+            stuck_pending(&cutoff).select(OutboxRow::as_select()),
+            move |q| {
+                q.bind::<Text, _>(kind::SET)
+                    .bind::<Text, _>(state::PENDING)
+                    .bind::<Text, _>(bound)
+            },
+        )
+        .await;
+        assert!(plan.contains("idx_webhook_outbox_drain"), "{plan}");
+    }
+
+    async fn set_row(db: &DbPool, row_state: &str, created_at: &str, delivered_at: Option<&str>) {
+        let (row_state, created_at) = (row_state.to_string(), created_at.to_string());
+        let delivered_at = delivered_at.map(str::to_string);
+        let insert = async {
+            Ok::<_, anyhow::Error>(db_interact!(db, |conn| {
+                diesel::insert_into(webhook_outbox::table)
+                    .values((
+                        webhook_outbox::id.eq(format!("{row_state}-{created_at}-{delivered_at:?}")),
+                        webhook_outbox::event_id.eq("e"),
+                        webhook_outbox::client_id.eq("rp"),
+                        webhook_outbox::url.eq("https://rp.example.com/hook"),
+                        webhook_outbox::payload.eq("x.y.z"),
+                        webhook_outbox::state.eq(&row_state),
+                        webhook_outbox::next_attempt_at.eq(&created_at),
+                        webhook_outbox::created_at.eq(&created_at),
+                        webhook_outbox::delivered_at.eq(&delivered_at),
+                    ))
+                    .execute(conn)
+            })?)
+        };
+        insert.await.expect("insert set row");
+    }
+
+    #[tokio::test]
+    async fn pruning_drops_only_old_delivered_and_aborted_rows() {
+        let db = crate::db::test_pool().await;
+        let ago = |days| crate::db::rfc3339(Utc::now() - chrono::Duration::days(days));
+        let (old, new) = (ago(RETENTION_DAYS + 1), ago(RETENTION_DAYS - 1));
+        for at in [&old, &new] {
+            set_row(&db, state::CONFIRMED, &old, Some(at)).await;
+            set_row(&db, state::ABORTED, at, None).await;
+            set_row(&db, state::DEAD, at, None).await;
+            set_row(&db, state::CONFIRMED, at, None).await;
+            set_row(&db, state::PENDING, at, None).await;
+        }
+
+        assert_eq!(prune_finished(&db).await.unwrap(), 2);
+        let load = async {
+            Ok::<_, anyhow::Error>(db_interact!(db, |conn| {
+                webhook_outbox::table
+                    .select((
+                        webhook_outbox::state,
+                        webhook_outbox::created_at,
+                        webhook_outbox::delivered_at,
+                    ))
+                    .load::<(String, String, Option<String>)>(conn)
+            })?)
+        };
+        let left = load.await.unwrap();
+        assert_eq!(left.len(), 8);
+        assert!(!left.contains(&(state::CONFIRMED.into(), old.clone(), Some(old.clone()))));
+        assert!(!left.contains(&(state::ABORTED.into(), old.clone(), None)));
+        assert!(left.contains(&(state::CONFIRMED.into(), old.clone(), Some(new.clone()))));
+        assert!(left.contains(&(state::ABORTED.into(), new.clone(), None)));
+        assert!(left.contains(&(state::DEAD.into(), old.clone(), None)));
+        assert_eq!(prune_finished(&db).await.unwrap(), 0);
+    }
 
     async fn state_of(db: &DbPool, row_id: &str) -> String {
         find_by_id(db, row_id).await.unwrap().unwrap().state

@@ -961,47 +961,61 @@ async fn issue_code(
     let amr = to_json(&login.amr)?;
     let delivery = row.delivery();
     let flow_id = row.id.clone();
-    let code = settle(serialized_txn!(db, Option<String>, Abort, |c| {
-        if consume!(c, row, verifier_hash, CONSENT_ACCEPTED, DONE)? == 0 {
-            return Err(Abort::Refused(ChallengeError::Used));
-        }
-        let Some(grant) = oauth_consent_grants::table
-            .find(&row.id)
-            .select(GrantRow::as_select())
-            .first(c)
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        let (code, new_row) = grants::new_code(
-            &CodeFor {
-                grant: &grant,
-                redirect_uri: &row.redirect_uri,
-                redirect_uri_sent: row.redirect_uri_sent != 0,
-                code_challenge: row.code_challenge.as_deref(),
-                nonce: row.nonce.as_deref(),
-                auth_time: &login.auth_time,
-                acr: login.acr.as_deref(),
-                amr: &amr,
-            },
-            now,
-        );
-        diesel::insert_into(crate::schema::oauth_authorization_codes::table)
-            .values(&new_row)
-            .execute(c)?;
-        Ok(Some(code))
-    }))?;
+    let skipped = row.skip_login != 0;
+    let code = settle(
+        serialized_txn!(db, Result<String, &'static str>, Abort, |c| {
+            if consume!(c, row, verifier_hash, CONSENT_ACCEPTED, DONE)? == 0 {
+                return Err(Abort::Refused(ChallengeError::Used));
+            }
+            // A code under a sid with no session row could never get a back-channel logout.
+            if skipped
+                && oauth_login_sessions::table
+                    .find(&row.session_id)
+                    .select(oauth_login_sessions::sid)
+                    .first::<String>(c)
+                    .optional()?
+                    .is_none()
+            {
+                return Ok(Err("The sign-in session ended."));
+            }
+            let Some(grant) = oauth_consent_grants::table
+                .find(&row.id)
+                .select(GrantRow::as_select())
+                .first(c)
+                .optional()?
+            else {
+                return Ok(Err("The consent was revoked."));
+            };
+            let (code, new_row) = grants::new_code(
+                &CodeFor {
+                    grant: &grant,
+                    redirect_uri: &row.redirect_uri,
+                    redirect_uri_sent: row.redirect_uri_sent != 0,
+                    code_challenge: row.code_challenge.as_deref(),
+                    nonce: row.nonce.as_deref(),
+                    auth_time: &login.auth_time,
+                    acr: login.acr.as_deref(),
+                    amr: &amr,
+                },
+                now,
+            );
+            diesel::insert_into(crate::schema::oauth_authorization_codes::table)
+                .values(&new_row)
+                .execute(c)?;
+            Ok(Ok(code))
+        }),
+    )?;
     Ok(match code {
-        Some(code) => Resumed::Code {
+        Ok(code) => Resumed::Code {
             flow_id,
             delivery,
             code,
         },
-        None => Resumed::Error {
+        Err(description) => Resumed::Error {
             flow_id,
             delivery,
             error: "access_denied".to_string(),
-            description: "The consent was revoked.".to_string(),
+            description: description.to_string(),
             nav: Navigation::Redirect,
         },
     })

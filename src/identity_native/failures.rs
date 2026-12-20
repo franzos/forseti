@@ -65,6 +65,21 @@ pub(super) struct Charge {
     counted: Option<Counted>,
 }
 
+impl Charge {
+    pub(super) fn identity_id(&self) -> &str {
+        &self.identity_id
+    }
+
+    /// Whether this charge disabled the password, its own or with a second factor; only the
+    /// charge that reaches the limit does.
+    pub(super) fn disables_password(&self) -> bool {
+        self.counted.as_ref().is_some_and(|c| {
+            (self.factor == Factor::Password && c.disabled.is_some())
+                || c.password_disabled.is_some()
+        })
+    }
+}
+
 #[derive(Debug)]
 struct Counted {
     before: Option<Snapshot>,
@@ -603,7 +618,7 @@ mod tests {
         let db = test_pool().await;
         let id = totp_at_the_brink(&db, "b@x.test").await;
         assert!(row(&db, &id, Factor::Password).await.is_none());
-        charge_totp(&db, &id, true).await;
+        assert!(charge_totp(&db, &id, true).await.disables_password());
         let totp = row(&db, &id, Factor::Totp).await.unwrap();
         let password = row(&db, &id, Factor::Password).await.unwrap();
         assert!(totp.2.is_some());
@@ -623,7 +638,7 @@ mod tests {
     async fn without_a_password_first_the_password_is_left_alone() {
         let db = test_pool().await;
         let id = totp_at_the_brink(&db, "n@x.test").await;
-        charge_totp(&db, &id, false).await;
+        assert!(!charge_totp(&db, &id, false).await.disables_password());
         assert!(row(&db, &id, Factor::Totp).await.unwrap().2.is_some());
         assert!(row(&db, &id, Factor::Password).await.is_none());
     }
@@ -665,6 +680,7 @@ mod tests {
         plant(&db, &id, Factor::Password, 100).await;
         let before = row(&db, &id, Factor::Password).await.unwrap();
         let charged = charge_totp(&db, &id, true).await;
+        assert!(!charged.disables_password());
         assert_eq!(row(&db, &id, Factor::Password).await.unwrap(), before);
         record_success(&db, &charged).await.unwrap();
         assert_eq!(row(&db, &id, Factor::Password).await.unwrap(), before);
@@ -722,6 +738,7 @@ mod tests {
         plant(&db, &id, Factor::Password, 99).await;
         expire_wait(&db, &id, Factor::Password).await;
         let charged = charge(&db, &id, Factor::Password).await.unwrap().unwrap();
+        assert!(charged.disables_password());
         assert_eq!(refused(&db, &id, Factor::Password).await, Some("disabled"));
         refund(&db, charged).await.unwrap();
         let (failures, _, disabled_at, _) = row(&db, &id, Factor::Password).await.unwrap();

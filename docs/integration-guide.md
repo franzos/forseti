@@ -74,7 +74,7 @@ The JWKS holds an RSA key (`alg: RS256`) and a P-256 key (`kty: EC`, `crv: P-256
 - **Redirect URIs match exactly**, byte for byte. The only exception is `http` on `localhost`, `127.0.0.1` or `[::1]`, where any port matches the registered one, for native apps that pick a port per login.
 - **`http` redirect URIs** are only accepted on `localhost`, `127.0.0.1` or `[::1]` (RFC 9700 section 2.6); register `https` for anything else. Post-logout redirect URIs may use `http` on any host.
 - **PKCE** is `S256` only, and required for public clients (`token_endpoint_auth_method: none`); a public client's request without `code_challenge` is answered with `invalid_request`. Confidential clients may use it and should.
-- **Client authentication** is `none`, `client_secret_basic` (the default), `client_secret_post` or `private_key_jwt` (see [Client assertions](#client-assertions-private_key_jwt)), exactly the registered one. The operator sees the secret once, on create or rotate; ask again for a rotation if it's lost.
+- **Client authentication** is `none`, `client_secret_basic` (the default), `client_secret_post` or `private_key_jwt` (see [Client assertions](#client-assertions-private_key_jwt)), exactly the registered one. A public client sends its `client_id` in the body, or as Basic with an empty secret. The operator sees the secret once, on create or rotate; ask again for a rotation if it's lost.
 - **Refresh tokens** need `refresh_token` among the client's grant types and `offline_access` (or `offline`) in the granted scope.
 - **Grant types** are `authorization_code`, `refresh_token`, `client_credentials`, the device code grant and the JWT bearer grant. `client_credentials` and the JWT bearer grant need a confidential client (see [Machine-to-machine](#machine-to-machine-client_credentials) and [JWT bearer grant](#jwt-bearer-grant)). **Response types** may list `code` and `id_token`; the authorization endpoint serves `code` only.
 - **`backchannel_logout_uri`, `client_uri` and `logo_uri`** must be absolute `http` or `https` URIs without fragment or userinfo. An `http` back-channel logout URI needs a confidential client; a public client (`none`) with one is refused. A back-channel logout URI must be `https` on a public address, without fragment; `http`, loopback and private addresses are refused unless the operator runs a development install (see [Logout, revocation, introspection, device grant, CIMD](#logout-revocation-introspection-device-grant-cimd)).
@@ -208,7 +208,7 @@ curl https://accounts.example.com/oauth2/token \
 - **Key rotation** with `jwks_uri`: publish the new key at least 5 minutes before signing with it, and keep the old one published until no assertion signed with it is in flight. Forseti caches your set for 5 minutes and refetches on an unknown `kid` at most once per 30 seconds, so a key used the moment it appears can be refused for up to 30 seconds. With an inline `jwks`, ask the operator to update it.
 - **On the Hydra build** Hydra checks the assertion, and the admin form registers keys as an inline `jwks` only. `aud` is the `token_endpoint` from discovery (`https://accounts.example.com/hydra/oauth2/token`), compared exactly; the issuer is refused. `alg` is `RS256` unless the operator sets the client's `token_endpoint_auth_signing_alg` through Hydra's admin API.
 
-Discovery lists `private_key_jwt` in `token_endpoint_auth_methods_supported` and `revocation_endpoint_auth_methods_supported`, and `RS256` and `ES256` in `token_endpoint_auth_signing_alg_values_supported` and `revocation_endpoint_auth_signing_alg_values_supported`.
+Discovery lists `private_key_jwt` in `token_endpoint_auth_methods_supported` and `revocation_endpoint_auth_methods_supported`, and `RS256` and `ES256` in `token_endpoint_auth_signing_alg_values_supported` and `revocation_endpoint_auth_signing_alg_values_supported`. On the Hydra build `token_endpoint_auth_signing_alg_values_supported` lists `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384` and `ES512`, and there is no `revocation_endpoint_auth_signing_alg_values_supported`.
 
 ### JWT bearer grant
 
@@ -967,6 +967,7 @@ The endpoint returns `400 Bad Request` with a plain-text message in these cases:
 
 - `referrer` doesn't resolve to a Hydra client.
 - `referrer_uri`'s origin doesn't appear in the client's `redirect_uris` or `client_uri`.
+- `referrer_uri` contains a control character (CR, LF, TAB, NUL, ...).
 - `referrer` is set without `referrer_uri`.
 
 Validation failures are audited (`app.referrer.entered` at `warning` severity with a `failed` reason) so operators can spot misconfigured integrations on `/admin/audit`. A successful "Return to <App>" click emits `app.referrer.returned` on the same trail.

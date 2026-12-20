@@ -366,6 +366,10 @@ async fn referrer_is_vouched(state: &AppState, client_id: &str) -> bool {
 /// full-URL: it gives the same trust guarantee as redirect-URI matching
 /// without forcing the integrator to enumerate every page.
 fn client_origin_matches(client: &crate::backend::oauth::OAuthClient, candidate_uri: &str) -> bool {
+    // The URL parser strips tabs and newlines, so they would pass the origin check.
+    if candidate_uri.chars().any(char::is_control) {
+        return false;
+    }
     let Some(candidate) = parse_origin(candidate_uri) else {
         return false;
     };
@@ -530,6 +534,20 @@ mod tests {
     fn origin_match_rejects_subdomain() {
         let c = client_with(vec!["https://bank.app/oauth/callback"], None);
         assert!(!client_origin_matches(&c, "https://evil.bank.app/account"));
+    }
+
+    #[test]
+    fn origin_match_rejects_control_characters() {
+        let c = client_with(vec!["https://bank.app/oauth/callback"], None);
+        for uri in [
+            "https://bank.app/acc\nount",
+            "https://bank.app/acc\r\nount",
+            "https://bank.app/\taccount",
+            "https://bank.app/account\0",
+            "\u{1f}https://bank.app/account",
+        ] {
+            assert!(!client_origin_matches(&c, uri), "{uri:?}");
+        }
     }
 
     #[test]

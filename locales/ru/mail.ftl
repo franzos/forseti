@@ -26,6 +26,8 @@ mail-provider-linked-subject = К вашему аккаунту привязан
 mail-provider-linked-body = К вашему аккаунту { $site } привязан провайдер входа { $at } UTC.
 mail-provider-unlinked-subject = От вашего аккаунта отвязан провайдер входа
 mail-provider-unlinked-body = От вашего аккаунта { $site } отвязан провайдер входа { $at } UTC.
+mail-password-disabled-subject = Ваш пароль отключён
+mail-password-disabled-body = После слишком большого числа неудачных попыток входа пароль вашего аккаунта { $site } был отключён { $at } UTC. Чтобы снова им пользоваться, восстановите аккаунт.
 
 mail-notice-closing-recover = Если это были не вы, восстановите аккаунт здесь: { $url }
 mail-notice-closing-recover-support = Если это были не вы, восстановите аккаунт здесь: { $url }, или свяжитесь с { $support }.

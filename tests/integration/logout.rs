@@ -202,13 +202,13 @@ async fn rp_initiated_logout_renders_the_frontchannel_iframe() {
 }
 
 /// Opens an RP-initiated logout for `id_token` in `user`'s browser and confirms it; the
-/// challenge and the confirmation POST's response.
+/// challenge, the form's CSRF token and the confirmation POST's response.
 async fn confirm_logout(
     user: &RegisteredUser,
     id_token: &str,
     post_logout: &str,
     state: &str,
-) -> (String, reqwest::Response) {
+) -> (String, String, reqwest::Response) {
     let res = user
         .manual_client
         .get(format!("{}/oauth2/sessions/logout", oauth_public()))
@@ -251,7 +251,7 @@ async fn confirm_logout(
         .send()
         .await
         .expect("POST /oauth/logout");
-    (challenge, res)
+    (challenge, csrf, res)
 }
 
 /// Signs `user` in to the client through consent; the ID token.
@@ -290,13 +290,13 @@ async fn a_stale_hint_in_another_users_browser_continues_without_signing_them_ou
     let hint = id_token_of(&alice, client, &auth_url).await;
     id_token_of(&bob, client, &auth_url).await;
 
-    let (_, res) = confirm_logout(&bob, &hint, post_logout, "st4te").await;
+    let (_, _, res) = confirm_logout(&bob, &hint, post_logout, "st4te").await;
     assert_eq!(res.status().as_u16(), 303);
     assert_eq!(res.headers()[reqwest::header::LOCATION], "/error");
     assert!(whoami_is_active(&alice.client).await);
 
     kratos_admin_end_sessions(&alice.identity_id).await;
-    let (challenge, res) = confirm_logout(&bob, &hint, post_logout, "st4te").await;
+    let (challenge, _, res) = confirm_logout(&bob, &hint, post_logout, "st4te").await;
     assert!(res.status().is_success(), "status {}", res.status());
     // Hydra answers 410 for an accepted request and 404 for a rejected one.
     #[cfg(feature = "oauth-ory")]
@@ -327,4 +327,39 @@ async fn a_stale_hint_in_another_users_browser_continues_without_signing_them_ou
     oauth_delete_client(&id).await;
     alice.cleanup().await;
     bob.cleanup().await;
+}
+
+/// A second submit of the same logout form, after the first one ended the session, lands on
+/// `/signed-out`.
+#[cfg(feature = "oauth-native")]
+#[tokio::test]
+async fn a_second_submit_of_a_logout_form_ends_on_signed_out() {
+    assert!(
+        portal_reachable().await,
+        "portal not reachable at {PORTAL}: bring up the playground first"
+    );
+    let (id, secret, redirect) = oauth_create_test_client(&["openid"]).await;
+    let post_logout = "http://127.0.0.1:5555/logged-out";
+    oauth_set_client_post_logout_redirect_uris(&id, &[post_logout]).await;
+    let auth_url = oauth_auth_url(&id, &redirect, "openid", "");
+    let user = register_test_user("double-logout").await;
+    let hint = id_token_of(&user, (&id, &secret, &redirect), &auth_url).await;
+
+    let (challenge, csrf, res) = confirm_logout(&user, &hint, post_logout, "st4te").await;
+    assert!(res.status().is_success(), "first submit {}", res.status());
+    let again = user
+        .manual_client
+        .post(format!("{PORTAL}/oauth/logout"))
+        .form(&[
+            ("_csrf", csrf.as_str()),
+            ("logout_challenge", challenge.as_str()),
+        ])
+        .send()
+        .await
+        .expect("POST /oauth/logout again");
+    assert_eq!(again.status().as_u16(), 303);
+    assert_eq!(again.headers()[reqwest::header::LOCATION], "/signed-out");
+
+    oauth_delete_client(&id).await;
+    user.cleanup().await;
 }

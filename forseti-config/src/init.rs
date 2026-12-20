@@ -127,6 +127,7 @@ pub(crate) fn render_configs(inputs: &InitInputs) -> (String, String, Vec<String
     // Generated secrets, never placeholders.
     let kratos_cookie = random_secret(32);
     let kratos_cipher = random_secret(32);
+    let kratos_pagination = random_secret(32);
     let pairwise_salt = random_secret(32);
     let hydra_system = random_secret(32);
     let hydra_cookie = random_secret(32);
@@ -139,6 +140,7 @@ pub(crate) fn render_configs(inputs: &InitInputs) -> (String, String, Vec<String
         smtp_uri: &smtp,
         cookie_secret: &kratos_cookie,
         cipher_secret: &kratos_cipher,
+        pagination_secret: &kratos_pagination,
         rp_id: &rp_id,
         from_address: inputs.smtp_from_address.as_deref(),
         from_name: inputs.smtp_from_name.as_deref(),
@@ -164,6 +166,7 @@ struct KratosTemplate<'a> {
     smtp_uri: &'a str,
     cookie_secret: &'a str,
     cipher_secret: &'a str,
+    pagination_secret: &'a str,
     rp_id: &'a str,
     from_address: Option<&'a str>,
     from_name: Option<&'a str>,
@@ -185,6 +188,7 @@ fn render_kratos(t: KratosTemplate) -> String {
     let smtp_uri = yaml_scalar(t.smtp_uri);
     let cookie_secret = yaml_scalar(t.cookie_secret);
     let cipher_secret = yaml_scalar(t.cipher_secret);
+    let pagination_secret = yaml_scalar(t.pagination_secret);
     let rp_id = yaml_scalar(t.rp_id);
     let mut out = format!(
         r#"version: v1.3.0
@@ -291,6 +295,8 @@ secrets:
     - {cookie_secret}
   cipher:
     - {cipher_secret}
+  pagination:
+    - {pagination_secret}
 
 ciphers:
   algorithm: xchacha20-poly1305
@@ -577,6 +583,7 @@ mod tests {
             smtp_uri: smtp,
             cookie_secret: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             cipher_secret: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            pagination_secret: "cccccccccccccccccccccccccccccccc",
             rp_id: "f",
             from_address: None,
             from_name: None,

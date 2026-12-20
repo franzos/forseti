@@ -91,6 +91,7 @@ orgs-members-invites-heading = Inviti in sospeso
 orgs-members-invites-col-sent = Inviato
 orgs-members-invites-col-expires = Scade
 org-invite-send-failed = Impossibile inviare l'email di invito
+org-invite-license-grace = Licenza nel periodo di tolleranza. Gli inviti a questa organizzazione sono sospesi finché la licenza non viene rinnovata.
 org-invite-revoke = Revoca
 org-members-page-of = Pagina { $page } di { $pages }
 org-members-load-failed = Impossibile caricare i membri. Riprova più tardi.

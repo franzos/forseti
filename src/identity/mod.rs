@@ -239,9 +239,6 @@ pub struct PruneOrphan {
 
 const PRUNE_PAGE_SIZE: i64 = 250;
 
-/// False reads only the first page of identities.
-const PRUNE_ALL_PAGES: bool = true;
-
 /// Ids passing [`should_prune`] and how many identities were read to find them.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct PruneCandidates {
@@ -285,18 +282,7 @@ pub(crate) async fn prune_candidates(
                 .filter(|i| should_prune(i, cutoff))
                 .map(|i| i.id.clone()),
         );
-        let full = page.len() == PRUNE_PAGE_SIZE as usize;
-        if !PRUNE_ALL_PAGES {
-            if full {
-                tracing::warn!(
-                    page_size = PRUNE_PAGE_SIZE,
-                    "unverified-prune: full page returned; identities past the first page are \
-                     not checked"
-                );
-            }
-            break;
-        }
-        if !full {
+        if page.len() != PRUNE_PAGE_SIZE as usize {
             break;
         }
         token = last;

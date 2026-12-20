@@ -6,7 +6,7 @@ The short version: standalone is one binary and one database, and it covers the 
 
 Everything not listed here is the same on both builds: organizations and teams, invites, domain verification, the admin console, the audit log, outbound webhooks, CIMD for MCP clients, Linux host sign-in, branding, the ten UI languages, metrics and licensing.
 
-This page lists every known difference. When a gap closes, its row changes in the same release.
+This page lists the known differences. When a gap closes, its row changes in the same release.
 
 ## Running it
 
@@ -39,7 +39,7 @@ This page lists every known difference. When a gap closes, its row changes in th
 | WebAuthn security keys | Yes | Yes |
 | Passkeys | Yes, platform authenticator, user verification preferred | Yes, any authenticator, user verification required |
 | Sign-in by emailed code | Yes | Yes, with `[identity].code_passwordless_enabled`; 8-character codes |
-| Second factor by emailed code | Yes | No, email is no out-of-band authenticator (NIST SP 800-63B §5.1.3.1) |
+| Second factor by emailed code | Yes | No, email is no out-of-band authenticator (NIST SP 800-63B-4 §3.1.3.1) |
 | Registration by emailed code | Yes | No |
 | Identifier-first login, registration login hints | Yes | No |
 | Recovery and verification | By link or by 6-digit code | By 8-character code; the mailed link only fills the code in |
@@ -65,22 +65,30 @@ This page lists every known difference. When a gap closes, its row changes in th
 |---|---|---|
 | Issuer | Hydra's `urls.self.issuer`, e.g. `https://accounts.example.com/hydra` | `[self].url`, no path |
 | Authorization code | Yes, PKCE as Hydra is configured | Yes, PKCE S256 only, required for public clients |
+| `iss` in the authorization response (RFC 9207) | No | Yes, on success and on error |
+| `state` | At least 8 characters | Any length, or none |
+| Port of a loopback `redirect_uri` | Ignored on `127.0.0.1` and `[::1]`, not on `localhost` | Ignored on `localhost`, `127.0.0.1` and `[::1]` (RFC 8252 section 7.3) |
 | Implicit and hybrid flows, `response_mode=fragment` | Yes | No |
 | Refresh tokens | Yes | Yes, rotated, with replay detection |
+| Refresh token lifetime | `ttl.refresh_token` from each rotation, with no limit on the chain | `[oauth].refresh_token_ttl_secs` from each rotation, and every refresh token of a grant ends `[oauth].refresh_token_max_age_secs` (default 90 days) after consent |
 | Device grant (Linux host sign-in) | Yes | Yes |
 | Client credentials | Yes | Yes |
 | JWT bearer grant (RFC 7523) | Through Hydra's admin API; no admin page in Forseti | Yes, managed on `/admin/trusted-issuers` |
 | Access tokens | JWT (`typ: JWT`) or opaque | JWT only (`typ: at+jwt`, RFC 9068) |
 | Pairwise subjects | Yes | No |
 | Signed UserInfo, `rat` claim, `/credentials` | Yes | No |
+| `/userinfo` body | The ID token claims of the session, whatever the token's scope | `sub` and the consent-time ID token claims the token's scope releases |
 | Request objects | Yes; `organization_id`, `idp_hint` and `resource` inside one are not read | Signed RS256 or ES256 only; every parameter is read |
+| `private_key_jwt` assertion | Token endpoint URL as `aud`; RS, PS or ES, 256 to 512 | The issuer as the only `aud`; RS256 or ES256 |
 | Token and refresh hooks | Yes | No |
 | Admin REST API | Hydra's | None; clients are managed on `/admin/clients` |
 | Dynamic client registration | No; Forseti removes it from discovery | No |
 | CIMD (MCP clients onboarding themselves) | Yes | Yes |
 | `/hydra` front proxy | Yes | No |
 | Revocation | Yes | Yes |
+| Revoking an access token | Ends every refresh and access token of its grant; a resource server that validates the JWT locally accepts it until `exp` | Denies its `jti` at `/userinfo` and introspection and deletes the grant's refresh tokens; the grant's other access tokens stay in force, and a resource server that validates the JWT locally accepts it until `exp` |
 | Introspection | Hydra's admin API | Internal listener, confidential clients only |
 | Logout | RP-initiated, back-channel, front-channel | The same; the back-channel token has `typ: logout+jwt` and `exp` |
 | Signing keys | Hydra's JWKS; import and HSM possible | Generated on first boot, sealed in the database; `forseti rotate-oauth-key` and `remove-oauth-key` |
 | Per-client token lifespans | Yes | Yes, same field names |
+| Per-IP rate limits | None; set them at the proxy | `429` at the token, device authorization, revocation, userinfo and JWKS endpoints, among others; the JWKS carries `Cache-Control: public, max-age=300` |

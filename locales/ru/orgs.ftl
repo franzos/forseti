@@ -91,6 +91,7 @@ orgs-members-invites-heading = Ожидающие приглашения
 orgs-members-invites-col-sent = Отправлено
 orgs-members-invites-col-expires = Истекает
 org-invite-send-failed = Не удалось отправить письмо с приглашением
+org-invite-license-grace = Лицензия в льготном периоде. Приглашения в эту организацию приостановлены, пока лицензия не будет продлена.
 org-invite-revoke = Отозвать
 org-members-page-of = Страница { $page } из { $pages }
 org-members-load-failed = Не удалось загрузить участников. Пожалуйста, попробуйте позже.

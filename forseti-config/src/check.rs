@@ -474,8 +474,9 @@ impl SecretRule {
     }
 }
 
-/// Kratos ships `secrets.cookie` (>=16 chars) and `secrets.cipher` (exactly
-/// 32 — the xchacha20-poly1305 key size); Hydra ships `secrets.system`
+/// Kratos ships `secrets.cookie` (>=16 chars), `secrets.cipher` (exactly
+/// 32 — the xchacha20-poly1305 key size) and `secrets.pagination` (>=16,
+/// WARN rather than FAIL); Hydra ships `secrets.system`
 /// (>=16). Every entry is checked, not just the first, since a stale or
 /// short entry anywhere in the rotation list is still a live weakness. A
 /// list longer than 3 gets a WARN nudging the operator to prune it.
@@ -504,6 +505,23 @@ pub(crate) fn check_secret_lists(root: &Value, hydra: bool) -> Vec<Finding> {
             SecretRule::ExactLen(32),
             "Kratos secrets",
         ));
+        findings.extend(
+            check_secret_list(
+                root,
+                &["secrets", "pagination"],
+                "secrets.pagination",
+                SecretRule::MinLen(16),
+                "Kratos pagination secret",
+            )
+            .into_iter()
+            .map(|mut f| {
+                if f.severity == Severity::Fail {
+                    f.severity = Severity::Warn;
+                    f.impact = "Kratos falls back to its built-in default pagination secret; pagination tokens are not protected by a secret of your own.".to_string();
+                }
+                f
+            }),
+        );
     }
     findings
 }
@@ -2144,6 +2162,8 @@ secrets:
     - aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   cipher:
     - bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  pagination:
+    - eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
 courier:
   smtp:
     connection_uri: smtps://user:pass@smtp.example.com:465
@@ -2524,6 +2544,32 @@ secrets:
         assert_eq!(
             severity_of(&findings, "secrets.cipher[1]"),
             Some(Severity::Fail)
+        );
+    }
+
+    #[test]
+    fn pagination_secret_unset_short_or_placeholder_warns() {
+        for yaml in [
+            "secrets:\n  cookie:\n    - aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+            "secrets:\n  pagination:\n    - too-short\n",
+            "secrets:\n  pagination:\n    - please-change-me-32-chars-long-xx\n",
+        ] {
+            let findings = check_secret_lists(&parse(yaml), false);
+            assert_eq!(
+                severity_of(&findings, "secrets.pagination"),
+                Some(Severity::Warn),
+                "{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn pagination_secret_of_sixteen_chars_is_ok() {
+        let v = parse("secrets:\n  pagination:\n    - pppppppppppppppp\n");
+        let findings = check_secret_lists(&v, false);
+        assert_eq!(
+            severity_of(&findings, "secrets.pagination"),
+            Some(Severity::Ok)
         );
     }
 

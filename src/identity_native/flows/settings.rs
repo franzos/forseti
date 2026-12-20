@@ -447,7 +447,7 @@ pub(super) fn asks_current_password(flow: &FlowRecord, password_written_at: Opti
 /// The `current_password` gate; `None` lets the change go ahead.
 async fn current_password_refusal(c: &mut Change<'_>) -> Result<Option<&'static str>> {
     let given = c.form.get("current_password").unwrap_or_default();
-    let check = login::verify_current_password(c.backend, &c.row, given).await?;
+    let check = login::verify_current_password(c.backend, &c.row, given, c.req).await?;
     let (reason, message) = match check {
         PasswordCheck::Matched => return Ok(None),
         PasswordCheck::Mismatch if given.is_empty() => ("missing_credentials", None),
@@ -557,10 +557,15 @@ async fn totp_method(mut c: Change<'_>) -> Result<Submitted> {
         if let Some(stop) = c.before("totp", true).await? {
             return Ok(stop);
         }
-        if store::keys::remove_totp(db, &c.row.id).await? > 0 {
-            backend
-                .queue_notice(&c.row, Notice::SecondFactorRemoved, Some(c.req))
-                .await;
+        match store::keys::remove_totp(db, c.writer(false)).await? {
+            Ok(0) => {}
+            Ok(_) => {
+                backend
+                    .queue_notice(&c.row, Notice::SecondFactorRemoved, Some(c.req))
+                    .await;
+            }
+            Err(Refused::NotVerified) => return c.reject(NOT_VERIFIED).await,
+            Err(Refused::SignedOut) => return Ok(signed_out()),
         }
         let event = c.event(action::MFA_TOTP_DISABLED, &c.row.email);
         let clear = |ctx: &mut Context| {
@@ -670,10 +675,15 @@ async fn lookup_method(mut c: Change<'_>) -> Result<Submitted> {
         if let Some(stop) = c.before("lookup_secret", true).await? {
             return Ok(stop);
         }
-        if store::delete_credentials(db, &c.row.id, &["lookup_secret"]).await? > 0 {
-            backend
-                .queue_notice(&c.row, Notice::SecondFactorRemoved, Some(c.req))
-                .await;
+        match store::delete_credentials(db, c.writer(false), &["lookup_secret"]).await? {
+            Ok(0) => {}
+            Ok(_) => {
+                backend
+                    .queue_notice(&c.row, Notice::SecondFactorRemoved, Some(c.req))
+                    .await;
+            }
+            Err(Refused::NotVerified) => return c.reject(NOT_VERIFIED).await,
+            Err(Refused::SignedOut) => return Ok(signed_out()),
         }
         let event = c.event(action::MFA_LOOKUP_DISABLED, &c.row.email);
         return c

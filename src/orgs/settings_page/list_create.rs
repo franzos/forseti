@@ -116,7 +116,13 @@ pub(super) async fn orgs_create(
         .status()
         .license()
         .map_or(Some(0), |l| l.max_orgs);
-    let current = orgs::count_orgs(&state.db).await.unwrap_or(0);
+    let current = match orgs::count_orgs(&state.db).await {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::error!(error = ?e, "orgs_create: count_orgs failed");
+            return render_upsell(&state, &csrf.0, &email, Feature::Orgs, locale);
+        }
+    };
     if !crate::commercial::license::org_cap_allows(max_orgs, current) {
         return render_upsell(&state, &csrf.0, &email, Feature::Orgs, locale);
     }
@@ -234,6 +240,7 @@ pub(super) async fn named_delete(
     State(state): State<AppState>,
     Path(slug): Path<String>,
     sess: RequireSession,
+    actx: AuditCtx,
     _: CsrfForm<crate::csrf::NoPayload>,
 ) -> Response {
     let identity_id = sess.identity_id;
@@ -272,10 +279,33 @@ pub(super) async fn named_delete(
         )
             .into_response();
     }
+    if let Some(cfg) = state.cfg.saml.as_ref()
+        && matches!(
+            crate::saml::db::get_connection(&state.db, &org.id).await,
+            Ok(Some(_))
+        )
+        && let Err(e) =
+            crate::saml::jackson::delete_connection(cfg, crate::saml::flow::http_client(), &org.id)
+                .await
+    {
+        tracing::warn!(error = ?e, org_id = %org.id, "named_delete: jackson delete_connection failed");
+    }
     if let Err(e) = orgs::delete_org(&state.db, &org.id).await {
         tracing::error!(error = ?e, "delete_org failed");
         return (StatusCode::INTERNAL_SERVER_ERROR, "delete failed").into_response();
     }
+    let _ = audit::log(
+        &state.db,
+        AuditEvent::new(action::ORG_DELETED)
+            .actor_user(identity_id.as_str(), sess.email.as_str())
+            .target(target_kind::ORG, org.id.clone())
+            .with_ctx(&actx)
+            .metadata(audit_metadata!(
+                "org_id" => org.id.as_str(),
+                "org_slug" => org.slug.as_str(),
+            )),
+    )
+    .await;
     Redirect::to("/settings/organizations").into_response()
 }
 
@@ -294,6 +324,55 @@ mod tests {
             parse_create_mode_choice(Some("bogus")),
             orgs::AccessMode::Internal
         );
+    }
+
+    #[tokio::test]
+    async fn named_delete_audits_one_org_deleted_row() {
+        use crate::orgs::test_harness::{Actor, OrgHarness};
+        let h = OrgHarness::new().await;
+        orgs::create_org(h.db(), "org-del", "del", "Del", None)
+            .await
+            .unwrap();
+        let owner = Actor::new("ident-owner", "owner@del.test");
+        orgs::db::add_member_race_safe(h.db(), &owner.identity_id, "org-del", Role::Owner)
+            .await
+            .unwrap();
+
+        let resp = h
+            .post_form("/settings/organizations/del/delete", &owner, &[])
+            .await;
+        assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+        assert!(orgs::org_by_id(h.db(), "org-del").await.unwrap().is_none());
+        let rows = h.audit(action::ORG_DELETED).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].target_id.as_deref(), Some("org-del"));
+        let meta: serde_json::Value = serde_json::from_str(&rows[0].metadata).unwrap();
+        assert_eq!(meta["org_slug"], "del");
+    }
+
+    #[tokio::test]
+    async fn a_failing_org_count_renders_the_upsell() {
+        use crate::orgs::test_harness::{Actor, OrgHarness};
+        let h = OrgHarness::new().await;
+        let dropped: anyhow::Result<usize> = async {
+            Ok(crate::db_interact!(h.db(), |conn| {
+                use diesel::RunQueryDsl;
+                diesel::sql_query("DROP TABLE organizations").execute(conn)
+            })?)
+        }
+        .await;
+        dropped.unwrap();
+
+        let actor = Actor::new("ident-new", "new@acme.test");
+        let resp = h
+            .post_form(
+                "/settings/organizations/create",
+                &actor,
+                &[("name", "Acme"), ("slug", "acme")],
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
+        assert!(resp.body.contains("Business feature"), "{}", resp.body);
     }
 
     #[test]

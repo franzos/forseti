@@ -339,15 +339,16 @@ pub async fn team_by_gid_in_org(
 }
 
 /// The team (within `org_id`) whose POSIX name matches, if any. The name is
-/// either the slug or `team-<id>` (see `allocate::posix_group_name`), so the
-/// query narrows to those two candidates and the exact rule decides.
+/// either the slug or `team-<id>` (see `allocate::group_name`), so the query
+/// loads the teams matching either form and the exact rule, fed the usernames
+/// among their slugs, picks the one actually served under `name`.
 pub async fn team_by_posix_name_in_org(
     db: &DbPool,
     org_id: &str,
     name: &str,
 ) -> anyhow::Result<Option<crate::orgs::teams::Team>> {
     use crate::orgs::teams::Team;
-    use crate::posix::allocate::posix_group_name;
+    use crate::posix::allocate::group_name;
     use crate::schema::org_teams;
     let org = org_id.to_string();
     let slug = name.to_string();
@@ -359,7 +360,30 @@ pub async fn team_by_posix_name_in_org(
             .select(Team::as_select())
             .load(conn)
     })?;
-    Ok(candidates.into_iter().find(|t| posix_group_name(t) == name))
+    let slugs: Vec<String> = candidates.iter().map(|t| t.slug.clone()).collect();
+    let usernames = usernames_among(db, &slugs).await?;
+    Ok(candidates
+        .into_iter()
+        .find(|t| group_name(t, &usernames) == name))
+}
+
+/// Which of `names` are POSIX usernames, disabled accounts included: their
+/// user-private group keeps the name. Usernames are global, not per org.
+pub async fn usernames_among(
+    db: &DbPool,
+    names: &[String],
+) -> anyhow::Result<std::collections::HashSet<String>> {
+    if names.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let names = names.to_vec();
+    let rows: Vec<String> = db_interact!(db, |conn| {
+        posix_accounts::table
+            .filter(posix_accounts::username.eq_any(&names))
+            .select(posix_accounts::username)
+            .load(conn)
+    })?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Usernames of enabled provisioned members per team, for the teams given,

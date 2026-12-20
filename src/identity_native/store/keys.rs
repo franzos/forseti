@@ -329,34 +329,39 @@ pub(in crate::identity_native) async fn remove(
     })?)
 }
 
-/// Delete the identity's TOTP credential, and its lookup codes unless a security key remains.
-/// Removing the last second factor also revokes the identity's sessions below AAL2. Returns how
-/// many credentials went.
+/// Delete the writer's TOTP credential, and its lookup codes unless a security key remains,
+/// behind its [`admit`]. Removing the last second factor also revokes the identity's sessions
+/// below AAL2. Returns how many credentials went.
 pub(in crate::identity_native) async fn remove_totp(
     db: &DbPool,
-    identity_id: &str,
-) -> Result<usize> {
-    let identity_id = identity_id.to_string();
+    writer: Writer<'_>,
+) -> Result<Result<usize, Refused>> {
+    let writer = OwnedWriter::from(writer);
     let now = crate::db::now_rfc3339();
-    Ok(serialized_txn!(db, usize, DieselError, |c| {
-        identity_lock(identity_id.clone()).execute(c)?;
-        let totp = diesel::delete(
-            identity_credentials::table
-                .filter(identity_credentials::identity_id.eq(&identity_id))
-                .filter(identity_credentials::kind.eq("totp")),
-        )
-        .execute(c)?;
-        let lookup = drop_lookup_without_second_factor(c, &identity_id)?;
-        let mut gone = vec![Factor::Totp];
-        if lookup > 0 {
-            gone.push(Factor::Lookup);
-        }
-        failures::clear_in(c, &identity_id, &gone)?;
-        if totp > 0 && !credential_second_factor_on(c, &identity_id)? {
-            session::revoke_below_aal2(c, &identity_id, &now)?;
-        }
-        Ok(totp + lookup)
-    })?)
+    Ok(
+        serialized_txn!(db, Result<usize, Refused>, DieselError, |c| {
+            if let Some(refused) = admit(c, &writer)? {
+                return Ok(Err(refused));
+            }
+            let identity_id = &writer.identity_id;
+            let totp = diesel::delete(
+                identity_credentials::table
+                    .filter(identity_credentials::identity_id.eq(identity_id))
+                    .filter(identity_credentials::kind.eq("totp")),
+            )
+            .execute(c)?;
+            let lookup = drop_lookup_without_second_factor(c, identity_id)?;
+            let mut gone = vec![Factor::Totp];
+            if lookup > 0 {
+                gone.push(Factor::Lookup);
+            }
+            failures::clear_in(c, identity_id, &gone)?;
+            if totp > 0 && !credential_second_factor_on(c, identity_id)? {
+                session::revoke_below_aal2(c, identity_id, &now)?;
+            }
+            Ok(Ok(totp + lookup))
+        })?,
+    )
 }
 
 /// Delete the identity's TOTP credential, lookup codes and security keys; passkeys stay. When a
@@ -1007,7 +1012,7 @@ mod tests {
         let key = plant(&db, &id, KeyKind::Webauthn).await;
         let passkey = plant(&db, &id, KeyKind::Passkey).await;
 
-        assert_eq!(remove_totp(&db, &id).await.unwrap(), 1);
+        assert_eq!(remove_totp(&db, me).await.unwrap(), Ok(1));
         assert_eq!(
             credential_kinds(&db, &id).await,
             ["lookup_secret", "password"]
@@ -1040,7 +1045,7 @@ mod tests {
             credential_kinds(&db, &id).await,
             ["lookup_secret", "password", "totp"]
         );
-        assert_eq!(remove_totp(&db, &id).await.unwrap(), 2);
+        assert_eq!(remove_totp(&db, me).await.unwrap(), Ok(2));
         assert_eq!(credential_kinds(&db, &id).await, ["password"]);
     }
 
@@ -1113,7 +1118,7 @@ mod tests {
         let parked = session_at(&db, &id, "aal1").await;
         let theirs = session_at(&db, &other, "aal1").await;
 
-        assert_eq!(remove_totp(&db, &id).await.unwrap(), 1);
+        assert_eq!(remove_totp(&db, writer(&id, &acting)).await.unwrap(), Ok(1));
         assert!(!is_live(&db, &parked).await);
         assert!(is_live(&db, &acting).await, "an AAL2 session stays");
         assert!(is_live(&db, &theirs).await);
@@ -1138,7 +1143,7 @@ mod tests {
         let key = plant(&db, &id, KeyKind::Webauthn).await;
         let parked = session_at(&db, &id, "aal1").await;
 
-        assert_eq!(remove_totp(&db, &id).await.unwrap(), 1);
+        assert_eq!(remove_totp(&db, writer(&id, &acting)).await.unwrap(), Ok(1));
         assert!(is_live(&db, &parked).await, "a security key remains");
 
         credential(&db, &id, "totp").await;
@@ -1151,7 +1156,10 @@ mod tests {
         assert!(is_live(&db, &parked).await, "TOTP remains");
 
         let passkey = plant(&db, &id, KeyKind::Passkey).await;
-        remove_totp(&db, &id).await.unwrap();
+        remove_totp(&db, writer(&id, &acting))
+            .await
+            .unwrap()
+            .unwrap();
         let parked = session_at(&db, &id, "aal1").await;
         assert_eq!(
             remove(&db, writer(&id, &acting), KeyKind::Passkey, &passkey, &[])
@@ -1170,12 +1178,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_revoked_session_cannot_remove_totp() {
+        let db = test_pool().await;
+        let (id, acting) = signed_in(&db, "rev@x.test").await;
+        credential(&db, &id, "totp").await;
+        assert!(
+            crate::identity_native::session::revoke(&db, &acting, None)
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(
+            remove_totp(&db, writer(&id, &acting)).await.unwrap(),
+            Err(Refused::SignedOut)
+        );
+        assert_eq!(credential_kinds(&db, &id).await, ["totp"]);
+    }
+
+    #[tokio::test]
     async fn removing_a_nonexistent_totp_keeps_aal1_sessions() {
         let db = test_pool().await;
         let (id, acting) = signed_in(&db, "none@x.test").await;
         let parked = session_at(&db, &id, "aal1").await;
 
-        assert_eq!(remove_totp(&db, &id).await.unwrap(), 0);
+        assert_eq!(remove_totp(&db, writer(&id, &acting)).await.unwrap(), Ok(0));
         assert!(is_live(&db, &parked).await);
         assert_eq!(
             remove(&db, writer(&id, &acting), KeyKind::Webauthn, "missing", &[])

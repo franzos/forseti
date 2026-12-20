@@ -74,10 +74,11 @@ pub(super) enum Notice {
     AddressChanged,
     ProviderLinked,
     ProviderUnlinked,
+    PasswordDisabled,
 }
 
 impl Notice {
-    pub(super) const ALL: [Notice; 9] = [
+    pub(super) const ALL: [Notice; 10] = [
         Notice::PasswordChanged,
         Notice::SecondFactorAdded,
         Notice::SecondFactorRemoved,
@@ -87,6 +88,7 @@ impl Notice {
         Notice::AddressChanged,
         Notice::ProviderLinked,
         Notice::ProviderUnlinked,
+        Notice::PasswordDisabled,
     ];
 
     /// The serde name, which is also the mail template directory.
@@ -101,6 +103,7 @@ impl Notice {
             Notice::AddressChanged => "address_changed",
             Notice::ProviderLinked => "provider_linked",
             Notice::ProviderUnlinked => "provider_unlinked",
+            Notice::PasswordDisabled => "password_disabled",
         }
     }
 }
@@ -1082,7 +1085,7 @@ mod tests {
         );
     }
 
-    const EVERY_NOTICE: [Notice; 9] = Notice::ALL;
+    const EVERY_NOTICE: [Notice; 10] = Notice::ALL;
 
     async fn verified_row(backend: &NativeBackend, email: &str) -> IdentityRow {
         let id = identity_with_password(&backend.db, email, true).await;

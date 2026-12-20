@@ -489,7 +489,7 @@ async fn wrong_key_is_invalid_client() {
     let hs256 = jsonwebtoken::encode(
         &Header::new(jsonwebtoken::Algorithm::HS256),
         &c(),
-        &EncodingKey::from_secret(b"secret"),
+        &EncodingKey::from_secret(b"secret").unwrap(),
     )
     .unwrap();
     let none = format!(
@@ -506,7 +506,7 @@ async fn wrong_key_is_invalid_client() {
     let hs256_with = |secret: &[u8]| {
         let mut header = Header::new(jsonwebtoken::Algorithm::HS256);
         header.kid = Some(kid(&keys, Alg::Rs256));
-        jsonwebtoken::encode(&header, &c(), &EncodingKey::from_secret(secret)).unwrap()
+        jsonwebtoken::encode(&header, &c(), &EncodingKey::from_secret(secret).unwrap()).unwrap()
     };
     let hs256_public_jwk = hs256_with(rsa_jwk.to_string().as_bytes());
     let hs256_modulus = hs256_with(
@@ -770,6 +770,51 @@ async fn a_request_object_is_not_a_client_assertion() {
 }
 
 #[tokio::test]
+async fn an_unknown_crit_header_is_refused() {
+    let (app, state) = token_app().await;
+    let keys = key_pairs(7).await;
+    register(&state, "pkjwt", json!({ "jwks": public_set(&keys) })).await;
+    let set: Jwks = serde_json::from_value(public_set(&keys)).unwrap();
+    let c = claims("pkjwt");
+    let mut header = Header::new(Alg::Rs256.jwt());
+    header.kid = Some(kid(&keys, Alg::Rs256));
+    header.crit = Some(vec!["exp-ext".to_string()]);
+    header.extras.insert("exp-ext", true);
+    let critical = jsonwebtoken::encode(&header, &c, &keys.signing_for(Alg::Rs256).key).unwrap();
+    assert!(matches!(
+        verify_signature(&critical, &set),
+        Err(SignatureError::Refused("signature does not verify"))
+    ));
+    assert_invalid_client(&token(&app, &critical).await);
+    // The refusal did not use up the jti.
+    let plain = sign(&keys, Alg::Rs256, &c);
+    assert!(verify_signature(&plain, &set).is_ok());
+    assert_ok(&token(&app, &plain).await);
+}
+
+#[tokio::test]
+async fn a_numeric_iss_or_aud_is_refused() {
+    let (app, state) = token_app().await;
+    let keys = key_pairs(7).await;
+    register(&state, "pkjwt", json!({ "jwks": public_set(&keys) })).await;
+    let now = Utc::now().timestamp();
+    let numeric_iss = with(claims("pkjwt"), json!({ "iss": 1234 }));
+    let numeric_aud = with(claims("pkjwt"), json!({ "aud": 1234 }));
+    let checked = |c: &Value| validate(c, "pkjwt", "pkjwt", Audience::Sole(ISSUER), 300, now);
+    assert_eq!(
+        checked(&numeric_iss).err(),
+        Some("iss or sub does not name the client")
+    );
+    assert_eq!(
+        checked(&numeric_aud).err(),
+        Some("aud is not the issuer alone")
+    );
+    for c in [numeric_iss, numeric_aud] {
+        assert_invalid_client(&token(&app, &sign(&keys, Alg::Rs256, &c)).await);
+    }
+}
+
+#[tokio::test]
 async fn assertion_plus_secret_is_invalid_request() {
     let (app, state) = token_app().await;
     let keys = key_pairs(7).await;
@@ -779,6 +824,7 @@ async fn assertion_plus_secret_is_invalid_request() {
     for (extra, basic) in [
         (vec![("client_secret", "s")], None),
         (vec![], Some(("pkjwt", "s"))),
+        (vec![], Some(("pkjwt", ""))),
         (vec![], Some(("basic", "basic-secret"))),
     ] {
         assert_invalid_request(&token_with(&app, &a, &extra, basic).await);
@@ -917,5 +963,6 @@ async fn a_private_key_jwt_client_never_passes_without_an_assertion() {
         pairs.extend_from_slice(extra);
         let answer = post(&app, path, &pairs, None).await;
         assert_invalid_client(&answer);
+        assert_invalid_client(&post(&app, path, extra, Some(("pkjwt", ""))).await);
     }
 }

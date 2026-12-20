@@ -1603,6 +1603,7 @@ pub(crate) fn rotate_kratos_secrets(
     let mut secret_pool: Vec<String> = secret_entries(&root, &["secrets", "cookie"])
         .into_iter()
         .chain(secret_entries(&root, &["secrets", "cipher"]))
+        .chain(secret_entries(&root, &["secrets", "pagination"]))
         .map(str::to_string)
         .collect();
 
@@ -1680,6 +1681,7 @@ pub(crate) fn prune_kratos_secrets(
     let secret_pool: Vec<String> = secret_entries(&root, &["secrets", "cookie"])
         .into_iter()
         .chain(secret_entries(&root, &["secrets", "cipher"]))
+        .chain(secret_entries(&root, &["secrets", "pagination"]))
         .map(str::to_string)
         .collect();
 
@@ -2087,6 +2089,7 @@ fn harvest_yaml_secrets(text: &str) -> Vec<String> {
     for path in [
         &["secrets", "cookie"][..],
         &["secrets", "cipher"][..],
+        &["secrets", "pagination"][..],
         &["secrets", "system"][..],
     ] {
         out.extend(secret_entries(&root, path).into_iter().map(str::to_string));
@@ -4318,6 +4321,7 @@ extra:
     const CIPHER_A: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const SYSTEM_A: &str = "cccccccccccccccccccccccccccccccc";
     const SALT_A: &str = "dddddddddddddddddddddddddddddddd";
+    const PAGINATION_A: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
     fn kratos_scalar_secrets() -> String {
         format!("secrets:\n  cookie: {COOKIE_A}\n  cipher: {CIPHER_A}\n")
@@ -4359,6 +4363,8 @@ secrets:
     - {COOKIE_A}
   cipher:
     - {CIPHER_A}
+  pagination:
+    - {PAGINATION_A}
 courier:
   smtp:
     connection_uri: smtps://user:pass@smtp.example.com:465
@@ -4498,6 +4504,10 @@ oidc:
         let out = captured_text(&buf);
         assert!(!out.contains(cookie[0]), "new cookie leaked: {out}");
         assert!(!out.contains(cookie[1]), "old cookie leaked: {out}");
+        assert!(
+            !out.contains(PAGINATION_A),
+            "pagination secret leaked: {out}"
+        );
         assert!(out.contains("<redacted"), "out: {out}");
 
         std::fs::remove_dir_all(&dir).ok();

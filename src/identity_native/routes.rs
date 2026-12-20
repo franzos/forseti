@@ -490,9 +490,14 @@ async fn submit(
                     identity_id,
                     session_id,
                 }) => {
-                    if !end_op_sessions(&state, &audit, &identity_id, Some(&session_id)).await {
-                        tracing::warn!(identity_id = %identity_id, "password changed, but the other browsers' OAuth sessions and grants were not all ended");
-                    }
+                    let (state, audit) = (state.clone(), audit.clone());
+                    crate::identity::delete::run_detached(async move {
+                        if !end_op_sessions(&state, &audit, &identity_id, Some(&session_id)).await
+                        {
+                            tracing::warn!(identity_id = %identity_id, "password changed, but the other browsers' OAuth sessions and grants were not all ended");
+                        }
+                    })
+                    .await;
                 }
                 Some(AfterEffect::AccountReset {
                     previous_id,

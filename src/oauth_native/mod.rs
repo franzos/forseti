@@ -307,6 +307,11 @@ impl NativeOAuth {
     }
 }
 
+/// Whether `e` is a challenge refused because it was already used.
+pub(crate) fn challenge_used(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<challenge::ChallengeError>() == Some(&challenge::ChallengeError::Used)
+}
+
 /// 32 random bytes, base64url: a challenge, verifier or code.
 fn random_token() -> String {
     URL_SAFE_NO_PAD.encode(crate::seal::random_bytes::<32>())
@@ -329,4 +334,24 @@ fn parse_time(raw: &str) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
     chrono::DateTime::parse_from_rfc3339(raw)
         .map(|t| t.with_timezone(&chrono::Utc))
         .map_err(|e| anyhow::anyhow!("decode an OAuth timestamp: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::challenge::ChallengeError;
+    use super::challenge_used;
+
+    #[test]
+    fn challenge_used_is_only_the_used_refusal() {
+        assert!(challenge_used(&ChallengeError::Used.into()));
+        assert!(challenge_used(
+            &anyhow::Error::from(ChallengeError::Used).context("accept logout")
+        ));
+        for other in [ChallengeError::Unknown, ChallengeError::Unbound] {
+            assert!(!challenge_used(&other.into()), "{other:?}");
+        }
+        assert!(!challenge_used(&anyhow::anyhow!(
+            "oauth challenge already used"
+        )));
+    }
 }

@@ -26,6 +26,8 @@ mail-provider-linked-subject = Un fournisseur de connexion a été associé à v
 mail-provider-linked-body = Un fournisseur de connexion a été associé à votre compte { $site } le { $at } UTC.
 mail-provider-unlinked-subject = Un fournisseur de connexion a été dissocié de votre compte
 mail-provider-unlinked-body = Un fournisseur de connexion a été dissocié de votre compte { $site } le { $at } UTC.
+mail-password-disabled-subject = Votre mot de passe a été désactivé
+mail-password-disabled-body = Après trop de tentatives de connexion échouées, le mot de passe de votre compte { $site } a été désactivé le { $at } UTC. Pour l'utiliser à nouveau, récupérez votre compte.
 
 mail-notice-closing-recover = Si ce n'était pas vous, récupérez votre compte ici : { $url }
 mail-notice-closing-recover-support = Si ce n'était pas vous, récupérez votre compte ici : { $url }, ou contactez { $support }.

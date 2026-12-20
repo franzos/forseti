@@ -91,6 +91,7 @@ orgs-members-invites-heading = 待处理邀请
 orgs-members-invites-col-sent = 发送时间
 orgs-members-invites-col-expires = 过期时间
 org-invite-send-failed = 无法发送邀请邮件
+org-invite-license-grace = 许可证处于宽限期。在续期之前，暂停邀请成员加入此组织。
 org-invite-revoke = 撤销
 org-members-page-of = 第 { $page } 页，共 { $pages } 页
 org-members-load-failed = 无法加载成员。请稍后重试。

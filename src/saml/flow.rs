@@ -258,6 +258,10 @@ pub async fn callback(
             return fail_upstream(&state, &actx, &org_id, "userinfo", clear).await;
         }
     };
+    if !profile.belongs_to(&org_id) {
+        tracing::warn!(org_id = %org_id, "saml callback: code bound to another tenant or IdP-initiated");
+        return fail_upstream(&state, &actx, &org_id, "tenant_mismatch", clear).await;
+    }
 
     let email = profile.email.trim().to_lowercase();
     // RFC 5321 caps addresses at 254 octets; anything longer is not a
@@ -1022,7 +1026,7 @@ async fn resolve_identity<'a>(
 }
 
 /// Slack for Kratos's clock running behind Forseti's when comparing the two.
-const CONFIRM_CLOCK_SKEW_SECS: i64 = 60;
+const CONFIRM_CLOCK_SKEW_SECS: i64 = 5;
 
 /// Whether `session` authenticated no earlier than `minted_at` (unix seconds).
 fn authenticated_since(
@@ -1067,8 +1071,14 @@ mod confirm_freshness_tests {
 
     #[test]
     fn small_clock_skew_is_tolerated() {
-        let s = session_at(Some("2026-01-01T09:59:30Z"));
+        let s = session_at(Some("2026-01-01T09:59:57Z"));
         assert!(authenticated_since(Some(&s), MINTED));
+    }
+
+    #[test]
+    fn skew_beyond_five_seconds_is_refused() {
+        let s = session_at(Some("2026-01-01T09:59:54Z"));
+        assert!(!authenticated_since(Some(&s), MINTED));
     }
 
     #[test]
@@ -1318,7 +1328,7 @@ mod native_callback_tests {
     const EMAIL: &str = "sso@acme.test";
     const SUBJECT: &str = "idp-subject-1";
 
-    async fn jackson_stub(subject: &'static str) -> String {
+    async fn jackson_stub(subject: &'static str, tenant: &'static str) -> String {
         let app = Router::new()
             .route(
                 "/api/oauth/token",
@@ -1338,6 +1348,7 @@ mod native_callback_tests {
                         "email": EMAIL,
                         "firstName": "Sam",
                         "lastName": "So",
+                        "requested": { "tenant": tenant, "product": "forseti" },
                     }))
                     .into_response()
                 }),
@@ -1353,21 +1364,23 @@ mod native_callback_tests {
     async fn callback_for_linked(
         verified: bool,
     ) -> (Response, Arc<NativeBackend>, crate::db::DbPool, String) {
-        callback_for(verified, Some(SUBJECT), SUBJECT).await
+        callback_for(verified, Some(SUBJECT), SUBJECT, "o1").await
     }
 
-    /// As [`callback_for_linked`], with the link's stored subject and the asserted subject (empty:
-    /// none) given.
+    /// As [`callback_for_linked`], with the link's stored subject, the asserted subject (empty:
+    /// none) and the tenant Jackson reports given.
     async fn callback_for(
         verified: bool,
         stored_subject: Option<&str>,
         asserted_subject: &'static str,
+        tenant: &'static str,
     ) -> (Response, Arc<NativeBackend>, crate::db::DbPool, String) {
         callback_on(
             AppConfig::test_fixture(),
             verified,
             stored_subject,
             asserted_subject,
+            tenant,
         )
         .await
     }
@@ -1378,9 +1391,10 @@ mod native_callback_tests {
         verified: bool,
         stored_subject: Option<&str>,
         asserted_subject: &'static str,
+        tenant: &'static str,
     ) -> (Response, Arc<NativeBackend>, crate::db::DbPool, String) {
         cfg.saml = Some(SamlConfig {
-            jackson_url: jackson_stub(asserted_subject).await,
+            jackson_url: jackson_stub(asserted_subject, tenant).await,
             jackson_internal_url: None,
             jackson_api_key: Redacted("api-key".to_string()),
             client_secret_verifier: Redacted("verifier".to_string()),
@@ -1526,7 +1540,7 @@ mod native_callback_tests {
 
     #[tokio::test]
     async fn email_link_with_other_subject_goes_to_confirmation() {
-        let (resp, _, db, _) = callback_for(true, Some("idp-subject-other"), SUBJECT).await;
+        let (resp, _, db, _) = callback_for(true, Some("idp-subject-other"), SUBJECT, "o1").await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         let location = resp.headers()[header::LOCATION].to_str().unwrap();
         assert!(location.starts_with("/login?refresh=true"), "{location}");
@@ -1546,7 +1560,8 @@ mod native_callback_tests {
     async fn an_https_confirmation_bounce_sets_the_host_prefixed_pending_cookie() {
         let mut cfg = AppConfig::test_fixture();
         cfg.self_.url = "https://id.example.test".into();
-        let (resp, _, _, _) = callback_on(cfg, true, Some("idp-subject-other"), SUBJECT).await;
+        let (resp, _, _, _) =
+            callback_on(cfg, true, Some("idp-subject-other"), SUBJECT, "o1").await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         let pending = set_cookies(&resp)
             .into_iter()
@@ -1562,7 +1577,7 @@ mod native_callback_tests {
 
     #[tokio::test]
     async fn email_link_without_subject_logs_in_and_backfills() {
-        let (resp, _, db, _) = callback_for(true, None, SUBJECT).await;
+        let (resp, _, db, _) = callback_for(true, None, SUBJECT, "o1").await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         assert_eq!(resp.headers()[header::LOCATION], "/");
         assert!(has_session(&resp));
@@ -1570,8 +1585,38 @@ mod native_callback_tests {
     }
 
     #[tokio::test]
+    async fn a_code_bound_to_another_tenant_ends_on_the_upstream_error_page() {
+        let (resp, _, db, _) = callback_for(true, Some(SUBJECT), SUBJECT, "o2").await;
+        assert!(!has_session(&resp), "no session");
+        assert!(
+            set_cookies(&resp)
+                .iter()
+                .any(|c| c.starts_with("forseti_saml_state=;"))
+        );
+        let html = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let locale = crate::locale::default_locale();
+        assert!(html.contains(&crate::i18n::lookup(&locale, UPSTREAM_FAILED_KEY)));
+        let (rows, _) = audit::query(&db, audit::AuditFilter::default())
+            .await
+            .unwrap();
+        let failed = rows
+            .iter()
+            .find(|r| r.action == action::SAML_LOGIN_FAILED)
+            .expect("a saml.login.failed row");
+        let meta: serde_json::Value = serde_json::from_str(&failed.metadata).unwrap();
+        assert_eq!(meta["reason"], "tenant_mismatch");
+        assert_eq!(meta["org_id"], "o1");
+    }
+
+    #[tokio::test]
     async fn assertion_without_subject_logs_in_and_keeps_the_stored_subject() {
-        let (resp, _, db, _) = callback_for(true, Some("idp-subject-other"), "").await;
+        let (resp, _, db, _) = callback_for(true, Some("idp-subject-other"), "", "o1").await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         assert_eq!(resp.headers()[header::LOCATION], "/");
         assert!(has_session(&resp));
@@ -1614,7 +1659,8 @@ mod native_callback_tests {
                 response: HookResponseConfig::default(),
                 can_interrupt,
             }];
-            let (resp, _, db, identity) = callback_on(cfg, true, Some(SUBJECT), SUBJECT).await;
+            let (resp, _, db, identity) =
+                callback_on(cfg, true, Some(SUBJECT), SUBJECT, "o1").await;
             assert_eq!(resp.status(), status, "{reason}");
             assert!(!has_session(&resp), "{reason}");
             assert!(

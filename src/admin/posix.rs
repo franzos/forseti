@@ -2,7 +2,7 @@
 //! manage its SSH keys, and enable / disable / delete it.
 //!
 //! This is the ONLY place `Feature::LinuxAuth` is enforced: the license-aware
-//! seat cap on new provisioning (the gated write, see [`seat_available`]).
+//! seat cap on provisioning and re-enabling (the gated writes, see [`check_seat`]).
 //! The NSS resolver data plane is never license-gated — an already-provisioned
 //! account keeps resolving whatever the license state; a missing or lapsed
 //! license only stops you *adding* accounts beyond the free cap.
@@ -54,6 +54,28 @@ fn effective_cap(linux_auth: &FeatureStatus, max_seats: Option<u32>, free_seats:
         FeatureStatus::Allowed => max_seats.unwrap_or(free_seats),
         FeatureStatus::GraceReadOnly | FeatureStatus::Locked => free_seats,
     }
+}
+
+/// `Err` carries the message shown when one more enabled account would exceed the cap.
+async fn check_seat(state: &AppState) -> Result<(), String> {
+    let current = match posix_db::count_accounts(&state.db).await {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::error!(error = ?e, "admin: count posix accounts failed");
+            return Err("Couldn't read the current seat count. Please try again.".to_string());
+        }
+    };
+    let linux_auth = state.license.feature(Feature::LinuxAuth);
+    let max_seats = state.license.status().license().and_then(|l| l.max_seats);
+    let free = state.cfg.posix.free_seats;
+    if !seat_available(linux_auth.clone(), max_seats, free, current) {
+        let cap = effective_cap(&linux_auth, max_seats, free);
+        return Err(format!(
+            "Seat cap reached ({current}/{cap}). A commercial Linux-authentication license \
+             raises it — see /admin/license."
+        ));
+    }
+    Ok(())
 }
 
 struct AccountRow {
@@ -333,22 +355,8 @@ pub async fn provision(
         }
     };
 
-    let current = match posix_db::count_accounts(&state.db).await {
-        Ok(n) => n,
-        Err(e) => {
-            tracing::error!(error = ?e, "admin: count posix accounts failed");
-            return rerender("Couldn't read the current seat count. Please try again.".to_string());
-        }
-    };
-    let linux_auth = state.license.feature(Feature::LinuxAuth);
-    let max_seats = state.license.status().license().and_then(|l| l.max_seats);
-    let free = state.cfg.posix.free_seats;
-    if !seat_available(linux_auth.clone(), max_seats, free, current) {
-        let cap = effective_cap(&linux_auth, max_seats, free);
-        return rerender(format!(
-            "Seat cap reached ({current}/{cap}). A commercial Linux-authentication license \
-             raises it — see /admin/license."
-        ));
+    if let Err(msg) = check_seat(&state).await {
+        return rerender(msg);
     }
 
     let home_dir = format!("{}/{}", state.cfg.posix.home_prefix, username);
@@ -638,6 +646,22 @@ async fn set_enabled(
     enabled: bool,
 ) -> Response {
     let target = format!("/admin/posix/{}", crate::web::urlencode(id));
+    if enabled {
+        let needs_seat = match posix_db::account_by_identity(&state.db, id).await {
+            Ok(account) => account.is_some_and(|a| a.enabled == 0),
+            Err(e) => {
+                tracing::error!(error = ?e, id, "admin: account lookup before enable failed");
+                return render_admin_error(
+                    state,
+                    "Update failed",
+                    "We couldn't load that account. Please try again in a moment.",
+                );
+            }
+        };
+        if needs_seat && let Err(msg) = check_seat(state).await {
+            return render_admin_error(state, "Enable failed", &msg);
+        }
+    }
     match posix_db::set_account_enabled(&state.db, id, enabled).await {
         Ok(()) => {
             let act = if enabled {
@@ -865,5 +889,62 @@ mod tests {
             "disabled account missing from the list"
         );
         assert!(body.contains(">1 / 10<"), "seat counter");
+    }
+
+    #[tokio::test]
+    async fn enable_at_a_full_seat_cap_is_refused_unless_already_enabled() {
+        use crate::orgs::test_harness::{Actor, OrgHarness};
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.admin.allowed_emails = vec!["admin@forseti.test".into()];
+        cfg.posix.free_seats = 1;
+        let h = OrgHarness::with_config(cfg).await;
+        let mut admin = Actor::new("ident-admin", "admin@forseti.test");
+        admin.aal2 = true;
+        for (id, name) in [("id-alice", "alice"), ("id-bob", "bob")] {
+            posix_db::provision_account(
+                h.db(),
+                id,
+                name,
+                2_000_000,
+                2_000_000,
+                "/bin/sh",
+                &format!("/home/{name}"),
+            )
+            .await
+            .unwrap();
+        }
+        posix_db::set_account_enabled(h.db(), "id-bob", false)
+            .await
+            .unwrap();
+
+        let refused = h.post_form("/admin/posix/id-bob/enable", &admin, &[]).await;
+        assert_ne!(
+            refused.status,
+            axum::http::StatusCode::SEE_OTHER,
+            "{}",
+            refused.body
+        );
+        assert!(
+            refused.body.contains("Seat cap reached"),
+            "{}",
+            refused.body
+        );
+        let bob = posix_db::account_by_identity(h.db(), "id-bob")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bob.enabled, 0);
+        assert!(h.audit(action::POSIX_ACCOUNT_ENABLED).await.is_empty());
+
+        let again = h
+            .post_form("/admin/posix/id-alice/enable", &admin, &[])
+            .await;
+        assert_eq!(
+            again.status,
+            axum::http::StatusCode::SEE_OTHER,
+            "{}",
+            again.body
+        );
+        assert_eq!(h.audit(action::POSIX_ACCOUNT_ENABLED).await.len(), 1);
     }
 }

@@ -403,9 +403,16 @@ mod tests {
     use diesel::Connection;
     use diesel::migration::{Migration, MigrationSource};
 
-    /// Runs `20261218000000_webhook_hooks` down and up again on `$conn` with a SET and a hook row.
+    const SQLITE_OUTBOX_INDEXES: &str = "SELECT COALESCE(group_concat(name, ','), '') FROM \
+        (SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'webhook_outbox' \
+        AND name LIKE 'idx%' ORDER BY name)";
+    const POSTGRES_OUTBOX_INDEXES: &str = "SELECT COALESCE(string_agg(indexname, ',' ORDER BY \
+        indexname), '') FROM pg_indexes WHERE tablename = 'webhook_outbox' AND indexname LIKE 'idx%'";
+
+    /// Runs `20261218000000_webhook_hooks` down and up again on `$conn` with a SET and a hook row;
+    /// `$expect` holds the outbox index names after all migrations, the revert and the redo.
     macro_rules! webhook_hooks_round_trip {
-        ($conn:ty, $c:expr, $migrations:expr, $indexes:literal) => {{
+        ($conn:ty, $c:expr, $migrations:expr, $indexes:expr, $expect:expr) => {{
             let c: &mut $conn = $c;
             c.run_pending_migrations($migrations).unwrap();
             let all = MigrationSource::<<$conn as Connection>::Backend>::migrations(&$migrations)
@@ -422,6 +429,15 @@ mod tests {
             let rows = |c: &mut $conn, filter: &str| {
                 count(c, format!("SELECT COUNT(*) FROM webhook_outbox WHERE {filter}"))
             };
+            let names = |c: &mut $conn| -> String {
+                diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(&format!(
+                    "({})",
+                    $indexes
+                )))
+                .get_result(c)
+                .unwrap()
+            };
+            let (all_up, reverted, redone): (&str, &str, &str) = $expect;
             let suffix = uuid::Uuid::new_v4();
             let (set, hook) = (format!("set-{suffix}"), format!("hook-{suffix}"));
             let now = now_rfc3339();
@@ -439,12 +455,12 @@ mod tests {
             diesel::sql_query(insert_set).execute(c).unwrap();
             diesel::sql_query(&insert_hook).execute(c).unwrap();
             assert_eq!(rows(c, &format!("id = '{set}' AND kind = 'set'")), 1);
-            assert_eq!(count(c, $indexes.into()), 2);
+            assert_eq!(names(c), all_up);
 
             c.revert_migration(&**m).unwrap();
             assert_eq!(rows(c, &format!("id = '{set}' AND client_id = 'rp'")), 1);
             assert_eq!(rows(c, &format!("id = '{hook}'")), 0);
-            assert_eq!(count(c, $indexes.into()), 2);
+            assert_eq!(names(c), reverted);
             let null_client = format!(
                 "INSERT INTO webhook_outbox (id, event_id, url, payload, state, next_attempt_at, \
                  created_at) VALUES ('{hook}', 'e', 'https://hooks.test/h', '{{}}', 'CONFIRMED', \
@@ -454,7 +470,7 @@ mod tests {
 
             c.run_migration(&**m).unwrap();
             assert_eq!(rows(c, &format!("id = '{set}' AND kind = 'set'")), 1);
-            assert_eq!(count(c, $indexes.into()), 2);
+            assert_eq!(names(c), redone);
             diesel::sql_query(format!("DELETE FROM webhook_outbox WHERE id = '{set}'"))
                 .execute(c)
                 .unwrap();
@@ -468,8 +484,13 @@ mod tests {
             SqliteConnection,
             &mut c,
             SQLITE_MIGRATIONS,
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN \
-             ('idx_webhook_outbox_state_next', 'idx_webhook_outbox_event')"
+            SQLITE_OUTBOX_INDEXES,
+            // The sqlite down and up rebuild the table with the indexes the initial schema made.
+            (
+                "idx_webhook_outbox_drain,idx_webhook_outbox_event",
+                "idx_webhook_outbox_event,idx_webhook_outbox_state_next",
+                "idx_webhook_outbox_event,idx_webhook_outbox_state_next"
+            )
         );
     }
 
@@ -482,8 +503,73 @@ mod tests {
             PgConnection,
             &mut c,
             POSTGRES_MIGRATIONS,
-            "SELECT COUNT(*) FROM pg_indexes WHERE tablename = 'webhook_outbox' AND indexname IN \
-             ('idx_webhook_outbox_state_next', 'idx_webhook_outbox_event')"
+            POSTGRES_OUTBOX_INDEXES,
+            (
+                "idx_webhook_outbox_drain,idx_webhook_outbox_event",
+                "idx_webhook_outbox_drain,idx_webhook_outbox_event",
+                "idx_webhook_outbox_drain,idx_webhook_outbox_event"
+            )
+        );
+    }
+
+    /// Runs `20261220000000_webhook_outbox_drain_index` down and up again on `$conn`; `$drain`
+    /// selects the drain index's definition.
+    macro_rules! drain_index_round_trip {
+        ($conn:ty, $c:expr, $migrations:expr, $indexes:expr, $drain:literal, $predicate:literal) => {{
+            let c: &mut $conn = $c;
+            c.run_pending_migrations($migrations).unwrap();
+            let all = MigrationSource::<<$conn as Connection>::Backend>::migrations(&$migrations)
+                .unwrap();
+            let m = all
+                .iter()
+                .find(|m| m.name().to_string().starts_with("20261220000000"))
+                .expect("webhook_outbox_drain_index migration");
+            let text = |c: &mut $conn, sql: &str| -> String {
+                diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(&format!(
+                    "({sql})"
+                )))
+                .get_result(c)
+                .unwrap()
+            };
+            let (up, down) = (
+                "idx_webhook_outbox_drain,idx_webhook_outbox_event",
+                "idx_webhook_outbox_event,idx_webhook_outbox_state_next",
+            );
+            assert_eq!(text(c, $indexes), up);
+            assert!(text(c, $drain).ends_with($predicate));
+            c.revert_migration(&**m).unwrap();
+            assert_eq!(text(c, $indexes), down);
+            c.run_migration(&**m).unwrap();
+            assert_eq!(text(c, $indexes), up);
+            assert!(text(c, $drain).ends_with($predicate));
+        }};
+    }
+
+    #[test]
+    fn the_drain_index_migration_goes_down_and_up_on_sqlite() {
+        let mut c = SqliteConnection::establish(":memory:").unwrap();
+        drain_index_round_trip!(
+            SqliteConnection,
+            &mut c,
+            SQLITE_MIGRATIONS,
+            SQLITE_OUTBOX_INDEXES,
+            "SELECT sql FROM sqlite_master WHERE name = 'idx_webhook_outbox_drain'",
+            "(state, next_attempt_at) WHERE delivered_at IS NULL"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    fn the_drain_index_migration_goes_down_and_up_on_postgres() {
+        let url = std::env::var("FORSETI_TEST_POSTGRES_URL").expect("FORSETI_TEST_POSTGRES_URL");
+        let mut c = PgConnection::establish(&url).unwrap();
+        drain_index_round_trip!(
+            PgConnection,
+            &mut c,
+            POSTGRES_MIGRATIONS,
+            POSTGRES_OUTBOX_INDEXES,
+            "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_webhook_outbox_drain'",
+            "(state, next_attempt_at) WHERE (delivered_at IS NULL)"
         );
     }
 

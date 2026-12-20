@@ -26,6 +26,8 @@ mail-provider-linked-subject = Foi associado um fornecedor de início de sessão
 mail-provider-linked-body = Foi associado um fornecedor de início de sessão à sua conta { $site } a { $at } UTC.
 mail-provider-unlinked-subject = Foi desassociado um fornecedor de início de sessão da sua conta
 mail-provider-unlinked-body = Foi desassociado um fornecedor de início de sessão da sua conta { $site } a { $at } UTC.
+mail-password-disabled-subject = A sua palavra-passe foi desativada
+mail-password-disabled-body = Após demasiadas tentativas de início de sessão falhadas, a palavra-passe da sua conta { $site } foi desativada a { $at } UTC. Para voltar a utilizá-la, recupere a sua conta.
 
 mail-notice-closing-recover = Se não foi você, recupere a sua conta aqui: { $url }
 mail-notice-closing-recover-support = Se não foi você, recupere a sua conta aqui: { $url }, ou contacte { $support }.

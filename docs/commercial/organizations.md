@@ -35,7 +35,7 @@ Every membership is one of two roles:
 Placement is never silent. There are three explicit ways into an org, plus one automatic "home" org for people who belong to none:
 
 - **Invite** — into any org; the invitee must have a **verified** email (see [Invites](#invites)).
-- **Domain auto-join** — an internal org that has proven it owns an email domain and opted into auto-join will offer anyone with a **verified** address at that domain a one-click prompt to join. No invite needed, but it is a prompt, not a silent join.
+- **Domain auto-join** — an internal org that has proven it owns an email domain and opted into auto-join will offer anyone with a **verified** address at that domain a one-click prompt to join. No invite needed, but it is a prompt, not a silent join. A verified domain stays verified until it is removed from the org; Forseti doesn't check the proof again.
 - **Public self-serve** — an external org's public page (`/o/<slug>`) lets anyone register and join it directly (see [Access modes](#access-modes)).
 
 The **Default org is the home floor**: a user who belongs to no other org is automatically a member of it, and is moved out of it once they join a real org (and back in if they later leave their last one). Anyone whose email is on the operator's admin allowlist is always an **owner** of Default; everyone else is a **member**. If the allowlist is empty, Default has no owner (the same state in which the operator admin panel is inaccessible).

@@ -183,10 +183,10 @@ async fn serve_account_scoped(
 }
 
 /// Every gid-bearing team the host may see, each with its members. One
-/// team-list query plus one member query for the whole set; UPG groups are
-/// NOT enumerated here, only single-lookup.
+/// team-list query, one username query and one member query for the whole
+/// set; UPG groups are NOT enumerated here, only single-lookup.
 async fn group_all(State(state): State<AppState>, host: RequirePosixHost) -> Response {
-    use crate::posix::allocate::posix_group_name;
+    use crate::posix::allocate::group_name;
     let (org, allowed) = match resolve_scope(&state, &host).await {
         Ok(HostScope::WholeOrg(org)) => (org, None),
         Ok(HostScope::Teams(org, teams)) => (org, Some(teams)),
@@ -200,6 +200,11 @@ async fn group_all(State(state): State<AppState>, host: RequirePosixHost) -> Res
             .collect(),
         Err(e) => return db_error(e, "group_all team list failed"),
     };
+    let slugs: Vec<String> = teams.iter().map(|t| t.slug.clone()).collect();
+    let usernames = match db::usernames_among(&state.db, &slugs).await {
+        Ok(u) => u,
+        Err(e) => return db_error(e, "group_all username lookup failed"),
+    };
     let team_ids: Vec<String> = teams.iter().map(|t| t.id.clone()).collect();
     let mut members = match db::usernames_by_team(&state.db, &org, &team_ids).await {
         Ok(m) => m,
@@ -208,7 +213,7 @@ async fn group_all(State(state): State<AppState>, host: RequirePosixHost) -> Res
     let out: Vec<GroupEntry> = teams
         .iter()
         .map(|t| GroupEntry {
-            name: posix_group_name(t),
+            name: group_name(t, &usernames),
             gid: t.gid.unwrap_or_default() as u32,
             members: members.remove(&t.id).unwrap_or_default(),
         })
@@ -240,13 +245,17 @@ async fn serve_team_group(
     org: &str,
     team: &crate::orgs::teams::Team,
 ) -> Response {
-    use crate::posix::allocate::posix_group_name;
+    use crate::posix::allocate::group_name;
     let Some(gid) = team.gid else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let usernames = match db::usernames_among(&state.db, std::slice::from_ref(&team.slug)).await {
+        Ok(u) => u,
+        Err(e) => return db_error(e, "team group username lookup failed"),
+    };
     match db::accounts_in_team(&state.db, org, &team.id).await {
         Ok(accts) => Json(GroupEntry {
-            name: posix_group_name(team),
+            name: group_name(team, &usernames),
             gid: gid as u32,
             members: accts.into_iter().map(|a| a.username).collect(),
         })
@@ -290,7 +299,6 @@ async fn group_by_name(
     Path(name): Path<String>,
 ) -> Response {
     match db::team_by_posix_name_in_org(&state.db, &host.org_id, &name).await {
-        // Out-of-scope teams fall through: a team slug can equal a username.
         Ok(Some(team)) => match resolve_scope(&state, &host).await {
             Ok(s) if team_in_scope(&s, &team.id) => {
                 return serve_team_group(&state, &host.org_id, &team).await;
@@ -720,6 +728,89 @@ mod tests {
             .filter_map(|g| g["name"].as_str())
             .collect();
         assert_eq!(names, [name.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn a_team_slug_equal_to_a_username_is_served_as_team_id() {
+        use crate::orgs::{self, Role, teams};
+        use crate::posix::test_harness::{ORG_ID, ResolverHarness};
+        let h = ResolverHarness::new().await;
+        let alice = db::provision_account(
+            h.db(),
+            "alice-id",
+            "alice",
+            10_000,
+            20_000,
+            "/bin/bash",
+            "/home",
+        )
+        .await
+        .unwrap();
+        orgs::db::add_member_race_safe(h.db(), "alice-id", ORG_ID, Role::Member)
+            .await
+            .unwrap();
+        let team = teams::create_team(h.db(), ORG_ID, "Alice", None)
+            .await
+            .unwrap();
+        assert_eq!(team.slug, "alice");
+        teams::add_member(h.db(), ORG_ID, &team.id, "alice-id")
+            .await
+            .unwrap();
+        let gid = db::find_or_create_team_gid(h.db(), &team.id, 3_000_000)
+            .await
+            .unwrap();
+        let platform = teams::create_team(h.db(), ORG_ID, "Platform", None)
+            .await
+            .unwrap();
+        db::find_or_create_team_gid(h.db(), &platform.id, 3_000_000)
+            .await
+            .unwrap();
+        let name = format!("team-{}", team.id);
+
+        let by_gid = h.get(&format!("/posix/v1/group/gid/{gid}")).await;
+        assert_eq!(by_gid.status, StatusCode::OK, "{}", by_gid.body);
+        assert_eq!(by_gid.json()["name"], name.as_str());
+        assert_eq!(by_gid.json()["members"], serde_json::json!(["alice"]));
+
+        let all = h.get("/posix/v1/group").await.json();
+        let listed: Vec<(&str, u64)> = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| (g["name"].as_str().unwrap(), g["gid"].as_u64().unwrap()))
+            .collect();
+        assert!(
+            listed.contains(&(name.as_str(), u64::from(gid as u32))),
+            "{listed:?}"
+        );
+        assert!(listed.iter().any(|(n, _)| *n == "platform"), "{listed:?}");
+        assert!(!listed.iter().any(|(n, _)| *n == "alice"), "{listed:?}");
+
+        let by_name = h.get(&format!("/posix/v1/group/name/{name}")).await;
+        assert_eq!(by_name.status, StatusCode::OK, "{}", by_name.body);
+        assert_eq!(by_name.json()["gid"], gid);
+        assert_eq!(by_name.json()["name"], by_gid.json()["name"]);
+
+        let upg = h.get("/posix/v1/group/name/alice").await;
+        assert_eq!(upg.status, StatusCode::OK, "{}", upg.body);
+        assert_eq!(upg.json()["gid"], alice.gid);
+        assert_eq!(upg.json()["members"], serde_json::json!(["alice"]));
+
+        let normal = h.get("/posix/v1/group/name/platform").await;
+        assert_eq!(normal.status, StatusCode::OK, "{}", normal.body);
+        assert_eq!(normal.json()["name"], "platform");
+        let normal_by_id = h
+            .get(&format!("/posix/v1/group/name/team-{}", platform.id))
+            .await;
+        assert_eq!(normal_by_id.status, StatusCode::NOT_FOUND);
+
+        db::set_account_enabled(h.db(), "alice-id", false)
+            .await
+            .unwrap();
+        let disabled = h.get("/posix/v1/group/name/alice").await;
+        assert_eq!(disabled.status, StatusCode::NOT_FOUND, "{}", disabled.body);
+        let by_gid = h.get(&format!("/posix/v1/group/gid/{gid}")).await;
+        assert_eq!(by_gid.json()["name"], name.as_str());
     }
 
     async fn offline_audit_rows(db: &crate::db::DbPool) -> Vec<(String, bool, serde_json::Value)> {

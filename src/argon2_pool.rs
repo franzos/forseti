@@ -4,9 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use argon2::password_hash::rand_core::OsRng;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 // OWASP Password Storage Cheat Sheet, first Argon2id configuration.
@@ -63,9 +61,8 @@ async fn permit(permits: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, HashEr
 
 /// Argon2id PHC string for `secret`, on the calling thread.
 pub(crate) fn hash_blocking(secret: &[u8]) -> anyhow::Result<String> {
-    let salt = SaltString::generate(&mut OsRng);
     hasher()
-        .hash_password(secret, &salt)
+        .hash_password(secret)
         .map(|h| h.to_string())
         .map_err(|e| anyhow::anyhow!("argon2 hash: {e}"))
 }
@@ -83,8 +80,8 @@ pub(crate) async fn hash(permits: &Arc<Semaphore>, secret: String) -> Result<Str
 
 /// An Argon2 PHC string with salt, hash and usable parameters; anything else fails
 /// `verify_password` before any hashing work.
-fn verifiable(phc: &PasswordHash<'_>) -> bool {
-    Algorithm::try_from(phc.algorithm).is_ok()
+fn verifiable(phc: &PasswordHash) -> bool {
+    Algorithm::try_from(phc.algorithm.as_str()).is_ok()
         && phc.salt.is_some()
         && phc.hash.is_some()
         && Params::try_from(phc).is_ok()
@@ -191,6 +188,39 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn hash_minted_by_argon2_0_5_still_verifies() {
+        // Minted by argon2 0.5.3 through `hash_blocking`.
+        let stored = "$argon2id$v=19$m=19456,t=2,p=1$N72Q7+zKBw4A95imD1s0SQ$usM4ni0EqER4QRpoA2mBtR8iV3jFwZcNbMI1a+t/esE";
+        let permits = permits(1);
+        assert!(
+            verify(
+                &permits,
+                "correct horse battery staple".into(),
+                Some(stored.into())
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !verify(
+                &permits,
+                "correct horse battery".into(),
+                Some(stored.into())
+            )
+            .await
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn new_hashes_keep_salt_and_output_length() {
+        let phc = hash_blocking(b"correct horse").unwrap();
+        let parsed = PasswordHash::new(&phc).unwrap();
+        assert_eq!(parsed.salt.unwrap().len(), 16);
+        assert_eq!(parsed.hash.unwrap().len(), 32);
     }
 
     #[tokio::test]

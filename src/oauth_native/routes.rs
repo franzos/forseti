@@ -41,9 +41,6 @@ const AUTHORIZE_RATE_PER_HOUR: u32 = 1200;
 const TOKEN_RATE_PER_MINUTE: u32 = 300;
 const TOKEN_RATE_PER_HOUR: u32 = 3000;
 
-/// Keys each CIMD window tracks at most; see [`KeyedQuota::bounded`] for a full map.
-const CIMD_LIMITER_MAX_KEYS: usize = 10_000;
-
 /// Per-IP limit on authorization requests that name a CIMD client, from
 /// `[oauth.cimd].ip_rate_per_*`. A zero window is off.
 struct CimdIpLimit {
@@ -64,7 +61,7 @@ impl CimdIpLimit {
             KeyedQuota::bounded(
                 std::time::Duration::from_secs(secs),
                 limit as usize,
-                CIMD_LIMITER_MAX_KEYS,
+                rate_limit::MAX_KEYS,
             )
         };
         Self {
@@ -1896,6 +1893,21 @@ mod tests {
         assert!(off.admit(None).is_ok());
     }
 
+    #[test]
+    fn the_cimd_limit_admits_a_10_001st_address() {
+        let limit = super::CimdIpLimit::new(&crate::config::CimdConfig {
+            ip_rate_per_minute: Some(1),
+            ..Default::default()
+        });
+        let base = u32::from(std::net::Ipv4Addr::new(10, 0, 0, 0));
+        for n in 0..10_000 {
+            let ip = std::net::Ipv4Addr::from(base + n);
+            assert!(limit.admit(Some(ip.into())).is_ok(), "{ip}");
+        }
+        let next = std::net::Ipv4Addr::from(base + 10_000);
+        assert!(limit.admit(Some(next.into())).is_ok());
+    }
+
     #[tokio::test]
     async fn a_repeated_parameter_skips_cimd_and_fails_validation() {
         let (app, _) = cimd_app(Some(1)).await;
@@ -2205,7 +2217,7 @@ mod tests {
         let hmac = jsonwebtoken::encode(
             &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
             &claims,
-            &jsonwebtoken::EncodingKey::from_secret(b"0123456789abcdef0123456789abcdef"),
+            &jsonwebtoken::EncodingKey::from_secret(b"0123456789abcdef0123456789abcdef").unwrap(),
         )
         .unwrap();
         let jwe = format!(

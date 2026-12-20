@@ -12,8 +12,7 @@
 //! factor × passphrase entropy — the lockout below defends LIVE guessing only.
 
 use anyhow::{Context, Result};
-use argon2::password_hash::PasswordHash;
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Params, PasswordHash, Version};
 use hmac::{Hmac, KeyInit, Mac};
 use rusqlite::Connection;
 use sha2::Sha256;
@@ -177,30 +176,16 @@ struct ParsedVerifier {
 /// error on any malformed or non-Argon2id input — never panics.
 fn parse_verifier(phc: &str) -> Result<ParsedVerifier> {
     let parsed = PasswordHash::new(phc).map_err(|e| anyhow::anyhow!("bad PHC: {e}"))?;
-    let salt = parsed.salt.context("PHC has no salt")?;
-    let mut salt_buf = [0u8; 64];
-    let salt_bytes = salt
-        .decode_b64(&mut salt_buf)
-        .map_err(|e| anyhow::anyhow!("bad salt b64: {e}"))?
-        .to_vec();
+    let salt_bytes = parsed.salt.context("PHC has no salt")?.to_vec();
     let hash = parsed
         .hash
         .context("PHC has no output hash")?
         .as_bytes()
         .to_vec();
     let p = &parsed.params;
-    let m_kib = p
-        .get("m")
-        .and_then(|v| v.decimal().ok())
-        .context("PHC missing m param")?;
-    let t = p
-        .get("t")
-        .and_then(|v| v.decimal().ok())
-        .context("PHC missing t param")?;
-    let par = p
-        .get("p")
-        .and_then(|v| v.decimal().ok())
-        .context("PHC missing p param")?;
+    let m_kib = p.get_decimal("m").context("PHC missing m param")?;
+    let t = p.get_decimal("t").context("PHC missing t param")?;
+    let par = p.get_decimal("p").context("PHC missing p param")?;
     Ok(ParsedVerifier {
         salt: salt_bytes,
         params: Argon2Params { m_kib, t, p: par },
@@ -677,15 +662,68 @@ mod tests {
     use super::*;
 
     fn mint(passphrase: &str) -> String {
-        use argon2::password_hash::rand_core::OsRng;
-        use argon2::password_hash::{PasswordHasher, SaltString};
-        let salt = SaltString::generate(&mut OsRng);
+        use argon2::PasswordHasher;
         let params = Params::new(65536, 3, 1, None).unwrap();
         let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
         argon
-            .hash_password(passphrase.as_bytes(), &salt)
+            .hash_password(passphrase.as_bytes())
             .unwrap()
             .to_string()
+    }
+
+    // Minted by argon2 0.5.3 through the server's `posix::offline::mint_verifier`.
+    const PHC_0_5: &str = "$argon2id$v=19$m=65536,t=3,p=1$kd33YPDmTy1mTN5JkmrQNg$mASZV8g5vzRC6G4fFA/2QFt0E4O4mATF8wzMCyMQ94s";
+
+    #[test]
+    fn parse_verifier_reads_0_5_and_0_6_hashes() {
+        for (phc, passphrase) in [
+            (PHC_0_5, "correct horse battery staple"),
+            (&*mint("correct horse battery"), "correct horse battery"),
+        ] {
+            let parsed = parse_verifier(phc).unwrap();
+            assert_eq!(parsed.salt.len(), 16, "{phc}");
+            assert_eq!(parsed.hash.len(), 32, "{phc}");
+            assert_eq!(
+                parsed.params,
+                Argon2Params {
+                    m_kib: 65536,
+                    t: 3,
+                    p: 1
+                }
+            );
+            let pepper = [7u8; 32];
+            let tag = hmac_tag(&pepper, &parsed.hash);
+            assert!(verify_offline(
+                passphrase,
+                &parsed.salt,
+                parsed.params,
+                &pepper,
+                &tag
+            ));
+            assert!(!verify_offline(
+                "wrong passphrase",
+                &parsed.salt,
+                parsed.params,
+                &pepper,
+                &tag
+            ));
+        }
+    }
+
+    #[test]
+    fn parse_verifier_rejects_malformed() {
+        for phc in [
+            "",
+            "not a phc",
+            "$argon2id$v=19$m=65536,t=3,p=1",
+            "$argon2id$v=19$m=65536,t=3,p=1$kd33YPDmTy1mTN5JkmrQNg",
+            "$argon2id$v=19$t=3,p=1$kd33YPDmTy1mTN5JkmrQNg$mASZV8g5vzRC6G4fFA/2QFt0E4O4mATF8wzMCyMQ94s",
+            "$argon2id$v=19$m=x,t=3,p=1$kd33YPDmTy1mTN5JkmrQNg$mASZV8g5vzRC6G4fFA/2QFt0E4O4mATF8wzMCyMQ94s",
+            "$argon2id$v=19$m=65536,t=3,p=1$!!$mASZV8g5vzRC6G4fFA/2QFt0E4O4mATF8wzMCyMQ94s",
+            "$argon2id$v=19$m=65536,t=3,p=1$kd33YPDmTy1mTN5JkmrQNg$!!",
+        ] {
+            assert!(parse_verifier(phc).is_err(), "{phc:?}");
+        }
     }
 
     fn store() -> (tempfile::TempDir, Keystore) {

@@ -121,6 +121,10 @@ pub(crate) async fn oauth_logout_submit(
     let req = match state.oauth.get_logout_request(&challenge).await {
         Ok(r) => r,
         Err(e) => {
+            #[cfg(feature = "oauth-native")]
+            if crate::oauth_native::challenge_used(&e) {
+                return Redirect::to("/signed-out").into_response();
+            }
             tracing::error!(error = ?e, "hydra get_logout_request failed");
             return Redirect::to("/error").into_response();
         }
@@ -147,6 +151,10 @@ pub(crate) async fn oauth_logout_submit(
     match state.oauth.accept_logout_request(&challenge).await {
         Ok(accepted) => crate::oauth::continue_nav::continue_after_logout(&accepted, &locale),
         Err(e) => {
+            #[cfg(feature = "oauth-native")]
+            if crate::oauth_native::challenge_used(&e) {
+                return Redirect::to("/signed-out").into_response();
+            }
             tracing::error!(error = ?e, "hydra accept_logout_request failed");
             Redirect::to("/error").into_response()
         }

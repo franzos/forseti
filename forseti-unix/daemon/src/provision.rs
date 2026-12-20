@@ -215,14 +215,11 @@ mod tests {
     use std::sync::Mutex;
 
     fn mint(passphrase: &str) -> String {
-        use argon2::password_hash::rand_core::OsRng;
-        use argon2::password_hash::{PasswordHasher, SaltString};
-        use argon2::{Algorithm, Argon2, Params, Version};
-        let salt = SaltString::generate(&mut OsRng);
+        use argon2::{Algorithm, Argon2, Params, PasswordHasher, Version};
         let params = Params::new(65536, 3, 1, None).unwrap();
         let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
         argon
-            .hash_password(passphrase.as_bytes(), &salt)
+            .hash_password(passphrase.as_bytes())
             .unwrap()
             .to_string()
     }

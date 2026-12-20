@@ -568,7 +568,7 @@ pub async fn delete_identity_detached(
     .await
 }
 
-async fn run_detached<F>(fut: F) -> F::Output
+pub(crate) async fn run_detached<F>(fut: F) -> F::Output
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
@@ -578,7 +578,7 @@ where
         Err(e) => match e.try_into_panic() {
             Ok(payload) => std::panic::resume_unwind(payload),
             // The handle is never aborted and the runtime outlives the server.
-            Err(e) => unreachable!("detached delete task cancelled: {e}"),
+            Err(e) => unreachable!("detached task cancelled: {e}"),
         },
     }
 }

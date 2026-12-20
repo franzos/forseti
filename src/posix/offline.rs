@@ -4,9 +4,7 @@
 //!
 //! No pepper server-side: the host owns its own HMAC pepper, so a stolen server
 //! DB still costs the full Argon2id work factor per guess.
-use argon2::password_hash::rand_core::OsRng;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use serde::Serialize;
 
 /// Hard floor on the offline passphrase (>=8 chars). A passphrase, never a PIN.
@@ -41,10 +39,9 @@ pub fn mint_verifier(passphrase: &str, min_len: usize) -> Result<String, SetSecr
     if passphrase.chars().count() < min_len.max(OFFLINE_MIN_LEN) {
         return Err(SetSecretError::TooShort);
     }
-    let salt = SaltString::generate(&mut OsRng);
     let phc = hasher()
-        .hash_password(passphrase.as_bytes(), &salt)
-        .expect("argon2 hash over valid params/salt cannot fail")
+        .hash_password(passphrase.as_bytes())
+        .expect("argon2 hash over valid params fails only if the OS RNG does")
         .to_string();
     Ok(phc)
 }

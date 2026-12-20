@@ -1,6 +1,9 @@
 //! The `after` hooks of a completion point: blocking ones before its result is stored, async ones
 //! queued once it is.
 
+use std::future::Future;
+use std::time::Duration;
+
 use anyhow::Result;
 use serde_json::Value;
 
@@ -29,6 +32,14 @@ impl Blocking {
             Self::Others => !hook.can_interrupt(),
         }
     }
+
+    /// The two halves of a split point share [`BLOCKING_BUDGET`].
+    fn budget(self) -> Duration {
+        match self {
+            Self::All => BLOCKING_BUDGET,
+            Self::Interrupting | Self::Others => BLOCKING_BUDGET / 2,
+        }
+    }
 }
 
 /// How the blocking hooks of a completion point ended.
@@ -42,9 +53,12 @@ pub(super) enum Gate {
     Stopped(Submitted),
 }
 
+/// What all blocking hooks of one completion point may take, inside the router's 30 s timeout.
+const BLOCKING_BUDGET: Duration = Duration::from_secs(20);
+
 /// Run the blocking `after` hooks of `kind` for `method` that `which` selects, holding no DB
 /// connection. An interrupt saves the hook's messages on `flow` and answers with its page; a
-/// failure answers with the `webhook_request_failed` error page.
+/// failure, or a run past the budget of `which`, answers with the `webhook_request_failed` error page.
 pub(super) async fn blocking(
     backend: &NativeBackend,
     flow: &mut FlowRecord,
@@ -62,7 +76,7 @@ pub(super) async fn blocking(
         return Ok(Gate::Open);
     }
     let ctx = ctx(&flow.row)?;
-    match backend.run_hooks(hooks, &ctx).await {
+    match within(which.budget(), backend.run_hooks(hooks, &ctx)).await {
         HookOutcome::Done | HookOutcome::Cancelled => Ok(Gate::Passed),
         HookOutcome::Interrupt(groups) => {
             store_messages(backend, flow, &groups).await?;
@@ -80,6 +94,13 @@ pub(super) async fn blocking(
             Ok(Gate::Stopped(failed()))
         }
     }
+}
+
+/// `run`'s outcome, or `Failed` once `budget` is spent.
+async fn within(budget: Duration, run: impl Future<Output = HookOutcome>) -> HookOutcome {
+    tokio::time::timeout(budget, run)
+        .await
+        .unwrap_or_else(|_| HookOutcome::Failed(format!("hooks ran past {budget:?}")))
 }
 
 /// The answer to a request a blocking hook failed.
@@ -207,6 +228,23 @@ mod tests {
         ] {
             assert_eq!(node_of(ptr).as_deref(), node, "{ptr}");
         }
+    }
+
+    #[test]
+    fn a_split_point_stays_inside_the_budget() {
+        assert_eq!(Blocking::All.budget(), BLOCKING_BUDGET);
+        assert_eq!(
+            Blocking::Interrupting.budget() + Blocking::Others.budget(),
+            BLOCKING_BUDGET
+        );
+    }
+
+    #[tokio::test]
+    async fn hooks_past_the_budget_fail() {
+        let outcome = within(Duration::from_millis(50), std::future::pending()).await;
+        assert!(matches!(outcome, HookOutcome::Failed(_)), "{outcome:?}");
+        let done = within(Duration::from_millis(50), async { HookOutcome::Done }).await;
+        assert_eq!(done, HookOutcome::Done);
     }
 
     #[tokio::test]

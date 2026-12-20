@@ -376,6 +376,8 @@ secrets:
     - please-change-me-32-chars-long-xx
   cipher:
     - 32-LONG-SECRET-NOT-SECURE-AT-ALL
+  pagination:
+    - please-change-me-pagination-32-xx
 
 ciphers:
   algorithm: xchacha20-poly1305

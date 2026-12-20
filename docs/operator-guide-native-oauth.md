@@ -230,7 +230,7 @@ Device authorization (`POST /oauth2/device/auth`, RFC 8628) and the device code 
 - A request with neither a hint nor a cookie naming a live session has nothing to end and redirects to `/signed-out`.
 - Everything else goes to Forseti's error page and never to the client: a request over 16 KiB, a longer `state`, a repeated parameter, an invalid hint, a mismatched `client_id`, and an unregistered or non-web redirect URI, or one sent without a hint.
 
-A valid request lands on the confirmation page (`/oauth/logout`), which the user has 30 minutes to confirm. Confirming ends those login sessions and signs the browser out of Forseti, then redirects to the `post_logout_redirect_uri` with `state` if the client still registers it, or to `/signed-out`. Grants stay, so refresh tokens keep working.
+A valid request lands on the confirmation page (`/oauth/logout`), which the user has 30 minutes to confirm. Confirming ends those login sessions and signs the browser out of Forseti, then redirects to the `post_logout_redirect_uri` with `state` if the client still registers it, or to `/signed-out`. Grants stay, so refresh tokens keep working. Submitting the same confirmation again lands on `/signed-out`.
 
 When the hinted user's Forseti session is already gone and the browser confirming is signed in as another user, confirming ends nothing: that browser stays signed in, no client is notified, and the request is used up. It continues to the `post_logout_redirect_uri` with `state` if the client still registers it, or to `/`. When the hinted session is still live, another user confirming goes to the error page.
 

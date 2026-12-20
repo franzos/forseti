@@ -249,6 +249,8 @@ Outbound webhook signing (today: account-deletion fan-out, signed as RFC 8417 Se
 
 A value outside its range stops the server at boot.
 
+`webhook_outbox` keeps a delivered row for 30 days after delivery and an aborted row (the account deletion failed) for 30 days after it was queued; a background task deletes older ones every minute. Dead-lettered rows stay until an admin requeues or discards them on `/admin/webhooks`. The 30 days are fixed, not a config key.
+
 #### Rotating the webhook signing key
 
 Rotation is a stop-replace-restart procedure. Forseti signs every SET with whatever key it loaded at boot, and `kid` is derived deterministically from the public key, so a key swap means a new `kid`. To keep the old key verifiable while receivers catch up, put its public JWK (copy it from `/.well-known/webhook-jwks.json` before the swap) in the file named by `verification_jwks_path`; remove it once the outbox holds no SET signed with it.
@@ -346,7 +348,7 @@ Settings for the CIMD authorization shim at `GET /oauth2/authorize` (see [CIMD](
 | `ip_rate_per_hour`         | u32      | `100`            | Per-IP rate limit — max requests per hour. Enforced in parallel with the per-minute bucket. `0` disables.                                                  |
 | `global_rate_per_minute`   | u32      | `40`             | Global (all-callers-share-one-bucket) limit on first sightings of a `client_id` (no metadata row yet, so a document fetch), per minute. Known clients are limited per IP only. `0` disables. |
 | `global_rate_per_hour`     | u32      | `400`            | Global limit on first sightings of a `client_id`, per hour, in parallel with the per-minute window. `0` disables.                                         |
-| `max_clients`              | u32      | `500`            | Ceiling on how many CIMD clients may exist in total. The rate keys above bound how fast clients are registered; this bounds the standing count, since every distinct client_id URL leaves a permanent Hydra client and metadata row behind. Only a *new* client_id is refused — everything already registered keeps working. `0` lifts the ceiling. |
+| `max_clients`              | u32      | `500`            | Ceiling on how many CIMD clients may exist in total. The rate keys above bound how fast clients are registered; this bounds the standing count, since every distinct client_id URL leaves a permanent Hydra client and metadata row behind. Only a *new* client_id is refused — everything already registered keeps working. `0` lifts the ceiling. A full ceiling clears only by raising it: deleting a CIMD client on `/admin/clients` leaves its metadata row, which still counts. |
 | `max_clients_per_host`     | u32      | `50`             | Same ceiling, per client_id host, so one host can't consume the global allowance on its own. `0` lifts it.                                                |
 
 #### RFC 8707 `resource` → access-token audience
@@ -774,6 +776,8 @@ Sample events:
 - `auth.logout`, `session.revoked`, `sessions.bulk_revoked` — actor
 - `org.invite.created` / `org.invite.accepted` / `org.invite.revoked` — actor + org_id + invitee email + role
 - `org.member.added` / `org.member.removed` / `org.member.role_changed` — actor + identity_id + org_id (+ new role for role_changed)
+- `org.deleted` — actor + org_id + org slug
+- `org.domain.policy_changed` — actor + org_id + `from` / `to` policy; re-saving the current policy writes no row
 - `identity.created`, `auth.login`, `password.changed`, `password.recovered`, `verification.completed`, `mfa.*` — flow-driven, delivered via Kratos webhook
 
 #### Retention
@@ -825,7 +829,7 @@ Account-materialisation knobs plus the interactive PAM device-auth settings. The
 | `free_seats`                | u32             | `25`                 | Free-tier seat cap — how many *enabled* accounts you can provision without a commercial license. See [Seat cap](#seat-cap). |
 | `pam_client_id`             | string          | `"forseti-linux-pam"` | The confidential OAuth client id Forseti drives the device grant as for PAM login. Created (if absent) by `forseti posix-init-client`. |
 | `pam_client_secret`         | string          | *(unset)*            | `client_secret_basic` secret for `pam_client_id`. Leave unset to let `posix-init-client` mint one (revealed once). **Device-auth hard-fails while this is unset/empty** — see [Enabling PAM login](#enabling-pam-login-device-auth). |
-| `device_poll_cap_secs`      | u64             | `90`                 | Hard wall-clock cap (seconds) on a single device-auth poll loop. Keep it strictly **below sshd's `LoginGraceTime`** (default 120s) so an abandoned login can't pin the session. Forseti returns it so the daemon can bound its own polling. |
+| `device_poll_cap_secs`      | u64             | `90`                 | Accepted and not read by the server; the host daemon caps a device login with `device_session_cap_secs` in `/etc/forseti/unixd.toml` (default 90, keep it below sshd's `LoginGraceTime`). |
 | `id_token_iat_window_secs`  | u64             | `120`                | `iat` freshness window (seconds) for the device id_token — rejects a token whose `iat` is older than this. A tight replay guard layered on top of `exp`. |
 | `mfa_auth_time_window_secs` | u64             | `300`                | `auth_time` freshness window (seconds) for `force_mfa` hosts. An AAL2 session older than this won't unlock such a host — an hours-old MFA shouldn't grant a login. |
 | `hydra_issuer`              | string          | *(unset)*            | Expected `iss` on the device id_token. Unset falls back to `[hydra].public_url`. Override when Hydra's own `urls.self.issuer` differs from that URL — see the [gotcha](#enabling-pam-login-device-auth) below. Hydra build only; the built-in OAuth build ignores it with a boot warning. |
@@ -896,9 +900,9 @@ Provisioning a *new* enabled account consumes a seat. The cap depends on your li
 - **Grace window:** a license that's expired but still in its 30-day grace period falls back to the **free** cap for new provisioning — provisioning a new account is a write, and grace is read-only for writes. Existing accounts keep working.
 - **Resolution is never gated.** A host can always resolve an already-provisioned account, regardless of license state. A lapsed or missing license can stop you *adding* accounts; it can never lock an existing user out of a machine they already log in to.
 
-Disabling an account frees its seat (see above); deleting one frees it too. The list page (`/admin/posix`) lists every account, disabled ones included, and shows the current `enabled / cap` count so you can see how much headroom you have.
+Disabling an account frees its seat (see above); deleting one frees it too. Re-enabling a disabled account takes a seat again and is checked against the same cap. The list page (`/admin/posix`) lists every account, disabled ones included, and shows the current `enabled / cap` count so you can see how much headroom you have.
 
-Each host belongs to one organisation (set at enrollment). You can scope a host to the whole org (it resolves all of that org's provisioned members) or to specific **teams** within the org (it resolves only those teams' members). Team membership is resolved live by the resolver at request time — there is no mirroring step, so changes take effect on the next lookup. A team shows up on hosts as a Unix group named after its slug; when the slug isn't a valid POSIX name or is a reserved system name (`wheel`, `sudo`, `admin`, `git`, `core`, `deploy`, ...), the group is named `team-<id>` instead, `<id>` being the team's uuid. The slug and the OIDC `groups` claim stay the same. Creating and managing teams requires the commercial **Organizations** feature; without it a host resolves its org as a whole. A team can't be deleted while a host is scoped to it; the org's Teams page names those hosts, and you remove the team from each host's scope under **Admin → Hosts → the host → Edit** first. Provisioning a POSIX account always also creates that account's own primary group regardless of license.
+Each host belongs to one organisation (set at enrollment). You can scope a host to the whole org (it resolves all of that org's provisioned members) or to specific **teams** within the org (it resolves only those teams' members). Team membership is resolved live by the resolver at request time — there is no mirroring step, so changes take effect on the next lookup. A team shows up on hosts as a Unix group named after its slug; when the slug isn't a valid POSIX name, is a reserved system name (`wheel`, `sudo`, `admin`, `docker`, `lxd`, `libvirt`, `git`, `core`, `deploy`, ...), or equals the username of a POSIX account, the group is named `team-<id>` instead, `<id>` being the team's uuid. That account's own primary group keeps the name; when a user is provisioned with a username equal to an existing team's slug, the team's group switches to `team-<id>`, on a host once its cached lookups expire (`cache_ttl_secs`). The slug and the OIDC `groups` claim stay the same. Creating and managing teams requires the commercial **Organizations** feature; without it a host resolves its org as a whole. A team can't be deleted while a host is scoped to it; the org's Teams page names those hosts, and you remove the team from each host's scope under **Admin → Hosts → the host → Edit** first. Provisioning a POSIX account always also creates that account's own primary group regardless of license.
 
 ### Enabling PAM login (device-auth)
 
@@ -1014,7 +1018,7 @@ The full mechanism (the server-unreachable trigger, the gate, the host keystore,
 |------------------------------|------|---------|----------------------------------------------------------------------------------------------------------------|
 | `offline_auth_enabled`       | bool | `true`  | Master switch. When off, no verifiers are provisioned and `/settings/offline-access` 404s.                       |
 | `offline_ttl_hours`          | u64  | `24`    | TTL stamped on each provisioned verifier. Bounds the offline window since the host's last poll — and the worst-case disable-to-revocation latency on a partitioned host. |
-| `offline_max_lifetime_hours` | u64  | `168`   | Hard cap (from the user's last successful device login on the host) on how long a host may keep using an offline credential, regardless of TTL refreshes. Syncs and offline logins don't extend it. |
+| `offline_max_lifetime_hours` | u64  | `168`   | Accepted and not read by the server; the host daemon enforces the cap with its own `offline_max_lifetime_secs` (below). |
 | `offline_min_len`            | usize| `8`     | Passphrase length floor, enforced server-side. Never honoured below the hard wall of 8.                          |
 
 **Host config** — the `forseti-unix` client's flat TOML (rendered by the Guix service into `/etc/forseti/unixd.toml`):
@@ -1562,6 +1566,7 @@ The following secrets must be unique, long, and protected:
 | `hydra.yml: oidc.subject_identifiers.pairwise.salt` | Hydra               | Per-client pairwise subject identifier salt.       |
 | `kratos.yml: secrets.cookie`               | Kratos                       | Signs Kratos session cookies.                      |
 | `kratos.yml: secrets.cipher`               | Kratos                       | Encrypts sensitive trait values at rest.           |
+| `kratos.yml: secrets.pagination`           | Kratos                       | Encrypts Kratos pagination tokens, at least 16 characters. Unset, Kratos falls back to a built-in default; `forseti-config init` generates one and `forseti-config check` warns without it. |
 | OIDC client secrets (per upstream)         | `kratos.yml` env substitution | Authenticate to upstream OIDC providers.          |
 | `[security].cookie_secret`                 | Forseti                      | Signs Forseti's cookies. On the native identity build also encrypts stored TOTP secrets and keys one-time codes, and on the built-in OAuth build seals the signing key, so it must be kept and backed up (see [`cookie_secret` is key material](./operator-guide-native.md#cookie_secret-is-key-material) and [`cookie_secret` and the signing key](./operator-guide-native-oauth.md#cookie_secret-and-the-signing-key)). |
 

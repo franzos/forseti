@@ -91,6 +91,7 @@ orgs-members-invites-heading = Ausstehende Einladungen
 orgs-members-invites-col-sent = Gesendet
 orgs-members-invites-col-expires = Läuft ab
 org-invite-send-failed = Die Einladungs-E-Mail konnte nicht gesendet werden
+org-invite-license-grace = Lizenz im Kulanzzeitraum. Einladungen in diese Organisation sind ausgesetzt, bis die Lizenz erneuert wird.
 org-invite-revoke = Widerrufen
 org-members-page-of = Seite { $page } von { $pages }
 org-members-load-failed = Mitglieder konnten nicht geladen werden. Bitte versuchen Sie es später erneut.

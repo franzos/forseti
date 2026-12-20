@@ -110,8 +110,8 @@ hex = "0.4"
 base64 = "0.23"
 # Argon2id (RFC 9106) verifier for the offline-auth passphrase. Server stores
 # only the PHC string (salt + params embedded), never a pepper — the Linux host
-# applies its own HMAC pepper. `std` pulls in `password_hash` + `OsRng`.
-argon2 = { version = "0.5", features = ["std"] }
+# applies its own HMAC pepper. Default features bring PHC strings and `getrandom` salts.
+argon2 = "0.6"
 # Account-deletion webhooks ship as RFC 8417 Security Event Tokens —
 # compact JWS bodies signed with the Forseti-owned Ed25519 key, or a P-384
 # key with `[webhook] signing_alg = "ES384"` (`signing_key_path` in config).
@@ -121,9 +121,9 @@ argon2 = { version = "0.5", features = ["std"] }
 # JWS encode + JWKS decode for tests; the `pkcs8` / `pem` /
 # `rand_core` features on `ed25519-dalek` cover on-disk PEM I/O and
 # fresh-key generation.
-# v11 splits crypto into backends; `aws_lc_rs` reuses the aws-lc-rs already
-# pulled by rustls (no new dep) and avoids the `rsa` crate's RUSTSEC-2023-0071.
-jsonwebtoken = { version = "11", default-features = false, features = ["use_pem", "aws_lc_rs"] }
+# Crypto comes from a backend feature; `aws_lc_rs` reuses the aws-lc-rs
+# already pulled by rustls instead of the RustCrypto stack.
+jsonwebtoken = { version = "12", default-features = false, features = ["use_pem", "aws_lc_rs"] }
 # NFKC normalisation for the DCR reserved-name denylist. Tiny dep, used
 # only by `orgs::reserved_names::normalise_for_reserved_check` to fold
 # fullwidth / decomposed / wrapped-in-zero-width spoofs back into the
@@ -173,7 +173,7 @@ hickory-resolver = "0.26"
 # Rendered with `unsafe_ = false` (comrak's default): raw HTML in the operator's
 # markdown is dropped, never emitted, so the output is safe to `|safe` into the
 # themed page even though this app ships no CSP `script-src` backstop.
-comrak = { version = "0.54", default-features = false }
+comrak = { version = "1.4", default-features = false }
 # The aws-lc-rs rustls already pulls in: P-384 webhook keys (`[webhook].signing_alg = "ES384"`)
 # on every build; on `identity-native` also AES-256-GCM sealing, HMAC-SHA1 for TOTP and SHA-1
 # for the breach-check prefix. `qrcode` renders the TOTP enrolment QR as SVG only (no
@@ -280,7 +280,7 @@ chrono = { version = "0.4", default-features = false, features = ["std", "clock"
 # fan-out test. Forseti signs the SET with EdDSA (Ed25519); the test fetches
 # the JWKS from `/.well-known/webhook-jwks.json` and verifies via the
 # same `jsonwebtoken` crate.
-jsonwebtoken = { version = "11", default-features = false, features = ["use_pem", "aws_lc_rs"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["use_pem", "aws_lc_rs"] }
 # Compute fresh TOTP codes for the admin-gated integration tests.
 # Kratos rejects code reuse, so we can't pass a single `_CODE` env var
 # across the suite — the helper takes the base32 `_SECRET` instead and

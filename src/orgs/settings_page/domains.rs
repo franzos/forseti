@@ -275,6 +275,7 @@ pub(super) async fn domains_set_policy(
     OrgSlug(slug): OrgSlug,
     sess: RequireSession,
     csrf: Csrf,
+    actx: AuditCtx,
     CsrfForm(form): CsrfForm<PolicyForm>,
 ) -> Response {
     let target = match resolve_org_or_404(&state, slug.as_deref()).await {
@@ -286,10 +287,26 @@ pub(super) async fn domains_set_policy(
     {
         return r;
     }
+    let from = orgs::parse_domain_join_policy(&target.org.domain_join_policy);
     let policy = orgs::parse_domain_join_policy(&form.policy);
     if let Err(e) = orgs::db::set_domain_join_policy(&state.db, &target.org.id, policy).await {
         tracing::error!(error = ?e, "domains_set_policy: set_domain_join_policy failed");
         return (StatusCode::INTERNAL_SERVER_ERROR, "could not update policy").into_response();
+    }
+    if from != policy {
+        let _ = audit::log(
+            &state.db,
+            AuditEvent::new(action::ORG_DOMAIN_POLICY_CHANGED)
+                .actor_user(&sess.identity_id, &sess.email)
+                .target(target_kind::ORG, target.org.id.clone())
+                .with_ctx(&actx)
+                .metadata(audit_metadata!(
+                    "org_id" => target.org.id.as_str(),
+                    "from" => from.as_str(),
+                    "to" => policy.as_str(),
+                )),
+        )
+        .await;
     }
     Redirect::to(&format!("{}/domains", target.base_path)).into_response()
 }
@@ -480,6 +497,38 @@ mod tests {
             access_mode: access_mode.to_string(),
             domain_join_policy: "invite_only".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn two_identical_policy_posts_audit_one_change() {
+        use crate::audit::action;
+        use crate::orgs::Role;
+        use crate::orgs::test_harness::{Actor, OrgHarness};
+        use axum::http::StatusCode;
+        let h = OrgHarness::new().await;
+        orgs::create_org(h.db(), "org-pol", "pol", "Pol", None)
+            .await
+            .unwrap();
+        let owner = Actor::new("ident-owner", "owner@pol.test");
+        orgs::db::add_member_race_safe(h.db(), &owner.identity_id, "org-pol", Role::Owner)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let resp = h
+                .post_form(
+                    "/settings/organizations/pol/domains/policy",
+                    &owner,
+                    &[("policy", "auto_join")],
+                )
+                .await;
+            assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+        }
+        let rows = h.audit(action::ORG_DOMAIN_POLICY_CHANGED).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].target_id.as_deref(), Some("org-pol"));
+        let meta: serde_json::Value = serde_json::from_str(&rows[0].metadata).unwrap();
+        assert_eq!(meta["from"], "invite_only");
+        assert_eq!(meta["to"], "auto_join");
     }
 
     /// Default is forbidden regardless of access_mode (matches

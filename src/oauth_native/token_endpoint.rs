@@ -229,9 +229,10 @@ fn presented(headers: &HeaderMap, form: &Form) -> Result<Presented, Response> {
                     "the client used more than one authentication method",
                 ));
             }
+            // fosite: an empty Basic secret authenticates a public client, never a confidential one.
             Ok(Presented {
                 client_id,
-                secret: Some(secret),
+                secret: Some(secret).filter(|s| !s.is_empty()),
                 basic: true,
             })
         }

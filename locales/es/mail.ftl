@@ -26,6 +26,8 @@ mail-provider-linked-subject = Se vinculó un proveedor de inicio de sesión a s
 mail-provider-linked-body = Se vinculó un proveedor de inicio de sesión a su cuenta de { $site } el { $at } UTC.
 mail-provider-unlinked-subject = Se desvinculó un proveedor de inicio de sesión de su cuenta
 mail-provider-unlinked-body = Se desvinculó un proveedor de inicio de sesión de su cuenta de { $site } el { $at } UTC.
+mail-password-disabled-subject = Se desactivó su contraseña
+mail-password-disabled-body = Tras demasiados intentos fallidos de inicio de sesión, la contraseña de su cuenta de { $site } se desactivó el { $at } UTC. Para volver a usarla, recupere su cuenta.
 
 mail-notice-closing-recover = Si no fue usted, recupere su cuenta aquí: { $url }
 mail-notice-closing-recover-support = Si no fue usted, recupere su cuenta aquí: { $url }, o contacte con { $support }.

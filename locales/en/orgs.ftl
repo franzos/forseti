@@ -91,6 +91,7 @@ orgs-members-invites-heading = Pending invites
 orgs-members-invites-col-sent = Sent
 orgs-members-invites-col-expires = Expires
 org-invite-send-failed = Invite email could not be sent
+org-invite-license-grace = License in grace period. Invites to this organization are paused until the license is renewed.
 org-invite-revoke = Revoke
 org-members-page-of = Page { $page } of { $pages }
 org-members-load-failed = Members could not be loaded. Try again later.

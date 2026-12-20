@@ -30,7 +30,6 @@ const S256_CHALLENGE_LEN: usize = 43;
 /// client address (an IPv6 /64), and per client id as a ceiling.
 pub(super) const REQUEST_URI_FETCHES_PER_IP: usize = 10;
 const REQUEST_URI_FETCHES_PER_CLIENT: usize = 600;
-const REQUEST_URI_LIMITER_MAX_KEYS: usize = 50_000;
 
 pub(crate) struct RequestUriLimit {
     pub(super) per_client_ip: crate::rate_limit::KeyedQuota,
@@ -43,7 +42,7 @@ impl RequestUriLimit {
             crate::rate_limit::KeyedQuota::bounded(
                 Duration::from_secs(60),
                 limit,
-                REQUEST_URI_LIMITER_MAX_KEYS,
+                crate::rate_limit::MAX_KEYS,
             )
         };
         Self {

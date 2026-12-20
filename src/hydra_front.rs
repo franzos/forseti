@@ -201,9 +201,10 @@ pub(crate) async fn augmented_discovery(state: &AppState) -> Response {
 /// Hydra's raw discovery doc, adjusted to what Forseti actually serves:
 /// advertise CIMD support, point `authorization_endpoint` at the Forseti
 /// shim, drop `registration_endpoint` (no anonymous registration surface),
-/// advertise only the code flow, S256 and signed tokens, and add the
-/// `prompt`/`acr` values Forseti handles, and list the upstream providers an
-/// `idp_hint` can name. `issuer` and the remaining endpoints pass through
+/// advertise only the code flow, S256 and signed tokens, fill in the token
+/// endpoint signing algorithms and the revocation endpoint auth methods when
+/// Hydra omits them, add the `prompt`/`acr` values Forseti handles, and list
+/// the upstream providers an `idp_hint` can name. `issuer` and the remaining endpoints pass through
 /// untouched. `None` when the doc is not a JSON object.
 fn augment_discovery_doc(
     raw: &serde_json::Value,
@@ -237,6 +238,32 @@ fn augment_discovery_doc(
         "code_challenge_methods_supported".to_string(),
         serde_json::json!(["S256"]),
     );
+    if let Some(grants) = doc
+        .get_mut("grant_types_supported")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        grants.retain(|g| g.as_str() != Some("implicit"));
+    }
+    let auth_methods = doc.get("token_endpoint_auth_methods_supported").cloned();
+    if let Some(methods) = auth_methods {
+        let lists_private_key_jwt = methods
+            .as_array()
+            .is_some_and(|m| m.iter().any(|v| v.as_str() == Some("private_key_jwt")));
+        if lists_private_key_jwt {
+            // Hydra's client validator accepts these for private_key_jwt.
+            doc.entry("token_endpoint_auth_signing_alg_values_supported")
+                .or_insert_with(|| {
+                    serde_json::json!([
+                        "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384",
+                        "ES512"
+                    ])
+                });
+        }
+        if doc.contains_key("revocation_endpoint") {
+            doc.entry("revocation_endpoint_auth_methods_supported")
+                .or_insert(methods);
+        }
+    }
     for (key, value) in doc.iter_mut() {
         if key.ends_with("_signing_alg_values_supported")
             && let Some(algs) = value.as_array_mut()
@@ -281,9 +308,11 @@ mod tests {
             "token_endpoint": "http://host.containers.internal:3000/hydra/oauth2/token",
             "jwks_uri": "http://host.containers.internal:3000/hydra/.well-known/jwks.json",
             "registration_endpoint": "http://host.containers.internal:3000/hydra/oauth2/register",
+            "revocation_endpoint": "http://host.containers.internal:3000/hydra/oauth2/revoke",
             "scopes_supported": ["openid", "offline", "offline_access"],
             "response_types_supported": ["code", "id_token", "code id_token", "token"],
-            "token_endpoint_auth_methods_supported": ["client_secret_basic", "none"],
+            "grant_types_supported": ["authorization_code", "implicit", "refresh_token"],
+            "token_endpoint_auth_methods_supported": ["client_secret_basic", "private_key_jwt", "none"],
             "code_challenge_methods_supported": ["plain", "S256"],
             "subject_types_supported": ["public"],
             "id_token_signing_alg_values_supported": ["RS256"],
@@ -323,6 +352,20 @@ mod tests {
             out["acr_values_supported"],
             serde_json::json!(["aal1", "aal2"])
         );
+        assert_eq!(
+            out["grant_types_supported"],
+            serde_json::json!(["authorization_code", "refresh_token"])
+        );
+        assert_eq!(
+            out["token_endpoint_auth_signing_alg_values_supported"],
+            serde_json::json!([
+                "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"
+            ])
+        );
+        assert_eq!(
+            out["revocation_endpoint_auth_methods_supported"],
+            raw["token_endpoint_auth_methods_supported"]
+        );
 
         // Every untouched key survives byte-identical — the issuer above all,
         // since it is the `iss` in every token.
@@ -335,6 +378,9 @@ mod tests {
             "request_object_signing_alg_values_supported",
             "credentials_endpoint_draft_00",
             "credentials_supported_draft_00",
+            "grant_types_supported",
+            "token_endpoint_auth_signing_alg_values_supported",
+            "revocation_endpoint_auth_methods_supported",
         ];
         assert!(out.get("idp_hints_supported").is_none());
         let (raw, out) = (raw.as_object().unwrap(), out.as_object().unwrap());
@@ -348,6 +394,82 @@ mod tests {
                 "key {key} must pass through verbatim"
             );
         }
+    }
+
+    #[test]
+    fn augmentation_of_the_hydra_fixture_fills_auth_metadata() {
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("ory/fixtures/hydra/discovery.json")).unwrap();
+        assert!(
+            raw.get("token_endpoint_auth_signing_alg_values_supported")
+                .is_none()
+        );
+        assert!(
+            raw.get("revocation_endpoint_auth_methods_supported")
+                .is_none()
+        );
+        let out = augment_discovery_doc(&raw, Some("hydra"), &[]).expect("object doc");
+        assert_eq!(
+            out["grant_types_supported"],
+            serde_json::json!([
+                "authorization_code",
+                "client_credentials",
+                "refresh_token",
+                "urn:ietf:params:oauth:grant-type:device_code"
+            ])
+        );
+        assert_eq!(
+            out["token_endpoint_auth_signing_alg_values_supported"],
+            serde_json::json!([
+                "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"
+            ])
+        );
+        assert_eq!(
+            out["revocation_endpoint_auth_methods_supported"],
+            serde_json::json!([
+                "client_secret_post",
+                "client_secret_basic",
+                "private_key_jwt",
+                "none"
+            ])
+        );
+    }
+
+    #[test]
+    fn augmentation_without_private_key_jwt_omits_signing_algs() {
+        let raw = serde_json::json!({
+            "issuer": "http://localhost:4444",
+            "token_endpoint_auth_methods_supported": ["client_secret_basic", "none"],
+        });
+        let out = augment_discovery_doc(&raw, None, &[]).expect("object doc");
+        assert!(
+            out.get("token_endpoint_auth_signing_alg_values_supported")
+                .is_none()
+        );
+        assert!(
+            out.get("revocation_endpoint_auth_methods_supported")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn augmentation_keeps_hydra_auth_metadata_it_already_emits() {
+        let raw = serde_json::json!({
+            "issuer": "http://localhost:4444",
+            "revocation_endpoint": "http://localhost:4444/oauth2/revoke",
+            "token_endpoint_auth_methods_supported": ["private_key_jwt"],
+            "token_endpoint_auth_signing_alg_values_supported": ["ES256"],
+            "revocation_endpoint_auth_methods_supported": ["client_secret_basic"],
+        });
+        let out = augment_discovery_doc(&raw, None, &[]).expect("object doc");
+        assert_eq!(
+            out["token_endpoint_auth_signing_alg_values_supported"],
+            serde_json::json!(["ES256"])
+        );
+        assert_eq!(
+            out["revocation_endpoint_auth_methods_supported"],
+            serde_json::json!(["client_secret_basic"])
+        );
     }
 
     #[test]

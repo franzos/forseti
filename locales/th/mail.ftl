@@ -26,6 +26,8 @@ mail-provider-linked-subject = มีการเชื่อมโยงผู�
 mail-provider-linked-body = มีการเชื่อมโยงผู้ให้บริการลงชื่อเข้าใช้กับบัญชี { $site } ของคุณเมื่อ { $at } UTC
 mail-provider-unlinked-subject = มีการยกเลิกการเชื่อมโยงผู้ให้บริการลงชื่อเข้าใช้จากบัญชีของคุณ
 mail-provider-unlinked-body = มีการยกเลิกการเชื่อมโยงผู้ให้บริการลงชื่อเข้าใช้จากบัญชี { $site } ของคุณเมื่อ { $at } UTC
+mail-password-disabled-subject = รหัสผ่านของคุณถูกปิดใช้งานแล้ว
+mail-password-disabled-body = รหัสผ่านของบัญชี { $site } ของคุณถูกปิดใช้งานเมื่อ { $at } UTC หลังจากพยายามลงชื่อเข้าใช้ไม่สำเร็จหลายครั้งเกินไป หากต้องการใช้รหัสผ่านนี้อีกครั้ง โปรดกู้คืนบัญชีของคุณ
 
 mail-notice-closing-recover = หากไม่ใช่คุณ โปรดกู้คืนบัญชีของคุณที่นี่: { $url }
 mail-notice-closing-recover-support = หากไม่ใช่คุณ โปรดกู้คืนบัญชีของคุณที่นี่: { $url } หรือติดต่อ { $support }

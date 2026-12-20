@@ -26,6 +26,8 @@ mail-provider-linked-subject = Un provider di accesso è stato collegato al tuo 
 mail-provider-linked-body = Un provider di accesso è stato collegato al tuo account { $site } il { $at } UTC.
 mail-provider-unlinked-subject = Un provider di accesso è stato scollegato dal tuo account
 mail-provider-unlinked-body = Un provider di accesso è stato scollegato dal tuo account { $site } il { $at } UTC.
+mail-password-disabled-subject = La tua password è stata disattivata
+mail-password-disabled-body = Dopo troppi tentativi di accesso non riusciti, la password del tuo account { $site } è stata disattivata il { $at } UTC. Per usarla di nuovo, recupera il tuo account.
 
 mail-notice-closing-recover = Se non sei stato tu, recupera il tuo account qui: { $url }
 mail-notice-closing-recover-support = Se non sei stato tu, recupera il tuo account qui: { $url }, oppure contatta { $support }.

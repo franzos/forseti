@@ -21,7 +21,7 @@ use crate::db::DbPool;
 use crate::db_interact;
 use crate::schema::webhook_outbox;
 
-use super::outbox::{OutboxRow, kind, reconcile_pending, state};
+use super::outbox::{OutboxRow, kind, prune_finished, reconcile_pending, state};
 
 /// The headers a queued hook call sends, from the hook's current config.
 pub struct HookTarget {
@@ -153,6 +153,7 @@ impl WorkerHandle {
 /// 60s interval so stuck `PENDING` rows get processed without waiting
 /// for a Forseti restart. `reconcile_pending` is bounded to rows older
 /// than 5 minutes, so this can't interfere with in-flight saga steps.
+/// The same tick runs [`prune_finished`], whose delete scans the table.
 ///
 /// Separate from [`spawn_worker`] on purpose: the worker drains
 /// `CONFIRMED` rows (delivery), the reconciler resolves `PENDING`
@@ -180,6 +181,11 @@ pub fn spawn_reconcile(
                 _ = ticker.tick() => {
                     if let Err(e) = reconcile_pending(&db, &identity).await {
                         tracing::warn!(error = %e, "periodic webhook reconcile failed");
+                    }
+                    match prune_finished(&db).await {
+                        Ok(0) => {}
+                        Ok(rows) => tracing::info!(rows, "pruned finished webhook outbox rows"),
+                        Err(e) => tracing::warn!(error = %e, "webhook outbox prune failed"),
                     }
                 }
             }
@@ -266,6 +272,19 @@ fn redrain_immediately(d: Drained) -> bool {
     d.fetched >= DRAIN_BATCH && d.claimed > 0
 }
 
+/// The next batch of undelivered `CONFIRMED` rows due at `now`, oldest due first.
+#[diesel::dsl::auto_type]
+fn due_rows<'a>(now: &'a str) -> _ {
+    let limit: i64 = DRAIN_BATCH as i64;
+    let confirmed: &'static str = state::CONFIRMED;
+    webhook_outbox::table
+        .filter(webhook_outbox::state.eq(confirmed))
+        .filter(webhook_outbox::delivered_at.is_null())
+        .filter(webhook_outbox::next_attempt_at.le(now))
+        .order(webhook_outbox::next_attempt_at.asc())
+        .limit(limit)
+}
+
 /// `http` delivers SET rows; hook rows use the unguarded client.
 pub(crate) async fn drain_once(
     db: &DbPool,
@@ -275,14 +294,7 @@ pub(crate) async fn drain_once(
 ) -> anyhow::Result<Drained> {
     let now = crate::db::now_rfc3339();
     let candidates: Vec<OutboxRow> = db_interact!(db, |conn| {
-        webhook_outbox::table
-            .filter(webhook_outbox::state.eq(state::CONFIRMED))
-            .filter(webhook_outbox::delivered_at.is_null())
-            .filter(webhook_outbox::next_attempt_at.le(&now))
-            .order(webhook_outbox::next_attempt_at.asc())
-            .limit(DRAIN_BATCH as i64)
-            .select(OutboxRow::as_select())
-            .load(conn)
+        due_rows(&now).select(OutboxRow::as_select()).load(conn)
     })?;
     let fetched = candidates.len();
 
@@ -580,8 +592,28 @@ fn backoff_seconds(attempt: i32, cap_secs: i64) -> i64 {
 mod tests {
     use super::*;
 
+    use super::super::outbox::sqlite_plan;
     use super::super::test_receiver::{Receiver, Reply};
     use super::super::{find_by_id, insert_test_hook_row, requeue_dead};
+
+    #[tokio::test]
+    async fn the_drain_query_uses_the_drain_index() {
+        use diesel::sql_types::{BigInt, Text};
+        let db = crate::db::test_pool().await;
+        let now = crate::db::now_rfc3339();
+        let bound = now.clone();
+        let plan = sqlite_plan(
+            &db,
+            due_rows(&now).select(OutboxRow::as_select()),
+            move |q| {
+                q.bind::<Text, _>(state::CONFIRMED)
+                    .bind::<Text, _>(bound)
+                    .bind::<BigInt, _>(DRAIN_BATCH as i64)
+            },
+        )
+        .await;
+        assert!(plan.contains("idx_webhook_outbox_drain"), "{plan}");
+    }
 
     /// Resolves the ref `"ref"`, which [`insert_test_hook_row`] writes, to a bearer token.
     fn resolver() -> HookResolver {

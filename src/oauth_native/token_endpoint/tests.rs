@@ -291,6 +291,80 @@ async fn two_auth_methods_at_once_are_refused() {
 }
 
 #[tokio::test]
+async fn a_public_client_authenticates_with_an_empty_basic_secret() {
+    let (app, state) = app().await;
+    let pkce = format!(
+        "&code_challenge={}&code_challenge_method=S256",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER.as_bytes()))
+    );
+    let basic = Some(("pub", ""));
+    for extra in [
+        vec![("client_id", "basic")],
+        vec![("client_secret", "pub-secret")],
+        vec![("client_id", "pub"), ("client_secret", "pub-secret")],
+    ] {
+        let code = code_for(&state, "pub", &pkce).await;
+        let mut extra = extra;
+        extra.push(("code_verifier", VERIFIER));
+        let a = post_token(&app, &code_form(&code, &extra), basic).await;
+        assert_error(&a, StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    for extra in [vec![], vec![("client_id", "pub")]] {
+        let code = code_for(&state, "pub", &pkce).await;
+        let mut extra = extra;
+        extra.push(("code_verifier", VERIFIER));
+        let a = post_token(&app, &code_form(&code, &extra), basic).await;
+        assert_eq!(a.status, StatusCode::OK, "{extra:?}: {}", a.body);
+        let at = jwt::verify(
+            &state.oauth.keys().unwrap(),
+            ISSUER,
+            a.body["access_token"].as_str().unwrap(),
+            Typ::AccessToken,
+            None,
+        )
+        .unwrap();
+        assert_eq!(at["client_id"], "pub");
+    }
+}
+
+#[tokio::test]
+async fn a_confidential_client_with_an_empty_basic_secret_is_invalid_client() {
+    let (app, state) = app().await;
+    let code = code_for(&state, "basic", "").await;
+    let body = code_form(&code, &[]);
+    for id in ["basic", "post"] {
+        let a = post_token(&app, &body, Some((id, ""))).await;
+        assert_error(&a, StatusCode::UNAUTHORIZED, "invalid_client");
+        assert_eq!(
+            a.headers[header::WWW_AUTHENTICATE],
+            "Basic realm=\"oauth2\""
+        );
+    }
+    let a = post_token(
+        &app,
+        &code_form(&code, &[("client_id", "basic")]),
+        Some(("basic", "")),
+    )
+    .await;
+    assert_error(&a, StatusCode::UNAUTHORIZED, "invalid_client");
+
+    state.oauth.create_client(m2m_client("m2m")).await.unwrap();
+    let grant = form(&[("grant_type", "client_credentials")]);
+    for id in ["m2m", "pub"] {
+        let a = post_token(&app, &grant, Some((id, ""))).await;
+        assert_error(&a, StatusCode::UNAUTHORIZED, "invalid_client");
+        assert_eq!(
+            a.headers[header::WWW_AUTHENTICATE],
+            "Basic realm=\"oauth2\""
+        );
+    }
+
+    // The code was never touched.
+    let a = post_token(&app, &body, Some(("basic", "basic-secret"))).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+}
+
+#[tokio::test]
 async fn a_code_redeemed_by_another_client_is_refused() {
     let (app, state) = app().await;
     let code = code_for(&state, "basic", "").await;

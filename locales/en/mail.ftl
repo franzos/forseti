@@ -26,6 +26,8 @@ mail-provider-linked-subject = A sign-in provider was linked to your account
 mail-provider-linked-body = A sign-in provider was linked to your { $site } account at { $at } UTC.
 mail-provider-unlinked-subject = A sign-in provider was unlinked from your account
 mail-provider-unlinked-body = A sign-in provider was unlinked from your { $site } account at { $at } UTC.
+mail-password-disabled-subject = Your password was disabled
+mail-password-disabled-body = After too many failed sign-in attempts, the password of your { $site } account was disabled at { $at } UTC. To use it again, recover your account.
 
 mail-notice-closing-recover = If this was not you, recover your account at { $url }
 mail-notice-closing-recover-support = If this was not you, recover your account at { $url }, or contact { $support }.

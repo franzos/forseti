@@ -25,7 +25,7 @@ anyhow = "1"
 base64 = "0.23"
 libc = "0.2"
 # Offline-auth keystore: Argon2id KDF + HMAC-SHA256 host pepper, ct-compare.
-argon2 = { version = "0.5", features = ["std"] }
+argon2 = "0.6"
 hmac = "0.13"
 sha2 = "0.11"
 subtle = "2"

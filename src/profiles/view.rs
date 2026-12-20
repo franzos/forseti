@@ -237,7 +237,11 @@ pub(crate) async fn show_profile(
         location: profile.location.unwrap_or_default(),
         pronouns: profile.pronouns.unwrap_or_default(),
         website: profile.website.unwrap_or_default(),
-        avatar_url: profile.avatar_url.unwrap_or_default(),
+        avatar_url: profile
+            .avatar_url
+            .as_deref()
+            .and_then(|u| crate::web::safe_external_uri(u, false))
+            .unwrap_or_default(),
         links: profile.links,
         shared_org_names,
         updated_humanised,

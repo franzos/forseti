@@ -419,8 +419,9 @@ support_email = "support@example.com"
 # `{ type = "basic_auth", config = { user, password } }` or
 # `{ type = "api_key", config = { name, value, in = "header" | "cookie" } }`;
 # give `password`/`value` inline or as `password_env`/`value_env`, the name of
-# an environment variable read at boot. `headers` of an async hook are stored
-# with its queued row, so secrets belong in `auth`. `response.ignore = true`
+# an environment variable read at boot. `headers` and `auth` of an async hook
+# are read from the config at delivery, not when the call is queued.
+# `response.ignore = true`
 # delivers through the webhook outbox without waiting; `can_interrupt = true`
 # lets a blocking hook stop the flow. `response.parse` is refused. Two hooks
 # may not share flow, when, url, method and methods. Every hook is checked at
@@ -687,7 +688,7 @@ resolver_rate_per_minute = 600  # /posix/v1/* requests per source IP per minute,
 # drives the device grant as; create it with `forseti posix-init-client`.
 pam_client_id = "forseti-linux-pam"
 # pam_client_secret = "..."   # client_secret_basic secret; omit to let posix-init-client mint one (revealed once)
-device_poll_cap_secs = 90        # wall-clock cap on a device-auth poll loop; keep < sshd LoginGraceTime (120s)
+device_poll_cap_secs = 90        # not read by the server; the host sets the cap as device_session_cap_secs in unixd.toml
 id_token_iat_window_secs = 120   # reject device id_tokens whose iat is older than this (replay guard)
 mfa_auth_time_window_secs = 300  # force_mfa hosts: AAL2 session older than this won't unlock (R11 fresh-MFA)
 # hydra_issuer = "http://localhost:4444"  # expected `iss` on the device id_token; defaults to [hydra].issuer, then [hydra].public_url.
@@ -701,7 +702,7 @@ mfa_auth_time_window_secs = 300  # force_mfa hosts: AAL2 session older than this
 # passphrase entropy. force_mfa hosts are provisioned zero offline verifiers.
 offline_auth_enabled = true       # master switch for offline auth
 offline_ttl_hours = 24            # TTL on each provisioned verifier; bounds the offline window since last poll
-offline_max_lifetime_hours = 168  # hard cap from the user's last device login on the host; syncs and offline logins don't extend it
+offline_max_lifetime_hours = 168  # not read by the server; the host sets the cap as offline_max_lifetime_secs in unixd.toml
 offline_min_len = 8               # passphrase length floor (never below the hard wall of 8)
 # Setting an offline passphrase runs Argon2id at m=64MiB/t=3, so the endpoint is
 # a memory-and-CPU amplifier if it is callable in a loop. Two independent caps:

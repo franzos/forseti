@@ -365,7 +365,7 @@ XEH6zw62Un2IKQvFhYpW5WvWhJckGsdZ8NLQEYOVgwD9dN/LPiXeKLchPJ/xsRXH
             | Algorithm::PS512 => EncodingKey::from_rsa_pem(RSA_PEM.as_bytes()).unwrap(),
             Algorithm::ES256 => EncodingKey::from_ec_pem(EC_PEM.as_bytes()).unwrap(),
             Algorithm::ES384 => EncodingKey::from_ec_pem(P384_PEM.as_bytes()).unwrap(),
-            _ => EncodingKey::from_secret(b"shared-secret"),
+            _ => EncodingKey::from_secret(b"shared-secret").unwrap(),
         };
         encode(&header, claims, &key).unwrap()
     }

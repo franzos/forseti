@@ -2,14 +2,26 @@
 //! policy is unit-testable in isolation; callers feed the existing-id slice
 //! from a SELECT (inside their transaction).
 
+use std::collections::HashSet;
+
 use crate::orgs::teams::Team;
 
 /// NSS-safe group name for a team: its slug if POSIX-valid and not reserved, else `team-<id>`.
-pub fn posix_group_name(t: &Team) -> String {
+fn posix_group_name(t: &Team) -> String {
     if is_valid_username(&t.slug) && !is_reserved_username(&t.slug) {
         t.slug.clone()
     } else {
         format!("team-{}", t.id)
+    }
+}
+
+/// The group name a team is served under on every resolver path. A slug in
+/// `usernames` falls back to `team-<id>` so the user-private group keeps the name.
+pub fn group_name(t: &Team, usernames: &HashSet<String>) -> String {
+    if usernames.contains(&t.slug) {
+        format!("team-{}", t.id)
+    } else {
+        posix_group_name(t)
     }
 }
 
@@ -78,6 +90,15 @@ const RESERVED_USERNAMES: &[&str] = &[
     "vagrant",
     "deploy",
     "ansible",
+    "docker",
+    "lxd",
+    "incus-admin",
+    "libvirt",
+    "kvm",
+    "disk",
+    "shadow",
+    "staff",
+    "users",
 ];
 
 /// System account names a new POSIX account may not take.
@@ -129,6 +150,15 @@ mod tests {
             "vagrant",
             "deploy",
             "ansible",
+            "docker",
+            "lxd",
+            "incus-admin",
+            "libvirt",
+            "kvm",
+            "disk",
+            "shadow",
+            "staff",
+            "users",
         ] {
             assert!(is_reserved_username(name), "{name}");
         }
@@ -151,11 +181,35 @@ mod tests {
 
     #[test]
     fn reserved_slug_falls_back_to_team_id() {
-        for slug in ["wheel", "sudo", "admin", "adm", "git", "systemd-journal"] {
-            assert_eq!(posix_group_name(&team("t1", slug)), "team-t1", "{slug}");
+        let none = HashSet::new();
+        for slug in [
+            "wheel",
+            "sudo",
+            "admin",
+            "adm",
+            "git",
+            "systemd-journal",
+            "docker",
+            "lxd",
+            "incus-admin",
+            "libvirt",
+            "kvm",
+            "disk",
+            "shadow",
+            "staff",
+            "users",
+        ] {
+            assert_eq!(group_name(&team("t1", slug), &none), "team-t1", "{slug}");
         }
-        assert_eq!(posix_group_name(&team("t1", "platform")), "platform");
-        assert_eq!(posix_group_name(&team("t1", "9lives")), "team-t1");
+        assert_eq!(group_name(&team("t1", "platform"), &none), "platform");
+        assert_eq!(group_name(&team("t1", "9lives"), &none), "team-t1");
+    }
+
+    #[test]
+    fn slug_equal_to_a_username_falls_back_to_team_id() {
+        let usernames = HashSet::from(["alice".to_string()]);
+        assert_eq!(group_name(&team("t1", "alice"), &usernames), "team-t1");
+        assert_eq!(group_name(&team("t1", "platform"), &usernames), "platform");
     }
 
     #[test]

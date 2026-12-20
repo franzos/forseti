@@ -437,9 +437,12 @@ mod tests {
         let mut hs = Header::new(Algorithm::HS256);
         hs.kid = Some(kid.clone());
         for secret in [jwk.to_string(), jwk["n"].as_str().unwrap().to_string()] {
-            let token =
-                jsonwebtoken::encode(&hs, &claims(), &EncodingKey::from_secret(secret.as_bytes()))
-                    .unwrap();
+            let token = jsonwebtoken::encode(
+                &hs,
+                &claims(),
+                &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
+            )
+            .unwrap();
             assert_refused(id_token_verify(&keys, &token));
         }
 
@@ -495,12 +498,43 @@ mod tests {
             .find(|k| k["kid"] == es.kid.as_str())
             .unwrap();
         for secret in [jwk.to_string(), jwk["x"].as_str().unwrap().to_string()] {
-            let token =
-                jsonwebtoken::encode(&hs, &claims(), &EncodingKey::from_secret(secret.as_bytes()))
-                    .unwrap();
+            let token = jsonwebtoken::encode(
+                &hs,
+                &claims(),
+                &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
+            )
+            .unwrap();
             assert_refused(id_token_verify(&keys, &token));
             assert_refused(verify_hint(&keys, ISSUER, &token));
         }
+    }
+
+    #[tokio::test]
+    async fn a_numeric_iss_or_aud_is_refused() {
+        let keys = key_set().await;
+        let mut numeric_iss = claims();
+        numeric_iss["iss"] = json!(1234);
+        let token = sign(&keys, Alg::Rs256, Typ::IdToken, &numeric_iss).unwrap();
+        assert_refused(id_token_verify(&keys, &token));
+        assert_refused(verify(&keys, ISSUER, &token, Typ::IdToken, None));
+        assert_refused(verify_hint(&keys, ISSUER, &token));
+        let mut numeric_aud = claims();
+        numeric_aud["aud"] = json!(1234);
+        let token = sign(&keys, Alg::Rs256, Typ::IdToken, &numeric_aud).unwrap();
+        assert_refused(id_token_verify(&keys, &token));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_crit_header_is_refused() {
+        let keys = key_set().await;
+        let mut header = rs256_header(&keys);
+        header.typ = Some("JWT".into());
+        assert!(id_token_verify(&keys, &encode_raw(&keys, &header, &claims())).is_ok());
+        header.crit = Some(vec!["exp-ext".to_string()]);
+        header.extras.insert("exp-ext", true);
+        let token = encode_raw(&keys, &header, &claims());
+        assert_refused(id_token_verify(&keys, &token));
+        assert_refused(verify_hint(&keys, ISSUER, &token));
     }
 
     const NOW: i64 = 1_800_000_000;

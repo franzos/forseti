@@ -880,29 +880,34 @@ pub(super) async fn write_credential(
     )
 }
 
-/// Delete the identity's credentials of `kinds` and their failure counts; returns how many
-/// credentials went.
+/// Delete the writer's credentials of `kinds` and their failure counts, behind its [`admit`];
+/// returns how many credentials went.
 pub(super) async fn delete_credentials(
     db: &DbPool,
-    identity_id: &str,
+    writer: Writer<'_>,
     kinds: &[&str],
-) -> Result<usize> {
-    let identity_id = identity_id.to_string();
+) -> Result<Result<usize, Refused>> {
+    let writer = OwnedWriter::from(writer);
     let factors: Vec<Factor> = kinds
         .iter()
         .filter_map(|k| Factor::of_credential(k))
         .collect();
     let kinds: Vec<String> = kinds.iter().map(|k| (*k).to_string()).collect();
-    Ok(serialized_txn!(db, usize, DieselError, |c| {
-        let deleted = diesel::delete(
-            identity_credentials::table
-                .filter(identity_credentials::identity_id.eq(&identity_id))
-                .filter(identity_credentials::kind.eq_any(&kinds)),
-        )
-        .execute(c)?;
-        failures::clear_in(c, &identity_id, &factors)?;
-        Ok(deleted)
-    })?)
+    Ok(
+        serialized_txn!(db, Result<usize, Refused>, DieselError, |c| {
+            if let Some(refused) = admit(c, &writer)? {
+                return Ok(Err(refused));
+            }
+            let deleted = diesel::delete(
+                identity_credentials::table
+                    .filter(identity_credentials::identity_id.eq(&writer.identity_id))
+                    .filter(identity_credentials::kind.eq_any(&kinds)),
+            )
+            .execute(c)?;
+            failures::clear_in(c, &writer.identity_id, &factors)?;
+            Ok(Ok(deleted))
+        })?,
+    )
 }
 
 /// Delete the identity's password with its failure count and revoke every live session of the
@@ -2709,11 +2714,14 @@ mod tests {
     async fn reenrolling_totp_clears_its_counter() {
         let db = test_pool().await;
         let id = verified(&db, "rt@x.test").await;
+        let acting = open_session(&db, &id).await;
         add_credential(&db, &id, "totp").await;
         failures::plant(&db, &id, Factor::Totp, 100).await;
-        assert_eq!(keys::remove_totp(&db, &id).await.unwrap(), 1);
+        let removed = keys::remove_totp(&db, writer(&id, &acting));
+        assert_eq!(removed.await.unwrap(), Ok(1));
         assert_eq!(counted(&db, &id, Factor::Totp).await, 0);
         failures::plant(&db, &id, Factor::Totp, 100).await;
+        // Removing the last second factor revoked the AAL1 session.
         let acting = open_session(&db, &id).await;
         let written = write_credential(&db, writer(&id, &acting), "totp", "{}", false);
         assert_eq!(written.await.unwrap(), Ok(true));
@@ -2731,12 +2739,8 @@ mod tests {
         assert_eq!(written.await.unwrap(), Ok(true));
         assert_eq!(counted(&db, &id, Factor::Lookup).await, 0);
         failures::plant(&db, &id, Factor::Lookup, 100).await;
-        assert_eq!(
-            delete_credentials(&db, &id, &["lookup_secret"])
-                .await
-                .unwrap(),
-            1
-        );
+        let deleted = delete_credentials(&db, writer(&id, &acting), &["lookup_secret"]);
+        assert_eq!(deleted.await.unwrap(), Ok(1));
         assert_eq!(counted(&db, &id, Factor::Lookup).await, 0);
     }
 

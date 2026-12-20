@@ -115,7 +115,7 @@ When the license is past expiry but inside the fixed 30-day grace window, SSO lo
 
 ## Not in v1
 
-- IdP-initiated logins (SP-initiated only).
+- IdP-initiated logins (SP-initiated only). Jackson's `IDP_ENABLED` must stay off. Forseti refuses a login Jackson reports as IdP-initiated or as issued for another org, and the user lands on the SSO error page.
 - SAML Single Logout — Forseti logout ends the Forseti session; the IdP session survives.
 - More than one connection per org.
 - Self-serve connection management for org owners — connections are operator-managed; org owners get a read-only status line.
