@@ -1,4 +1,4 @@
-//! Backend-neutral domain types the app works with; the Ory implementation converts at its boundary.
+//! Domain types the app works with; the Ory implementation converts at its boundary. The OAuth types follow Hydra's admin API shapes.
 
 use std::collections::HashSet;
 use std::sync::Arc;

@@ -855,10 +855,9 @@ async fn refresh_passkey(
 /// For an identity with TOTP or a security key, a TOTP code, an unused lookup code or one of its
 /// security keys raises the session to AAL2 and moves it to a new token. A filled `webauthn_login`
 /// picks the key whatever `method` says: the ceremony script submits the form without a button.
-/// With `code_mfa_enabled`, `method=code` or Kratos's bare `address` submit goes to
-/// [`code_step_up`]. Like the Ory build, a completed second factor writes no `auth.login` row of
-/// its own. A session already at AAL2 has nothing to prove: a code would only advance
-/// `authenticated_at`, standing in for the password a re-authentication needs.
+/// Like the Ory build, a completed second factor writes no `auth.login` row of its own. A session
+/// already at AAL2 has nothing to prove: a code would only advance `authenticated_at`, standing in
+/// for the password a re-authentication needs.
 async fn second_factor(
     backend: &NativeBackend,
     mut s: Submission<'_>,
@@ -869,10 +868,6 @@ async fn second_factor(
     }
     let key_response = s.form.get("webauthn_login").filter(|v| !v.is_empty());
     let asked = s.form.get("method").unwrap_or_default();
-    let code = asked == "code" || (asked.is_empty() && s.form.get("address").is_some());
-    if backend.settings.code_mfa_enabled && key_response.is_none() && code {
-        return code_step_up(backend, s, session).await;
-    }
     let identity_id = session.identity_id.clone();
     if !store::keys::has_credential_second_factor(&backend.db, &identity_id).await? {
         return page(backend, s.flow, Vec::new()).await;
@@ -935,43 +930,6 @@ async fn second_factor(
         })
     };
     raise_to_aal2(backend, s.flow, &session, &row, method, used, s.req).await
-}
-
-/// `method=code` on a second-factor flow: a request mails a code to the session identity's
-/// verified address, never to one from the form; a `code` raises the session to AAL2 with method
-/// `code`. Wrong codes cost only the code's attempts and the address's `code_guesses` budget.
-async fn code_step_up(
-    backend: &NativeBackend,
-    mut s: Submission<'_>,
-    session: SessionRow,
-) -> Result<Submitted> {
-    let Some(row) = store::row_by_id(&backend.db, &session.identity_id).await? else {
-        return Ok(expired());
-    };
-    if !store::is_active(&row) || row.email_verified_at.is_none() {
-        return reject(backend, s.flow, NO_STRATEGY, Vec::new()).await;
-    }
-    let code = s.form.get("code").map(str::trim).unwrap_or_default();
-    if code.is_empty() || s.form.get("resend").is_some() {
-        request_code(
-            backend,
-            &mut s.flow,
-            &row.email,
-            Purpose::Login,
-            Some(s.req),
-        )
-        .await?;
-        return page(backend, s.flow, Vec::new()).await;
-    }
-    let mailed_to_this_identity = use_login_code(backend, &s.flow.row.id, code)
-        .await?
-        .is_some_and(|used| used.id == row.id);
-    if !mailed_to_this_identity {
-        let event = failed_event(&s.flow, Some(&row), "code", "invalid_code");
-        return reject(backend, s.flow, INVALID_LOGIN_CODE, vec![event]).await;
-    }
-    let used = Used::Address(row.email_norm.clone());
-    raise_to_aal2(backend, s.flow, &session, &row, "code", used, s.req).await
 }
 
 /// Finish the second-factor `flow` and raise `session` of `row` to AAL2 with `method` on a new
@@ -3502,13 +3460,6 @@ mod tests {
         }
     }
 
-    fn code_mfa(passwordless: bool) -> AppConfig {
-        let mut cfg = AppConfig::test_fixture();
-        cfg.identity.code_mfa_enabled = true;
-        cfg.identity.code_passwordless_enabled = passwordless;
-        cfg
-    }
-
     /// The `code` group of the flow as (name, type, value).
     async fn code_group(
         backend: &NativeBackend,
@@ -3527,150 +3478,8 @@ mod tests {
             .collect()
     }
 
-    /// (method, aal) of the session behind `token`.
-    async fn methods_of(backend: &NativeBackend, token: &str) -> Vec<(String, Aal)> {
-        let WhoamiOutcome::Ok(session) = whoami(backend, token).await else {
-            panic!("the session is live at AAL2");
-        };
-        session
-            .authentication_methods
-            .unwrap()
-            .into_iter()
-            .map(|m| (m.method.unwrap(), m.aal.unwrap()))
-            .collect()
-    }
-
-    /// Step `browser` up through `id` by the code mailed to `email`; the new session token.
-    async fn step_up_by_code(
-        backend: &NativeBackend,
-        browser: &Browser,
-        id: &str,
-        email: &str,
-    ) -> String {
-        let done = submit(backend, browser, id, &[("address", email)]).await;
-        assert_eq!(done.outcome, SubmitOutcome::Page);
-        assert_eq!(code_group(backend, browser, id).await[0].0, "method");
-        let code = backend
-            .mailed(email)
-            .await
-            .pop()
-            .expect("a mailed code")
-            .code;
-        let done = enter_code(backend, browser, id, &code).await;
-        assert!(done.audit.is_empty(), "the step-up writes no login row");
-        session_cookie(&done).expect("a new cookie")
-    }
-
     #[tokio::test]
-    async fn a_password_session_steps_up_by_a_code_to_its_own_address() {
-        let (db, backend) = setup_with(code_mfa(false)).await;
-        identity_with_password(&db, "ann@x.test", true).await;
-        let mut browser = sign_in(&backend, "ann@x.test").await;
-        let aal1 = browser.session.clone().unwrap();
-        assert!(matches!(
-            whoami(&backend, &aal1).await,
-            WhoamiOutcome::InsufficientAal
-        ));
-        let id = start(&backend, &browser, aal2()).await;
-        assert_eq!(
-            code_group(&backend, &browser, &id).await,
-            [(
-                "address".to_string(),
-                "submit".to_string(),
-                "ann@x.test".to_string()
-            )]
-        );
-        assert!(
-            backend.mailed("ann@x.test").await.is_empty(),
-            "a page load mails nothing"
-        );
-
-        let token = step_up_by_code(&backend, &browser, &id, "ann@x.test").await;
-        assert!(matches!(whoami(&backend, &aal1).await, WhoamiOutcome::None));
-        assert_eq!(
-            methods_of(&backend, &token).await,
-            [
-                ("password".to_string(), Aal::Aal1),
-                ("code".to_string(), Aal::Aal2)
-            ]
-        );
-        browser.session = Some(token);
-        assert!(
-            matches!(
-                send(
-                    &backend,
-                    &browser,
-                    &id,
-                    &[("method", "code"), ("code", "x")]
-                )
-                .await,
-                Dispatch::Expired
-            ),
-            "the flow is spent"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_sign_in_code_never_stands_in_for_the_step_up_code() {
-        let (db, backend) = setup_with(code_mfa(true)).await;
-        identity_with_password(&db, "duo@x.test", true).await;
-        let mut browser = Browser::new();
-        let first = start(&backend, &browser, InitParams::default()).await;
-        ask_code(&backend, &browser, &first, "duo@x.test").await;
-        let sign_in_code = backend.mailed("duo@x.test").await.remove(0).code;
-        let done = enter_code(&backend, &browser, &first, &sign_in_code).await;
-        browser.session = Some(session_cookie(&done).expect("signed in by code"));
-        let aal1 = browser.session.clone().unwrap();
-        assert!(matches!(
-            whoami(&backend, &aal1).await,
-            WhoamiOutcome::InsufficientAal
-        ));
-
-        let id = start(&backend, &browser, aal2()).await;
-        let done = enter_code(&backend, &browser, &id, &sign_in_code).await;
-        assert!(session_cookie(&done).is_none(), "the first factor's code");
-        assert_eq!(messages(&backend, &id).await.0, [4_010_008]);
-
-        let token = step_up_by_code(&backend, &browser, &id, "duo@x.test").await;
-        let mailed = backend.mailed("duo@x.test").await;
-        assert_eq!(mailed.len(), 2);
-        assert_ne!(mailed[1].code, sign_in_code);
-        assert_eq!(
-            methods_of(&backend, &token).await,
-            [
-                ("code".to_string(), Aal::Aal1),
-                ("code".to_string(), Aal::Aal2)
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn the_step_up_code_goes_to_the_session_identity_whatever_the_form_names() {
-        let (db, backend) = setup_with(code_mfa(false)).await;
-        identity_with_password(&db, "ann@x.test", true).await;
-        identity_with_password(&db, "eve@x.test", true).await;
-        let browser = sign_in(&backend, "ann@x.test").await;
-        let id = start(&backend, &browser, aal2()).await;
-        submit(&backend, &browser, &id, &[("address", "eve@x.test")]).await;
-        submit(
-            &backend,
-            &browser,
-            &id,
-            &[
-                ("method", "code"),
-                ("identifier", "eve@x.test"),
-                ("resend", "code"),
-            ],
-        )
-        .await;
-        assert_eq!(backend.mailed("ann@x.test").await.len(), 2);
-        assert!(backend.mailed("eve@x.test").await.is_empty());
-        let rec = backend.load_flow(&id).await.unwrap().unwrap();
-        assert_eq!(rec.ctx.email.as_deref(), Some("ann@x.test"));
-    }
-
-    #[tokio::test]
-    async fn without_code_mfa_the_step_up_neither_offers_nor_takes_a_code() {
+    async fn the_step_up_neither_offers_nor_takes_a_code() {
         let (db, backend) = setup_with(code_sign_in()).await;
         let identity = identity_with_password(&db, "t@x.test", true).await;
         plant_totp(&backend, &identity).await;
@@ -3687,65 +3496,5 @@ mod tests {
             assert_eq!(messages(&backend, &id).await.0, [4_010_002], "{fields:?}");
         }
         assert!(backend.mailed("t@x.test").await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn step_up_code_requests_stop_at_the_per_address_mail_limit() {
-        let (db, backend) = setup_with(code_mfa(false)).await;
-        identity_with_password(&db, "ann@x.test", true).await;
-        let browser = sign_in(&backend, "ann@x.test").await;
-        let id = start(&backend, &browser, aal2()).await;
-        for _ in 0..crate::identity_native::RECIPIENT_MAILS + 2 {
-            let done = submit(
-                &backend,
-                &browser,
-                &id,
-                &[("method", "code"), ("resend", "code")],
-            )
-            .await;
-            assert_eq!(done.outcome, SubmitOutcome::Page);
-        }
-        assert_eq!(
-            backend.mailed("ann@x.test").await.len(),
-            crate::identity_native::RECIPIENT_MAILS
-        );
-    }
-
-    #[tokio::test]
-    async fn a_recovery_session_steps_up_by_code() {
-        let (db, backend) = setup_with(code_mfa(false)).await;
-        let identity = identity_with_password(&db, "rec@x.test", true).await;
-        let issued = backend
-            .issue_session(&identity, "code_recovery", None, Aal::Aal1, DEVICE)
-            .await
-            .unwrap();
-        let mut browser = Browser::new();
-        browser.session = Some(issued.token);
-        let id = start(&backend, &browser, aal2()).await;
-        let token = step_up_by_code(&backend, &browser, &id, "rec@x.test").await;
-        assert_eq!(
-            methods_of(&backend, &token).await,
-            [
-                ("code_recovery".to_string(), Aal::Aal1),
-                ("code".to_string(), Aal::Aal2)
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn an_identity_without_a_verified_address_has_no_code_factor() {
-        let (db, backend) = setup_with(code_mfa(false)).await;
-        let identity = identity_with_password(&db, "new@x.test", false).await;
-        let issued = backend
-            .issue_session(&identity, "password", None, Aal::Aal1, DEVICE)
-            .await
-            .unwrap();
-        let mut browser = Browser::new();
-        browser.session = Some(issued.token);
-        let id = start(&backend, &browser, aal2()).await;
-        assert!(code_group(&backend, &browser, &id).await.is_empty());
-        submit(&backend, &browser, &id, &[("address", "new@x.test")]).await;
-        assert_eq!(messages(&backend, &id).await.0, [4_010_002]);
-        assert!(backend.mailed("new@x.test").await.is_empty());
     }
 }

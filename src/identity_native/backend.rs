@@ -39,7 +39,7 @@ impl NativeBackend {
 impl IdentityBackend for NativeBackend {
     async fn whoami(&self, cookie: Option<&str>) -> Result<WhoamiOutcome> {
         match cookie.and_then(|c| self.session_token(c)) {
-            Some(token) => session::whoami(&self.db, &token, self.settings.code_mfa_enabled).await,
+            Some(token) => session::whoami(&self.db, &token).await,
             None => Ok(WhoamiOutcome::None),
         }
     }
@@ -271,12 +271,11 @@ impl IdentityBackend for NativeBackend {
         }
     }
 
-    /// Also revokes the identity's sessions below AAL2 unless a code to a verified address remains
-    /// a second factor. The identity's address gets a notice when anything went.
+    /// Also revokes the identity's sessions below AAL2. The identity's address gets a notice when
+    /// anything went.
     async fn admin_reset_second_factors(&self, id: &str) -> Result<SecondFactorsReset> {
         let row = store::row_by_id(&self.db, id).await?;
-        let code_mfa = self.settings.code_mfa_enabled;
-        let reset = store::keys::reset_second_factors(&self.db, id, code_mfa).await?;
+        let reset = store::keys::reset_second_factors(&self.db, id).await?;
         if let Some(row) = row
             && !reset.is_empty()
         {
@@ -418,28 +417,6 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(badges().await, (true, false));
-    }
-
-    #[tokio::test]
-    async fn with_code_mfa_a_password_only_identity_steps_up_without_a_second_factor_badge() {
-        use crate::dashboard::second_factor_badges;
-        let db = crate::db::test_pool().await;
-        let mut cfg = crate::config::AppConfig::test_fixture();
-        cfg.identity.code_mfa_enabled = true;
-        let backend = NativeBackend::new(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
-        let id = super::super::test_support::identity_with_password(&db, "cm@x.test", true).await;
-        let established = backend
-            .establish_browser_session(&id, "/", ORIGIN)
-            .await
-            .unwrap();
-        let cookie = cookie_header(&established.set_cookies[0]);
-        assert!(matches!(
-            backend.whoami(Some(&cookie)).await.unwrap(),
-            WhoamiOutcome::InsufficientAal
-        ));
-        let identity = backend.admin_get_identity_full(&id).await.unwrap();
-        assert_eq!(identity.has_second_factor, Some(false));
-        assert_eq!(second_factor_badges(&identity), (false, false));
     }
 
     #[tokio::test]

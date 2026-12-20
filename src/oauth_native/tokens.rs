@@ -63,8 +63,6 @@ impl std::fmt::Display for Invalid {
     }
 }
 
-impl std::error::Error for Invalid {}
-
 #[derive(Queryable, Selectable, Debug)]
 #[diesel(table_name = oauth_authorization_codes)]
 struct CodeRow {
@@ -408,16 +406,18 @@ pub(super) async fn redeem_code(
     x: &CodeExchange<'_>,
     ttls: &TokenTtls,
     now: DateTime<Utc>,
-) -> Result<Issued> {
+) -> Result<Result<Issued, Invalid>> {
     let hash = token_hash(x.code);
-    let row = find_code(db, &hash).await?.ok_or(Invalid::Grant)?;
+    let Some(row) = find_code(db, &hash).await? else {
+        return Ok(Err(Invalid::Grant));
+    };
     let expected = (row.redirect_uri_sent != 0).then_some(row.redirect_uri.as_str());
     if row.client_id != x.client_id
         || row.redirect_uri.is_empty()
         || x.redirect_uri != expected
         || !pkce_holds(row.code_challenge.as_deref(), x.code_verifier)
     {
-        return Err(Invalid::Grant.into());
+        return Ok(Err(Invalid::Grant));
     }
     consume(db, row, hash, x.resource, x.refresh_allowed, ttls, now).await
 }
@@ -432,12 +432,12 @@ pub(super) async fn redeem_device_code(
     refresh_allowed: bool,
     ttls: &TokenTtls,
     now: DateTime<Utc>,
-) -> Result<Issued> {
-    let row = find_code(db, device_code_hash)
-        .await?
-        .ok_or(Invalid::Grant)?;
+) -> Result<Result<Issued, Invalid>> {
+    let Some(row) = find_code(db, device_code_hash).await? else {
+        return Ok(Err(Invalid::Grant));
+    };
     if row.client_id != client_id || !row.redirect_uri.is_empty() {
-        return Err(Invalid::Grant.into());
+        return Ok(Err(Invalid::Grant));
     }
     let hash = device_code_hash.to_string();
     consume(db, row, hash, resource, refresh_allowed, ttls, now).await
@@ -455,7 +455,7 @@ async fn consume(
     refresh_allowed: bool,
     ttls: &TokenTtls,
     now: DateTime<Utc>,
-) -> Result<Issued> {
+) -> Result<Result<Issued, Invalid>> {
     // A device code has no redirect URI; its duplicate polls land here and must not revoke.
     let device = row.redirect_uri.is_empty();
     if row.used_at.is_some() {
@@ -464,10 +464,13 @@ async fn consume(
         } else {
             revoke_family(db, &row.grant_id, &row.family_id, now).await?;
         }
-        return Err(Invalid::Grant.into());
+        return Ok(Err(Invalid::Grant));
     }
     let scope: Vec<String> = from_json(&row.scope)?;
-    let audience = narrowed_audience(&from_json::<Vec<String>>(&row.audience)?, resource)?;
+    let audience = match narrowed_audience(&from_json::<Vec<String>>(&row.audience)?, resource) {
+        Ok(audience) => audience,
+        Err(t) => return Ok(Err(t)),
+    };
     let amr: Vec<String> = from_json(&row.amr)?;
     let auth_time = parse_time(&row.auth_time)?;
     let wants_refresh = refresh_allowed && offline_granted(&scope);
@@ -547,9 +550,9 @@ async fn consume(
         .or_else(rollback_as_refused)?
     };
     let Consumed::Won(grant) = outcome else {
-        return Err(Invalid::Grant.into());
+        return Ok(Err(Invalid::Grant));
     };
-    Ok(Issued {
+    Ok(Ok(Issued {
         grant: *grant,
         session_id: row.session_id,
         auth_time,
@@ -559,7 +562,7 @@ async fn consume(
         scope,
         audience,
         refresh_token,
-    })
+    }))
 }
 
 /// The owned columns the code transaction needs.
@@ -609,11 +612,13 @@ pub(super) async fn refresh(
     x: &RefreshExchange<'_>,
     ttls: &TokenTtls,
     now: DateTime<Utc>,
-) -> Result<Issued> {
-    let row = find_refresh(db, x.refresh_token)
+) -> Result<Result<Issued, Invalid>> {
+    let Some(row) = find_refresh(db, x.refresh_token)
         .await?
         .filter(|r| r.client_id == x.client_id)
-        .ok_or(Invalid::Grant)?;
+    else {
+        return Ok(Err(Invalid::Grant));
+    };
     rotate_row(db, row, x, ttls, now).await
 }
 
@@ -624,22 +629,28 @@ async fn rotate_row(
     x: &RefreshExchange<'_>,
     ttls: &TokenTtls,
     now: DateTime<Utc>,
-) -> Result<Issued> {
+) -> Result<Result<Issued, Invalid>> {
     if row.used_at.is_some() {
         revoke_family(db, &row.grant_id, &row.family_id, now).await?;
-        return Err(Invalid::Grant.into());
+        return Ok(Err(Invalid::Grant));
     }
     let now_s = rfc3339(now);
     if row.expires_at <= now_s {
-        return Err(Invalid::Grant.into());
+        return Ok(Err(Invalid::Grant));
     }
     let granted_scope: Vec<String> = from_json(&row.scope)?;
     let allowed = space_list(x.client_scope);
     if !granted_scope.iter().all(|s| allowed.contains(s)) {
-        return Err(Invalid::Scope.into());
+        return Ok(Err(Invalid::Scope));
     }
-    let scope = narrowed_scope(&granted_scope, x.scope.unwrap_or_default())?;
-    let audience = narrowed_audience(&from_json::<Vec<String>>(&row.audience)?, x.resource)?;
+    let scope = match narrowed_scope(&granted_scope, x.scope.unwrap_or_default()) {
+        Ok(scope) => scope,
+        Err(t) => return Ok(Err(t)),
+    };
+    let audience = match narrowed_audience(&from_json::<Vec<String>>(&row.audience)?, x.resource) {
+        Ok(audience) => audience,
+        Err(t) => return Ok(Err(t)),
+    };
     let amr: Vec<String> = from_json(&row.amr)?;
     let auth_time = parse_time(&row.auth_time)?;
 
@@ -708,9 +719,9 @@ async fn rotate_row(
         .or_else(rollback_as_refused)?
     };
     let Consumed::Won(grant) = outcome else {
-        return Err(Invalid::Grant.into());
+        return Ok(Err(Invalid::Grant));
     };
-    Ok(Issued {
+    Ok(Ok(Issued {
         grant: *grant,
         session_id: row.session_id,
         auth_time,
@@ -720,7 +731,7 @@ async fn rotate_row(
         scope,
         audience,
         refresh_token,
-    })
+    }))
 }
 
 #[cfg(test)]

@@ -1,10 +1,9 @@
 # Forseti - CI / playground configuration for the native identity and OAuth backends with
-# sign-in by code and the code second factor on.
+# sign-in by code on.
 #
-# config.ci.native-oauth.toml plus `[identity].code_passwordless_enabled` and
-# `code_mfa_enabled`. A server started with it on :3000 instead of the
-# config.ci.native-oauth.toml one serves `make test-integration-native-codes`. NOT
-# production values.
+# config.ci.native-oauth.toml plus `[identity].code_passwordless_enabled`. A server started
+# with it on :3000 instead of the config.ci.native-oauth.toml one serves
+# `make test-integration-native-codes`. NOT production values.
 
 # Also the OAuth issuer: the suite and the browser reach Forseti here.
 [self]
@@ -50,7 +49,6 @@ login_ip_rate_per_minute      = 1000
 login_ip_rate_per_hour        = 10000
 login_identifier_rate_per_15m = 1000
 code_passwordless_enabled     = true
-code_mfa_enabled              = true
 
 # The `mock-oidc` upstream, with the client Kratos's `playground` provider uses
 # (infra/kratos/kratos.idp-test.yml). The mock accepts any client id and secret.

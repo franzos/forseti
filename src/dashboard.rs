@@ -3,12 +3,11 @@
 //! fold to safe defaults so the page always renders.
 
 use askama::Template;
-use axum::{extract::State, http::HeaderMap, response::Response};
+use axum::{extract::State, response::Response};
 
 use crate::backend::IdentityBackend;
 use crate::backend::identity::Session;
 use crate::config::AppEntry;
-use crate::cookies;
 use crate::extractors::RequireSession;
 use crate::format::{humanise_timestamp, humanise_user_agent};
 use crate::page_chrome::PageChrome;
@@ -55,51 +54,52 @@ struct AccountHealth {
 
 pub(crate) async fn root(
     State(state): State<AppState>,
-    headers: HeaderMap,
     sess: RequireSession,
     ReqLocale(locale): ReqLocale,
     themed: ThemedChrome,
 ) -> Response {
-    let cookie = cookies::cookie_header(&headers);
     let session = sess.session;
     let identity_id = sess.identity_id;
     let email = sess.email;
+    let session_identity = session.identity.as_ref().map(|id| id.id.clone());
 
-    let (activity, health, domain_prompt) = tokio::join!(
-        build_activity_feed(&state, &session, &locale),
-        build_account_health(&state, &session, &cookie),
+    let (sessions, identity, domain_prompt) = tokio::join!(
+        async {
+            match session_identity.as_deref() {
+                Some(id) => state.identity.list_identity_sessions(id).await,
+                None => Err(anyhow::anyhow!("session has no identity id")),
+            }
+        },
+        async {
+            match session_identity.as_deref() {
+                Some(id) => state.identity.admin_get_identity_full(id).await,
+                None => Err(anyhow::anyhow!("session has no identity id")),
+            }
+        },
         crate::orgs::domain_prompt::resolve_prompt(&state.db, &session, &identity_id, &email),
     );
+    let sessions = sessions.unwrap_or_else(|e| {
+        tracing::warn!(error = ?e, "list_identity_sessions failed; activity feed empty, active_sessions=0");
+        Vec::new()
+    });
 
     render(&DashboardTemplate {
         chrome: themed.chrome,
         needs_verification: session.needs_verification(),
         apps: state.cfg.apps.clone(),
-        activity,
-        health,
+        activity: build_activity_feed(&sessions, &locale),
+        health: build_account_health(&session, &sessions, identity),
         domain_prompt,
         new_account: session.is_new_account(chrono::Utc::now()),
     })
 }
 
-/// "Recent Activity" payload from Kratos's session history (most recent 5).
-/// Failures are non-fatal: log and return empty.
-async fn build_activity_feed(
-    state: &AppState,
-    session: &Session,
+/// "Recent Activity" payload from the identity's session history (most recent 5).
+fn build_activity_feed(
+    sessions: &[Session],
     locale: &crate::locale::LanguageIdentifier,
 ) -> Vec<ActivityEvent> {
-    let Some(identity_id) = session.identity.as_ref().map(|id| id.id.clone()) else {
-        return Vec::new();
-    };
-    let sessions = match state.identity.list_identity_sessions(&identity_id).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(error = ?e, identity_id, "list_identity_sessions failed; activity feed empty");
-            return Vec::new();
-        }
-    };
-    let mut sorted = sessions;
+    let mut sorted: Vec<&Session> = sessions.iter().collect();
     // Newest first by authenticated_at; sessions without that field fall to the bottom.
     sorted.sort_by(|a, b| b.authenticated_at.cmp(&a.authenticated_at));
     sorted
@@ -121,7 +121,10 @@ async fn build_activity_feed(
                 (true, false) => ip,
                 (true, true) => crate::i18n::lookup(locale, "format-device-unknown"),
             };
-            let when_full = s.authenticated_at.unwrap_or_else(|| "—".to_string());
+            let when_full = s
+                .authenticated_at
+                .clone()
+                .unwrap_or_else(|| "—".to_string());
             let when = humanise_timestamp(locale, &when_full);
             ActivityEvent {
                 title: crate::i18n::lookup(locale, "dashboard-activity-signin-title"),
@@ -134,60 +137,50 @@ async fn build_activity_feed(
         .collect()
 }
 
-/// "Account health" tile from the session, admin identity (credentials), and
-/// the user's sessions. Best-effort: failures fold to `false` / `0`.
-async fn build_account_health(state: &AppState, session: &Session, cookie: &str) -> AccountHealth {
-    let email_verified = !session.needs_verification();
-
-    let identity_id = session.identity.as_ref().map(|id| id.id.clone());
-
-    // Public sessions (user's cookie) plus the admin "full" identity, whose
-    // credentials reveal 2FA factors and linked OIDC providers.
-    let (sessions_res, identity_res) = tokio::join!(
-        state
-            .identity
-            .list_my_sessions((!cookie.is_empty()).then_some(cookie)),
-        async {
-            match identity_id.as_deref() {
-                Some(id) => state.identity.admin_get_identity_full(id).await,
-                None => Err(anyhow::anyhow!("session has no identity id")),
-            }
+/// "Account health" tile from the session, the admin identity (credentials),
+/// and the identity's sessions. Best-effort: failures fold to `false` / `0`.
+fn build_account_health(
+    session: &Session,
+    sessions: &[Session],
+    identity: anyhow::Result<crate::backend::identity::Identity>,
+) -> AccountHealth {
+    let (two_factor_enabled, two_factor_without_recovery_codes, linked_providers) = match identity {
+        Ok(identity) => {
+            let (two_factor, without_codes) = second_factor_badges(&identity);
+            let creds = identity.credentials.unwrap_or_default();
+            let oidc_count = creds
+                .get("oidc")
+                .and_then(|c| c.identifiers.as_ref().map(|ids| ids.len()))
+                .unwrap_or(0);
+            (two_factor, without_codes, oidc_count)
         }
-    );
-
-    let active_sessions = match sessions_res {
-        // Kratos /sessions excludes the current session; count it.
-        Ok(s) => s.len() + 1,
         Err(e) => {
-            tracing::warn!(error = ?e, "list_my_sessions failed; health.active_sessions=0");
-            0
+            tracing::warn!(error = ?e, "admin_get_identity_full failed; health 2FA/oidc=0");
+            (false, false, 0)
         }
     };
 
-    let (two_factor_enabled, two_factor_without_recovery_codes, linked_providers) =
-        match identity_res {
-            Ok(identity) => {
-                let (two_factor, without_codes) = second_factor_badges(&identity);
-                let creds = identity.credentials.unwrap_or_default();
-                let oidc_count = creds
-                    .get("oidc")
-                    .and_then(|c| c.identifiers.as_ref().map(|ids| ids.len()))
-                    .unwrap_or(0);
-                (two_factor, without_codes, oidc_count)
-            }
-            Err(e) => {
-                tracing::warn!(error = ?e, "admin_get_identity_full failed; health 2FA/oidc=0");
-                (false, false, 0)
-            }
-        };
-
     AccountHealth {
-        email_verified,
+        email_verified: !session.needs_verification(),
         two_factor_enabled,
         two_factor_without_recovery_codes,
-        active_sessions,
+        active_sessions: active_session_count(sessions, chrono::Utc::now()),
         linked_providers,
     }
+}
+
+/// Kratos keeps `active` set on an expired session, so the expiry is checked too.
+fn active_session_count(sessions: &[Session], now: chrono::DateTime<chrono::Utc>) -> usize {
+    sessions
+        .iter()
+        .filter(|s| s.active == Some(true))
+        .filter(|s| {
+            s.expires_at
+                .as_deref()
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .is_none_or(|t| t >= now)
+        })
+        .count()
 }
 
 /// True when a second factor is enrolled. Kratos seeds `webauthn.identifiers`
@@ -231,8 +224,8 @@ mod tests {
     //! false-positive: Kratos seeds `credentials.webauthn.identifiers` with the
     //! user's email on every password identity, so an `identifiers.is_empty()`
     //! check flips the badge on for users who never enrolled.
-    use super::{creds_indicate_second_factor, second_factor_badges};
-    use crate::backend::identity::{Credential, Identity};
+    use super::{active_session_count, creds_indicate_second_factor, second_factor_badges};
+    use crate::backend::identity::{Credential, Identity, Session};
     use std::collections::HashMap;
 
     fn empty_cred() -> Credential {
@@ -266,6 +259,27 @@ mod tests {
             })),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn active_count_skips_inactive_and_expired_sessions() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-19T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let session = |active, expires_at: Option<&str>| Session {
+            active,
+            expires_at: expires_at.map(str::to_string),
+            ..Default::default()
+        };
+        let sessions = [
+            session(Some(true), Some("2026-12-20T00:00:00Z")),
+            session(Some(true), None),
+            session(Some(true), Some("2026-12-19T11:59:59Z")),
+            session(Some(false), Some("2026-12-20T00:00:00Z")),
+            session(None, Some("2026-12-20T00:00:00Z")),
+        ];
+        assert_eq!(active_session_count(&sessions, now), 2);
+        assert_eq!(active_session_count(&[], now), 0);
     }
 
     #[test]

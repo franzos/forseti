@@ -64,7 +64,7 @@ pub fn cookie_secret() -> Vec<u8> {
                 .to_string()
         }
     };
-    forseti::native_test_support::cookie_secret(&raw)
+    forseti::native_test_support::cookie_secret(&raw).expect("the server's cookie secret resolves")
 }
 
 fn now() -> String {

@@ -11,7 +11,7 @@ use crate::backend::identity::FlowKind;
 use crate::config::{ApiKeyIn, HookAuthConfig, HookConfig, HookWhen, IdentityConfig, Redacted};
 use crate::identity_native::NativeBackend;
 
-mod body;
+pub(crate) mod body;
 pub(crate) mod ctx;
 pub(in crate::identity_native) mod deliver;
 
@@ -232,10 +232,15 @@ impl Hook {
 }
 
 impl NativeBackend {
-    /// Resolves a queued hook row's `hook_ref` to the auth headers the webhook worker sends.
-    pub(crate) fn hook_auth(&self) -> crate::webhook::HookAuth {
+    /// Resolves a queued hook row's `hook_ref` to the headers the webhook worker sends.
+    pub(crate) fn hook_resolver(&self) -> crate::webhook::HookResolver {
         let hooks = self.hooks.clone();
-        Arc::new(move |hook_ref| hooks.by_ref(hook_ref).map(|h| auth_headers(h.auth())))
+        Arc::new(move |hook_ref| {
+            hooks.by_ref(hook_ref).map(|h| crate::webhook::HookTarget {
+                headers: h.headers().to_vec(),
+                auth: auth_headers(h.auth()),
+            })
+        })
     }
 }
 

@@ -615,6 +615,7 @@ pub(super) async fn start_device(
     )
     .await
     .unwrap()
+    .unwrap()
 }
 
 /// Accepts `user_code` as typed: the request it started, by the device row's `flow_id`.

@@ -40,7 +40,7 @@ axum = { version = "0.8", features = ["macros", "multipart"] }
 axum-extra = { version = "0.12", features = ["cookie", "form"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 tokio-util = { version = "0.7", default-features = false }
-# `StreamExt::for_each_concurrent` drives the bounded webhook-delivery pump
+# `StreamExt::buffer_unordered` drives the bounded webhook-delivery pump
 # (`webhook/worker.rs`). Already in the tree transitively; declared directly
 # with a trimmed feature set so the combinator is a supported API.
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
@@ -95,7 +95,8 @@ percent-encoding = "2"
 # CIMD document cache (`oauth::cimd_fetch`): bounded, per-entry TTL,
 # `try_get_with` single-flight. Already in the tree transitively via
 # hickory-resolver; declared directly for the `future` (async cache) API.
-moka = { version = "0.12", features = ["future"] }
+# `sync` backs the logo cache.
+moka = { version = "0.12", features = ["future", "sync"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 hmac = "0.13"
 # HKDF-SHA256 (RFC 5869) derives the per-cookie signing subkey in
@@ -184,7 +185,7 @@ base32 = { version = "0.5", optional = true }
 webauthn-rs = { version = "0.6", optional = true, default-features = false, features = ["conditional-ui", "danger-allow-state-serialisation"] }
 # Mail templates on `identity-native`: operator overrides are runtime files, which Askama can't load.
 minijinja = { version = "3", optional = true }
-# Jsonnet bodies for `[[identity.hooks]]`. No `serialized-stdlib`: it pulls in bincode 1.
+# Jsonnet bodies for `[[identity.hooks]]`. bincode 1 is a build-dependency; `serialized-stdlib` would link it too.
 jrsonnet-evaluator = { version = "0.4", optional = true, default-features = false, features = ["serde-json", "explaining-traces"] }
 # The `std.parseJson` replacement is a native callback, which needs both to declare.
 jrsonnet-gc = { version = "0.4", optional = true, features = ["derive"] }

@@ -87,11 +87,17 @@ pub(crate) async fn settings_authorized_apps(
     // `metadata`: RFC 7592's PUT lets the registration-access-token holder
     // rewrite that, so a client could stamp itself verified. Only an operator
     // (`source = admin`) counts.
+    let client_ids: Vec<String> = apps.iter().map(|a| a.client_id.clone()).collect();
+    let vouched: std::collections::HashSet<String> =
+        crate::oauth_client_metadata::get_many(&state.db, &client_ids)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(crate::oauth_client_metadata::Row::is_admin_vouched)
+            .map(|row| row.client_id)
+            .collect();
     for app in &mut apps {
-        app.verified = matches!(
-            crate::oauth_client_metadata::get(&state.db, &app.client_id).await,
-            Ok(Some(ref row)) if row.is_admin_vouched()
-        );
+        app.verified = vouched.contains(&app.client_id);
     }
 
     let (flash_msg, clear_flash) = state.take_flash(&headers, "/settings/authorized-apps");

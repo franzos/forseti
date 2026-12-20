@@ -41,6 +41,7 @@ mod identity;
 #[cfg(feature = "identity-native")]
 mod identity_native;
 mod legal;
+mod limits;
 mod locale;
 mod logo_cache;
 mod mailer;
@@ -89,27 +90,27 @@ pub(crate) use web::{FlowQuery, render_error_boundary, safe_return_to};
 use backend::OAuthBackend;
 use clap::Parser as _;
 use cli::{Cli, Cmd};
+use std::process::ExitCode;
 
 /// Process entry point: parse the CLI and run the server or a subcommand.
-pub async fn run_cli() -> anyhow::Result<()> {
+pub async fn run_cli() -> anyhow::Result<ExitCode> {
     let cmd = Cli::parse().cmd;
     if cmd.is_some() {
         init_cli_tracing();
     }
     match cmd {
-        None => app::run().await,
+        None => app::run().await.map(|()| ExitCode::SUCCESS),
         Some(Cmd::AuditPrune) => {
             let cfg = config::AppConfig::load()?;
             let db = bootstrap_db(&cfg).await?;
-            let code = audit::prune_cli(&cfg, &db).await;
-            std::process::exit(code);
+            Ok(exit_code(audit::prune_cli(&cfg, &db).await))
         }
         Some(Cmd::UnverifiedPrune) => {
             let cfg = config::AppConfig::load()?;
             // Deletes go through Kratos's admin API but cascade to the local POSIX tables, so the pool is needed.
             let db = bootstrap_db(&cfg).await?;
-            let identity_backend = cli_identity(&cfg, &db);
-            let oauth_backend = cli_oauth(&cfg, &db);
+            let identity_backend = cli_identity(&cfg, &db)?;
+            let oauth_backend = cli_oauth(&cfg, &db)?;
             #[cfg(feature = "oauth-native")]
             cli_load_signing_keys(&oauth_backend).await;
             let code =
@@ -118,13 +119,13 @@ pub async fn run_cli() -> anyhow::Result<()> {
             oauth_backend
                 .drain_deliveries(oauth_native::DELIVERY_DRAIN)
                 .await;
-            std::process::exit(code);
+            Ok(exit_code(code))
         }
         Some(Cmd::DeleteIdentity { id, yes, force }) => {
             let cfg = config::AppConfig::load()?;
             let db = bootstrap_db(&cfg).await?;
-            let identity_backend = cli_identity(&cfg, &db);
-            let oauth_backend = cli_oauth(&cfg, &db);
+            let identity_backend = cli_identity(&cfg, &db)?;
+            let oauth_backend = cli_oauth(&cfg, &db)?;
             #[cfg(feature = "oauth-native")]
             cli_load_signing_keys(&oauth_backend).await;
             let code = identity::delete_identity_cli(
@@ -141,7 +142,7 @@ pub async fn run_cli() -> anyhow::Result<()> {
             oauth_backend
                 .drain_deliveries(oauth_native::DELIVERY_DRAIN)
                 .await;
-            std::process::exit(code);
+            Ok(exit_code(code))
         }
         Some(Cmd::SetResourceClaim {
             id,
@@ -151,24 +152,24 @@ pub async fn run_cli() -> anyhow::Result<()> {
         }) => {
             let cfg = config::AppConfig::load()?;
             let db = bootstrap_db(&cfg).await?;
-            let identity_backend = cli_identity(&cfg, &db);
-            let code =
+            let identity_backend = cli_identity(&cfg, &db)?;
+            Ok(exit_code(
                 identity::set_resource_claim_cli(&identity_backend, &id, &key, value.as_deref())
-                    .await;
-            std::process::exit(code);
+                    .await,
+            ))
         }
         Some(Cmd::PosixReconcile) => {
             let cfg = config::AppConfig::load()?;
             let db = bootstrap_db(&cfg).await?;
-            let identity_backend = cli_identity(&cfg, &db);
+            let identity_backend = cli_identity(&cfg, &db)?;
             match posix::reconcile_orphans(&db, &identity_backend).await {
                 Ok(n) => {
                     println!("posix-reconcile: removed {n} orphaned posix account(s)");
-                    std::process::exit(0);
+                    Ok(ExitCode::SUCCESS)
                 }
                 Err(e) => {
                     eprintln!("posix-reconcile: {e:?}");
-                    std::process::exit(1);
+                    Ok(ExitCode::FAILURE)
                 }
             }
         }
@@ -178,14 +179,14 @@ pub async fn run_cli() -> anyhow::Result<()> {
             #[cfg(feature = "oauth-ory")]
             let oauth_backend = backend::HydraBackend::from_config(&cfg);
             #[cfg(feature = "oauth-native")]
-            let oauth_backend = cli_oauth(&cfg, &bootstrap_db(&cfg).await?);
+            let oauth_backend = cli_oauth(&cfg, &bootstrap_db(&cfg).await?)?;
             match oauth::device::ensure_pam_client(&oauth_backend, &cfg.posix).await {
                 Ok(oauth::device::EnsureOutcome::AlreadyExists) => {
                     println!(
                         "posix-init-client: client '{}' already exists — left untouched",
                         cfg.posix.pam_client_id
                     );
-                    std::process::exit(0);
+                    Ok(ExitCode::SUCCESS)
                 }
                 Ok(oauth::device::EnsureOutcome::Created { secret }) => {
                     println!(
@@ -203,11 +204,11 @@ pub async fn run_cli() -> anyhow::Result<()> {
                         );
                         println!("    {secret}");
                     }
-                    std::process::exit(0);
+                    Ok(ExitCode::SUCCESS)
                 }
                 Err(e) => {
                     eprintln!("posix-init-client: {e:?}");
-                    std::process::exit(1);
+                    Ok(ExitCode::FAILURE)
                 }
             }
         }
@@ -215,44 +216,48 @@ pub async fn run_cli() -> anyhow::Result<()> {
         Some(Cmd::RotateOauthKey { alg }) => {
             let Some(alg) = oauth_native::Alg::from_name(&alg) else {
                 eprintln!("rotate-oauth-key: --alg must be RS256 or ES256");
-                std::process::exit(2);
+                return Ok(ExitCode::from(2));
             };
             let cfg = config::AppConfig::load()?;
-            let oauth_backend = cli_oauth(&cfg, &bootstrap_db(&cfg).await?);
+            let oauth_backend = cli_oauth(&cfg, &bootstrap_db(&cfg).await?)?;
             match oauth_backend.rotate_key(alg).await {
                 Ok(rotated) => {
                     println!(
-                        "rotate-oauth-key: {} retired {}, active {}",
+                        "rotate-oauth-key: {} published {}; it starts signing at {}, {} signs until then",
                         rotated.alg.name(),
-                        rotated.retired,
-                        rotated.active
+                        rotated.pending,
+                        rotated
+                            .activate_at
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                        rotated.current
                     );
                     println!(
-                        "  running instances sign with the new key after their next key reload, within an hour"
+                        "  the first maintenance run after that retires {}; retired keys stay published for [oauth].refresh_token_max_age_secs plus a day",
+                        rotated.current
                     );
-                    std::process::exit(0);
+                    Ok(ExitCode::SUCCESS)
                 }
                 Err(e) => {
                     eprintln!("rotate-oauth-key: {e:#}");
-                    std::process::exit(1);
+                    Ok(ExitCode::FAILURE)
                 }
             }
         }
         #[cfg(feature = "oauth-native")]
         Some(Cmd::RemoveOauthKey { kid }) => {
             let cfg = config::AppConfig::load()?;
-            let oauth_backend = cli_oauth(&cfg, &bootstrap_db(&cfg).await?);
+            let oauth_backend = cli_oauth(&cfg, &bootstrap_db(&cfg).await?)?;
             match oauth_backend.remove_key(&kid).await {
                 Ok(()) => {
                     println!("remove-oauth-key: removed {kid:?}");
                     println!(
                         "  running instances stop publishing and verifying with it after their next key reload, within an hour; restart them to drop it at once"
                     );
-                    std::process::exit(0);
+                    Ok(ExitCode::SUCCESS)
                 }
                 Err(e) => {
                     eprintln!("remove-oauth-key: {e:#}");
-                    std::process::exit(1);
+                    Ok(ExitCode::FAILURE)
                 }
             }
         }
@@ -260,27 +265,32 @@ pub async fn run_cli() -> anyhow::Result<()> {
         Some(Cmd::Reseal) => {
             let cfg = config::AppConfig::load()?;
             let db = bootstrap_db(&cfg).await?;
-            let cookie_secret = app::native_cookie_secret(&cfg);
-            std::process::exit(reseal::cli(&db, &cookie_secret).await);
+            let cookie_secret = app::native_cookie_secret(&cfg)?;
+            Ok(exit_code(reseal::cli(&db, &cookie_secret).await))
         }
         Some(Cmd::ReconcileClientMetadata) => {
             let cfg = config::AppConfig::load()?;
             let db = bootstrap_db(&cfg).await?;
-            let oauth_backend = cli_oauth(&cfg, &db);
+            let oauth_backend = cli_oauth(&cfg, &db)?;
             match reconcile_client_metadata(&db, &oauth_backend, 500).await {
                 Ok((stamped, seen)) => {
                     println!(
                         "reconcile-client-metadata: stamped {stamped} of {seen} Hydra client(s) as source=admin, verification=verified"
                     );
-                    std::process::exit(0);
+                    Ok(ExitCode::SUCCESS)
                 }
                 Err(e) => {
                     eprintln!("reconcile-client-metadata: {e:?}");
-                    std::process::exit(1);
+                    Ok(ExitCode::FAILURE)
                 }
             }
         }
     }
+}
+
+/// A verb's `i32` status as a process exit code; anything outside `0..=255` is a failure.
+fn exit_code(code: i32) -> ExitCode {
+    u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from)
 }
 
 /// Subcommands don't go through `app::run`'s JSON subscriber, so warnings from
@@ -296,18 +306,25 @@ fn init_cli_tracing() {
 }
 
 #[cfg(feature = "oauth-ory")]
-fn cli_oauth(cfg: &config::AppConfig, db: &db::DbPool) -> std::sync::Arc<backend::OAuthImpl> {
-    backend::build_oauth(cfg, db, &secrets::Secrets::single(&[]))
+fn cli_oauth(
+    cfg: &config::AppConfig,
+    db: &db::DbPool,
+) -> anyhow::Result<std::sync::Arc<backend::OAuthImpl>> {
+    Ok(backend::build_oauth(
+        cfg,
+        db,
+        &secrets::Secrets::single(&[]),
+    ))
 }
 
 #[cfg(feature = "oauth-native")]
-fn cli_oauth(cfg: &config::AppConfig, db: &db::DbPool) -> std::sync::Arc<backend::OAuthImpl> {
-    let cookie_secret = app::native_cookie_secret(cfg);
-    if let Err(msg) = app::check_native_oauth(cfg) {
-        eprintln!("config error: {msg}");
-        std::process::exit(1);
-    }
-    backend::build_oauth(cfg, db, &cookie_secret)
+fn cli_oauth(
+    cfg: &config::AppConfig,
+    db: &db::DbPool,
+) -> anyhow::Result<std::sync::Arc<backend::OAuthImpl>> {
+    let cookie_secret = app::native_cookie_secret(cfg)?;
+    app::check_native_oauth(cfg)?;
+    Ok(backend::build_oauth(cfg, db, &cookie_secret))
 }
 
 /// The logout tokens of the sessions a verb ends are signed with these keys.
@@ -323,18 +340,25 @@ async fn cli_load_signing_keys(oauth: &backend::OAuthImpl) {
 
 // Kratos ignores the cookie secret; resolving it here would add the server's boot checks to the CLI.
 #[cfg(feature = "identity-ory")]
-fn cli_identity(cfg: &config::AppConfig, db: &db::DbPool) -> std::sync::Arc<backend::IdentityImpl> {
-    backend::build_identity(cfg, db, &secrets::Secrets::single(&[]))
+fn cli_identity(
+    cfg: &config::AppConfig,
+    db: &db::DbPool,
+) -> anyhow::Result<std::sync::Arc<backend::IdentityImpl>> {
+    Ok(backend::build_identity(
+        cfg,
+        db,
+        &secrets::Secrets::single(&[]),
+    ))
 }
 
 #[cfg(feature = "identity-native")]
-fn cli_identity(cfg: &config::AppConfig, db: &db::DbPool) -> std::sync::Arc<backend::IdentityImpl> {
-    let cookie_secret = app::native_cookie_secret(cfg);
-    if let Err(msg) = app::check_native_identity(cfg) {
-        eprintln!("config error: {msg}");
-        std::process::exit(1);
-    }
-    backend::build_identity(cfg, db, &cookie_secret)
+fn cli_identity(
+    cfg: &config::AppConfig,
+    db: &db::DbPool,
+) -> anyhow::Result<std::sync::Arc<backend::IdentityImpl>> {
+    let cookie_secret = app::native_cookie_secret(cfg)?;
+    app::check_native_identity(cfg)?;
+    Ok(backend::build_identity(cfg, db, &cookie_secret))
 }
 
 /// Shared DB prologue for the DB-touching subcommands: pool init + ping, then migrations unless skipped.

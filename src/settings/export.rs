@@ -388,19 +388,22 @@ fn project_consents(sessions: Vec<ConsentSession>) -> Vec<Value> {
 
 /// Memberships with the row's own timestamps, without `added_by`. Uncapped.
 async fn memberships(db: &DbPool, identity_id: &str) -> anyhow::Result<Vec<Value>> {
-    let mut out = Vec::new();
-    for m in crate::orgs::db::list_memberships_limited(db, identity_id, i64::MAX).await? {
-        let row = crate::orgs::db::find_member(db, identity_id, &m.org_id).await?;
-        out.push(json!({
-            "org_id": m.org_id,
-            "slug": m.slug,
-            "name": m.name,
-            "role": m.role,
-            "added_at": row.as_ref().map(|r| &r.added_at),
-            "hidden_from_directory": row.as_ref().map(|r| r.hidden_from_directory != 0),
-        }));
-    }
-    Ok(out)
+    Ok(
+        crate::orgs::db::list_membership_rows(db, identity_id, i64::MAX)
+            .await?
+            .into_iter()
+            .map(|(m, o)| {
+                json!({
+                    "org_id": m.org_id,
+                    "slug": o.slug,
+                    "name": o.name,
+                    "role": m.role,
+                    "added_at": m.added_at,
+                    "hidden_from_directory": m.hidden_from_directory != 0,
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Every audit row naming the identity as actor, and every row naming it as
@@ -550,6 +553,40 @@ mod tests {
             success: 1,
             metadata: r#"{"k":"v"}"#.to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn memberships_export_rows_by_org_name_with_member_columns() {
+        use crate::orgs::{Role, db as orgs_db};
+        let db = crate::db::test_pool().await;
+        orgs_db::create_org(&db, "org-b", "beta", "beta", None)
+            .await
+            .unwrap();
+        orgs_db::create_org(&db, "org-a", "alpha", "Alpha", None)
+            .await
+            .unwrap();
+        for org in ["org-b", "org-a"] {
+            orgs_db::add_member_race_safe(&db, "ident-1", org, Role::Member)
+                .await
+                .unwrap();
+        }
+        orgs_db::set_member_hidden(&db, "org-b", "ident-1", true)
+            .await
+            .unwrap();
+        let mut added_at = HashMap::new();
+        for org in ["org-a", "org-b"] {
+            let row = orgs_db::find_member(&db, "ident-1", org).await.unwrap();
+            added_at.insert(org, row.unwrap().added_at);
+        }
+
+        let out = memberships(&db, "ident-1").await.unwrap();
+        let expected = vec![
+            json!({"org_id": "org-a", "slug": "alpha", "name": "Alpha", "role": "member",
+                "added_at": added_at["org-a"], "hidden_from_directory": false}),
+            json!({"org_id": "org-b", "slug": "beta", "name": "beta", "role": "member",
+                "added_at": added_at["org-b"], "hidden_from_directory": true}),
+        ];
+        assert_eq!(out, expected);
     }
 
     #[test]

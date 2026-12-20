@@ -144,6 +144,7 @@ async fn create_at(o: &NativeOAuth, client_id: &str, now: DateTime<Utc>) -> Devi
     create(&o.db, ISSUER, &client, &strings(&["openid"]), now)
         .await
         .unwrap()
+        .unwrap()
 }
 
 async fn poll_at(
@@ -159,10 +160,11 @@ async fn poll_at(
     poll(&o.db, &client, device_code, &[], &ttls, now)
         .await
         .unwrap()
+        .unwrap()
 }
 
-fn refusal(r: Result<DeviceAuthorization>) -> Refused {
-    *r.unwrap_err().downcast_ref::<Refused>().unwrap()
+fn refusal(r: Result<Result<DeviceAuthorization, Refused>>) -> Refused {
+    r.unwrap().unwrap_err()
 }
 
 #[test]
@@ -1014,6 +1016,7 @@ async fn concurrent_polls_of_an_approved_device_code_redeem_once_on_postgres() {
     for _ in 0..ROUNDS {
         let issued = create(&o.db, ISSUER, &client, &strings(OFFLINE), Utc::now())
             .await
+            .unwrap()
             .unwrap();
         approve_device(&o, &issued.device_code, &subject, OFFLINE).await;
         let now = Utc::now();
@@ -1026,7 +1029,7 @@ async fn concurrent_polls_of_an_approved_device_code_redeem_once_on_postgres() {
         );
         let won = [ra, rb]
             .into_iter()
-            .filter(|r| matches!(r, Ok(Polled::Issued(_))))
+            .filter(|r| matches!(r, Ok(Ok(Polled::Issued(_)))))
             .count();
         wins.push(won);
     }

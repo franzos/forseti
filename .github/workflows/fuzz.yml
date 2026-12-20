@@ -21,7 +21,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [return_to, client_ip, signed_cookie, csrf, locale, yaml, format]
+        target: [return_to, client_ip, signed_cookie, csrf, locale, yaml, format, hook_body]
+        include:
+          # A short template can run for seconds; a hook_body timeout is known, not a finding.
+          - target: hook_body
+            timeout: 10
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
@@ -34,7 +38,7 @@ jobs:
           workspaces: fuzz
       - run: cargo install cargo-fuzz --locked --version 0.13.2
       - name: Fuzz for 15 minutes
-        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=900 -timeout=30
+        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=900 -timeout=${{ matrix.timeout || 30 }}
       - name: Upload crash artifacts
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

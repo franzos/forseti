@@ -465,27 +465,25 @@ async fn discovery(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
+/// `max-age` is [`super::JWKS_MAX_AGE_SECS`].
+const JWKS_CACHE_CONTROL: &str = "public, max-age=300";
+
 async fn jwks(State(state): State<AppState>) -> Response {
-    let keys = match state.oauth.published_keys().await {
-        Ok(keys) => keys,
+    let doc = match state.oauth.published_jwks().await {
+        Ok(doc) => doc,
         Err(e) => {
             tracing::error!(error = ?e, "oauth signing keys unavailable");
             return (StatusCode::SERVICE_UNAVAILABLE, "signing keys unavailable").into_response();
         }
     };
-    let body = serde_json::json!({ "keys": keys.public_jwks() });
     (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "application/json"),
             (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
-            // Same as Hydra's JWKS through the front proxy: a rotation is visible at once.
-            (
-                header::CACHE_CONTROL,
-                "private, no-cache, no-store, must-revalidate",
-            ),
+            (header::CACHE_CONTROL, JWKS_CACHE_CONTROL),
         ],
-        body.to_string(),
+        doc.body.to_string(),
     )
         .into_response()
 }
@@ -621,6 +619,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_jwks_route_is_cacheable_for_its_max_age() {
+        assert_eq!(
+            super::JWKS_CACHE_CONTROL,
+            format!("public, max-age={}", crate::oauth_native::JWKS_MAX_AGE_SECS)
+        );
+        let (app, _) = app().await;
+        let (headers, _) = get(&app, "/.well-known/jwks.json").await;
+        assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=300");
+        for path in [
+            "/.well-known/openid-configuration",
+            "/.well-known/oauth-authorization-server",
+        ] {
+            let (headers, _) = get(&app, path).await;
+            assert!(headers.get(header::CACHE_CONTROL).is_none(), "{path}");
+        }
+    }
+
+    #[tokio::test]
     async fn the_jwks_route_serves_a_key_rotated_by_another_instance() {
         let (app, state) = app().await;
         let elsewhere = crate::oauth_native::NativeOAuth::new(
@@ -642,8 +658,8 @@ mod tests {
         kids.sort_unstable();
         let rsa = state.oauth.keys().unwrap().signing().kid.clone();
         let mut want = vec![
-            rotated.active.as_str(),
-            rotated.retired.as_str(),
+            rotated.pending.as_str(),
+            rotated.current.as_str(),
             rsa.as_str(),
         ];
         want.sort_unstable();

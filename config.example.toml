@@ -357,11 +357,8 @@ support_email = "support@example.com"
 # sec-fetch-dest, sec-fetch-mode, sec-fetch-site, sec-fetch-user,
 # true-client-ip, user-agent).
 # `code_passwordless_enabled`: native build only. Sign-in by a code mailed to a
-# verified address. Default false.
-# `code_mfa_enabled`: native build only. A code mailed to a verified address
-# counts as a second factor, so every identity with a verified address steps up
-# to AAL2 after signing in, and `/admin` access can rest on control of the
-# mailbox. Default false.
+# verified address, an AAL1 method; a mailed code never counts as a second
+# factor. Default false.
 # [identity]
 # unverified_ttl_days = 7
 # privileged_session_minutes = 15
@@ -375,7 +372,6 @@ support_email = "support@example.com"
 # mail_template_dir = "/etc/forseti/mail"
 # hook_header_allowlist = ["accept-language", "user-agent"]
 # code_passwordless_enabled = false
-# code_mfa_enabled = false
 #
 # Upstream sign-in providers, native build only, at most 16. `id` (A-Z, a-z,
 # 0-9, `.`, `_`, `-`; unique ignoring case) names the provider in the redirect

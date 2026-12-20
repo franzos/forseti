@@ -1,6 +1,7 @@
 //! OAuth client registrations in `oauth_clients`, read and written in the shape Hydra's admin API
 //! uses, and client authentication for the token endpoint.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
@@ -573,6 +574,23 @@ pub(crate) async fn get(db: &DbPool, id: &str) -> Result<Option<OAuthClient>> {
     fetch_row(db, id).await?.map(from_row).transpose()
 }
 
+/// The clients among `ids` that exist, by id.
+pub(crate) async fn get_many(db: &DbPool, ids: &[String]) -> Result<HashMap<String, OAuthClient>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids = ids.to_vec();
+    let rows = db_interact!(db, |c| {
+        oauth_clients::table
+            .filter(oauth_clients::client_id.eq_any(ids))
+            .select(Row::as_select())
+            .load::<Row>(c)
+    })?;
+    rows.into_iter()
+        .map(|row| Ok((row.client_id.clone(), from_row(row)?)))
+        .collect()
+}
+
 async fn get_written(db: &DbPool, id: &str, secret: Option<String>) -> Result<OAuthClient> {
     let mut client = get(db, id).await?.ok_or(ClientError::NotFound)?;
     client.client_secret = secret;
@@ -898,6 +916,21 @@ mod tests {
         let secret = created.client_secret.as_deref().unwrap();
         assert!(basic(&db, FIXTURE_ID, secret).await.is_ok());
         assert!(basic(&db, FIXTURE_ID, "wrong").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn get_many_returns_the_existing_clients_by_id() {
+        let db = test_pool().await;
+        for id in ["a", "b"] {
+            create(&db, &permits(), client(id, "none")).await.unwrap();
+        }
+        assert!(get_many(&db, &[]).await.unwrap().is_empty());
+        let ids = ["a", "b", "missing"].map(String::from);
+        let found = get_many(&db, &ids).await.unwrap();
+        assert_eq!(found.len(), 2);
+        for id in ["a", "b"] {
+            assert_eq!(found[id], get(&db, id).await.unwrap().unwrap());
+        }
     }
 
     #[tokio::test]

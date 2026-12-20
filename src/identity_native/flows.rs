@@ -560,12 +560,10 @@ struct Person {
     password: bool,
     /// Providers the identity is linked to, configured or not.
     links: std::collections::BTreeSet<String>,
-    verified: bool,
-    code_mfa: bool,
 }
 
 impl Person {
-    fn of(identity: &Identity, code_mfa: bool) -> Self {
+    fn of(identity: &Identity) -> Self {
         let traits = identity.traits.as_ref();
         let text = |ptr: &str| {
             traits
@@ -590,26 +588,12 @@ impl Person {
             lookup: has("lookup_secret"),
             password: has("password"),
             links: crate::settings::linked_providers::linked_provider_ids(identity),
-            verified: identity
-                .verifiable_addresses
-                .as_deref()
-                .is_some_and(|a| a.iter().any(|a| a.verified)),
-            code_mfa,
         }
     }
 
-    /// TOTP or a security key: what lookup codes need.
-    fn credential_second_factor(&self) -> bool {
-        self.totp || self.key
-    }
-
-    /// Whether the identity's sessions need AAL2.
+    /// TOTP or a security key: the identity's sessions need AAL2, and lookup codes need one.
     fn second_factor(&self) -> bool {
-        store::keys::second_factor_available(
-            self.credential_second_factor(),
-            self.verified,
-            self.code_mfa,
-        )
+        self.totp || self.key
     }
 }
 
@@ -656,14 +640,14 @@ async fn dispatch(backend: &NativeBackend, kind: FlowKind, s: Submission<'_>) ->
         FlowKind::Login | FlowKind::Registration | FlowKind::Settings
     );
     if upstream_kind && upstream::is_upstream_submit(s.form) {
-        return upstream::start(backend, kind, s).await;
+        return Box::pin(upstream::start(backend, kind, s)).await;
     }
     match kind {
-        FlowKind::Login => login::submit(backend, s).await,
-        FlowKind::Registration => registration::submit(backend, s).await,
-        FlowKind::Verification => verification::submit(backend, s).await,
-        FlowKind::Recovery => recovery::submit(backend, s).await,
-        FlowKind::Settings => settings::submit(backend, s).await,
+        FlowKind::Login => Box::pin(login::submit(backend, s)).await,
+        FlowKind::Registration => Box::pin(registration::submit(backend, s)).await,
+        FlowKind::Verification => Box::pin(verification::submit(backend, s)).await,
+        FlowKind::Recovery => Box::pin(recovery::submit(backend, s)).await,
+        FlowKind::Settings => Box::pin(settings::submit(backend, s)).await,
     }
 }
 
@@ -797,7 +781,7 @@ impl NativeBackend {
         };
         let has_totp = store::get(&self.db, &session.identity_id)
             .await?
-            .is_some_and(|i| Person::of(&i, self.settings.code_mfa_enabled).totp);
+            .is_some_and(|i| Person::of(&i).totp);
         if !has_totp {
             self.mint_pending_totp(&mut rec);
             // A concurrent change keeps its own state; the document mints a secret if none is stored.
@@ -880,7 +864,7 @@ impl NativeBackend {
             None => Some(sign_in_for(FlowKind::Verification, id)),
             Some((session, identity))
                 if rec.row.identity_id.as_deref() == Some(identity.id.as_str())
-                    && Person::of(&identity, self.settings.code_mfa_enabled).second_factor()
+                    && Person::of(&identity).second_factor()
                     && session.aal != "aal2" =>
             {
                 Some(step_up_for(FlowKind::Verification, id))
@@ -993,9 +977,7 @@ impl NativeBackend {
                         crate::web::urlencode(target)
                     )));
                 };
-                if Person::of(identity, self.settings.code_mfa_enabled).second_factor()
-                    && s.aal != "aal2"
-                {
+                if Person::of(identity).second_factor() && s.aal != "aal2" {
                     return Ok(InitOutcome::Redirect(crate::auth::aal2_step_up_url(target)));
                 }
                 let created = self
@@ -1011,14 +993,11 @@ impl NativeBackend {
         })
     }
 
-    /// A login flow waiting for the code it mailed, as the first factor or the second.
+    /// A sign-in flow waiting for the code it mailed.
     fn code_entry(&self, row: &FlowRow) -> bool {
-        let enabled = if row.requested_aal.as_deref() == Some("aal2") {
-            self.settings.code_mfa_enabled
-        } else {
-            self.settings.code_passwordless_enabled
-        };
-        enabled && row.state == "sent_email"
+        self.settings.code_passwordless_enabled
+            && row.requested_aal.as_deref() != Some("aal2")
+            && row.state == "sent_email"
     }
 
     /// Where a submit on `rec` goes when the browser holding `cookie` is already signed in:
@@ -1060,9 +1039,7 @@ impl NativeBackend {
                 {
                     return Ok(Checked::Foreign);
                 }
-                if Person::of(&identity, self.settings.code_mfa_enabled).second_factor()
-                    && session.aal != "aal2"
-                {
+                if Person::of(&identity).second_factor() && session.aal != "aal2" {
                     return Ok(Checked::Aal2Required);
                 }
                 Ok(Checked::Ok(Box::new((rec, Some(session)))))
@@ -1076,9 +1053,7 @@ impl NativeBackend {
                 if rec.row.identity_id.as_deref() != Some(identity.id.as_str()) {
                     return Ok(Checked::Foreign);
                 }
-                if Person::of(&identity, self.settings.code_mfa_enabled).second_factor()
-                    && session.aal != "aal2"
-                {
+                if Person::of(&identity).second_factor() && session.aal != "aal2" {
                     return Ok(Checked::Aal2Required);
                 }
                 Ok(Checked::Ok(Box::new((rec, Some(session)))))
@@ -1195,9 +1170,7 @@ impl NativeBackend {
             .ok_or_else(|| anyhow!("identity_flows.kind {:?} is unknown", rec.row.kind))?;
         let csrf = self.csrf_token_of(cookie).unwrap_or_default();
         let person = match &rec.row.identity_id {
-            Some(id) => store::get(&self.db, id)
-                .await?
-                .map(|i| Person::of(&i, self.settings.code_mfa_enabled)),
+            Some(id) => store::get(&self.db, id).await?.map(|i| Person::of(&i)),
             None => None,
         };
         let person = person.unwrap_or(Person {
@@ -1210,8 +1183,6 @@ impl NativeBackend {
             lookup: false,
             password: false,
             links: std::collections::BTreeSet::new(),
-            verified: false,
-            code_mfa: false,
         });
         let current_password = match (kind, &rec.row.identity_id) {
             (FlowKind::Settings, Some(id)) => {
@@ -1312,9 +1283,8 @@ impl NativeBackend {
             FlowKind::Login if row.requested_aal.as_deref() == Some("aal2") => {
                 ui::Screen::Login(ui::Login::SecondFactor {
                     totp: person.totp,
-                    lookup: person.lookup && person.credential_second_factor(),
+                    lookup: person.lookup && person.second_factor(),
                     key: offered.key.as_deref(),
-                    code: (person.code_mfa && person.verified).then_some(person.email.as_str()),
                 })
             }
             FlowKind::Login => ui::Screen::Login(ui::Login::Password {
@@ -1348,7 +1318,7 @@ impl NativeBackend {
                     None => ui::Totp::Enrolled,
                 };
                 let lookup = match &ctx.lookup_codes {
-                    _ if !person.credential_second_factor() => ui::Lookup::Unavailable,
+                    _ if !person.second_factor() => ui::Lookup::Unavailable,
                     Some(_) => ui::Lookup::Generated(&shown_codes),
                     None if person.lookup => ui::Lookup::Confirmed,
                     None => ui::Lookup::Offer,

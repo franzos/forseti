@@ -532,7 +532,6 @@ mod tests {
             delivered_at: None,
             kind: "hook".into(),
             method: Some("POST".into()),
-            headers: None,
             hook_ref: None,
         };
         assert_eq!(

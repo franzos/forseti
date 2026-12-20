@@ -1,7 +1,7 @@
 //! Hourly cleanup of authorization requests, login sessions, codes, refresh tokens, grants,
 //! revoked access tokens, device authorizations, logout requests, retired signing keys and
-//! consumed assertion `jti`s, and a reload of the signing keys. The active signing key is never
-//! deleted here.
+//! consumed assertion `jti`s, promotion of due pending signing keys, and a reload of the signing
+//! keys. The active signing key is never deleted here.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,6 +24,9 @@ use crate::schema::{
 const FIRST_RUN_DELAY: Duration = Duration::from_secs(60);
 /// How often maintenance runs; each run reloads the signing keys.
 pub(crate) const INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How often the stored `kid`s are compared with the loaded ones, so a rotated key is loaded well
+/// before it starts signing.
+const KEY_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Authorization requests, login sessions, device authorizations, logout requests and one-off
 /// grants stay this long past expiry or handling.
@@ -53,7 +56,8 @@ pub(crate) struct Pruned {
     pub assertion_jtis: usize,
 }
 
-/// Run [`prune`] and reload the signing keys a minute after boot, then hourly, until `shutdown`.
+/// Run [`prune`], promote due pending keys and reload the signing keys a minute after boot, then
+/// hourly, and check the stored `kid`s every [`KEY_CHECK_INTERVAL`], until `shutdown`.
 pub(crate) fn spawn(
     oauth: Arc<NativeOAuth>,
     shutdown: CancellationToken,
@@ -62,10 +66,25 @@ pub(crate) fn spawn(
         let mut ticker =
             tokio::time::interval_at(tokio::time::Instant::now() + FIRST_RUN_DELAY, INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut key_check = tokio::time::interval_at(
+            tokio::time::Instant::now() + KEY_CHECK_INTERVAL,
+            KEY_CHECK_INTERVAL,
+        );
+        key_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => break,
+                _ = key_check.tick() => {
+                    if let Err(e) = oauth.published_jwks().await {
+                        tracing::warn!(error = %e, "oauth maintenance: signing key check failed");
+                    }
+                }
                 _ = ticker.tick() => {
+                    match keys::promote(&oauth.db, Utc::now()).await {
+                        Ok(0) => {}
+                        Ok(n) => tracing::info!(promoted = n, "oauth maintenance: pending signing keys made active"),
+                        Err(e) => tracing::warn!(error = %e, "oauth maintenance: signing key promotion failed"),
+                    }
                     let retired_key_grace = oauth.lifetimes.retired_key_grace();
                     match prune(&oauth.db, Utc::now(), retired_key_grace).await {
                         Ok(p) => tracing::debug!(

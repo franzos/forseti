@@ -183,24 +183,24 @@ async fn insert(db: &DbPool, row: NewDevice, now: &str) -> Result<Result<bool, D
 }
 
 /// RFC 8628 section 3.1 for an authenticated `client`: the device grant registered, `scope`
-/// within the client's, as at the authorization endpoint. A refusal is a [`Refused`].
+/// within the client's, as at the authorization endpoint.
 pub(super) async fn create(
     db: &DbPool,
     issuer: &str,
     client: &OAuthClient,
     scope: &[String],
     now: DateTime<Utc>,
-) -> Result<DeviceAuthorization> {
+) -> Result<Result<DeviceAuthorization, Refused>> {
     let client_id = client
         .client_id
         .clone()
         .context("OAuth client without an id")?;
     if !token_endpoint::allows_grant(client, DEVICE_CODE_GRANT) {
-        return Err(Refused::UnauthorizedClient.into());
+        return Ok(Err(Refused::UnauthorizedClient));
     }
     let allowed = space_list(client.scope.as_deref());
     if !scope.iter().all(|s| allowed.contains(s)) {
-        return Err(Refused::InvalidScope.into());
+        return Ok(Err(Refused::InvalidScope));
     }
     let device_code = random_token();
     let now_s = rfc3339(now);
@@ -219,7 +219,7 @@ pub(super) async fn create(
         };
         match insert(db, row, &now_s).await? {
             Ok(true) => {
-                return Ok(DeviceAuthorization {
+                return Ok(Ok(DeviceAuthorization {
                     device_code,
                     verification_uri_complete: Some(format!(
                         "{verification_uri}?user_code={user_code}"
@@ -228,9 +228,9 @@ pub(super) async fn create(
                     verification_uri,
                     expires_in: DEVICE_CODE_TTL_SECS,
                     interval: i64::from(INTERVAL_SECS),
-                });
+                }));
             }
-            Ok(false) => return Err(Refused::TooManyPending.into()),
+            Ok(false) => return Ok(Err(Refused::TooManyPending)),
             Err(DieselError::DatabaseError(DatabaseErrorKind::UniqueViolation, _)) => {}
             Err(e) => return Err(e).context("store a device authorization"),
         }
@@ -265,7 +265,7 @@ impl Polled {
 }
 
 /// Polls `device_code` for the authenticated `client`. An unknown or foreign code, or an approved
-/// one whose code cannot be redeemed, is `invalid_grant` ([`Invalid`]). An undecided one polled
+/// one whose code cannot be redeemed, is [`Invalid`]. An undecided one polled
 /// sooner than its interval after the previous poll answers `slow_down` and raises the interval.
 pub(super) async fn poll(
     db: &DbPool,
@@ -274,7 +274,7 @@ pub(super) async fn poll(
     resource: &[String],
     ttls: &TokenTtls,
     now: DateTime<Utc>,
-) -> Result<Polled> {
+) -> Result<Result<Polled, Invalid>> {
     let client_id = client
         .client_id
         .as_deref()
@@ -289,17 +289,18 @@ pub(super) async fn poll(
                 .first(c)
                 .optional()
         })?
-    }
-    .filter(|r| r.client_id == client_id)
-    .ok_or(Invalid::Grant)?;
+    };
+    let Some(row) = row.filter(|r| r.client_id == client_id) else {
+        return Ok(Err(Invalid::Grant));
+    };
     if row.expires_at <= rfc3339(now) {
-        return Ok(Polled::Expired);
+        return Ok(Ok(Polled::Expired));
     }
     match row.status.as_str() {
-        DENIED => Ok(Polled::Denied),
+        DENIED => Ok(Ok(Polled::Denied)),
         APPROVED => {
             let refresh_allowed = token_endpoint::allows_grant(client, REFRESH_TOKEN);
-            let issued = tokens::redeem_device_code(
+            let redeemed = tokens::redeem_device_code(
                 db,
                 client_id,
                 &hash,
@@ -309,10 +310,10 @@ pub(super) async fn poll(
                 now,
             )
             .await?;
-            Ok(Polled::Issued(Box::new(issued)))
+            Ok(redeemed.map(|issued| Polled::Issued(Box::new(issued))))
         }
-        PENDING | ACCEPTED => throttle(db, hash, row, now).await,
-        _ => Err(Invalid::Grant.into()),
+        PENDING | ACCEPTED => throttle(db, hash, row, now).await.map(Ok),
+        _ => Ok(Err(Invalid::Grant)),
     }
 }
 
@@ -379,7 +380,7 @@ pub(super) async fn authorize(
     let scope = space_list(form.get("scope"));
     let client_id = client.client_id.as_deref().unwrap_or_default();
     match create(&oauth.db, &oauth.issuer, &client, &scope, Utc::now()).await {
-        Ok(a) => (
+        Ok(Ok(a)) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
             json!({
@@ -393,16 +394,14 @@ pub(super) async fn authorize(
             .to_string(),
         )
             .into_response(),
-        Err(e) => match e.downcast_ref::<Refused>() {
-            Some(r) => {
-                tracing::info!(client_id, error = %r, "oauth device authorization refused");
-                r.response()
-            }
-            None => {
-                tracing::error!(error = ?e, client_id, "oauth device authorization failed");
-                server_error()
-            }
-        },
+        Ok(Err(r)) => {
+            tracing::info!(client_id, error = %r, "oauth device authorization refused");
+            r.response()
+        }
+        Err(e) => {
+            tracing::error!(error = ?e, client_id, "oauth device authorization failed");
+            server_error()
+        }
     }
 }
 
@@ -428,7 +427,7 @@ pub(super) async fn start(
 ) -> Result<DeviceAuthorization> {
     let client = authenticate_basic(oauth, client_id, client_secret).await?;
     let scope = space_list(Some(scope));
-    create(&oauth.db, &oauth.issuer, &client, &scope, Utc::now()).await
+    Ok(create(&oauth.db, &oauth.issuer, &client, &scope, Utc::now()).await??)
 }
 
 /// [`poll`] in process, with the token response minted. A refused client, grant type or code is
@@ -451,10 +450,8 @@ pub(super) async fn poll_token(
     let ttls = oauth
         .lifetimes
         .for_client(&client, GrantKind::DeviceAuthorization);
-    let polled = match poll(&oauth.db, &client, device_code, &[], &ttls, now).await {
-        Ok(polled) => polled,
-        Err(e) if e.downcast_ref::<Invalid>().is_some() => return Ok(DeviceTokenOutcome::Expired),
-        Err(e) => return Err(e),
+    let Ok(polled) = poll(&oauth.db, &client, device_code, &[], &ttls, now).await? else {
+        return Ok(DeviceTokenOutcome::Expired);
     };
     Ok(match polled {
         Polled::Pending => DeviceTokenOutcome::Pending,

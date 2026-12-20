@@ -157,7 +157,7 @@ fn on_eval_thread(f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
 }
 
 /// The boot check: [`evaluate`] on an evaluation thread, without a timeout or a [`RUNNING`] permit.
-pub(super) fn check(source: &str, ctx: Value) -> Result<Rendered, String> {
+pub(crate) fn check(source: &str, ctx: Value) -> Result<Rendered, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     let source = source.to_string();
     on_eval_thread(move || drop(tx.send(evaluate(&source, &ctx))))
@@ -166,7 +166,7 @@ pub(super) fn check(source: &str, ctx: Value) -> Result<Rendered, String> {
         .map_err(|_| "the evaluation panicked".to_string())?
 }
 
-/// [`evaluate`] on an evaluation thread, abandoned after [`TIMEOUT`], refused without a permit.
+/// [`evaluate`] on an evaluation thread; waiting for a permit and evaluating share [`TIMEOUT`].
 pub(super) async fn render(source: Arc<str>, ctx: Value) -> anyhow::Result<Rendered> {
     render_within(source, ctx, TIMEOUT, &RUNNING).await
 }
@@ -177,16 +177,18 @@ async fn render_within(
     timeout: Duration,
     running: &Arc<Semaphore>,
 ) -> anyhow::Result<Rendered> {
-    let permit = running
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| anyhow!("every hook body evaluation slot is busy"))?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let Ok(permit) = tokio::time::timeout_at(deadline, running.clone().acquire_owned()).await
+    else {
+        bail!("no hook body evaluation slot was free within {timeout:?}");
+    };
+    let permit = permit?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     on_eval_thread(move || {
         let _permit = permit;
         drop(tx.send(evaluate(&source, &ctx)));
     })?;
-    match tokio::time::timeout(timeout, rx).await {
+    match tokio::time::timeout_at(deadline, rx).await {
         Err(_) => bail!("the body template ran longer than {timeout:?}"),
         Ok(Err(_)) => bail!("the body template panicked"),
         Ok(Ok(rendered)) => rendered.map_err(|e| anyhow!("the body template failed: {e}")),
@@ -350,7 +352,7 @@ mod tests {
     async fn an_abandoned_evaluation_holds_its_slot_until_it_ends() {
         let running = Arc::new(Semaphore::new(1));
         let slow = "function(ctx) std.length(std.makeArray(500000, function(i) i * 2))";
-        let quick = || render_within(Arc::from("{}"), json!({}), TIMEOUT, &running);
+        let quick = |timeout| render_within(Arc::from("{}"), json!({}), timeout, &running);
         let err = render_within(
             Arc::from(slow),
             json!({}),
@@ -361,8 +363,11 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("ran longer"), "{err}");
         assert_eq!(
-            quick().await.unwrap_err().to_string(),
-            "every hook body evaluation slot is busy"
+            quick(Duration::from_millis(1))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "no hook body evaluation slot was free within 1ms"
         );
         let freed = tokio::time::timeout(Duration::from_secs(60), async {
             while running.available_permits() == 0 {
@@ -371,7 +376,19 @@ mod tests {
         })
         .await;
         assert!(freed.is_ok(), "the slot was never released");
-        assert_eq!(quick().await.unwrap(), Rendered::Body("{}".into()));
+        assert_eq!(quick(TIMEOUT).await.unwrap(), Rendered::Body("{}".into()));
+    }
+
+    #[tokio::test]
+    async fn a_render_waits_for_a_slot_to_free() {
+        let running = Arc::new(Semaphore::new(1));
+        let held = running.clone().acquire_owned().await.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(held);
+        });
+        let rendered = render_within(Arc::from("{}"), json!({}), TIMEOUT, &running).await;
+        assert_eq!(rendered.unwrap(), Rendered::Body("{}".into()));
     }
 
     #[test]

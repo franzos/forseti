@@ -187,10 +187,12 @@ Defaulting to sqlite-next-to-the-binary is deliberate: clone, run, get a working
 
 - Webhook delivery: every instance runs its own outbox worker. Rows are claimed with a short lease before sending, so each row is delivered by exactly one worker; extra instances add polling, not duplicate deliveries.
 - Rate limits: the per-IP and global buckets are in-memory, per instance. Behind a load balancer the effective limit is roughly the configured value times the instance count; size the configured limits with that in mind.
-- Logo cache: each instance caches served org logos independently. After a logo is replaced or removed, the instance that handled the change drops its cached copy immediately; other instances may serve the previous version until the entry is evicted under cache pressure or the process restarts.
+- Logo cache: each instance caches served org and client logos independently, up to 64 MiB, and keeps each entry for 60 seconds. After a logo is replaced or removed, the instance that handled the change drops its cached copy immediately; the others pick up the change within a minute.
 - Domain-challenge email cooldown: the one-hour cooldown between ownership-challenge emails to a domain is tracked per instance, so N instances can send up to N challenge emails per domain per hour.
 
 Migrations run on startup by default (`FORSETI_DATABASE__SKIP_MIGRATIONS=1` to opt out). The two backends carry parallel SQL files under `migrations/{sqlite,postgres}/`.
+
+**Upgrading with a large audit table on Postgres.** Migration `20261219000000_audit_org_target_indexes` builds two indexes on `audit_events` with a plain `CREATE INDEX`, which blocks writes to that table until the build finishes. Requests that write an audit event wait for it, so on a table with millions of rows run the upgrade in a quiet window, or prune old rows with `forseti audit-prune` first. Sqlite holds its single write lock for the build either way.
 
 The playground compose file ships a dedicated `forseti-postgres` sidecar on `127.0.0.1:5450` (separate from the Kratos/Hydra postgres, per the design's schema-isolation goal). Smoke-boot the Postgres path with:
 
@@ -312,7 +314,7 @@ offline        = "Stay signed in by issuing refresh tokens"
 
 ### `[oauth]` — built-in server rate limits
 
-Read only by the built-in OAuth server (`oauth-native`); the Hydra build ignores them. Each applies per client IP to the token, device authorization, revocation, introspection, userinfo and JWKS endpoints, one bucket per endpoint (see [Rate limits](./operator-guide-native-oauth.md#rate-limits)).
+Read only by the built-in OAuth server (`oauth-native`); the Hydra build ignores them and logs `[oauth].<key> has no effect on this build` at boot for each one set. Each applies per client IP to the token, device authorization, revocation, introspection, userinfo and JWKS endpoints, one bucket per endpoint (see [Rate limits](./operator-guide-native-oauth.md#rate-limits)).
 
 | Key                     | Type | Default | Description                                                                 |
 |-------------------------|------|---------|-----------------------------------------------------------------------------|
@@ -321,7 +323,7 @@ Read only by the built-in OAuth server (`oauth-native`); the Hydra build ignores
 
 ### `[oauth]` — built-in server assertions
 
-Read only by the built-in OAuth server (`oauth-native`); the Hydra build ignores it (see [Trusted issuers and the JWT bearer grant](./operator-guide-native-oauth.md#trusted-issuers-and-the-jwt-bearer-grant)).
+Read only by the built-in OAuth server (`oauth-native`); the Hydra build ignores it and logs `[oauth].<key> has no effect on this build` at boot when it's set (see [Trusted issuers and the JWT bearer grant](./operator-guide-native-oauth.md#trusted-issuers-and-the-jwt-bearer-grant)).
 
 | Key                                 | Type | Default | Description                                                                                                                              |
 |-------------------------------------|------|---------|------------------------------------------------------------------------------------------------------------------------------------------|
@@ -756,7 +758,7 @@ The internal listener does not mount `/readyz` or `/healthz`; those stay on the 
 
 Default-org membership used to be driven by a second `web_hook` on the registration flow. That endpoint is gone — Forseti now applies the Default floor **lazily, in the `auto_join_default_org` middleware**, on the user's first authenticated request. No webhook wiring is required for org membership; only audit needs the webhook.
 
-The Default org is a floor, not a permanent auto-join: a user is a member of it only while they hold no other org (allowlisted operators are always in it, as owner). The lazy check is one capped lookup that returns whether the identity is already in Default and how many non-default orgs it holds; when the floor is missing it runs a serialized transaction that inserts the Default row (owner for an allowlisted email, member for a non-default-less non-allowlisted one). Joining any other org drops the floor; leaving one's last other org restores it. See [organizations internals](./dev/organizations-internals.md#membership-the-default-floor-and-the-three-join-doors).
+The Default org is a floor, not a permanent auto-join: a user is a member of it only while they hold no other org (allowlisted operators are always in it, as owner). The lazy check is one capped lookup that returns whether the identity is already in Default and how many non-default orgs it holds; when the floor is missing it runs a serialized transaction that inserts the Default row (owner for an allowlisted email, member for a non-default-less non-allowlisted one). Joining any other org drops the floor; leaving one's last other org restores it. Each instance runs the check at most once a minute per identity, so a user removed from Default while holding no other org, or whose last org is deleted, is back in Default within a minute. See [organizations internals](./dev/organizations-internals.md#membership-the-default-floor-and-the-three-join-doors).
 
 The `audit_metadata` column is operator-readable but goes through a `SafeMetadata` newtype that refuses sensitive-looking keys (`password`, `secret`, `token`, `cookie`, `authorization`, `otp`, `recovery`). Debug builds panic on offending keys; release builds drop them and `warn!` so a stray credential never reaches disk silently.
 
@@ -866,7 +868,7 @@ A host has to identify itself to the resolver before it can resolve anything.
 
 **Revoking** a host: **Admin → Hosts → the host → Revoke** (`/admin/hosts/{id}/revoke`). The host can no longer resolve anything. Use this when you're decommissioning a box.
 
-**`force_mfa` is enforced on the PAM device-auth login path.** The enroll form captures a `force_mfa` flag against the host, and it's a real control on the [interactive PAM login](#enabling-pam-login-device-auth) — it does *not* gate the NSS resolver (resolving an already-provisioned account is never MFA-gated). For a `force_mfa` host, Forseti only tells the host `approved` when the approving session is a fresh AAL2 login: the id_token's `acr` must be `aal2`, its `amr` must carry a real second factor (TOTP, WebAuthn, a recovery code, or an emailed code used as the second factor — a password alone never counts), and its `auth_time` must fall within `mfa_auth_time_window_secs` (default 300s) so an hours-old MFA can't unlock a login. Forseti also suppresses the one-click `verification_uri_complete` link for these hosts, so the human has to type the user code by hand.
+**`force_mfa` is enforced on the PAM device-auth login path.** The enroll form captures a `force_mfa` flag against the host, and it's a real control on the [interactive PAM login](#enabling-pam-login-device-auth) — it does *not* gate the NSS resolver (resolving an already-provisioned account is never MFA-gated). For a `force_mfa` host, Forseti only tells the host `approved` when the approving session is a fresh AAL2 login: the id_token's `acr` must be `aal2`, its `amr` must carry a real second factor (TOTP, WebAuthn, a recovery code, or, on the Kratos build only, an emailed code used as the second factor — a password alone never counts), and its `auth_time` must fall within `mfa_auth_time_window_secs` (default 300s) so an hours-old MFA can't unlock a login. Forseti also suppresses the one-click `verification_uri_complete` link for these hosts, so the human has to type the user code by hand.
 
 ### Provisioning an account
 

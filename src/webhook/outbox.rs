@@ -74,7 +74,6 @@ pub struct OutboxRow {
     pub delivered_at: Option<String>,
     pub kind: String,
     pub method: Option<String>,
-    pub headers: Option<String>,
     pub hook_ref: Option<String>,
 }
 
@@ -362,8 +361,6 @@ pub(crate) struct NewHookRow {
     pub(crate) trigger_id: String,
     pub(crate) url: String,
     pub(crate) method: String,
-    /// The configured static headers as a JSON object; never auth secrets.
-    pub(crate) headers: String,
     pub(crate) hook_ref: String,
     pub(crate) body: String,
 }
@@ -387,7 +384,6 @@ pub(crate) async fn insert_hook(db: &DbPool, hook: NewHookRow) -> anyhow::Result
                 webhook_outbox::created_at.eq(&now),
                 webhook_outbox::kind.eq(kind::HOOK),
                 webhook_outbox::method.eq(&hook.method),
-                webhook_outbox::headers.eq(&hook.headers),
                 webhook_outbox::hook_ref.eq(&hook.hook_ref),
             ))
             .execute(conn)
@@ -420,7 +416,6 @@ pub(crate) async fn insert_test_hook_row(
                     webhook_outbox::created_at.eq("2000-01-01T00:00:00.000000+00:00"),
                     webhook_outbox::kind.eq(kind::HOOK),
                     webhook_outbox::method.eq("POST"),
-                    webhook_outbox::headers.eq("{}"),
                     webhook_outbox::hook_ref.eq("ref"),
                 ))
                 .execute(conn)
@@ -488,7 +483,7 @@ mod tests {
         let row = find_by_id(&db, &ids[0]).await.unwrap().unwrap();
         assert_eq!(row.kind, kind::SET);
         assert_eq!(row.client_id.as_deref(), Some("rp"));
-        assert_eq!((row.method, row.headers, row.hook_ref), (None, None, None));
+        assert_eq!((row.method, row.hook_ref), (None, None));
     }
     use crate::config::WebhookSigningAlg;
 

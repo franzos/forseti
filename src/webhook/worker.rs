@@ -23,9 +23,16 @@ use crate::schema::webhook_outbox;
 
 use super::outbox::{OutboxRow, kind, reconcile_pending, state};
 
-/// The auth headers of the configured hook a queued row's `hook_ref` names, or `None` when no
+/// The headers a queued hook call sends, from the hook's current config.
+pub struct HookTarget {
+    /// Configured static headers.
+    pub headers: Vec<(String, String)>,
+    pub auth: HeaderMap,
+}
+
+/// The [`HookTarget`] of the configured hook a queued row's `hook_ref` names, or `None` when no
 /// hook has that ref.
-pub type HookAuth = Arc<dyn Fn(&str) -> Option<HeaderMap> + Send + Sync>;
+pub type HookResolver = Arc<dyn Fn(&str) -> Option<HookTarget> + Send + Sync>;
 
 /// One operator hook call, sent as Kratos's `web_hook` sends it.
 pub(crate) struct HookCall<'a> {
@@ -185,8 +192,8 @@ pub fn spawn_reconcile(
 /// One worker per process; safe for sqlite (single-instance) and
 /// acceptable for postgres single-active-instance deploys.
 ///
-/// The returned [`WorkerHandle`] is stored in `AppState` so `/readyz` can
-/// detect a stalled worker; the [`JoinHandle`](tokio::task::JoinHandle) is
+/// Each tick beats `handle`, the [`WorkerHandle`] in `AppState`, so `/readyz` can
+/// detect a stalled worker; the returned [`JoinHandle`](tokio::task::JoinHandle) is
 /// awaited by `app::run` after the listeners stop so an in-flight drain
 /// finishes its bookkeeping. `drain_once` propagates errors via `anyhow`
 /// and its callees never panic, so a failed tick is logged and the
@@ -194,16 +201,16 @@ pub fn spawn_reconcile(
 pub fn spawn_worker(
     db: DbPool,
     cfg: crate::config::WebhookConfig,
-    hooks: Option<HookAuth>,
+    hooks: Option<HookResolver>,
+    handle: &WorkerHandle,
     shutdown: CancellationToken,
-) -> (WorkerHandle, tokio::task::JoinHandle<()>) {
+) -> tokio::task::JoinHandle<()> {
     // Shared guarded client: no redirects (a 302 to an internal address
     // would bypass `validate_webhook_url`) and the DNS-rebinding resolver.
     let http = crate::outbound::client(false).clone();
-    let handle = WorkerHandle::new();
     let last_tick = handle.last_tick.clone();
     let tick = Duration::from_secs(cfg.tick_seconds);
-    let task = tokio::spawn(async move {
+    tokio::spawn(async move {
         loop {
             // Check the shutdown token before kicking off another tick. A
             // drain already in flight runs to completion because `app::run`
@@ -235,8 +242,7 @@ pub fn spawn_worker(
                 _ = tokio::time::sleep(tick) => {}
             }
         }
-    });
-    (handle, task)
+    })
 }
 
 /// Whole-request budget for one delivery attempt.
@@ -264,7 +270,7 @@ fn redrain_immediately(d: Drained) -> bool {
 pub(crate) async fn drain_once(
     db: &DbPool,
     http: &reqwest::Client,
-    hooks: Option<&HookAuth>,
+    hooks: Option<&HookResolver>,
     cfg: &crate::config::WebhookConfig,
 ) -> anyhow::Result<Drained> {
     let now = crate::db::now_rfc3339();
@@ -297,7 +303,7 @@ async fn process_outbox_row(
     db: DbPool,
     http: reqwest::Client,
     row: OutboxRow,
-    hooks: Option<HookAuth>,
+    hooks: Option<HookResolver>,
     cfg: crate::config::WebhookConfig,
 ) -> bool {
     match try_claim(&db, &row, &cfg).await {
@@ -346,7 +352,7 @@ async fn deliver(
     db: &DbPool,
     http: &reqwest::Client,
     row: OutboxRow,
-    hooks: Option<&HookAuth>,
+    hooks: Option<&HookResolver>,
     cfg: &crate::config::WebhookConfig,
 ) {
     let outcome = if row.kind == kind::HOOK {
@@ -402,8 +408,8 @@ async fn deliver_set(http: &reqwest::Client, row: &OutboxRow) -> DeliveryOutcome
 
 /// An operator hook row, sent to its configured target as stored: the hook URLs are operator
 /// config, so private and loopback targets are allowed and `validate_webhook_url` is skipped.
-async fn deliver_hook(row: &OutboxRow, hooks: Option<&HookAuth>) -> DeliveryOutcome {
-    let Some(auth) = hooks
+async fn deliver_hook(row: &OutboxRow, hooks: Option<&HookResolver>) -> DeliveryOutcome {
+    let Some(target) = hooks
         .zip(row.hook_ref.as_deref())
         .and_then(|(resolve, hook_ref)| resolve(hook_ref))
     else {
@@ -417,18 +423,14 @@ async fn deliver_hook(row: &OutboxRow, hooks: Option<&HookAuth>) -> DeliveryOutc
         .method
         .as_deref()
         .and_then(|m| reqwest::Method::from_bytes(m.as_bytes()).ok());
-    let headers = row.headers.as_deref().map_or(Ok(Default::default()), |h| {
-        serde_json::from_str::<std::collections::BTreeMap<String, String>>(h)
-    });
-    let (Some(method), Ok(headers)) = (method, headers) else {
-        return DeliveryOutcome::Dead("stored method or headers are not valid".into());
+    let Some(method) = method else {
+        return DeliveryOutcome::Dead("stored method is not valid".into());
     };
-    let headers: Vec<(String, String)> = headers.into_iter().collect();
     let call = HookCall {
         method: &method,
         url: &row.url,
-        headers: &headers,
-        auth: &auth,
+        headers: &target.headers,
+        auth: &target.auth,
         trigger_id: &row.event_id,
         body: &row.payload,
     };
@@ -582,20 +584,23 @@ mod tests {
     use super::super::{find_by_id, insert_test_hook_row, requeue_dead};
 
     /// Resolves the ref `"ref"`, which [`insert_test_hook_row`] writes, to a bearer token.
-    fn resolver() -> HookAuth {
+    fn resolver() -> HookResolver {
         Arc::new(|hook_ref| {
             (hook_ref == "ref").then(|| {
-                let mut map = HeaderMap::new();
-                map.insert(
+                let mut auth = HeaderMap::new();
+                auth.insert(
                     reqwest::header::AUTHORIZATION,
                     HeaderValue::from_static("Bearer hook-token"),
                 );
-                map
+                HookTarget {
+                    headers: Vec::new(),
+                    auth,
+                }
             })
         })
     }
 
-    async fn drain(db: &DbPool, hooks: Option<&HookAuth>) -> Drained {
+    async fn drain(db: &DbPool, hooks: Option<&HookResolver>) -> Drained {
         let cfg = crate::config::WebhookConfig::default();
         drain_once(db, crate::outbound::client(false), hooks, &cfg)
             .await
@@ -605,7 +610,7 @@ mod tests {
     #[tokio::test]
     async fn a_hook_row_without_its_hook_goes_dead_at_once() {
         let db = crate::db::test_pool().await;
-        let unresolved: HookAuth = Arc::new(|_| None);
+        let unresolved: HookResolver = Arc::new(|_| None);
         for hooks in [None, Some(&unresolved)] {
             let id = insert_test_hook_row(&db, state::CONFIRMED, "t", "http://127.0.0.1:9/h").await;
             assert_eq!(drain(&db, hooks).await.claimed, 1);

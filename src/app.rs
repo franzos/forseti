@@ -103,55 +103,74 @@ pub(crate) async fn run() -> anyhow::Result<()> {
         .init();
 
     let cfg = AppConfig::load()?;
+    validate(&cfg)?;
+    let db = connect_db(&cfg).await?;
+    let state = build_state(cfg, db).await?;
+    let public = public_router(&state)?;
+    let internal = internal_router(&state);
+    // One Ctrl+C / SIGTERM fans out to the HTTP listeners and the webhook background tasks.
+    let shutdown = CancellationToken::new();
+    let background = spawn_background(&state, &shutdown).await;
+    serve(&state, public, internal, shutdown, background).await
+}
 
+fn config_error(msg: String) -> anyhow::Error {
+    anyhow::anyhow!("config error: {msg}")
+}
+
+/// Boot checks that need neither the database nor a backend.
+fn validate(cfg: &AppConfig) -> anyhow::Result<()> {
     #[cfg(feature = "identity-ory")]
-    check_audit_webhook_token(&cfg);
+    check_audit_webhook_token(cfg)?;
     #[cfg(feature = "identity-ory")]
-    if ignores_closed_registration(&cfg) {
+    if ignores_closed_registration(cfg) {
         tracing::warn!(
             "[identity].registration_enabled = false has no effect on this build; close \
              registration with selfservice.flows.registration.enabled in Kratos's config."
         );
     }
+    #[cfg(feature = "identity-ory")]
+    for key in crate::config::native_only_identity_keys_set(&cfg.identity) {
+        tracing::warn!("[identity].{key} has no effect on this build");
+    }
+    #[cfg(feature = "oauth-ory")]
+    for key in crate::config::native_only_oauth_keys_set(&cfg.oauth) {
+        tracing::warn!("[oauth].{key} has no effect on this build");
+    }
     #[cfg(feature = "identity-native")]
-    require_native_mail(&cfg);
+    require_native_mail(cfg)?;
     #[cfg(any(feature = "identity-native", feature = "oauth-native"))]
-    let cookie_secret = native_cookie_secret(&cfg);
+    native_cookie_secret(cfg)?;
     if cfg.identity.privileged_session_minutes == 0 {
-        eprintln!(
+        anyhow::bail!(
             "config error: [identity].privileged_session_minutes must be at least 1; \
              0 sends every settings change back to sign-in."
         );
-        std::process::exit(1);
     }
-    if let Err(msg) = cfg.webhook.validate() {
-        eprintln!("config error: {msg}");
-        std::process::exit(1);
-    }
+    cfg.webhook.validate().map_err(config_error)?;
     #[cfg(feature = "identity-native")]
-    if let Err(msg) = check_native_identity(&cfg) {
-        eprintln!("config error: {msg}");
-        std::process::exit(1);
-    }
+    check_native_identity(cfg)?;
     #[cfg(feature = "oauth-native")]
-    if let Err(msg) = check_native_oauth(&cfg) {
-        eprintln!("config error: {msg}");
-        std::process::exit(1);
-    }
-    if let Err(msg) = cfg.oauth.cimd.validate(&cfg.self_.url) {
-        eprintln!("config error: {msg}");
-        std::process::exit(1);
-    }
-
+    check_native_oauth(cfg)?;
+    cfg.oauth
+        .cimd
+        .validate(&cfg.self_.url)
+        .map_err(config_error)?;
     // Reject overlapping posix uid/gid bands at boot before a team gid can collide with a user gid on a host.
     cfg.posix.validate_bands()?;
+    Ok(())
+}
 
+async fn connect_db(cfg: &AppConfig) -> anyhow::Result<DbPool> {
     let db = DbPool::init(&cfg.database)?;
     db.ping().await?;
     maybe_run_migrations(&db, &cfg.database).await?;
     warn_if_sqlite_in_production(&db, &cfg.self_.url);
     import_config_resources(&db, &cfg.oauth.allowed_resource_audiences).await;
+    Ok(db)
+}
 
+async fn build_state(cfg: AppConfig, db: DbPool) -> anyhow::Result<AppState> {
     // Load before the worker spins up so the JWKS endpoint is queryable by the first delivery.
     let mut signing_key = webhook::SigningKey::load_or_generate(
         std::path::Path::new(&cfg.webhook.signing_key_path),
@@ -163,11 +182,7 @@ pub(crate) async fn run() -> anyhow::Result<()> {
     }
     webhook::check_queued_kids(&db, &signing_key).await?;
 
-    // One Ctrl+C / SIGTERM fans out to the HTTP listeners and the webhook background tasks.
-    let shutdown = CancellationToken::new();
-
-    #[cfg(not(any(feature = "identity-native", feature = "oauth-native")))]
-    let cookie_secret = resolve_cookie_secret(cfg.security.cookie_secret.as_ref(), &cfg.self_.url);
+    let cookie_secret = resolve_cookie_secret(cfg.security.cookie_secret.as_ref(), &cfg.self_.url)?;
     let (identity, oauth) = crate::backend::build_backends(&cfg, &db, &cookie_secret);
     #[cfg(feature = "oauth-native")]
     oauth.init().await?;
@@ -177,23 +192,17 @@ pub(crate) async fn run() -> anyhow::Result<()> {
     // credential-less token endpoint hands that grant to anyone. Only fires
     // when device auth is actually configured and Hydra positively answers;
     // on the native backend a failed client read also stops the boot.
-    if cfg.posix.pam_client_secret.is_some() {
-        match crate::oauth::device::pam_client_is_public(&oauth, &cfg.posix).await {
-            Ok(false) => {}
-            Ok(true) => {
-                eprintln!(
-                    "config error: OAuth client '{}' has token_endpoint_auth_method = none. \
-                     POSIX device auth requires a confidential client; reset it to \
-                     client_secret_basic in Hydra and restart.",
-                    cfg.posix.pam_client_id
-                );
-                std::process::exit(1);
-            }
-            Err(msg) => {
-                eprintln!("config error: {msg}");
-                std::process::exit(1);
-            }
-        }
+    if cfg.posix.pam_client_secret.is_some()
+        && crate::oauth::device::pam_client_is_public(&oauth, &cfg.posix)
+            .await
+            .map_err(config_error)?
+    {
+        anyhow::bail!(
+            "config error: OAuth client '{}' has token_endpoint_auth_method = none. \
+             POSIX device auth requires a confidential client; reset it to \
+             client_secret_basic in Hydra and restart.",
+            cfg.posix.pam_client_id
+        );
     }
 
     if cfg.audit.ip_salt.as_deref().is_none_or(str::is_empty) {
@@ -205,94 +214,108 @@ pub(crate) async fn run() -> anyhow::Result<()> {
         );
     }
 
-    // Reconcile PENDING rows stranded by a crash between writing the rows and the Kratos delete, then drain CONFIRMED rows.
-    if let Err(e) = webhook::reconcile_pending(&db, &identity).await {
-        tracing::warn!(error = %e, "webhook reconcile_pending failed at startup");
-    }
-    // Every background task hands back its JoinHandle; `run` awaits them after
-    // the listeners stop so an in-flight tick (a webhook drain in particular)
-    // finishes its bookkeeping instead of being dropped with the runtime.
-    let mut background: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-    #[cfg(feature = "identity-native")]
-    let hook_auth = Some(identity.hook_auth());
-    #[cfg(not(feature = "identity-native"))]
-    let hook_auth = None;
-    let (webhook_worker, worker_task) =
-        webhook::spawn_worker(db.clone(), cfg.webhook.clone(), hook_auth, shutdown.clone());
-    background.push(worker_task);
-    // Periodic reconcile (every 60s, rows older than 5 minutes) so stuck PENDING rows don't wait for the next restart.
-    background.push(webhook::spawn_reconcile(
-        db.clone(),
-        identity.clone(),
-        shutdown.clone(),
-    ));
-
     // `store::load` falls back to `Unlicensed` on missing row or verification failure, so OSS and stale-key deployments boot cleanly.
     let grace_days = commercial::GRACE_DAYS;
     let license = LicenseHandle::new(commercial::LicenseStatus::Unlicensed, grace_days);
     license.swap(commercial::store::load(&db, license.verifier(), grace_days).await);
-    // Status is otherwise only recomputed at boot / activate, so a license that booted Active never crosses into grace.
-    background.push(commercial::spawn_reclassify(
-        license.clone(),
-        shutdown.clone(),
-    ));
 
-    // Hourly POSIX reconcile for identities deleted out-of-band via the Kratos admin API; never purges on a Kratos lookup error.
-    background.push(crate::posix::spawn_reconcile(
-        db.clone(),
-        identity.clone(),
-        shutdown.clone(),
-    ));
-
-    // Sweeps stale per-IP entries out of every keyed rate limiter built below.
-    background.push(crate::rate_limit::spawn_retention(shutdown.clone()));
-
-    #[cfg(feature = "identity-native")]
-    background.push(crate::identity_native::mail::spawn_worker(
-        identity.clone(),
-        crate::identity_native::mail::Smtp::new(&cfg),
-        shutdown.clone(),
-    ));
-    #[cfg(feature = "identity-native")]
-    background.push(crate::identity_native::maintenance::spawn(
-        db.clone(),
-        shutdown.clone(),
-    ));
-    #[cfg(feature = "oauth-native")]
-    background.push(crate::oauth_native::maintenance::spawn(
-        oauth.clone(),
-        shutdown.clone(),
-    ));
-
-    let cfg_public_bind = cfg.self_.bind.clone();
-    let cfg_internal_bind = cfg.internal.bind.clone();
     let metrics_handle = crate::metrics::install_metrics_recorder();
-    background.push(crate::metrics::spawn_upkeep(
-        metrics_handle.clone(),
-        shutdown.clone(),
-    ));
     let ip_salt: Arc<str> = crate::audit::ip_salt(&cfg, cookie_secret.first()).into();
+    let limits = Arc::new(crate::limits::AppLimits::new(&cfg));
+    let mailer = Arc::new(crate::mailer::Transport::new(&cfg)?);
 
-    let state = AppState {
+    Ok(AppState {
         cfg: Arc::new(cfg),
         identity,
         oauth,
         db,
-        webhook_worker,
+        webhook_worker: webhook::WorkerHandle::new(),
         signing_key,
         license,
         cookie_secret,
         ip_salt,
         discovery: crate::state::DiscoveryCache::default(),
         idp_providers: crate::state::ProviderCache::default(),
-        logo_cache: Arc::new(tokio::sync::Mutex::new(
-            crate::logo_cache::LogoCache::default(),
-        )),
+        logo_cache: crate::logo_cache::LogoCache::default(),
         metrics_handle,
-    };
-    #[cfg(feature = "oauth-native")]
-    let backchannel = state.oauth.clone();
+        limits,
+        floor_seen: crate::orgs::middleware::floor_seen_cache(),
+        mailer,
+    })
+}
 
+/// Every background task hands back its JoinHandle; [`serve`] awaits them after
+/// the listeners stop so an in-flight tick (a webhook drain in particular)
+/// finishes its bookkeeping instead of being dropped with the runtime.
+async fn spawn_background(
+    state: &AppState,
+    shutdown: &CancellationToken,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    // Reconcile PENDING rows stranded by a crash between writing the rows and the Kratos delete, then drain CONFIRMED rows.
+    if let Err(e) = webhook::reconcile_pending(&state.db, &state.identity).await {
+        tracing::warn!(error = %e, "webhook reconcile_pending failed at startup");
+    }
+    let mut background: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    #[cfg(feature = "identity-native")]
+    let hook_resolver = Some(state.identity.hook_resolver());
+    #[cfg(not(feature = "identity-native"))]
+    let hook_resolver = None;
+    background.push(webhook::spawn_worker(
+        state.db.clone(),
+        state.cfg.webhook.clone(),
+        hook_resolver,
+        &state.webhook_worker,
+        shutdown.clone(),
+    ));
+    // Periodic reconcile (every 60s, rows older than 5 minutes) so stuck PENDING rows don't wait for the next restart.
+    background.push(webhook::spawn_reconcile(
+        state.db.clone(),
+        state.identity.clone(),
+        shutdown.clone(),
+    ));
+
+    // Status is otherwise only recomputed at boot / activate, so a license that booted Active never crosses into grace.
+    background.push(commercial::spawn_reclassify(
+        state.license.clone(),
+        shutdown.clone(),
+    ));
+
+    // Hourly POSIX reconcile for identities deleted out-of-band via the Kratos admin API; never purges on a Kratos lookup error.
+    background.push(crate::posix::spawn_reconcile(
+        state.db.clone(),
+        state.identity.clone(),
+        shutdown.clone(),
+    ));
+
+    // Sweeps stale per-IP entries out of every keyed rate limiter the routers built.
+    background.push(crate::rate_limit::spawn_retention(shutdown.clone()));
+
+    #[cfg(feature = "identity-native")]
+    background.push(crate::identity_native::mail::spawn_worker(
+        state.identity.clone(),
+        crate::identity_native::mail::EmailSender::new(state.mailer.clone()),
+        shutdown.clone(),
+    ));
+    #[cfg(feature = "identity-native")]
+    background.push(crate::identity_native::maintenance::spawn(
+        state.db.clone(),
+        shutdown.clone(),
+    ));
+    #[cfg(feature = "oauth-native")]
+    background.push(crate::oauth_native::maintenance::spawn(
+        state.oauth.clone(),
+        shutdown.clone(),
+    ));
+
+    background.push(crate::metrics::spawn_upkeep(
+        state.metrics_handle.clone(),
+        shutdown.clone(),
+    ));
+    background
+}
+
+/// The public listener's app. Fails on a `[security].frame_ancestors` that is no valid header value.
+fn public_router(state: &AppState) -> anyhow::Result<Router> {
     // Forseti-owned CSRF-protected forms/POSTs. The middleware mints `forseti_csrf` and appends `Set-Cookie`;
     // `/healthz`, `/readyz`, the kratos webhook, and static assets stay outside the layer (no forms).
     let csrf_routes = Router::new()
@@ -391,13 +414,12 @@ pub(crate) async fn run() -> anyhow::Result<()> {
         &state.cfg.security.frame_ancestors,
         &form_action,
     ))
-    .unwrap_or_else(|e| {
-        eprintln!(
+    .map_err(|e| {
+        anyhow::anyhow!(
             "config error: [security].frame_ancestors {:?} is not a valid header value: {e}",
             state.cfg.security.frame_ancestors
-        );
-        std::process::exit(1);
-    });
+        )
+    })?;
 
     let mut public_app = public_app
         .merge(static_assets::router())
@@ -434,7 +456,7 @@ pub(crate) async fn run() -> anyhow::Result<()> {
         frame_ancestors: state.cfg.security.frame_ancestors.clone(),
         form_action,
     };
-    let public_app = public_app
+    Ok(public_app
         // Outermost: a panic in any handler becomes a 500 instead of a dropped
         // connection. A reset mid-response looks like a network fault to the
         // caller and tells an attacker probing for one exactly which input
@@ -445,8 +467,11 @@ pub(crate) async fn run() -> anyhow::Result<()> {
             csp_sources,
             strict_frame_for_sensitive,
         ))
-        .with_state(state.clone());
+        .with_state(state.clone()))
+}
 
+/// The internal listener's app.
+fn internal_router(state: &AppState) -> Router {
     // Internal listener: machine-to-machine endpoints only. No CSRF, no readiness probes (those stay on the public listener).
     // `/metrics` is added AFTER the metrics/audit layers so scrapes aren't self-counted and don't generate audit noise.
     let internal_app = Router::new();
@@ -454,7 +479,7 @@ pub(crate) async fn run() -> anyhow::Result<()> {
     let internal_app = internal_app.merge(audit::kratos_webhook::router());
     #[cfg(feature = "oauth-native")]
     let internal_app = internal_app.merge(crate::oauth_native::routes::internal_router(&state.cfg));
-    let internal_app = internal_app
+    internal_app
         .merge(crate::posix::router(state.clone()))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -469,8 +494,18 @@ pub(crate) async fn run() -> anyhow::Result<()> {
             "/metrics",
             axum::routing::get(crate::metrics::metrics_handler),
         )
-        .with_state(state);
+        .with_state(state.clone())
+}
 
+async fn serve(
+    state: &AppState,
+    public_app: Router,
+    internal_app: Router,
+    shutdown: CancellationToken,
+    background: Vec<tokio::task::JoinHandle<()>>,
+) -> anyhow::Result<()> {
+    let cfg_public_bind = &state.cfg.self_.bind;
+    let cfg_internal_bind = &state.cfg.internal.bind;
     let public_addr: SocketAddr = cfg_public_bind
         .parse()
         .map_err(|e| anyhow::anyhow!("invalid [self].bind value '{cfg_public_bind}': {e}"))?;
@@ -515,7 +550,8 @@ pub(crate) async fn run() -> anyhow::Result<()> {
 
     // Requests that ended sessions have finished; their back-channel logout tokens are in flight.
     #[cfg(feature = "oauth-native")]
-    backchannel
+    state
+        .oauth
         .drain_deliveries(crate::oauth_native::DELIVERY_DRAIN)
         .await;
 
@@ -601,19 +637,18 @@ fn warn_if_sqlite_in_production(db: &DbPool, self_url: &str) {
 
 /// Unset (empty string or empty list) means the audit webhook endpoint boots silently closed; always a deployment bug.
 #[cfg(feature = "identity-ory")]
-fn check_audit_webhook_token(cfg: &AppConfig) {
+fn check_audit_webhook_token(cfg: &AppConfig) -> anyhow::Result<()> {
     if cfg.audit.webhook_token.is_unset() {
-        eprintln!(
+        anyhow::bail!(
             "config error: audit.webhook_token must be set; the audit webhook endpoint \
              requires bearer authentication. Set it in config.toml (or via \
              FORSETI_AUDIT__WEBHOOK_TOKEN env var) and restart."
         );
-        std::process::exit(1);
     }
-    if let Err(msg) = cfg.audit.webhook_token.validate(&cfg.self_.url) {
-        eprintln!("config error: {msg}");
-        std::process::exit(1);
-    }
+    cfg.audit
+        .webhook_token
+        .validate(&cfg.self_.url)
+        .map_err(config_error)?;
     let weak = cfg.audit.webhook_token.weak_entries();
     if weak > 0 {
         tracing::warn!(
@@ -622,6 +657,7 @@ fn check_audit_webhook_token(cfg: &AppConfig) {
              the endpoint authenticates audit writes and session revocation"
         );
     }
+    Ok(())
 }
 
 /// Kratos's own config closes registration; Forseti's key has no effect on this build.
@@ -632,14 +668,14 @@ fn ignores_closed_registration(cfg: &AppConfig) -> bool {
 
 /// Codes only reach users by mail, and a disabled mailer reports every send as delivered.
 #[cfg(feature = "identity-native")]
-fn require_native_mail(cfg: &AppConfig) {
+fn require_native_mail(cfg: &AppConfig) -> anyhow::Result<()> {
     if !cfg.email.as_ref().is_some_and(|e| e.enabled) {
-        eprintln!(
+        anyhow::bail!(
             "config error: the native identity backend sends verification and recovery codes \
              by mail; configure [email] with enabled = true and restart."
         );
-        std::process::exit(1);
     }
+    Ok(())
 }
 
 /// Longest accepted `[identity].session_lifespan_hours`: one year.
@@ -647,34 +683,37 @@ fn require_native_mail(cfg: &AppConfig) {
 const MAX_SESSION_LIFESPAN_HOURS: u32 = 8760;
 
 #[cfg(feature = "identity-native")]
-pub(crate) fn check_native_identity(cfg: &AppConfig) -> Result<(), String> {
+pub(crate) fn check_native_identity(cfg: &AppConfig) -> anyhow::Result<()> {
     use crate::identity_native::password::{MAX_LENGTH, MIN_LENGTH_FLOOR};
     let identity = &cfg.identity;
     if !(1..=MAX_SESSION_LIFESPAN_HOURS).contains(&identity.session_lifespan_hours) {
-        return Err(format!(
-            "[identity].session_lifespan_hours must be between 1 and \
+        anyhow::bail!(
+            "config error: [identity].session_lifespan_hours must be between 1 and \
              {MAX_SESSION_LIFESPAN_HOURS}; 0 ends every session as soon as it starts."
-        ));
+        );
     }
     if !(MIN_LENGTH_FLOOR..=MAX_LENGTH).contains(&identity.password_min_length) {
-        return Err(format!(
-            "[identity].password_min_length must be between {MIN_LENGTH_FLOOR} and {MAX_LENGTH}."
-        ));
+        anyhow::bail!(
+            "config error: [identity].password_min_length must be between {MIN_LENGTH_FLOOR} and \
+             {MAX_LENGTH}."
+        );
     }
     crate::identity_native::upstream::Upstream::from_config(
         &identity.oidc_providers,
         &cfg.self_.url,
         cfg.oauth.cimd.allow_private_targets,
-    )?;
-    crate::identity_native::mail_templates::MailTemplates::load(identity, &cfg.brand)?;
-    crate::identity_native::hooks::Hooks::load(identity)?;
+    )
+    .map_err(config_error)?;
+    crate::identity_native::mail_templates::MailTemplates::load(identity, &cfg.brand)
+        .map_err(config_error)?;
+    crate::identity_native::hooks::Hooks::load(identity).map_err(config_error)?;
     Ok(())
 }
 
 /// `[self].url` is the issuer, so it must be a bare origin; the token lifetimes must fit together;
 /// `[posix].hydra_issuer` only warns.
 #[cfg(feature = "oauth-native")]
-pub(crate) fn check_native_oauth(cfg: &AppConfig) -> Result<(), String> {
+pub(crate) fn check_native_oauth(cfg: &AppConfig) -> anyhow::Result<()> {
     use crate::oauth_native::{lifetimes::Lifetimes, maintenance};
     let self_url = &cfg.self_.url;
     let bare_origin = url::Url::parse(self_url).is_ok_and(|u| {
@@ -687,12 +726,14 @@ pub(crate) fn check_native_oauth(cfg: &AppConfig) -> Result<(), String> {
             && u.fragment().is_none()
     });
     if !bare_origin {
-        return Err(format!(
-            "[self].url must be an http(s) origin with no path, query, fragment or userinfo; \
-             the built-in OAuth server uses it as the issuer. Got {self_url:?}."
-        ));
+        anyhow::bail!(
+            "config error: [self].url must be an http(s) origin with no path, query, fragment or \
+             userinfo; the built-in OAuth server uses it as the issuer. Got {self_url:?}."
+        );
     }
-    Lifetimes::from_config(&cfg.oauth).check(maintenance::INTERVAL)?;
+    Lifetimes::from_config(&cfg.oauth)
+        .check(maintenance::INTERVAL)
+        .map_err(config_error)?;
     if cfg.posix.hydra_issuer.is_some() {
         tracing::warn!(
             "[posix].hydra_issuer is set; it has no meaning on this build, where the issuer is \
@@ -704,19 +745,18 @@ pub(crate) fn check_native_oauth(cfg: &AppConfig) -> Result<(), String> {
 
 /// The secret seals stored keys and secrets and keys code MACs, so an ephemeral fallback is refused.
 #[cfg(any(feature = "identity-native", feature = "oauth-native"))]
-pub(crate) fn native_cookie_secret(cfg: &AppConfig) -> Arc<Secrets> {
+pub(crate) fn native_cookie_secret(cfg: &AppConfig) -> anyhow::Result<Arc<Secrets>> {
     if cfg
         .security
         .cookie_secret
         .as_ref()
         .is_none_or(CookieSecrets::is_unset)
     {
-        eprintln!(
+        anyhow::bail!(
             "config error: [security].cookie_secret must be set; the native backends \
              derive their encryption and MAC keys from it. Generate one with `openssl rand -hex \
              32` (or via FORSETI_SECURITY__COOKIE_SECRET) and restart."
         );
-        std::process::exit(1);
     }
     resolve_cookie_secret(cfg.security.cookie_secret.as_ref(), &cfg.self_.url)
 }
@@ -735,24 +775,19 @@ fn is_example_cookie_secret(key: &[u8]) -> bool {
 pub(crate) fn resolve_cookie_secret(
     configured: Option<&CookieSecrets>,
     self_url: &str,
-) -> Arc<Secrets> {
+) -> anyhow::Result<Arc<Secrets>> {
     if let Some(configured) = configured.filter(|c| !c.is_unset()) {
-        return match cookie_secrets(configured.entries()) {
-            Ok(secrets) => Arc::new(secrets),
-            Err(msg) => {
-                eprintln!("config error: {msg}");
-                std::process::exit(1);
-            }
-        };
+        return Ok(Arc::new(
+            cookie_secrets(configured.entries()).map_err(config_error)?,
+        ));
     }
     if DatabaseConfig::looks_like_production(self_url) {
-        eprintln!(
+        anyhow::bail!(
             "config error: [security].cookie_secret is unset on a production-looking deployment \
              ({self_url}). A per-process ephemeral key silently rejects peers' signed cookies \
              across a multi-instance fleet. Generate one with `openssl rand -hex 32` (or via \
              FORSETI_SECURITY__COOKIE_SECRET) and restart."
         );
-        std::process::exit(1);
     }
     use rand::RngExt;
     let mut bytes = [0u8; 32];
@@ -762,7 +797,7 @@ pub(crate) fn resolve_cookie_secret(
          Flash, active-org, app-referrer and resource-claim link cookies will not survive restart. \
          Set [security].cookie_secret in production (e.g. `openssl rand -hex 32`)."
     );
-    Arc::new(Secrets::single(&bytes))
+    Ok(Arc::new(Secrets::single(&bytes)))
 }
 
 /// Every entry decoded by [`cookie_secret_entry`]; an empty or duplicate entry is refused.
@@ -1045,7 +1080,7 @@ mod tests {
             scopes: None,
             id_token_signed_response_alg: None,
         }];
-        let err = check_native_identity(&cfg).unwrap_err();
+        let err = check_native_identity(&cfg).unwrap_err().to_string();
         assert!(err.contains("issuer URL must use https://"), "{err}");
         cfg.oauth.cimd.allow_private_targets = true;
         assert!(check_native_identity(&cfg).is_ok());
@@ -1067,17 +1102,18 @@ mod tests {
         std::fs::write(level.join("email.body.txt.j2"), "{% if %}").unwrap();
         let mut cfg = AppConfig::test_fixture();
         cfg.identity.mail_template_dir = Some(root.0.display().to_string());
-        let err = check_native_identity(&cfg).unwrap_err();
+        let err = check_native_identity(&cfg).unwrap_err().to_string();
         assert!(
             err.contains("[identity].mail_template_dir")
                 && err.contains("password_changed/email.body.txt.j2"),
             "{err}"
         );
         std::fs::write(level.join("email.body.txt.j2"), "{{ link }}").unwrap();
-        let err = check_native_identity(&cfg).unwrap_err();
+        let err = check_native_identity(&cfg).unwrap_err().to_string();
         assert!(
-            err.starts_with("[identity].mail_template_dir: the password_changed mail in en")
-                && err.contains("undefined"),
+            err.starts_with(
+                "config error: [identity].mail_template_dir: the password_changed mail in en"
+            ) && err.contains("undefined"),
             "{err}"
         );
         std::fs::write(level.join("email.body.txt.j2"), "{{ changed_at }}").unwrap();
@@ -1085,7 +1121,7 @@ mod tests {
 
         cfg.identity.mail_template_dir = None;
         cfg.brand.brand_primary = Some("rgb(48, 87, 225)".into());
-        let err = check_native_identity(&cfg).unwrap_err();
+        let err = check_native_identity(&cfg).unwrap_err().to_string();
         assert!(err.contains("[brand].brand_primary"), "{err}");
     }
 
@@ -1115,9 +1151,9 @@ mod tests {
             },
             hook,
         ];
-        let err = check_native_identity(&cfg).unwrap_err();
+        let err = check_native_identity(&cfg).unwrap_err().to_string();
         assert!(
-            err.starts_with("identity.hooks[1]: body fails on a sample ctx: ")
+            err.starts_with("config error: identity.hooks[1]: body fails on a sample ctx: ")
                 && err.contains("nope"),
             "{err}"
         );
@@ -1237,7 +1273,11 @@ mod tests {
             match (check_native_oauth(&cfg), refused) {
                 (Ok(()), None) => {}
                 (Err(e), Some(key)) => {
-                    assert!(e.starts_with(&format!("[oauth].{key} ")), "{ttls:?}: {e}");
+                    let e = e.to_string();
+                    assert!(
+                        e.starts_with(&format!("config error: [oauth].{key} ")),
+                        "{ttls:?}: {e}"
+                    );
                 }
                 (got, _) => panic!("{ttls:?}: {got:?}"),
             }
@@ -1256,7 +1296,8 @@ mod tests {
     #[test]
     fn cookie_secret_64_char_hex_decodes_to_32_bytes() {
         let hex64 = "ab".repeat(32);
-        let key = resolve_cookie_secret(Some(&hex64.as_str().into()), "http://localhost:3000");
+        let key =
+            resolve_cookie_secret(Some(&hex64.as_str().into()), "http://localhost:3000").unwrap();
         assert_eq!(key.all().len(), 1);
         assert_eq!(key.first().len(), 32);
         assert!(key.first().iter().all(|b| *b == 0xab));
@@ -1265,14 +1306,15 @@ mod tests {
     #[test]
     fn cookie_secret_non_hex_other_length_uses_raw_bytes() {
         let raw = "x".repeat(40);
-        let key = resolve_cookie_secret(Some(&raw.as_str().into()), "http://localhost:3000");
+        let key =
+            resolve_cookie_secret(Some(&raw.as_str().into()), "http://localhost:3000").unwrap();
         assert_eq!(key.first(), raw.as_bytes());
     }
 
     #[test]
     fn a_list_resolves_every_entry_in_order() {
         let list = crate::config::CookieSecrets::Many(vec!["ab".repeat(32), "x".repeat(40)]);
-        let key = resolve_cookie_secret(Some(&list), "https://forseti.example.com");
+        let key = resolve_cookie_secret(Some(&list), "https://forseti.example.com").unwrap();
         let entries: Vec<&[u8]> = key.all().collect();
         assert_eq!(entries, [[0xab; 32].as_slice(), "x".repeat(40).as_bytes()]);
     }
@@ -1311,9 +1353,105 @@ mod tests {
 
     #[test]
     fn cookie_secret_unset_on_dev_url_is_ephemeral_32_bytes() {
-        let key = resolve_cookie_secret(None, "http://localhost:3000");
+        let key = resolve_cookie_secret(None, "http://localhost:3000").unwrap();
         assert_eq!(key.all().len(), 1);
         assert_eq!(key.first().len(), 32);
+    }
+
+    #[test]
+    fn cookie_secret_errors_are_config_errors() {
+        let unset = resolve_cookie_secret(None, "https://forseti.example.com")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unset.starts_with("config error: [security].cookie_secret is unset on a production"),
+            "{unset}"
+        );
+        let blank = crate::config::CookieSecrets::One(String::new());
+        assert!(resolve_cookie_secret(Some(&blank), "https://forseti.example.com").is_err());
+        for (bad, needle) in [
+            ("ab".repeat(8), "decodes to 8 bytes"),
+            ("zz".repeat(32), "is 64 characters but is not valid hex"),
+            ("0123456789abcdef".repeat(4), "example value"),
+        ] {
+            let err = resolve_cookie_secret(Some(&bad.as_str().into()), "http://localhost:3000")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with("config error: ") && err.contains(needle),
+                "{err}"
+            );
+        }
+    }
+
+    /// A config `validate` accepts on this build.
+    fn bootable() -> crate::config::AppConfig {
+        #[cfg_attr(
+            not(any(feature = "identity-native", feature = "oauth-native")),
+            allow(unused_mut)
+        )]
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        #[cfg(feature = "identity-ory")]
+        {
+            cfg.audit.webhook_token = crate::config::WebhookTokens::One("t".repeat(32));
+        }
+        #[cfg(feature = "identity-native")]
+        {
+            cfg.email = Some(
+                serde_json::from_str(
+                    r#"{"from_address": "no-reply@forseti.test", "provider": "smtp", "host": "127.0.0.1", "port": 1025, "tls": "none"}"#,
+                )
+                .unwrap(),
+            );
+        }
+        #[cfg(any(feature = "identity-native", feature = "oauth-native"))]
+        {
+            cfg.security.cookie_secret = Some("ab".repeat(32).as_str().into());
+        }
+        cfg
+    }
+
+    #[test]
+    fn validate_refuses_broken_config() {
+        use super::validate;
+        validate(&bootable()).unwrap();
+
+        let mut cfg = bootable();
+        cfg.identity.privileged_session_minutes = 0;
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(
+            err.starts_with("config error: [identity].privileged_session_minutes"),
+            "{err}"
+        );
+
+        let mut cfg = bootable();
+        cfg.webhook.tick_seconds = 0;
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(
+            err.starts_with("config error: [webhook].tick_seconds"),
+            "{err}"
+        );
+
+        let mut cfg = bootable();
+        cfg.self_.url = "https://forseti.example.com".into();
+        cfg.oauth.cimd.allow_private_targets = true;
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(
+            err.starts_with("config error: oauth.cimd.allow_private_targets"),
+            "{err}"
+        );
+    }
+
+    #[cfg(any(feature = "identity-native", feature = "oauth-native"))]
+    #[test]
+    fn validate_wants_a_cookie_secret_on_native_builds() {
+        let mut cfg = bootable();
+        cfg.security.cookie_secret = None;
+        let err = super::validate(&cfg).unwrap_err().to_string();
+        assert!(
+            err.starts_with("config error: [security].cookie_secret must be set"),
+            "{err}"
+        );
     }
 
     #[test]

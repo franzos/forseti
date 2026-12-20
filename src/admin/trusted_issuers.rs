@@ -318,8 +318,8 @@ mod tests {
             ..Default::default()
         };
         req.extensions_mut()
-            .insert(crate::orgs::middleware::CachedWhoami(WhoamiOutcome::Ok(
-                Box::new(session),
+            .insert(crate::orgs::middleware::CachedWhoami(std::sync::Arc::new(
+                WhoamiOutcome::Ok(Box::new(session)),
             )));
         req.headers_mut().insert(
             header::COOKIE,

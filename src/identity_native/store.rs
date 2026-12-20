@@ -2711,7 +2711,7 @@ mod tests {
         let id = verified(&db, "rt@x.test").await;
         add_credential(&db, &id, "totp").await;
         failures::plant(&db, &id, Factor::Totp, 100).await;
-        assert_eq!(keys::remove_totp(&db, &id, false).await.unwrap(), 1);
+        assert_eq!(keys::remove_totp(&db, &id).await.unwrap(), 1);
         assert_eq!(counted(&db, &id, Factor::Totp).await, 0);
         failures::plant(&db, &id, Factor::Totp, 100).await;
         let acting = open_session(&db, &id).await;

@@ -11,7 +11,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 axum = { version = "0.8", default-features = false }
 url = "2"
-forseti = { path = ".." }
+forseti = { path = "..", default-features = false, features = ["identity-native", "oauth-ory"] }
 forseti-config = { path = "../forseti-config" }
 
 [[bin]]
@@ -59,6 +59,13 @@ bench = false
 [[bin]]
 name = "format"
 path = "fuzz_targets/format.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hook_body"
+path = "fuzz_targets/hook_body.rs"
 test = false
 doc = false
 bench = false

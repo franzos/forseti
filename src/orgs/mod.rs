@@ -285,8 +285,8 @@ pub(crate) fn decide_membership_action(
     }
 }
 
-/// Maintain the Default-org floor for the caller, lazily on each authenticated
-/// request from [`crate::orgs::middleware::auto_join_default_org`]. Two rules:
+/// Maintain the Default-org floor for the caller, lazily from
+/// [`crate::orgs::middleware::auto_join_default_org`]. Two rules:
 /// - **Allowlisted operator:** always a member of Default as `Owner`, kept
 ///   alongside tenant orgs (exempt from the count and from the join-side drop).
 ///   The allowlisted address must be *verified* on the identity — `addrs` is
@@ -297,14 +297,14 @@ pub(crate) fn decide_membership_action(
 ///
 /// Never promotes a non-operator identity to `Owner` (H3). Errors are
 /// swallowed (logged at `warn!`) so a transient DB hiccup never breaks the
-/// request; the next request retries.
+/// request; the next request retries. Returns `false` when a step failed.
 pub async fn ensure_default_floor(
     db: &crate::db::DbPool,
     admin_cfg: &crate::config::AdminConfig,
     identity_id: &str,
     email: &str,
     addrs: Option<&[crate::backend::identity::VerifiableAddress]>,
-) {
+) -> bool {
     let (default_role, non_default_count) = match db::floor_membership_facts(db, identity_id).await
     {
         Ok(v) => v,
@@ -314,7 +314,7 @@ pub async fn ensure_default_floor(
                 identity_id,
                 "ensure_default_floor: membership probe failed (will retry on next request)"
             );
-            return;
+            return false;
         }
     };
     if admin_cfg.is_admin_actor(email, addrs) {
@@ -328,6 +328,7 @@ pub async fn ensure_default_floor(
                         identity_id,
                         "ensure_default_floor: operator Default owner insert failed (will retry on next request)"
                     );
+                    return false;
                 }
             }
             Some(role) if role != Role::Owner.as_str() => {
@@ -337,11 +338,12 @@ pub async fn ensure_default_floor(
                         identity_id,
                         "ensure_default_floor: operator Default owner promotion failed (will retry on next request)"
                     );
+                    return false;
                 }
             }
             Some(_) => {}
         }
-        return;
+        return true;
     }
     if decide_membership_action(default_role.is_some(), non_default_count)
         == MembershipAction::AddDefaultFloor
@@ -352,7 +354,9 @@ pub async fn ensure_default_floor(
             identity_id,
             "ensure_default_floor: Default floor insert failed (will retry on next request)"
         );
+        return false;
     }
+    true
 }
 
 /// A membership lookup for chrome, nav, and claims: a failed query logs and

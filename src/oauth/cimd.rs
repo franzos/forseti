@@ -12,7 +12,7 @@ use crate::audit::{self, AuditCtx, AuditEvent, action};
 use crate::audit_metadata;
 use crate::backend::OAuthBackend;
 use crate::backend::oauth::OAuthClient;
-use crate::config::OAuthConfig;
+use crate::config::{CimdConfig, OAuthConfig};
 use crate::oauth_client_metadata::{self, source};
 use crate::protected_resource;
 use crate::rate_limit;
@@ -43,7 +43,7 @@ const DEFAULT_CIMD_MAX_CLIENTS_PER_HOST: u32 = 50;
 
 /// Global per-minute and per-hour limits on document fetches for client_ids
 /// with no metadata row yet. `0` disables a window.
-struct CimdGlobalLimit {
+pub(crate) struct CimdGlobalLimit {
     minute: rate_limit::KeyedQuota,
     hour: rate_limit::KeyedQuota,
 }
@@ -53,35 +53,33 @@ impl CimdGlobalLimit {
 
     fn new(per_minute: u32, per_hour: u32) -> Self {
         Self {
-            minute: rate_limit::KeyedQuota::new(
+            minute: rate_limit::KeyedQuota::bounded(
                 std::time::Duration::from_secs(60),
                 per_minute as usize,
+                rate_limit::MAX_KEYS,
             ),
-            hour: rate_limit::KeyedQuota::new(
+            hour: rate_limit::KeyedQuota::bounded(
                 std::time::Duration::from_secs(3600),
                 per_hour as usize,
+                rate_limit::MAX_KEYS,
             ),
         }
     }
 
-    /// `Err` carries the wait until the refusing window frees a slot.
-    fn try_admit(&self) -> Result<(), std::time::Duration> {
-        self.minute.try_admit(Self::KEY)?;
-        self.hour.try_admit(Self::KEY)
-    }
-}
-
-fn cimd_global_limit(state: &AppState) -> &'static CimdGlobalLimit {
-    static L: std::sync::OnceLock<CimdGlobalLimit> = std::sync::OnceLock::new();
-    L.get_or_init(|| {
-        let cimd = &state.cfg.oauth.cimd;
-        CimdGlobalLimit::new(
+    pub(crate) fn from_config(cimd: &CimdConfig) -> Self {
+        Self::new(
             cimd.global_rate_per_minute
                 .unwrap_or(DEFAULT_CIMD_GLOBAL_RATE_PER_MINUTE),
             cimd.global_rate_per_hour
                 .unwrap_or(DEFAULT_CIMD_GLOBAL_RATE_PER_HOUR),
         )
-    })
+    }
+
+    /// `Err` carries the wait until the refusing window frees a slot.
+    pub(crate) fn try_admit(&self) -> Result<(), std::time::Duration> {
+        self.minute.try_admit(Self::KEY)?;
+        self.hour.try_admit(Self::KEY)
+    }
 }
 
 /// Whether `client_id` is URL-shaped, so it names a CIMD document. `http://`
@@ -149,7 +147,7 @@ pub(crate) async fn resolve(
         return Err(reject(state, actx, &client_id, &reason).await);
     }
     if meta_row.is_none()
-        && let Err(wait) = cimd_global_limit(state).try_admit()
+        && let Err(wait) = state.limits.cimd_global.try_admit()
     {
         tracing::trace!(%client_id, "cimd: global first-sighting limit triggered");
         return Err(rate_limit::too_many_requests(Some(
@@ -527,7 +525,7 @@ impl<'a> ScopeAllowlist<'a> {
 /// `resource` values a request may name for registry scope lookup.
 const MAX_REQUEST_RESOURCES: usize = 5;
 /// One on-demand RFC 9728 re-fetch per registry resource per window.
-const REFETCH_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const REFETCH_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The request's `resource` values, trimmed, non-empty, at most
 /// [`MAX_REQUEST_RESOURCES`].
@@ -559,11 +557,6 @@ fn matched_rows<'a>(
 
 fn registry_scopes(rows: &[&resource_registry::ScopeRow]) -> Vec<String> {
     rows.iter().flat_map(|r| r.scopes.iter().cloned()).collect()
-}
-
-fn refetch_throttle() -> &'static rate_limit::KeyedQuota {
-    static T: std::sync::OnceLock<rate_limit::KeyedQuota> = std::sync::OnceLock::new();
-    T.get_or_init(|| rate_limit::KeyedQuota::new(REFETCH_WINDOW, 1))
 }
 
 /// Filter the requested scopes against the global sources, then the stored
@@ -603,7 +596,7 @@ async fn discover_scopes<'r>(
     }
     let Some(row) = rows.iter().find(|r| {
         protected_resource::has_fetchable_host(&r.resource)
-            && refetch_throttle().try_admit(&r.resource).is_ok()
+            && state.limits.cimd_refetch.try_admit(&r.resource).is_ok()
     }) else {
         return filter;
     };

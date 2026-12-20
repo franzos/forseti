@@ -156,17 +156,7 @@ async fn render_linked_providers(
     };
     let identity_available = identity.is_some();
 
-    // Record link dates for the currently-linked providers, then read them back.
-    for provider in &linked_set {
-        if let Err(e) = oidc_links_db::upsert_seen(&state.db, identity_id, provider).await {
-            tracing::warn!(error = ?e, provider = provider.as_str(), "oidc_links upsert failed");
-        }
-    }
-    let dates: HashMap<String, String> = oidc_links_db::list_for_identity(&state.db, identity_id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    let dates = link_dates(&state.db, identity_id, &linked_set).await;
 
     // Providers to render = linked set ∪ flow link/unlink node values.
     let mut providers: BTreeSet<String> = linked_set.clone();
@@ -239,6 +229,41 @@ async fn render_linked_providers(
     });
     crate::app::allow_form_action_to(&mut resp, auth_origins);
     resp
+}
+
+/// First-seen date per provider; a linked provider without one is recorded
+/// as seen now.
+async fn link_dates(
+    db: &crate::db::DbPool,
+    identity_id: &str,
+    linked: &BTreeSet<String>,
+) -> HashMap<String, String> {
+    let mut dates: HashMap<String, String> =
+        match oidc_links_db::list_for_identity(db, identity_id).await {
+            Ok(rows) => rows.into_iter().collect(),
+            Err(e) => {
+                tracing::warn!(error = ?e, "oidc_links read failed");
+                return HashMap::new();
+            }
+        };
+    let unseen = unseen_providers(linked, &dates);
+    if unseen.is_empty() {
+        return dates;
+    }
+    let now = crate::db::now_rfc3339();
+    match oidc_links_db::record_missing(db, identity_id, &unseen, &now).await {
+        Ok(()) => dates.extend(unseen.into_iter().map(|p| (p, now.clone()))),
+        Err(e) => tracing::warn!(error = ?e, "oidc_links record failed"),
+    }
+    dates
+}
+
+fn unseen_providers(linked: &BTreeSet<String>, dates: &HashMap<String, String>) -> Vec<String> {
+    linked
+        .iter()
+        .filter(|p| !dates.contains_key(*p))
+        .cloned()
+        .collect()
 }
 
 /// Linked provider ids from the identity's `oidc` credential. Reads both the
@@ -379,6 +404,24 @@ mod tests {
                 },
             ),
         ])
+    }
+
+    #[tokio::test]
+    async fn link_dates_records_only_providers_without_a_date() {
+        let db = crate::db::test_pool().await;
+        let linked: BTreeSet<String> = ["github", "google"].map(String::from).into();
+        let first = link_dates(&db, "ident-1", &linked).await;
+        assert_eq!(first.len(), 2);
+        assert_eq!(
+            oidc_links_db::list_for_identity(&db, "ident-1")
+                .await
+                .unwrap()
+                .into_iter()
+                .collect::<HashMap<_, _>>(),
+            first
+        );
+        assert!(unseen_providers(&linked, &first).is_empty());
+        assert_eq!(link_dates(&db, "ident-1", &linked).await, first);
     }
 
     #[test]

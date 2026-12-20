@@ -1839,55 +1839,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn with_code_mfa_a_verified_address_needs_aal2_for_settings_and_offers_no_lookup() {
-        let mut cfg = AppConfig::test_fixture();
-        cfg.identity.code_mfa_enabled = true;
-        let app = app_with(cfg).await;
+    async fn a_verified_address_alone_keeps_settings_at_aal1() {
+        let app = app().await;
         let identity = app.user("cm@example.com").await;
         let (_, cookie, _) = app.signed_in(&identity).await;
-
-        let resp = app.get("/self-service/settings/browser", &cookie).await;
-        assert_eq!(location(&resp), "/login?aal=aal2&return_to=%2Fsettings");
-
-        let resp = app
-            .get("/self-service/login/browser?aal=aal2", &cookie)
-            .await;
-        let id = location(&resp)
-            .strip_prefix("/login?flow=")
-            .unwrap()
-            .to_string();
-        let flow = app.flow(FlowKind::Login, &id, &cookie).await;
-        assert_eq!(flow.requested_aal.as_deref(), Some("aal2"));
-        let names: Vec<&str> = flow.inputs.iter().map(|(_, i)| i.name.as_str()).collect();
-        assert_eq!(
-            names,
-            ["csrf_token", "address"],
-            "the mailed code, no credential factor"
-        );
-        assert_eq!(flow.messages[0].id, 1_010_004);
-
-        store::insert_credential(&app.db, &identity, "lookup_secret", "{}")
-            .await
-            .unwrap();
-        let resp = app
-            .get("/self-service/login/browser?aal=aal2", &cookie)
-            .await;
-        let id = location(&resp)
-            .strip_prefix("/login?flow=")
-            .unwrap()
-            .to_string();
-        let flow = app.flow(FlowKind::Login, &id, &cookie).await;
-        assert!(
-            !flow.has_node("lookup_secret", "lookup_secret"),
-            "lookup codes need TOTP or a security key"
-        );
-
-        let unverified = store::create(&app.db, "cu@example.com", None, None, false)
-            .await
-            .unwrap()
-            .unwrap()
-            .id;
-        let (_, cookie, _) = app.signed_in(&unverified).await;
+        assert!(matches!(
+            app.backend.whoami(Some(&cookie)).await.unwrap(),
+            WhoamiOutcome::Ok(_)
+        ));
         let resp = app.get("/self-service/settings/browser", &cookie).await;
         assert!(location(&resp).starts_with("/settings?flow="));
     }
@@ -2615,14 +2574,9 @@ mod tests {
         );
     }
 
-    fn code_mfa() -> AppConfig {
-        let mut cfg = AppConfig::test_fixture();
-        cfg.identity.code_mfa_enabled = true;
-        cfg
-    }
-
     /// A password sign-in returning to `/settings`: the cookie header holding the AAL1 session,
     /// and the CSRF token.
+    #[cfg(feature = "oauth-native")]
     async fn aal1_by_password(app: &App, email: &str) -> (String, String) {
         let (id, cookie, token) = app.start("login", "?return_to=%2Fsettings").await;
         let (resp, aal1) = password_sign_in(app, &id, &cookie, &token, email).await;
@@ -2644,178 +2598,32 @@ mod tests {
             .to_string()
     }
 
-    /// Request a step-up code on flow `id` and enter it: the cookie header holding the AAL2
-    /// session.
-    async fn code_step_up(app: &App, aal1: &str, token: &str, id: &str, email: &str) -> String {
-        let uri = format!("/self-service/login?flow={id}");
-        let asked = app
-            .post(
-                &uri,
-                aal1,
-                &format!(
-                    "csrf_token={token}&address={}",
-                    crate::web::urlencode(email)
-                ),
-            )
-            .await;
-        assert_eq!(location(&asked), format!("/login?flow={id}"));
-        assert!(session_cookie(&asked).is_none());
-        let page = body(app.get(&format!("/login?flow={id}"), aal1).await).await;
-        assert!(
-            page.contains(r#"name="code""#) && page.contains(r#"name="resend""#),
-            "the code entry"
-        );
-        let code = app.backend.mailed(email).await.pop().expect("a code").code;
+    #[cfg(feature = "oauth-native")]
+    #[tokio::test]
+    async fn the_oauth_amr_of_a_session_stepped_up_by_totp_includes_mfa() {
+        use crate::backend::OAuthBackend as _;
+        use crate::identity_native::test_support::{identity_with_password, plant_totp, totp_code};
+
+        let app = app().await;
+        let identity = identity_with_password(&app.db, "rp@x.test", true).await;
+        let (aal1, token) = aal1_by_password(&app, "rp@x.test").await;
+        let secret = plant_totp(&app.backend, &identity).await;
+        let id = step_up_flow(&app, &aal1).await;
+        let totp = totp_code(&secret, crate::identity_native::totp::unix_now());
         let resp = app
             .post(
-                &uri,
-                aal1,
-                &format!("csrf_token={token}&method=code&code={code}"),
+                &format!("/self-service/login?flow={id}"),
+                &aal1,
+                &format!("csrf_token={token}&method=totp&totp_code={totp}"),
             )
             .await;
         assert_eq!(location(&resp), "/settings");
-        format!(
+        let aal2 = format!(
             "forseti_csrf={token}; forseti_session={}",
             session_cookie(&resp).expect("the AAL2 token")
-        )
-    }
-
-    #[tokio::test]
-    async fn with_code_mfa_a_password_sign_in_reaches_aal2_only_after_the_mailed_code() {
-        use crate::identity_native::test_support::identity_with_password;
-        let app = app_with(code_mfa()).await;
-        identity_with_password(&app.db, "mfa@x.test", true).await;
-        let (aal1, token) = aal1_by_password(&app, "mfa@x.test").await;
-        assert!(matches!(
-            app.backend.whoami(Some(&aal1)).await.unwrap(),
-            WhoamiOutcome::InsufficientAal
-        ));
-        let resp = app.get("/self-service/settings/browser", &aal1).await;
-        assert_eq!(location(&resp), "/login?aal=aal2&return_to=%2Fsettings");
-
-        let id = step_up_flow(&app, &aal1).await;
-        let page = body(app.get(&format!("/login?flow={id}"), &aal1).await).await;
-        assert!(page.contains(r#"name="address""#), "the code offer");
-        assert!(page.contains("Send code to mfa@x.test"));
-        assert!(!page.contains(r#"name="lookup_secret""#));
-        assert!(!page.contains("/settings/2fa"), "not the no-factor card");
-        assert!(
-            app.backend.mailed("mfa@x.test").await.is_empty(),
-            "rendering the page mails nothing"
         );
 
-        let aal2 = code_step_up(&app, &aal1, &token, &id, "mfa@x.test").await;
-        let WhoamiOutcome::Ok(session) = app.backend.whoami(Some(&aal2)).await.unwrap() else {
-            panic!("the new cookie carries the session");
-        };
-        assert_eq!(session.authenticator_assurance_level, Some(Aal::Aal2));
-        let methods: Vec<_> = session
-            .authentication_methods
-            .unwrap()
-            .into_iter()
-            .map(|m| (m.method.unwrap(), m.aal.unwrap()))
-            .collect();
-        assert_eq!(
-            methods,
-            [
-                ("password".to_string(), Aal::Aal1),
-                ("code".to_string(), Aal::Aal2)
-            ]
-        );
-        let resp = app.get("/self-service/settings/browser", &aal2).await;
-        assert!(location(&resp).starts_with("/settings?flow="));
-    }
-
-    #[tokio::test]
-    async fn the_step_up_page_keeps_totp_ahead_of_the_code_offer() {
-        let app = app_with(code_mfa()).await;
-        let identity = app.user("order@x.test").await;
-        app.add_totp(&identity).await;
-        let (_, cookie, _) = app.signed_in(&identity).await;
-        let id = step_up_flow(&app, &cookie).await;
-        let page = body(app.get(&format!("/login?flow={id}"), &cookie).await).await;
-        let form = page
-            .find(&format!(r#"action="/self-service/login?flow={id}""#))
-            .expect("the login form");
-        let first_submit = form + page[form..].find(r#"type="submit""#).unwrap();
-        let tag = &page[first_submit..first_submit + page[first_submit..].find('>').unwrap()];
-        assert!(
-            tag.contains(r#"value="totp""#),
-            "Enter in the TOTP input presses TOTP's submit: {tag}"
-        );
-        assert!(page[first_submit..].contains(r#"name="address""#));
-    }
-
-    #[tokio::test]
-    async fn ten_wrong_step_up_codes_leave_the_lockout_count_and_second_factor_budget_alone() {
-        use crate::identity_native::codes::CODE_ATTEMPTS;
-        use crate::identity_native::test_support::{identity_with_password, sql, wrong_code};
-        use crate::schema::identity_auth_failures;
-
-        let app = app_with(code_mfa()).await;
-        let identity = identity_with_password(&app.db, "ten@x.test", true).await;
-        let (aal1, token) = aal1_by_password(&app, "ten@x.test").await;
-        let id = step_up_flow(&app, &aal1).await;
-        let uri = format!("/self-service/login?flow={id}");
-        for _ in 0..2 {
-            app.post(
-                &uri,
-                &aal1,
-                &format!("csrf_token={token}&method=code&resend=code"),
-            )
-            .await;
-            let code = app.backend.mailed("ten@x.test").await.pop().unwrap().code;
-            for _ in 0..CODE_ATTEMPTS {
-                let resp = app
-                    .post(
-                        &uri,
-                        &aal1,
-                        &format!("csrf_token={token}&method=code&code={}", wrong_code(&code)),
-                    )
-                    .await;
-                assert_eq!(location(&resp), format!("/login?flow={id}"));
-                assert!(session_cookie(&resp).is_none());
-            }
-        }
-        let owner = identity.clone();
-        let failures: i64 = sql(&app.db, move |c| {
-            identity_auth_failures::table
-                .filter(identity_auth_failures::identity_id.eq(&owner))
-                .count()
-                .get_result(c)
-        })
-        .await;
-        assert_eq!(failures, 0, "no lockout count");
-        assert_eq!(
-            remaining(&app.backend.limiters.second_factor, &identity),
-            crate::identity_native::SECOND_FACTOR_ATTEMPTS
-        );
-        assert_eq!(
-            remaining(
-                &app.backend.limiters.code_guesses,
-                &store::address_key("ten@x.test")
-            ),
-            crate::identity_native::CODE_GUESSES - 2 * CODE_ATTEMPTS as usize
-        );
-        assert!(matches!(
-            app.backend.whoami(Some(&aal1)).await.unwrap(),
-            WhoamiOutcome::InsufficientAal
-        ));
-    }
-
-    #[cfg(feature = "oauth-native")]
-    #[tokio::test]
-    async fn the_oauth_amr_of_a_session_stepped_up_by_code_includes_mfa() {
-        use crate::backend::OAuthBackend as _;
-        use crate::identity_native::test_support::identity_with_password;
-
-        let app = app_with(code_mfa()).await;
-        let identity = identity_with_password(&app.db, "rp@x.test", true).await;
-        let (aal1, token) = aal1_by_password(&app, "rp@x.test").await;
-        let id = step_up_flow(&app, &aal1).await;
-        let aal2 = code_step_up(&app, &aal1, &token, &id, "rp@x.test").await;
-
-        let cfg = code_mfa();
+        let cfg = AppConfig::test_fixture();
         let state = AppState::for_test(cfg.clone(), app.db.clone(), app.backend.clone(), SECRET);
         state.oauth.init().await.unwrap();
         let redirect = "https://rp.example/cb";

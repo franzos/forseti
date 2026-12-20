@@ -68,11 +68,11 @@ pub(super) async fn submit(backend: &NativeBackend, mut s: Submission<'_>) -> Re
         req: s.req,
     };
     match method.as_str() {
-        "profile" => profile(change).await,
-        "password" => change_password(change).await,
-        "totp" => totp_method(change).await,
-        "lookup_secret" => lookup_method(change).await,
-        "webauthn" | "passkey" => keys_method(change).await,
+        "profile" => Box::pin(profile(change)).await,
+        "password" => Box::pin(change_password(change)).await,
+        "totp" => Box::pin(totp_method(change)).await,
+        "lookup_secret" => Box::pin(lookup_method(change)).await,
+        "webauthn" | "passkey" => Box::pin(keys_method(change)).await,
         _ => change.reject(NO_STRATEGY).await,
     }
 }
@@ -557,8 +557,7 @@ async fn totp_method(mut c: Change<'_>) -> Result<Submitted> {
         if let Some(stop) = c.before("totp", true).await? {
             return Ok(stop);
         }
-        let code_mfa = backend.settings.code_mfa_enabled;
-        if store::keys::remove_totp(db, &c.row.id, code_mfa).await? > 0 {
+        if store::keys::remove_totp(db, &c.row.id).await? > 0 {
             backend
                 .queue_notice(&c.row, Notice::SecondFactorRemoved, Some(c.req))
                 .await;
@@ -817,16 +816,7 @@ async fn remove_key(mut c: Change<'_>, kind: KeyKind, row_id: &str) -> Result<Su
     }
     let backend = c.backend;
     let configured: Vec<&str> = backend.upstream.ids().collect();
-    let code_mfa = backend.settings.code_mfa_enabled;
-    let removed = keys::remove(
-        &backend.db,
-        c.writer(false),
-        kind,
-        row_id,
-        &configured,
-        code_mfa,
-    )
-    .await?;
+    let removed = keys::remove(&backend.db, c.writer(false), kind, row_id, &configured).await?;
     match removed {
         KeyRemoved::Removed => {}
         KeyRemoved::NotFound => return c.reject(NO_STRATEGY).await,

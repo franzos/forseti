@@ -1,8 +1,6 @@
 //! Consent grants in `oauth_consent_grants`, keyed by the authorization request id Hydra calls the
 //! consent request id, and the authorization codes issued under them.
 
-use std::collections::HashMap;
-
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
@@ -161,14 +159,13 @@ async fn listed(db: &DbPool, subject: &str, sid: Option<&str>) -> Result<Vec<Con
         }
         q.load::<GrantRow>(c)
     })?;
-    let mut clients: HashMap<String, Option<OAuthClient>> = HashMap::new();
+    let mut ids: Vec<String> = rows.iter().map(|r| r.client_id.clone()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let clients = clients::get_many(db, &ids).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        if !clients.contains_key(&row.client_id) {
-            let client = clients::get(db, &row.client_id).await?;
-            clients.insert(row.client_id.clone(), client);
-        }
-        let client = clients.get(&row.client_id).cloned().flatten();
+        let client = clients.get(&row.client_id).cloned();
         out.push(ConsentSession {
             consent_request: Some(ConsentRequest {
                 client,

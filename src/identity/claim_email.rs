@@ -144,8 +144,7 @@ async fn claim_post(
         // would hand an attacker the enumeration oracle the decoys exist to
         // deny. The mail simply doesn't go out.
         Some(target)
-            if !state.cfg.admin.is_admin(&email)
-                && !claim_recipient_quota(&state).admit(&email) =>
+            if !state.cfg.admin.is_admin(&email) && !state.limits.claim_recipient.admit(&email) =>
         {
             tracing::warn!(
                 target_identity = %target.id,
@@ -163,11 +162,14 @@ async fn claim_post(
             match flash::store_secret_reveal(&state.db, reveal_ttl, reveal).await {
                 Ok(t) => {
                     let cfg = state.cfg.clone();
+                    let mailer = state.mailer.clone();
                     let db = state.db.clone();
                     let token_for_task = t.clone();
                     let email_for_task = email.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = send_claim_email_code(&email_for_task, &code, &cfg).await {
+                        if let Err(e) =
+                            send_claim_email_code(&mailer, &email_for_task, &code, &cfg).await
+                        {
                             tracing::warn!(
                                 error = ?e,
                                 "claim-email: courier dispatch failed; consuming reveal",
@@ -520,6 +522,7 @@ fn claim_code_matches(presented: &str, expected: &str) -> bool {
 /// invite mailer — bypasses Kratos's courier because the admin API
 /// doesn't expose a one-off send endpoint.
 pub async fn send_claim_email_code(
+    mailer: &crate::mailer::Transport,
     recipient: &str,
     code: &str,
     cfg: &crate::config::AppConfig,
@@ -529,21 +532,7 @@ pub async fn send_claim_email_code(
     let body = format!(
         "Hello,\n\nSomeone is trying to register an account on {brand_name} using this email address. The existing account that owns this address hasn't completed verification yet.\n\nIf this was you, enter the following code to claim the email:\n\n  {code}\n\nThe code expires in 15 minutes. If you didn't request this, ignore this email — the existing unverified account will remain in place.\n",
     );
-    crate::mailer::send_text(cfg.email.as_ref(), &cfg.self_, recipient, &subject, &body).await
-}
-
-/// Per-recipient claim-email quota, sized from
-/// `[claim_email].sends_per_recipient_per_hour`. The route already carries a
-/// per-IP governor; this bounds what one *address* can be sent, which no
-/// IP-keyed limit can do.
-fn claim_recipient_quota(state: &AppState) -> &'static crate::rate_limit::KeyedQuota {
-    static Q: std::sync::OnceLock<crate::rate_limit::KeyedQuota> = std::sync::OnceLock::new();
-    Q.get_or_init(|| {
-        crate::rate_limit::KeyedQuota::new(
-            std::time::Duration::from_secs(3600),
-            state.cfg.claim_email.sends_per_recipient_per_hour,
-        )
-    })
+    mailer.send_text(recipient, &subject, &body).await
 }
 
 #[cfg(test)]

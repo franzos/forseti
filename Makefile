@@ -106,9 +106,10 @@ run-kratos-native-oauth: ## Run the portal (debug) with Kratos identity and the 
 FUZZ_IMAGE ?= docker.io/rustlang/rust:nightly
 FUZZ_SECS  ?= 60
 TARGET     ?= return_to
-fuzz: ## Run one libFuzzer target in a nightly container (TARGET=... FUZZ_SECS=...)
+FUZZ_TIMEOUT ?= 30
+fuzz: ## Run one libFuzzer target in a nightly container (TARGET=... FUZZ_SECS=... FUZZ_TIMEOUT=...)
 	podman run --rm -v $(CURDIR):/src:Z -w /src -e CARGO_HOME=/src/fuzz/target/cargo-home $(FUZZ_IMAGE) \
-		sh -c "cargo install cargo-fuzz --locked --version 0.13.2 && cargo fuzz run $(TARGET) -- -max_total_time=$(FUZZ_SECS) -timeout=30"
+		sh -c "cargo install cargo-fuzz --locked --version 0.13.2 && cargo fuzz run $(TARGET) -- -max_total_time=$(FUZZ_SECS) -timeout=$(FUZZ_TIMEOUT)"
 
 test-integration: ## Rust integration suite (stack + Forseti must already be running)
 	COMPOSE="$(COMPOSE)" cargo test --test integration -- --test-threads=1

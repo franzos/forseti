@@ -1,6 +1,5 @@
 //! Hook calls: inline with Kratos's `web_hook` retry policy, or queued in the webhook outbox.
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::Duration;
 
@@ -81,16 +80,10 @@ impl NativeBackend {
         let Rendered::Body(body) = hook.render(ctx).await? else {
             return Ok(());
         };
-        let headers: BTreeMap<&str, &str> = hook
-            .headers()
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str()))
-            .collect();
         let row = NewHookRow {
             trigger_id: Uuid::new_v4().to_string(),
             url: hook.url().to_string(),
             method: hook.method().to_string(),
-            headers: serde_json::to_string(&headers)?,
             hook_ref: hook.hook_ref().to_string(),
             body,
         };
@@ -693,14 +686,13 @@ mod tests {
         );
         assert_eq!(row.url, receiver.url("/async"));
         assert_eq!(row.method.as_deref(), Some("POST"));
-        assert_eq!(row.headers.as_deref(), Some(r#"{"X-Static":"s"}"#));
         assert_eq!(row.hook_ref.as_deref(), Some(hook.hook_ref()));
         assert_eq!(row.payload, r#"{"flow": "f-1"}"#);
         assert!(Uuid::parse_str(&row.event_id).is_ok());
         assert!(!format!("{row:?}").contains("secret-password"));
 
         let webhook = crate::config::WebhookConfig::default();
-        let auth = backend.hook_auth();
+        let auth = backend.hook_resolver();
         let drained =
             crate::webhook::drain_once(&db, crate::outbound::client(false), Some(&auth), &webhook)
                 .await
@@ -726,6 +718,41 @@ mod tests {
         };
         assert!(row.delivered_at.is_some());
         assert_eq!((row.attempts, row.last_error.as_deref()), (1, None));
+    }
+
+    #[tokio::test]
+    async fn a_queued_call_sends_the_headers_configured_at_delivery() {
+        let receiver = Receiver::start(Vec::new()).await;
+        let mut cfg = hook_config(receiver.url("/async"));
+        cfg.response.ignore = true;
+        let (backend, db) = backend_with(vec![cfg.clone()]).await;
+        let hook = backend
+            .hooks
+            .after(FlowKind::Registration, "password")
+            .next()
+            .unwrap();
+        backend.enqueue_hook(hook, ctx(false)).await.unwrap();
+
+        let mut app = AppConfig::test_fixture();
+        cfg.headers = [("X-Static".to_string(), "s2".to_string())].into();
+        app.identity.hooks = vec![cfg];
+        let changed = NativeBackend::new(&app, &db, &Secrets::single(&[0x42; 32]));
+        let resolver = changed.hook_resolver();
+        crate::webhook::drain_once(
+            &db,
+            crate::outbound::client(false),
+            Some(&resolver),
+            &crate::config::WebhookConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        let received = receiver.received();
+        let [r] = &received[..] else {
+            panic!("one request");
+        };
+        assert_eq!(header(r, "x-static"), "s2");
+        assert_eq!(header(r, "x-key"), "secret-key");
     }
 
     #[tokio::test]

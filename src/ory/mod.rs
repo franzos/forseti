@@ -70,7 +70,11 @@ impl Endpoint {
 enum CallError {
     Transport(reqwest::Error),
     Decode(String),
-    Status(StatusCode),
+    /// The response body, cut to [`STATUS_BODY_MAX_CHARS`], shows in `Debug` only: it is upstream text.
+    Status(
+        StatusCode,
+        #[expect(dead_code, reason = "read through Debug only")] String,
+    ),
     /// A 410 whose body names a `redirect_to`, Hydra's answer for an already handled challenge.
     #[cfg(feature = "oauth-ory")]
     Gone(String),
@@ -78,7 +82,7 @@ enum CallError {
 
 impl CallError {
     fn is_not_found(&self) -> bool {
-        matches!(self, CallError::Status(s) if *s == StatusCode::NOT_FOUND)
+        matches!(self, CallError::Status(s, _) if *s == StatusCode::NOT_FOUND)
     }
 }
 
@@ -87,7 +91,7 @@ impl std::fmt::Display for CallError {
         match self {
             CallError::Transport(e) => write!(f, "error in reqwest: {e}"),
             CallError::Decode(e) => write!(f, "error in serde: {e}"),
-            CallError::Status(s) => write!(f, "error in response: status code {s}"),
+            CallError::Status(s, _) => write!(f, "error in response: status code {s}"),
             // `redirect_to` stays out: it carries the authorize request's one-time values.
             #[cfg(feature = "oauth-ory")]
             CallError::Gone(_) => write!(f, "error in response: status code {}", StatusCode::GONE),
@@ -100,7 +104,6 @@ async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, CallErr
     let resp = req.send().await.map_err(CallError::Transport)?;
     let status = resp.status();
     if status.is_client_error() || status.is_server_error() {
-        #[cfg_attr(not(feature = "oauth-ory"), allow(unused_variables))]
         let body = resp.text().await.map_err(CallError::Transport)?;
         #[cfg(feature = "oauth-ory")]
         if status == StatusCode::GONE
@@ -109,9 +112,21 @@ async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, CallErr
         {
             return Err(CallError::Gone(r.redirect_to));
         }
-        return Err(CallError::Status(status));
+        return Err(CallError::Status(
+            status,
+            truncate_chars(&body, STATUS_BODY_MAX_CHARS),
+        ));
     }
     Ok(resp)
+}
+
+const STATUS_BODY_MAX_CHARS: usize = 200;
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    s.char_indices()
+        .nth(max)
+        .map_or(s, |(i, _)| &s[..i])
+        .to_string()
 }
 
 /// [`send`], then [`json_body`].
@@ -413,6 +428,22 @@ mod tests {
             url_of(&c.kratos_admin, "/admin/identities"),
             "http://kratos:4434/admin/identities"
         );
+    }
+
+    #[test]
+    fn status_body_is_cut_on_a_char_boundary_and_kept_out_of_display() {
+        let body = format!("{}ü{}", "a".repeat(199), "é".repeat(50));
+        let cut = super::truncate_chars(&body, super::STATUS_BODY_MAX_CHARS);
+        assert_eq!(cut.chars().count(), 200);
+        assert!(cut.ends_with('ü'));
+        assert_eq!(super::truncate_chars("short", 200), "short");
+
+        let err = super::CallError::Status(reqwest::StatusCode::BAD_REQUEST, cut);
+        assert_eq!(
+            err.to_string(),
+            "error in response: status code 400 Bad Request"
+        );
+        assert!(format!("{err:?}").contains('ü'));
     }
 
     #[cfg(feature = "oauth-ory")]

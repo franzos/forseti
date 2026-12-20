@@ -1,7 +1,9 @@
 //! Shared per-IP rate-limit helper wrapping `tower_governor::GovernorLayer`. The error handler is
 //! caller-supplied so JSON (the CIMD shim) and HTML (`/claim-email`) endpoints render their own shapes.
 
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::response::Response;
@@ -34,12 +36,10 @@ pub(crate) fn spawn_retention(shutdown: CancellationToken) -> tokio::task::JoinH
                 () = shutdown.cancelled() => break,
                 _ = tick.tick() => {
                     // A poisoned registry still holds valid closures; keep pruning.
-                    let retainers = RETAINERS
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    for retain in retainers.iter() {
+                    for retain in lock(&RETAINERS).iter() {
                         retain();
                     }
+                    sweep_all();
                 }
             }
         }
@@ -470,27 +470,71 @@ mod tests {
 /// real backstop. A shared counter would need a round-trip on a path that is
 /// otherwise a single insert.
 pub(crate) struct KeyedQuota {
-    window: std::time::Duration,
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    window: Duration,
     limit: usize,
     max_keys: usize,
-    hits: std::sync::Mutex<std::collections::HashMap<String, Vec<std::time::Instant>>>,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    map: HashMap<String, Vec<Instant>>,
+    /// The keys of `map`, each once, in first-seen order; a probed key at its limit moves to the back.
+    order: VecDeque<String>,
+}
+
+/// Keys a bounded [`KeyedQuota`] tracks at most; see [`KeyedQuota::bounded`] for a full map.
+pub(crate) const MAX_KEYS: usize = 100_000;
+
+/// Keys at the front of `order` a full [`KeyedQuota`] inspects for one to evict.
+const EVICTION_PROBES: usize = 8;
+
+/// Every [`KeyedQuota`] created, for [`sweep_all`].
+static QUOTAS: Mutex<Vec<Weak<Inner>>> = Mutex::new(Vec::new());
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Drop expired attempts and keys from every live [`KeyedQuota`], and forget dropped quotas.
+pub(crate) fn sweep_all() {
+    let now = Instant::now();
+    let live: Vec<Arc<Inner>> = {
+        let mut quotas = lock(&QUOTAS);
+        quotas.retain(|q| q.strong_count() > 0);
+        quotas.iter().filter_map(Weak::upgrade).collect()
+    };
+    for quota in live {
+        quota.sweep(now);
+    }
 }
 
 impl KeyedQuota {
-    pub(crate) fn new(window: std::time::Duration, limit: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(window: Duration, limit: usize) -> Self {
         Self::bounded(window, limit, usize::MAX)
     }
 
-    /// [`Self::new`] tracking at most `max_keys` keys. A new key beyond that evicts the key under
-    /// its limit whose latest attempt is oldest; a key at its limit is never evicted, and when
-    /// every key is at its limit the new key is refused.
-    pub(crate) fn bounded(window: std::time::Duration, limit: usize, max_keys: usize) -> Self {
-        Self {
+    /// `limit` attempts per key per `window`, tracking at most `max_keys` keys. A new key beyond
+    /// that evicts the first of the [`EVICTION_PROBES`] earliest-seen keys still under its limit;
+    /// a key at its limit is never evicted, and when every probed key is at its limit the new key
+    /// is refused.
+    pub(crate) fn bounded(window: Duration, limit: usize, max_keys: usize) -> Self {
+        let inner = Arc::new(Inner {
             window,
             limit,
             max_keys: max_keys.max(1),
-            hits: std::sync::Mutex::new(std::collections::HashMap::new()),
-        }
+            state: Mutex::new(State::default()),
+        });
+        let mut quotas = lock(&QUOTAS);
+        quotas.retain(|q| q.strong_count() > 0);
+        quotas.push(Arc::downgrade(&inner));
+        drop(quotas);
+        Self { inner }
     }
 
     /// Record an attempt against `key`. `false` means the caller is over the
@@ -502,51 +546,100 @@ impl KeyedQuota {
 
     /// [`Self::admit`], reporting on refusal how long until the oldest
     /// recorded attempt leaves the window.
-    pub(crate) fn try_admit(&self, key: &str) -> Result<(), std::time::Duration> {
-        if self.limit == 0 {
+    pub(crate) fn try_admit(&self, key: &str) -> Result<(), Duration> {
+        self.try_admit_at(key, Instant::now())
+    }
+
+    fn try_admit_at(&self, key: &str, now: Instant) -> Result<(), Duration> {
+        let q = &*self.inner;
+        if q.limit == 0 {
             return Ok(());
         }
-        let now = std::time::Instant::now();
-        let mut map = self
-            .hits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = lock(&q.state);
+        if let Some(times) = state.map.get_mut(key) {
+            times.retain(|t| q.fresh(*t, now));
+            if times.len() >= q.limit {
+                let oldest = times.iter().min().copied().unwrap_or(now);
+                return Err(q.window.saturating_sub(now.duration_since(oldest)));
+            }
+            times.push(now);
+            return Ok(());
+        }
+        if state.map.len() >= q.max_keys {
+            q.evict(&mut state, now)?;
+        }
+        state.map.insert(key.to_owned(), vec![now]);
+        state.order.push_back(key.to_owned());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        let state = lock(&self.inner.state);
+        assert_eq!(
+            state.order.len(),
+            state.map.len(),
+            "order tracks each key once"
+        );
+        state.map.len()
+    }
+
+    #[cfg(test)]
+    fn has(&self, key: &str) -> bool {
+        lock(&self.inner.state).map.contains_key(key)
+    }
+}
+
+impl Inner {
+    fn fresh(&self, t: Instant, now: Instant) -> bool {
+        now.duration_since(t) < self.window
+    }
+
+    /// Free one slot. Evicting a key at its limit would reset it, so those move to the back and
+    /// `Err` carries the wait until the first of them frees up.
+    fn evict(&self, state: &mut State, now: Instant) -> Result<(), Duration> {
+        let mut wait = self.window;
+        for _ in 0..EVICTION_PROBES.min(state.order.len()) {
+            let Some(key) = state.order.pop_front() else {
+                break;
+            };
+            let Some(times) = state.map.get(&key) else {
+                continue;
+            };
+            if times.iter().filter(|t| self.fresh(**t, now)).count() < self.limit {
+                state.map.remove(&key);
+                return Ok(());
+            }
+            if let Some(oldest) = times.iter().filter(|t| self.fresh(**t, now)).min() {
+                wait = wait.min(self.window.saturating_sub(now.duration_since(*oldest)));
+            }
+            state.order.push_back(key);
+        }
+        Err(wait)
+    }
+
+    fn sweep(&self, now: Instant) {
+        let mut state = lock(&self.state);
+        let State { map, order } = &mut *state;
         map.retain(|_, times| {
-            times.retain(|t| now.duration_since(*t) < self.window);
+            times.retain(|t| self.fresh(*t, now));
             !times.is_empty()
         });
-        if map.len() >= self.max_keys && !map.contains_key(key) {
-            // Evicting a key at its limit would reset it, so only keys under the limit make room.
-            let stalest = map
-                .iter()
-                .filter(|(_, times)| times.len() < self.limit)
-                .min_by_key(|(_, times)| times.iter().max().copied())
-                .map(|(k, _)| k.clone());
-            let Some(k) = stalest else {
-                let first_free = map.values().filter_map(|t| t.iter().min()).min();
-                let age = first_free.map_or(std::time::Duration::ZERO, |t| now.duration_since(*t));
-                return Err(self.window.saturating_sub(age));
-            };
-            map.remove(&k);
-        }
-        let entry = map.entry(key.to_string()).or_default();
-        if entry.len() >= self.limit {
-            let oldest = entry.iter().min().copied().unwrap_or(now);
-            return Err(self.window.saturating_sub(now.duration_since(oldest)));
-        }
-        entry.push(now);
-        Ok(())
+        order.retain(|k| map.contains_key(k));
     }
 }
 
 #[cfg(test)]
 mod keyed_quota_tests {
-    use super::KeyedQuota;
-    use std::time::Duration;
+    use super::{KeyedQuota, QUOTAS, lock, sweep_all};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const HOUR: Duration = Duration::from_secs(3600);
 
     #[test]
     fn the_first_n_are_admitted_and_the_next_is_not() {
-        let q = KeyedQuota::new(Duration::from_secs(3600), 3);
+        let q = KeyedQuota::new(HOUR, 3);
         assert!(q.admit("a@example.com"));
         assert!(q.admit("a@example.com"));
         assert!(q.admit("a@example.com"));
@@ -555,7 +648,7 @@ mod keyed_quota_tests {
 
     #[test]
     fn keys_are_independent() {
-        let q = KeyedQuota::new(Duration::from_secs(3600), 1);
+        let q = KeyedQuota::new(HOUR, 1);
         assert!(q.admit("a@example.com"));
         assert!(!q.admit("a@example.com"));
         assert!(
@@ -567,11 +660,15 @@ mod keyed_quota_tests {
     #[test]
     fn a_refused_attempt_does_not_extend_the_lockout() {
         let q = KeyedQuota::new(Duration::from_millis(80), 1);
-        assert!(q.admit("a@example.com"));
-        assert!(!q.admit("a@example.com"));
-        std::thread::sleep(Duration::from_millis(120));
+        let t0 = Instant::now();
+        assert!(q.try_admit_at("a@example.com", t0).is_ok());
         assert!(
-            q.admit("a@example.com"),
+            q.try_admit_at("a@example.com", t0 + Duration::from_millis(40))
+                .is_err()
+        );
+        assert!(
+            q.try_admit_at("a@example.com", t0 + Duration::from_millis(100))
+                .is_ok(),
             "the window is measured from the admitted attempt, not the refused one"
         );
     }
@@ -597,38 +694,114 @@ mod keyed_quota_tests {
 
     #[test]
     fn a_bounded_quota_evicts_the_stalest_key_under_its_limit() {
-        let q = KeyedQuota::bounded(Duration::from_secs(3600), 2, 3);
-        assert!(q.admit("a"));
-        std::thread::sleep(Duration::from_millis(2));
-        assert!(q.admit("b"));
-        std::thread::sleep(Duration::from_millis(2));
-        assert!(q.admit("victim"));
-        assert!(q.admit("victim"));
-        std::thread::sleep(Duration::from_millis(2));
+        let q = KeyedQuota::bounded(HOUR, 2, 3);
+        let t0 = Instant::now();
+        assert!(q.try_admit_at("a", t0).is_ok());
+        assert!(q.try_admit_at("b", t0).is_ok());
+        assert!(q.try_admit_at("victim", t0).is_ok());
+        assert!(q.try_admit_at("victim", t0).is_ok());
         assert!(
-            q.admit("c"),
+            q.try_admit_at("c", t0).is_ok(),
             "a new key fits by evicting the stalest key under its limit"
         );
-        assert_eq!(q.hits.lock().unwrap().len(), 3);
-        assert!(q.hits.lock().unwrap().contains_key("b"));
-        assert!(!q.hits.lock().unwrap().contains_key("a"));
+        assert_eq!(q.len(), 3);
+        assert!(q.has("b"));
+        assert!(!q.has("a"));
         assert!(!q.admit("victim"), "the key at its limit kept its count");
     }
 
     #[test]
-    fn a_full_bounded_quota_refuses_new_keys_rather_than_reset_one_at_its_limit() {
-        let q = KeyedQuota::bounded(Duration::from_secs(3600), 1, 2);
-        assert!(q.admit("victim"));
-        assert!(q.admit("filler"));
-        let wait = q.try_admit("new").expect_err("nothing is evictable");
-        assert!(wait > Duration::ZERO && wait <= Duration::from_secs(3600));
-        assert!(!q.admit("victim"), "the victim is still at its limit");
-        assert_eq!(q.hits.lock().unwrap().len(), 2);
+    fn full_of_at_limit_keys_refuses_a_new_key() {
+        let q = KeyedQuota::bounded(HOUR, 1, 3);
+        let t0 = Instant::now();
+        for k in ["a", "b", "c"] {
+            assert!(q.try_admit_at(k, t0).is_ok());
+        }
+        let later = t0 + Duration::from_secs(10);
+        let wait = q
+            .try_admit_at("new", later)
+            .expect_err("nothing is evictable");
+        assert_eq!(wait, HOUR - Duration::from_secs(10));
+        for k in ["a", "b", "c"] {
+            assert!(
+                q.try_admit_at(k, later).is_err(),
+                "{k} is still at its limit"
+            );
+        }
+        assert_eq!(q.len(), 3);
+        assert!(!q.has("new"));
+    }
+
+    #[test]
+    fn eviction_probes_are_bounded() {
+        let q = KeyedQuota::bounded(HOUR, 2, 10);
+        let t0 = Instant::now();
+        for i in 0..9 {
+            let k = format!("k{i}");
+            assert!(q.try_admit_at(&k, t0).is_ok());
+            assert!(q.try_admit_at(&k, t0).is_ok());
+        }
+        assert!(q.try_admit_at("free", t0).is_ok());
+        assert!(
+            q.try_admit_at("new", t0).is_err(),
+            "the probed keys are all at their limit"
+        );
+        assert!(q.has("free"));
+        assert!(
+            q.try_admit_at("new", t0).is_ok(),
+            "the probed keys moved behind the ones not yet probed"
+        );
+        assert!(!q.has("free"));
+        assert_eq!(q.len(), 10);
+    }
+
+    #[test]
+    fn admit_prunes_only_the_touched_key() {
+        let window = Duration::from_secs(10);
+        let q = KeyedQuota::new(window, 1);
+        let t0 = Instant::now();
+        assert!(q.try_admit_at("a", t0).is_ok());
+        assert!(q.try_admit_at("b", t0).is_ok());
+        let later = t0 + window;
+        assert!(q.try_admit_at("a", later).is_ok(), "a's attempt expired");
+        assert!(q.has("b"), "an untouched key waits for the sweep");
+        assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    fn sweep_all_prunes_every_key() {
+        let q = KeyedQuota::bounded(Duration::from_secs(1), 1, 10);
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(5))
+            .expect("the monotonic clock is past 5 s");
+        assert!(q.try_admit_at("a", past).is_ok());
+        assert!(q.try_admit_at("b", past).is_ok());
+        assert!(q.admit("c"));
+        sweep_all();
+        assert_eq!(q.len(), 1);
+        assert!(q.has("c"));
+        assert!(q.try_admit_at("a", Instant::now()).is_ok());
+        assert_eq!(
+            q.len(),
+            2,
+            "a key re-admitted after the sweep is tracked once"
+        );
+    }
+
+    #[test]
+    fn a_dropped_quota_leaves_the_registry() {
+        let q = KeyedQuota::new(HOUR, 1);
+        let weak = Arc::downgrade(&q.inner);
+        let registered = || lock(&QUOTAS).iter().any(|r| r.ptr_eq(&weak));
+        assert!(registered());
+        drop(q);
+        sweep_all();
+        assert!(!registered());
     }
 
     #[test]
     fn a_zero_limit_disables_the_quota() {
-        let q = KeyedQuota::new(Duration::from_secs(3600), 0);
+        let q = KeyedQuota::new(HOUR, 0);
         for _ in 0..100 {
             assert!(q.admit("a@example.com"));
         }

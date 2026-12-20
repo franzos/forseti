@@ -9,10 +9,12 @@ use super::totp::TotpConfig;
 use crate::secrets::Secrets;
 
 /// The key material the server derives from one `[security].cookie_secret` entry.
-pub fn cookie_secret(configured: &str) -> Vec<u8> {
-    crate::app::resolve_cookie_secret(Some(&configured.into()), "http://localhost")
-        .first()
-        .to_vec()
+pub fn cookie_secret(configured: &str) -> anyhow::Result<Vec<u8>> {
+    Ok(
+        crate::app::resolve_cookie_secret(Some(&configured.into()), "http://localhost")?
+            .first()
+            .to_vec(),
+    )
 }
 
 /// `identity_credentials.config` of a `password` credential for `password`.
@@ -51,8 +53,10 @@ mod tests {
 
     #[test]
     fn a_seeded_totp_secret_opens_under_the_servers_key() {
-        let secret = cookie_secret(&"ab".repeat(32));
+        let secret = cookie_secret(&"ab".repeat(32)).unwrap();
         assert_eq!(secret, vec![0xab; 32]);
+        let err = cookie_secret(&"ab".repeat(8)).unwrap_err().to_string();
+        assert!(err.starts_with("config error: "), "{err}");
         let config: TotpConfig =
             serde_json::from_str(&totp_config(&secret, "id-1", b"twenty-byte-secret!!").unwrap())
                 .unwrap();

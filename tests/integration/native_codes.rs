@@ -18,7 +18,7 @@ use crate::native::{
 };
 use crate::native_seed;
 
-const PASSWORD: &str = "Code-Mfa-Test-Password-41!";
+const PASSWORD: &str = "Code-Sign-In-Test-Password-41!";
 
 /// Without sign-in by code on the server, note `SKIPPED-NATIVE-CODES: <test>: <reason>` and
 /// return from the test.
@@ -159,40 +159,31 @@ async fn an_unknown_address_gets_the_same_page_and_no_mail() {
 }
 
 #[tokio::test]
-async fn a_password_sign_in_steps_up_by_a_mailed_code_and_the_id_token_says_mfa() {
+async fn a_password_sign_in_stays_aal1_and_the_step_up_offers_no_code() {
     let (client, manual, _jar) = paired_clients();
     skip_without_code_sign_in!(&client);
-    hook_calls();
-    let email = unique_email("code-mfa");
+    let email = unique_email("code-aal1");
     let conn = native_seed::open(&forseti_db_path());
-    let identity = native_seed::create_identity(&conn, &email, Some("Code"), Some("Mfa"), true);
+    let identity = native_seed::create_identity(&conn, &email, Some("Code"), Some("Aal"), true);
     native_seed::set_password(&conn, &identity, PASSWORD);
     password_login_aal1(&client, &email, PASSWORD).await;
 
-    let res = client
+    let seen = mailcrab_ids(&email).await;
+    let html = client
         .get(format!("{PORTAL}/self-service/login/browser?aal=aal2"))
         .send()
         .await
-        .expect("GET step-up init");
-    let (step_up, html) = login_form(res).await;
+        .expect("GET step-up init")
+        .text()
+        .await
+        .expect("page body");
     assert!(
-        step_up
-            .inputs
-            .iter()
-            .any(|(name, value, kind)| name == "address" && value == &email && kind == "submit"),
-        "no code offer on the step-up: {}",
+        !html.contains(r#"name="address""#) && !html.contains(r#"value="code""#),
+        "a code offer on the step-up: {}",
         html.chars().take(1500).collect::<String>()
     );
-    assert!(!has_input(&step_up, "lookup_secret"));
-    let seen = mailcrab_ids(&email).await;
-    let res = post(&client, &step_up, &[("address", &email)]).await;
-    let (entry, _) = login_form(res).await;
-    assert!(has_input(&entry, "code") && has_input(&entry, "resend"));
-    let mail = wait_for_code_mail(&email, &seen, Duration::from_secs(20))
-        .await
-        .expect("a step-up code mail");
-    let code = extract_code_from_email(&mail.body).expect("a code in the text part");
-    post(&client, &entry, &[("code", &code), ("method", "code")]).await;
+    let mail = wait_for_code_mail(&email, &seen, Duration::from_secs(5)).await;
+    assert!(mail.is_none(), "the step-up page mails nothing: {mail:?}");
 
     let (methods, _) = session_auth(&client).await.expect("the session's methods");
     let methods: Vec<(&str, &str)> = methods
@@ -201,14 +192,14 @@ async fn a_password_sign_in_steps_up_by_a_mailed_code_and_the_id_token_says_mfa(
         .iter()
         .map(|m| (m["method"].as_str().unwrap(), m["aal"].as_str().unwrap()))
         .collect();
-    assert_eq!(methods, [("password", "aal1"), ("code", "aal2")]);
+    assert_eq!(methods, [("password", "aal1")]);
 
     let (client_id, secret, redirect) = oauth_create_test_client(&["openid"]).await;
     mark_client_verified(&client_id);
     oauth_set_client_skip_consent(&client_id, true).await;
     let callback = authorize_chase_callback(
         &manual,
-        &oauth_auth_url(&client_id, &redirect, "openid", "&nonce=code-mfa-nonce"),
+        &oauth_auth_url(&client_id, &redirect, "openid", "&nonce=code-aal1-nonce"),
     )
     .await
     .expect("the authorize chain reaches the client");
@@ -216,7 +207,7 @@ async fn a_password_sign_in_steps_up_by_a_mailed_code_and_the_id_token_says_mfa(
     let tokens = exchange_code_for_tokens(&client_id, &secret, &redirect, &auth_code).await;
     let claims = decode_jwt_claims(tokens["id_token"].as_str().expect("an id_token"));
     assert_eq!(claims["sub"], identity.as_str());
-    assert_eq!(claims["amr"], serde_json::json!(["pwd", "otp", "mfa"]));
+    assert_eq!(claims["amr"], serde_json::json!(["pwd"]));
     oauth_delete_client(&client_id).await;
 }
 

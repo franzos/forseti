@@ -66,14 +66,14 @@ pub enum Cmd {
     PosixReconcile,
     /// Create the Hydra OAuth2 client the POSIX/PAM device flow logs in with
     PosixInitClient,
-    /// Retire the active OAuth signing key of one algorithm and generate a new one; retired keys stay published for [oauth].refresh_token_max_age_secs plus a day
+    /// Publish a new OAuth signing key for one algorithm; it starts signing 364 seconds later, maintenance then retires the old key, and retired keys stay published for [oauth].refresh_token_max_age_secs plus a day. Refuses while a key of that algorithm is pending
     #[cfg(feature = "oauth-native")]
     RotateOauthKey {
         /// Algorithm of the key to rotate
         #[arg(long, default_value = "RS256", value_parser = ["RS256", "ES256"])]
         alg: String,
     },
-    /// Delete a retired OAuth signing key; refuses an active or unknown kid. Running instances drop it at their next key reload
+    /// Delete a retired OAuth signing key; refuses an active, pending or unknown kid. Running instances drop it at their next key reload
     #[cfg(feature = "oauth-native")]
     RemoveOauthKey {
         /// kid of the retired key

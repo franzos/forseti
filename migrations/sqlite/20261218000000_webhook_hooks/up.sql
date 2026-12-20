@@ -15,7 +15,6 @@ CREATE TABLE webhook_outbox_new (
     delivered_at    TEXT,
     kind            TEXT NOT NULL DEFAULT 'set',
     method          TEXT,
-    headers         TEXT,
     hook_ref        TEXT
 );
 INSERT INTO webhook_outbox_new (id, event_id, client_id, url, payload, state, attempts, next_attempt_at, last_error, created_at, delivered_at)

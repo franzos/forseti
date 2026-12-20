@@ -8,7 +8,7 @@ use tokio::sync::{Notify, Semaphore};
 use crate::config::{AppConfig, BrandConfig, IdentityConfig};
 use crate::db::DbPool;
 use crate::locale::LanguageIdentifier;
-use crate::rate_limit::KeyedQuota;
+use crate::rate_limit::{KeyedQuota, MAX_KEYS};
 use crate::seal;
 use crate::seal::random_bytes;
 use crate::secrets::Secrets;
@@ -155,9 +155,6 @@ fn support_email(brand: &BrandConfig) -> Option<&str> {
         .filter(|e| !e.is_empty())
 }
 
-/// Keys each in-process attempt counter tracks at most; see [`KeyedQuota::bounded`] for a full map.
-const LIMITER_MAX_KEYS: usize = 10_000;
-
 /// Per-identity cap on second-factor attempts, and separately on passkey attempts, in [`ATTEMPT_WINDOW`].
 const SECOND_FACTOR_ATTEMPTS: usize = 10;
 
@@ -192,13 +189,13 @@ struct Limiters {
 
 impl Limiters {
     fn new(settings: &IdentityConfig) -> Self {
-        let quota = |limit: usize| KeyedQuota::bounded(ATTEMPT_WINDOW, limit, LIMITER_MAX_KEYS);
+        let quota = |limit: usize| KeyedQuota::bounded(ATTEMPT_WINDOW, limit, MAX_KEYS);
         Self {
             password: quota(settings.login_identifier_rate_per_15m as usize),
             second_factor: quota(SECOND_FACTOR_ATTEMPTS),
             settings_changes: quota(SETTINGS_CHANGES),
-            recipient: KeyedQuota::bounded(RECIPIENT_WINDOW, RECIPIENT_MAILS, LIMITER_MAX_KEYS),
-            code_guesses: KeyedQuota::bounded(CODE_GUESS_WINDOW, CODE_GUESSES, LIMITER_MAX_KEYS),
+            recipient: KeyedQuota::bounded(RECIPIENT_WINDOW, RECIPIENT_MAILS, MAX_KEYS),
+            code_guesses: KeyedQuota::bounded(CODE_GUESS_WINDOW, CODE_GUESSES, MAX_KEYS),
         }
     }
 }

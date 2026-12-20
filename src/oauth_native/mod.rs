@@ -57,7 +57,10 @@ pub(crate) const FLOW_TTL_SECS: i64 = 30 * 60;
 /// Longest remembered login; `remember_for = 0` asks for it.
 pub(crate) const REMEMBER_CAP_SECS: i64 = 30 * 24 * 60 * 60;
 /// Shortest gap between two key reloads; bounds what unknown `kid`s and JWKS requests can cost.
+/// The JWKS rechecks the stored `kid`s at most this often.
 const KEY_RELOAD_INTERVAL: Duration = Duration::from_secs(2);
+/// How long verifiers may cache the JWKS.
+pub(crate) const JWKS_MAX_AGE_SECS: u64 = 300;
 /// How long shutdown and the session-ending CLI verbs wait for back-channel logout deliveries:
 /// one delivery's timeout plus slack.
 pub(crate) const DELIVERY_DRAIN: Duration = Duration::from_secs(5);
@@ -65,6 +68,13 @@ pub(crate) const DELIVERY_DRAIN: Duration = Duration::from_secs(5);
 /// Reseal every stored private signing key under the first entry of `secrets`.
 pub(crate) async fn reseal_keys(db: &DbPool, secrets: &Secrets) -> anyhow::Result<Tally> {
     keys::reseal(db, &SealKey::from_secrets(secrets, SEAL_LABEL)).await
+}
+
+/// The JWKS as served, and when the stored `kid`s were last compared with `keys`.
+pub(crate) struct JwksDoc {
+    pub(crate) keys: Arc<keys::KeySet>,
+    pub(crate) body: Arc<str>,
+    checked: Instant,
 }
 
 pub struct NativeOAuth {
@@ -80,6 +90,11 @@ pub struct NativeOAuth {
     last_reload: Arc<Mutex<Option<Instant>>>,
     #[cfg(test)]
     key_loads: Arc<std::sync::atomic::AtomicUsize>,
+    jwks: ArcSwapOption<JwksDoc>,
+    /// Held while the JWKS is rechecked, so concurrent requests list the stored keys once.
+    jwks_refresh: Mutex<()>,
+    #[cfg(test)]
+    kid_listings: std::sync::atomic::AtomicUsize,
     /// Bounds concurrent Argon2 runs on operator-supplied client secrets.
     hash_permits: Arc<Semaphore>,
     /// `[oauth.cimd].allow_private_targets`, which back-channel logout delivery, `jwks_uri`
@@ -116,6 +131,10 @@ impl NativeOAuth {
             last_reload: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             key_loads: Arc::default(),
+            jwks: ArcSwapOption::empty(),
+            jwks_refresh: Mutex::new(()),
+            #[cfg(test)]
+            kid_listings: std::sync::atomic::AtomicUsize::new(0),
             hash_permits,
             allow_private_targets: cfg.oauth.cimd.allow_private_targets,
             assertion_keys: assertion::KeyCache::new(),
@@ -229,31 +248,55 @@ impl NativeOAuth {
         finished
     }
 
-    /// The keys JWKS publishes: reloaded first when the stored `kid`s differ from the loaded ones.
-    /// A failed listing or reload is logged and the loaded keys are served.
-    pub(crate) async fn published_keys(&self) -> anyhow::Result<Arc<keys::KeySet>> {
-        let loaded = self.keys()?;
-        let stale = match keys::stored_kids(&self.db).await {
+    /// The JWKS, rechecked against the stored `kid`s at most once per [`KEY_RELOAD_INTERVAL`]
+    /// and reloaded when they differ. A failed listing or reload is logged and the loaded keys are
+    /// served until the next recheck.
+    pub(crate) async fn published_jwks(&self) -> anyhow::Result<Arc<JwksDoc>> {
+        if let Some(doc) = self.fresh_jwks() {
+            return Ok(doc);
+        }
+        let _refresh = self.jwks_refresh.lock().await;
+        if let Some(doc) = self.fresh_jwks() {
+            return Ok(doc);
+        }
+        #[cfg(test)]
+        self.kid_listings
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match keys::stored_kids(&self.db).await {
             Ok(mut stored) => {
                 stored.sort_unstable();
-                stored != loaded.kids()
+                if stored != self.keys()?.kids()
+                    && let Err(e) = self.reload_keys().await
+                {
+                    tracing::warn!(error = %e, "oauth signing keys reload failed; keeping the loaded keys");
+                }
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "oauth signing key listing failed");
-                false
-            }
+            Err(e) => tracing::warn!(error = %e, "oauth signing key listing failed"),
+        }
+        let keys = self.keys()?;
+        let body = match self.jwks.load_full() {
+            Some(doc) if Arc::ptr_eq(&doc.keys, &keys) => doc.body.clone(),
+            _ => serde_json::json!({ "keys": keys.public_jwks() })
+                .to_string()
+                .into(),
         };
-        if !stale {
-            return Ok(loaded);
-        }
-        if let Err(e) = self.reload_keys().await {
-            tracing::warn!(error = %e, "oauth signing keys reload failed; keeping the loaded keys");
-        }
-        self.keys()
+        let doc = Arc::new(JwksDoc {
+            keys,
+            body,
+            checked: Instant::now(),
+        });
+        self.jwks.store(Some(doc.clone()));
+        Ok(doc)
     }
 
-    /// Retires the active signing key of `alg` and stores a new one. Running instances sign with
-    /// the new key after their next reload.
+    fn fresh_jwks(&self) -> Option<Arc<JwksDoc>> {
+        self.jwks
+            .load_full()
+            .filter(|doc| doc.checked.elapsed() < KEY_RELOAD_INTERVAL)
+    }
+
+    /// Stores a new signing key of `alg` as pending; it is published at once and signs from its
+    /// activation time on.
     pub(crate) async fn rotate_key(&self, alg: Alg) -> anyhow::Result<keys::Rotated> {
         keys::rotate(&self.db, &self.seal, alg).await
     }

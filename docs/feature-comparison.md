@@ -39,7 +39,7 @@ This page lists every known difference. When a gap closes, its row changes in th
 | WebAuthn security keys | Yes | Yes |
 | Passkeys | Yes, platform authenticator, user verification preferred | Yes, any authenticator, user verification required |
 | Sign-in by emailed code | Yes | Yes, with `[identity].code_passwordless_enabled`; 8-character codes |
-| Second factor by emailed code | Yes | Yes, with `[identity].code_mfa_enabled`, as under `highest_available` |
+| Second factor by emailed code | Yes | No, email is no out-of-band authenticator (NIST SP 800-63B §5.1.3.1) |
 | Registration by emailed code | Yes | No |
 | Identifier-first login, registration login hints | Yes | No |
 | Recovery and verification | By link or by 6-digit code | By 8-character code; the mailed link only fills the code in |

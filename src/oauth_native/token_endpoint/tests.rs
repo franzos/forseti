@@ -321,6 +321,26 @@ async fn a_code_redeemed_by_another_client_is_refused() {
 }
 
 #[tokio::test]
+async fn an_unknown_code_is_invalid_grant_and_a_storage_error_is_500() {
+    let (app, state) = app().await;
+    let basic = Some(("basic", "basic-secret"));
+    let a = post_token(&app, &code_form("unknown", &[]), basic).await;
+    assert_error(&a, StatusCode::BAD_REQUEST, "invalid_grant");
+
+    let dropped = async {
+        Ok::<_, anyhow::Error>(crate::db_interact!(&state.oauth.db, |c| {
+            diesel::RunQueryDsl::execute(
+                diesel::sql_query("DROP TABLE oauth_authorization_codes"),
+                c,
+            )
+        })?)
+    };
+    dropped.await.unwrap();
+    let a = post_token(&app, &code_form("unknown", &[]), basic).await;
+    assert_error(&a, StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+}
+
+#[tokio::test]
 async fn grant_types_are_enforced() {
     let (app, state) = app().await;
     let mut code_only = client("code-only");

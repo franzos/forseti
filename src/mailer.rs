@@ -4,96 +4,106 @@
 //! polymail's `ProviderConfig`, flattened under `[email]`; see `config::EmailConfig`.
 
 use anyhow::Result;
-use polymail::{Address, Body, Email};
+use polymail::{Address, Body, Email, Mailer, ProviderConfig, SendError};
 
-use crate::config::{EmailConfig, SelfConfig};
+use crate::config::AppConfig;
 
-/// Whether an `[email]` section is present and enabled.
-pub fn is_enabled(cfg: Option<&EmailConfig>) -> bool {
-    cfg.is_some_and(|c| c.enabled)
+/// The `[email]` provider, built once and shared by every send; an SMTP provider keeps a
+/// connection pool across sends.
+pub struct Transport {
+    /// `None` when `[email]` is absent or disabled.
+    mailer: Option<Box<dyn Mailer>>,
+    from_name: Option<String>,
+    from_address: String,
 }
 
-/// Send a plaintext mail. When mail is off (see [`is_enabled`]), logs the
-/// recipient and subject and returns Ok without sending.
-pub async fn send_text(
-    cfg: Option<&EmailConfig>,
-    self_cfg: &SelfConfig,
-    recipient: &str,
-    subject: &str,
-    body: &str,
-) -> Result<()> {
-    send(
-        cfg,
-        self_cfg,
-        recipient,
-        subject,
-        Body::Text(body.to_string()),
-    )
-    .await
-}
+impl Transport {
+    /// Builds the provider when mail is on; fails on a provider `build()` rejects.
+    pub fn new(cfg: &AppConfig) -> Result<Self> {
+        Self::build_with(cfg, ProviderConfig::build)
+    }
 
-/// [`send_text`] with an HTML alternative to the text part.
-#[cfg(feature = "identity-native")]
-pub async fn send_multipart(
-    cfg: Option<&EmailConfig>,
-    self_cfg: &SelfConfig,
-    recipient: &str,
-    subject: &str,
-    text: &str,
-    html: &str,
-) -> Result<()> {
-    let body = Body::Both {
-        html: html.to_string(),
-        text: text.to_string(),
-    };
-    send(cfg, self_cfg, recipient, subject, body).await
-}
+    fn build_with(
+        cfg: &AppConfig,
+        build: impl FnOnce(ProviderConfig) -> Result<Box<dyn Mailer>, SendError>,
+    ) -> Result<Self> {
+        let email = cfg.email.as_ref().filter(|c| c.enabled);
+        let mailer = email
+            .map(|c| build(c.provider.clone()))
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("email provider build failed: {e}"))?;
+        let from_address = email
+            .and_then(|c| c.from_address.clone())
+            .unwrap_or_else(|| {
+                let host = url::Url::parse(&cfg.self_.url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|h| h.to_string()))
+                    .unwrap_or_else(|| "localhost".to_string());
+                format!("noreply@{host}")
+            });
+        Ok(Self {
+            mailer,
+            from_name: email
+                .and_then(|c| c.from_name.clone())
+                .filter(|n| !n.is_empty()),
+            from_address,
+        })
+    }
 
-async fn send(
-    cfg: Option<&EmailConfig>,
-    self_cfg: &SelfConfig,
-    recipient: &str,
-    subject: &str,
-    body: Body,
-) -> Result<()> {
-    let Some(cfg) = cfg.filter(|c| is_enabled(Some(c))) else {
-        tracing::info!(
-            recipient = recipient,
-            subject = subject,
-            "email disabled; mail not sent"
-        );
-        return Ok(());
-    };
+    /// Whether a provider is configured; `false` means every send logs and skips.
+    pub fn is_enabled(&self) -> bool {
+        self.mailer.is_some()
+    }
 
-    let from_address = cfg.from_address.clone().unwrap_or_else(|| {
-        let host = url::Url::parse(&self_cfg.url)
-            .ok()
-            .and_then(|u| u.host_str().map(|h| h.to_string()))
-            .unwrap_or_else(|| "localhost".to_string());
-        format!("noreply@{host}")
-    });
+    /// Send a plaintext mail. When mail is off, logs the recipient and subject
+    /// and returns Ok without sending.
+    pub async fn send_text(&self, recipient: &str, subject: &str, body: &str) -> Result<()> {
+        self.send(recipient, subject, Body::Text(body.to_string()))
+            .await
+    }
 
-    let from = match cfg.from_name.as_deref().filter(|n| !n.is_empty()) {
-        Some(name) => Address::with_name(from_address, name),
-        None => Address::new(from_address),
-    };
+    /// [`Transport::send_text`] with an HTML alternative to the text part.
+    #[cfg(feature = "identity-native")]
+    pub async fn send_multipart(
+        &self,
+        recipient: &str,
+        subject: &str,
+        text: &str,
+        html: &str,
+    ) -> Result<()> {
+        let body = Body::Both {
+            html: html.to_string(),
+            text: text.to_string(),
+        };
+        self.send(recipient, subject, body).await
+    }
 
-    let email = Email::builder(from, subject, body)
-        .to(recipient)
-        .build()
-        .map_err(|e| anyhow::anyhow!("compose mail failed: {e}"))?;
+    async fn send(&self, recipient: &str, subject: &str, body: Body) -> Result<()> {
+        let Some(mailer) = &self.mailer else {
+            tracing::info!(
+                recipient = recipient,
+                subject = subject,
+                "email disabled; mail not sent"
+            );
+            return Ok(());
+        };
 
-    let mailer = cfg
-        .provider
-        .clone()
-        .build()
-        .map_err(|e| anyhow::anyhow!("email provider build failed: {e}"))?;
+        let from = match &self.from_name {
+            Some(name) => Address::with_name(self.from_address.clone(), name),
+            None => Address::new(self.from_address.clone()),
+        };
 
-    mailer
-        .send(&email)
-        .await
-        .map(|_| ())
-        .map_err(|e| anyhow::anyhow!("email send failed: {e}"))
+        let email = Email::builder(from, subject, body)
+            .to(recipient)
+            .build()
+            .map_err(|e| anyhow::anyhow!("compose mail failed: {e}"))?;
+
+        mailer
+            .send(&email)
+            .await
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("email send failed: {e}"))
+    }
 }
 
 /// Pragmatic addr-spec check for user-submitted addresses. Requires exactly
@@ -134,7 +144,69 @@ pub(crate) fn sanitize_line(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_valid_email, sanitize_line};
+    use std::cell::Cell;
+
+    use super::{Transport, is_valid_email, sanitize_line};
+    use crate::config::AppConfig;
+
+    fn counted(cfg: &AppConfig, builds: &Cell<u32>) -> Transport {
+        Transport::build_with(cfg, |p| {
+            builds.set(builds.get() + 1);
+            p.build()
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn sends_reuse_the_transport_built_once() {
+        let mut cfg = AppConfig::test_fixture();
+        cfg.email = Some(
+            serde_json::from_str(
+                r#"{"from_address":"noreply@forseti.test","provider":"smtp","host":"127.0.0.1","port":1,"tls":"none"}"#,
+            )
+            .unwrap(),
+        );
+        let builds = Cell::new(0);
+        let transport = counted(&cfg, &builds);
+        assert!(transport.is_enabled());
+        for _ in 0..2 {
+            let err = transport.send_text("a@x.test", "s", "b").await.unwrap_err();
+            assert!(format!("{err:#}").contains("email send failed"), "{err:#}");
+        }
+        assert_eq!(builds.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn disabled_mail_builds_nothing_and_skips_sends() {
+        let mut cfg = AppConfig::test_fixture();
+        cfg.email = Some(
+            serde_json::from_str(r#"{"enabled":false,"provider":"sendgrid","api_key":""}"#)
+                .unwrap(),
+        );
+        for email in [None, cfg.email.take()] {
+            cfg.email = email;
+            let builds = Cell::new(0);
+            let transport = counted(&cfg, &builds);
+            assert!(!transport.is_enabled());
+            transport.send_text("a@x.test", "s", "b").await.unwrap();
+            assert_eq!(builds.get(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_build_error_fails_construction() {
+        let mut cfg = AppConfig::test_fixture();
+        cfg.email = Some(
+            serde_json::from_str(
+                r#"{"from_address":"noreply@forseti.test","provider":"smtp","host":"127.0.0.1","tls":"none","user":"u","pass":"p"}"#,
+            )
+            .unwrap(),
+        );
+        let err = Transport::new(&cfg)
+            .err()
+            .expect("credentials over plaintext");
+        assert!(format!("{err:#}").contains("email provider build failed"));
+    }
 
     #[test]
     fn sanitize_line_replaces_control_chars() {

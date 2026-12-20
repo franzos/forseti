@@ -23,7 +23,6 @@ diesel::table! {
         delivered_at -> Nullable<Text>,
         kind -> Text,
         method -> Nullable<Text>,
-        headers -> Nullable<Text>,
         hook_ref -> Nullable<Text>,
     }
 }
@@ -472,6 +471,7 @@ diesel::table! {
         status -> Text,
         created_at -> Text,
         retired_at -> Nullable<Text>,
+        activate_at -> Nullable<Text>,
     }
 }
 

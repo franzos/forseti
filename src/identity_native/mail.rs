@@ -18,7 +18,6 @@ use super::codes::Purpose;
 use super::mail_templates::{Mail, Rendered};
 use super::store::IdentityRow;
 use super::{NativeBackend, RequestMeta};
-use crate::config::{AppConfig, EmailConfig, SelfConfig};
 use crate::db::DbPool;
 use crate::db_interact;
 use crate::locale::{LanguageIdentifier, SUPPORTED};
@@ -339,43 +338,31 @@ pub(crate) trait Sender: Send + Sync + 'static {
     fn send(&self, message: &Message) -> impl Future<Output = Result<()>> + Send;
 }
 
-/// [`Sender`] over the `[email]` transport.
-pub(crate) struct Smtp {
-    email: Option<EmailConfig>,
-    self_cfg: SelfConfig,
+/// [`Sender`] over the shared `[email]` transport.
+pub(crate) struct EmailSender {
+    transport: Arc<crate::mailer::Transport>,
 }
 
-impl Smtp {
-    pub(crate) fn new(cfg: &AppConfig) -> Self {
-        Self {
-            email: cfg.email.clone(),
-            self_cfg: cfg.self_.clone(),
-        }
+impl EmailSender {
+    pub(crate) fn new(transport: Arc<crate::mailer::Transport>) -> Self {
+        Self { transport }
     }
 }
 
-impl Sender for Smtp {
+impl Sender for EmailSender {
     async fn send(&self, message: &Message) -> Result<()> {
         // The mailer logs the subject, which can hold the code, when mail is off.
-        if !self.email.as_ref().is_some_and(|e| e.enabled) {
+        if !self.transport.is_enabled() {
             anyhow::bail!("[email] is disabled");
         }
-        let (email, to, subject) = (self.email.as_ref(), &message.to, &message.subject);
+        let (to, subject) = (&message.to, &message.subject);
         match &message.html {
             Some(html) => {
-                crate::mailer::send_multipart(
-                    email,
-                    &self.self_cfg,
-                    to,
-                    subject,
-                    &message.text,
-                    html,
-                )
-                .await
+                self.transport
+                    .send_multipart(to, subject, &message.text, html)
+                    .await
             }
-            None => {
-                crate::mailer::send_text(email, &self.self_cfg, to, subject, &message.text).await
-            }
+            None => self.transport.send_text(to, subject, &message.text).await,
         }
     }
 }
@@ -676,6 +663,7 @@ mod tests {
     use super::*;
     use crate::backend::IdentityBackend;
     use crate::backend::identity::CourierStatus;
+    use crate::config::AppConfig;
     use crate::identity_native::test_support::identity_with_password;
     use crate::secrets::Secrets;
 
@@ -949,24 +937,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_smtp_sender_refuses_when_mail_is_disabled() {
+    async fn the_email_sender_refuses_when_mail_is_disabled() {
         let mut cfg = AppConfig::test_fixture();
         cfg.email = None;
+        let sender = |cfg: &AppConfig| {
+            EmailSender::new(Arc::new(crate::mailer::Transport::new(cfg).unwrap()))
+        };
         let mut message = Message {
             to: "a@x.test".into(),
             subject: "Use code H8CV2PW5 to verify your account".into(),
             text: "H8CV2PW5\n".into(),
             html: Some("<bdi>H8CV2PW5</bdi>".into()),
         };
-        let err = Smtp::new(&cfg).send(&message).await.unwrap_err();
+        let err = sender(&cfg).send(&message).await.unwrap_err();
         assert!(!format!("{err:#}").contains("H8CV2PW5"));
         cfg.email = Some(
             serde_json::from_str(r#"{"enabled":false,"provider":"sendgrid","api_key":""}"#)
                 .unwrap(),
         );
-        assert!(Smtp::new(&cfg).send(&message).await.is_err());
+        let disabled = sender(&cfg);
+        assert!(disabled.send(&message).await.is_err());
         message.html = None;
-        assert!(Smtp::new(&cfg).send(&message).await.is_err());
+        assert!(disabled.send(&message).await.is_err());
     }
 
     #[tokio::test]

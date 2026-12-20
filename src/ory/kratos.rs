@@ -50,8 +50,8 @@ pub async fn whoami(clients: &KratosClients, cookie: Option<&str>) -> Result<Who
         .request(Method::GET, "/sessions/whoami");
     match send_json::<wire::Session>(with_cookie(req, cookie)).await {
         Ok(session) => Ok(WhoamiOutcome::Ok(Box::new(session.into()))),
-        Err(CallError::Status(s)) if s == StatusCode::UNAUTHORIZED => Ok(WhoamiOutcome::None),
-        Err(CallError::Status(s)) if s == StatusCode::FORBIDDEN => {
+        Err(CallError::Status(s, _)) if s == StatusCode::UNAUTHORIZED => Ok(WhoamiOutcome::None),
+        Err(CallError::Status(s, _)) if s == StatusCode::FORBIDDEN => {
             // 403 = session exists, AAL too low; the per-route gate already knows the required AAL, so no body parse needed.
             Ok(WhoamiOutcome::InsufficientAal)
         }
@@ -871,7 +871,7 @@ pub async fn admin_remove_password(clients: &KratosClients, id: &str) -> Result<
     match send(req).await {
         Ok(_) => {}
         Err(e) if e.is_not_found() => return Ok(false),
-        Err(CallError::Status(StatusCode::BAD_REQUEST)) => anyhow::bail!(
+        Err(CallError::Status(StatusCode::BAD_REQUEST, _)) => anyhow::bail!(
             "kratos admin delete_identity_credentials (password) refused: {LAST_FIRST_FACTOR}"
         ),
         Err(e) => anyhow::bail!("kratos admin delete_identity_credentials (password) failed: {e}"),
@@ -971,7 +971,7 @@ pub async fn admin_create_identity_verified(
     };
     match create_identity(clients, &body).await {
         Ok(identity) => Ok(Some(identity.into())),
-        Err(CallError::Status(s)) if s == StatusCode::CONFLICT => Ok(None),
+        Err(CallError::Status(s, _)) if s == StatusCode::CONFLICT => Ok(None),
         Err(e) => Err(anyhow::anyhow!("kratos admin create_identity failed: {e}")),
     }
 }

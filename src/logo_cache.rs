@@ -1,15 +1,16 @@
-//! Bounded in-process cache for served logo blobs.
+//! In-process cache for served logo blobs, bounded by total bytes and a TTL.
 //!
 //! Shared by org logos and OAuth-client logos; keys are namespaced by
 //! [`org_key`] / [`client_key`] so the two id spaces can't collide.
 
-use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 
-pub(crate) const DEFAULT_MAX_ENTRIES: usize = 200;
-pub(crate) const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Bounds how long another instance can serve a logo that was replaced or removed.
+pub(crate) const DEFAULT_TTL: Duration = Duration::from_secs(60);
 
 pub(crate) fn org_key(org_id: &str) -> String {
     format!("org:{org_id}")
@@ -25,57 +26,43 @@ pub(crate) struct CachedLogo {
     pub(crate) bytes: Bytes,
 }
 
-pub(crate) struct LogoCache {
-    entries: HashMap<String, Arc<CachedLogo>>,
-    order: VecDeque<String>,
-    total_bytes: usize,
-    max_entries: usize,
-    max_total_bytes: usize,
+impl CachedLogo {
+    fn weight(&self) -> u32 {
+        let total = self.bytes.len() + self.etag.len() + self.content_type.len() + 64;
+        u32::try_from(total).unwrap_or(u32::MAX)
+    }
 }
 
+#[derive(Clone)]
+pub(crate) struct LogoCache(moka::sync::Cache<String, Arc<CachedLogo>>);
+
 impl LogoCache {
-    pub(crate) fn new(max_entries: usize, max_total_bytes: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            total_bytes: 0,
-            max_entries,
-            max_total_bytes,
-        }
+    fn new(max_total_bytes: u64, ttl: Duration) -> Self {
+        Self(
+            moka::sync::Cache::builder()
+                .weigher(|_key: &String, logo: &Arc<CachedLogo>| logo.weight())
+                .max_capacity(max_total_bytes)
+                .time_to_live(ttl)
+                .build(),
+        )
     }
 
-    pub(crate) fn get(&self, org_id: &str) -> Option<Arc<CachedLogo>> {
-        self.entries.get(org_id).cloned()
+    pub(crate) fn get(&self, key: &str) -> Option<Arc<CachedLogo>> {
+        self.0.get(key)
     }
 
-    pub(crate) fn insert(&mut self, org_id: String, logo: Arc<CachedLogo>) {
-        self.remove(&org_id);
-        self.total_bytes += logo.bytes.len();
-        self.order.push_back(org_id.clone());
-        self.entries.insert(org_id, logo);
-
-        // `> 1` keeps a lone oversized entry rather than evicting the item just inserted.
-        while self.entries.len() > 1
-            && (self.entries.len() > self.max_entries || self.total_bytes > self.max_total_bytes)
-        {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.remove(&oldest);
-        }
+    pub(crate) fn insert(&self, key: String, logo: Arc<CachedLogo>) {
+        self.0.insert(key, logo);
     }
 
-    pub(crate) fn remove(&mut self, org_id: &str) {
-        if let Some(evicted) = self.entries.remove(org_id) {
-            self.total_bytes -= evicted.bytes.len();
-            self.order.retain(|k| k != org_id);
-        }
+    pub(crate) fn remove(&self, key: &str) {
+        self.0.invalidate(key);
     }
 }
 
 impl Default for LogoCache {
     fn default() -> Self {
-        Self::new(DEFAULT_MAX_ENTRIES, DEFAULT_MAX_TOTAL_BYTES)
+        Self::new(DEFAULT_MAX_TOTAL_BYTES, DEFAULT_TTL)
     }
 }
 
@@ -98,7 +85,7 @@ mod tests {
 
     #[test]
     fn get_hits_after_insert() {
-        let mut cache = LogoCache::new(10, 10_000);
+        let cache = LogoCache::default();
         cache.insert("o1".to_string(), logo(4));
         let hit = cache.get("o1").expect("cache hit");
         assert_eq!(hit.bytes.len(), 4);
@@ -106,47 +93,46 @@ mod tests {
 
     #[test]
     fn get_misses_unknown_key() {
-        let cache = LogoCache::new(10, 10_000);
+        let cache = LogoCache::default();
         assert!(cache.get("nope").is_none());
     }
 
     #[test]
-    fn entry_count_ceiling_evicts_oldest() {
-        let mut cache = LogoCache::new(2, 10_000);
+    fn weight_counts_body_and_metadata() {
+        assert_eq!(logo(100).weight(), 100 + 3 + 9 + 64);
+    }
+
+    #[test]
+    fn total_byte_ceiling_is_enforced() {
+        let per_entry = u64::from(logo(1_000).weight());
+        let cache = LogoCache::new(per_entry * 3, DEFAULT_TTL);
+        for i in 0..10 {
+            cache.insert(format!("o{i}"), logo(1_000));
+        }
+        cache.0.run_pending_tasks();
+
+        assert!(cache.0.weighted_size() <= per_entry * 3);
+        assert!(cache.0.entry_count() <= 3);
+    }
+
+    #[test]
+    fn entries_expire_after_ttl() {
+        let cache = LogoCache::new(DEFAULT_MAX_TOTAL_BYTES, Duration::from_secs(1));
         cache.insert("o1".to_string(), logo(4));
-        cache.insert("o2".to_string(), logo(4));
-        cache.insert("o3".to_string(), logo(4));
-
-        assert!(cache.get("o1").is_none());
-        assert!(cache.get("o2").is_some());
-        assert!(cache.get("o3").is_some());
-    }
-
-    #[test]
-    fn total_byte_ceiling_evicts_oldest() {
-        let mut cache = LogoCache::new(10, 100);
-        cache.insert("o1".to_string(), logo(60));
-        cache.insert("o2".to_string(), logo(60));
-
-        assert!(cache.get("o1").is_none());
-        assert!(cache.get("o2").is_some());
-    }
-
-    #[test]
-    fn reinsert_same_key_replaces_without_double_counting_bytes() {
-        let mut cache = LogoCache::new(10, 100);
-        cache.insert("o1".to_string(), logo(60));
-        cache.insert("o1".to_string(), logo(60));
-        cache.insert("o2".to_string(), logo(30));
-
         assert!(cache.get("o1").is_some());
-        assert!(cache.get("o2").is_some());
+
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(cache.get("o1").is_none());
     }
 
     #[test]
-    fn oversized_single_entry_is_kept_alone() {
-        let mut cache = LogoCache::new(10, 10);
-        cache.insert("o1".to_string(), logo(1_000));
-        assert!(cache.get("o1").is_some());
+    fn remove_invalidates_entry() {
+        let cache = LogoCache::default();
+        cache.insert(org_key("o1"), logo(4));
+        cache.insert(client_key("o1"), logo(4));
+        cache.remove(&org_key("o1"));
+
+        assert!(cache.get(&org_key("o1")).is_none());
+        assert!(cache.get(&client_key("o1")).is_some());
     }
 }

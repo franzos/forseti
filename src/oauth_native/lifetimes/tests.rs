@@ -130,6 +130,7 @@ async fn per_client_lifespan_overrides_and_is_capped() {
     let now = Utc::now();
     let issued = tokens::redeem_code(&o.db, &x, &code_ttls, now)
         .await
+        .unwrap()
         .unwrap();
     let client = o.get_client("app").await.unwrap();
     let body = token_endpoint::mint(&o, &client, &issued, &code_ttls, now)

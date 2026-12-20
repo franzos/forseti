@@ -314,9 +314,10 @@ async fn a_token_signed_after_a_rotation_elsewhere_is_accepted() {
         .rotate_key(crate::oauth_native::Alg::Rs256)
         .await
         .unwrap();
+    crate::oauth_native::keys::activate_pending_now(&state.db).await;
     elsewhere.init().await.unwrap();
     let new = &elsewhere.keys().unwrap();
-    assert_eq!(new.signing().kid, rotated.active);
+    assert_eq!(new.signing().kid, rotated.pending);
     let token = jwt::sign(
         new,
         crate::oauth_native::Alg::Rs256,
@@ -328,7 +329,7 @@ async fn a_token_signed_after_a_rotation_elsewhere_is_accepted() {
     let a = send(&app, get_with(&token)).await;
     assert_eq!(a.status, StatusCode::OK, "{}", a.body);
     assert_eq!(a.body["sub"], "alice");
-    assert_eq!(state.oauth.keys().unwrap().signing().kid, rotated.active);
+    assert_eq!(state.oauth.keys().unwrap().signing().kid, rotated.pending);
     let a = send(&app, get_with(t["access_token"].as_str().unwrap())).await;
     assert_eq!(a.status, StatusCode::OK, "{}", a.body);
 }

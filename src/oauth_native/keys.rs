@@ -7,21 +7,31 @@ use aws_lc_rs::rsa::{KeyPair, KeySize};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use jsonwebtoken::{DecodingKey, EncodingKey};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
+use super::{JWKS_MAX_AGE_SECS, KEY_RELOAD_INTERVAL, parse_time};
 use crate::backend::oauth::JwkSummary;
-use crate::db::{DbPool, now_rfc3339};
+use crate::db::{DbPool, now_rfc3339, rfc3339};
 use crate::db_interact;
 use crate::schema::oauth_signing_keys;
 use crate::seal::{SealKey, Tally};
 
 const SEAL_PURPOSE: &str = "oauth-signing-key";
 const ACTIVE: &str = "active";
+const PENDING: &str = "pending";
 pub(crate) const RETIRED: &str = "retired";
 const NO_ACTIVE_KEY: &str = "oauth_signing_keys lacks an active RS256 or ES256 key";
+/// Bounds the clock skew between instances.
+const CLOCK_SKEW_SECS: u64 = 60;
+/// From a rotation until its key signs: an instance's JWKS body can lag the stored keys by two
+/// [`KEY_RELOAD_INTERVAL`]s (a throttled reload), and a verifier may cache it for
+/// [`JWKS_MAX_AGE_SECS`] more.
+pub(crate) const ACTIVATION_DELAY_SECS: u64 =
+    JWKS_MAX_AGE_SECS + 2 * KEY_RELOAD_INTERVAL.as_secs() + CLOCK_SKEW_SECS;
 /// The client field that picks the algorithm of every token issued to the client.
 pub(crate) const CLIENT_ALG_FIELD: &str = "id_token_signed_response_alg";
 
@@ -81,6 +91,7 @@ struct Row {
     status: String,
     created_at: String,
     retired_at: Option<String>,
+    activate_at: Option<String>,
 }
 
 /// The key new tokens of one algorithm are signed with.
@@ -96,9 +107,11 @@ struct VerifyingKey {
     key: DecodingKey,
 }
 
-/// Every stored key, public halves only, plus the private half of each active one.
+/// Every stored key, public halves only, plus the private half of each active and pending one.
 pub(crate) struct KeySet {
     signing: [SigningKey; 2],
+    /// A rotated key per algorithm and when it starts signing.
+    pending: [Option<(SigningKey, DateTime<Utc>)>; 2],
     verifying: Vec<VerifyingKey>,
 }
 
@@ -108,6 +121,15 @@ impl std::fmt::Debug for KeySet {
             .field(
                 "signing_kids",
                 &self.signing.iter().map(|k| &k.kid).collect::<Vec<_>>(),
+            )
+            .field(
+                "pending",
+                &self
+                    .pending
+                    .iter()
+                    .flatten()
+                    .map(|(k, at)| (&k.kid, at))
+                    .collect::<Vec<_>>(),
             )
             .field(
                 "kids",
@@ -124,8 +146,16 @@ impl KeySet {
         self.signing_for(Alg::Rs256)
     }
 
+    /// The pending key of `alg` once its activation time has passed, else the active one.
     pub(crate) fn signing_for(&self, alg: Alg) -> &SigningKey {
-        &self.signing[alg as usize]
+        self.signing_at(alg, Utc::now())
+    }
+
+    fn signing_at(&self, alg: Alg, now: DateTime<Utc>) -> &SigningKey {
+        match &self.pending[alg as usize] {
+            Some((key, at)) if now >= *at => key,
+            _ => &self.signing[alg as usize],
+        }
     }
 
     /// The stored key `kid` names, with its algorithm.
@@ -136,7 +166,7 @@ impl KeySet {
             .map(|k| (k.alg, &k.key))
     }
 
-    /// The public JWK of every stored key, active and retired.
+    /// The public JWK of every stored key: active, pending and retired.
     pub(crate) fn public_jwks(&self) -> Vec<Value> {
         self.verifying.iter().map(|k| k.jwk.clone()).collect()
     }
@@ -228,32 +258,51 @@ pub(crate) async fn reseal(db: &DbPool, seal: &SealKey) -> Result<Tally> {
     Ok(tally)
 }
 
-/// The `kid`s a [`rotate`] retired and inserted.
+/// What a [`rotate`] stored.
 #[derive(Debug)]
 pub(crate) struct Rotated {
     pub(crate) alg: Alg,
-    pub(crate) retired: String,
-    pub(crate) active: String,
+    /// The key that signs until `activate_at`; maintenance retires it after that.
+    pub(crate) current: String,
+    pub(crate) pending: String,
+    pub(crate) activate_at: DateTime<Utc>,
 }
 
-/// Retires the active key of `alg` and inserts a new one in one transaction. Refuses when a
-/// stored key does not open under `seal`, or when that active key changed since it was read.
+/// Stores a new key of `alg` as pending: published at once, signing from
+/// [`ACTIVATION_DELAY_SECS`] on. Refuses when a stored key does not open under `seal`, when a key
+/// of `alg` is already pending, or when the active key changed since it was read.
 pub(crate) async fn rotate(db: &DbPool, seal: &SealKey, alg: Alg) -> Result<Rotated> {
-    let current = key_set(&load_rows(db).await?, seal)
+    let loaded = key_set(&load_rows(db).await?, seal)
         .context("refusing to rotate")?
         .context(NO_ACTIVE_KEY)?;
-    let retired = current.signing_for(alg).kid.clone();
-    let row = new_row(alg, &generate(alg).await?, seal)?;
-    let active = row.kid.clone();
-    swap_active(db, alg, retired.clone(), row).await?;
+    if let Some((key, at)) = &loaded.pending[alg as usize] {
+        bail!(pending_refusal(alg, &key.kid, &rfc3339(*at)));
+    }
+    let current = loaded.signing[alg as usize].kid.clone();
+    let mut row = new_row(alg, &generate(alg).await?, seal)?;
+    let activate_at = Utc::now() + chrono::Duration::seconds(ACTIVATION_DELAY_SECS.cast_signed());
+    row.status = PENDING.to_string();
+    row.activate_at = Some(rfc3339(activate_at));
+    let pending = row.kid.clone();
+    insert_pending(db, alg, current.clone(), row).await?;
     Ok(Rotated {
         alg,
-        retired,
-        active,
+        current,
+        pending,
+        activate_at,
     })
 }
 
-/// Deletes the retired key `kid` in one transaction. Refuses an unknown `kid` and an active key.
+fn pending_refusal(alg: Alg, kid: &str, activate_at: &str) -> String {
+    format!(
+        "the {} OAuth signing key {kid:?} is pending and starts signing at {activate_at}; \
+         rotate again once maintenance has made it active, nothing changed",
+        alg.name()
+    )
+}
+
+/// Deletes the retired key `kid` in one transaction. Refuses an unknown `kid` and an active or
+/// pending key.
 pub(crate) async fn remove(db: &DbPool, kid: &str) -> Result<()> {
     let owned = kid.to_string();
     let status = crate::serialized_txn!(db, Option<String>, diesel::result::Error, |c| {
@@ -275,41 +324,150 @@ pub(crate) async fn remove(db: &DbPool, kid: &str) -> Result<()> {
     .context("remove the OAuth signing key")?;
     match status.as_deref() {
         Some(RETIRED) => Ok(()),
+        Some(PENDING) => {
+            bail!("OAuth signing key {kid:?} is pending, not retired; nothing changed")
+        }
         Some(_) => bail!("OAuth signing key {kid:?} is active; rotate it first, nothing changed"),
         None => bail!("no OAuth signing key {kid:?}; nothing changed"),
     }
 }
 
-async fn swap_active(db: &DbPool, alg: Alg, retired: String, row: Row) -> Result<()> {
-    let swapped = crate::serialized_txn!(db, bool, diesel::result::Error, |c| {
-        let changed = diesel::update(
-            oauth_signing_keys::table
-                .find(&retired)
-                .filter(oauth_signing_keys::alg.eq(alg.name()))
-                .filter(oauth_signing_keys::status.eq(ACTIVE)),
-        )
-        .set((
-            oauth_signing_keys::status.eq(RETIRED),
-            oauth_signing_keys::retired_at.eq(Some(now_rfc3339())),
-        ))
-        .execute(c)?;
-        if changed == 0 {
-            return Ok(false);
+enum Insert {
+    Done,
+    Stale,
+    Pending(String, Option<String>),
+}
+
+/// Inserts `row` as the pending key of `alg` while `current` is still its active key and no other
+/// key of `alg` is pending.
+async fn insert_pending(db: &DbPool, alg: Alg, current: String, row: Row) -> Result<()> {
+    let inserted = crate::serialized_txn!(db, Insert, diesel::result::Error, |c| {
+        let active = oauth_signing_keys::table
+            .find(&current)
+            .filter(oauth_signing_keys::alg.eq(alg.name()))
+            .filter(oauth_signing_keys::status.eq(ACTIVE))
+            .count()
+            .get_result::<i64>(c)?;
+        if active == 0 {
+            return Ok(Insert::Stale);
+        }
+        let pending = oauth_signing_keys::table
+            .filter(oauth_signing_keys::alg.eq(alg.name()))
+            .filter(oauth_signing_keys::status.eq(PENDING))
+            .select((oauth_signing_keys::kid, oauth_signing_keys::activate_at))
+            .first::<(String, Option<String>)>(c)
+            .optional()?;
+        if let Some((kid, at)) = pending {
+            return Ok(Insert::Pending(kid, at));
         }
         diesel::insert_into(oauth_signing_keys::table)
             .values(&row)
             .execute(c)?;
-        Ok(true)
+        Ok(Insert::Done)
     });
-    match swapped {
-        Ok(true) => Ok(()),
-        Ok(false)
+    match inserted {
+        Ok(Insert::Done) => Ok(()),
+        Ok(Insert::Pending(kid, at)) => {
+            bail!(pending_refusal(
+                alg,
+                &kid,
+                at.as_deref().unwrap_or("an unknown time")
+            ))
+        }
+        Ok(Insert::Stale)
         | Err(diesel::result::Error::DatabaseError(
             diesel::result::DatabaseErrorKind::UniqueViolation,
             _,
-        )) => bail!("another rotation changed the active OAuth signing key first; nothing changed"),
+        )) => bail!("another rotation changed the OAuth signing keys first; nothing changed"),
         Err(e) => Err(e).context("store the rotated OAuth signing key"),
     }
+}
+
+/// Makes every pending key whose activation time is at or before `now` active and retires the
+/// active key of its algorithm at `now`. Returns how many were promoted.
+pub(crate) async fn promote(db: &DbPool, now: DateTime<Utc>) -> Result<usize> {
+    let now = rfc3339(now);
+    let due: Vec<(String, String)> = {
+        let now = now.clone();
+        db_interact!(db, |c| {
+            oauth_signing_keys::table
+                .filter(oauth_signing_keys::status.eq(PENDING))
+                .filter(oauth_signing_keys::activate_at.le(&now))
+                .select((oauth_signing_keys::kid, oauth_signing_keys::alg))
+                .load(c)
+        })?
+    };
+    let mut promoted = 0;
+    for (kid, alg) in due {
+        if swap_active(db, alg, kid, now.clone()).await? {
+            promoted += 1;
+        }
+    }
+    Ok(promoted)
+}
+
+/// `false` when `pending` is no longer a due pending key, as after another instance promoted it.
+async fn swap_active(db: &DbPool, alg: String, pending: String, now: String) -> Result<bool> {
+    let swapped = crate::serialized_txn!(db, bool, diesel::result::Error, |c| {
+        let due = oauth_signing_keys::table
+            .find(&pending)
+            .filter(oauth_signing_keys::alg.eq(&alg))
+            .filter(oauth_signing_keys::status.eq(PENDING))
+            .filter(oauth_signing_keys::activate_at.le(&now))
+            .count()
+            .get_result::<i64>(c)?;
+        if due == 0 {
+            return Ok(false);
+        }
+        // Retire first: the unique index on active rows is checked per statement, not at commit.
+        diesel::update(
+            oauth_signing_keys::table
+                .filter(oauth_signing_keys::alg.eq(&alg))
+                .filter(oauth_signing_keys::status.eq(ACTIVE))
+                .filter(oauth_signing_keys::kid.ne(&pending)),
+        )
+        .set((
+            oauth_signing_keys::status.eq(RETIRED),
+            oauth_signing_keys::retired_at.eq(Some(&now)),
+        ))
+        .execute(c)?;
+        let activated = diesel::update(
+            oauth_signing_keys::table
+                .find(&pending)
+                .filter(oauth_signing_keys::status.eq(PENDING)),
+        )
+        .set(oauth_signing_keys::status.eq(ACTIVE))
+        .execute(c)?;
+        if activated == 0 {
+            return Err(diesel::result::Error::RollbackTransaction);
+        }
+        Ok(true)
+    });
+    match swapped {
+        Ok(promoted) => Ok(promoted),
+        Err(
+            diesel::result::Error::RollbackTransaction
+            | diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::UniqueViolation,
+                _,
+            ),
+        ) => Ok(false),
+        Err(e) => Err(e).context("promote the pending OAuth signing key"),
+    }
+}
+
+/// Moves the activation time of every pending key to now.
+#[cfg(test)]
+pub(crate) async fn activate_pending_now(db: &DbPool) {
+    async fn run(db: &DbPool) -> Result<usize> {
+        let now = now_rfc3339();
+        Ok(db_interact!(db, |c| {
+            diesel::update(oauth_signing_keys::table.filter(oauth_signing_keys::status.eq(PENDING)))
+                .set(oauth_signing_keys::activate_at.eq(Some(&now)))
+                .execute(c)
+        })?)
+    }
+    run(db).await.unwrap();
 }
 
 /// A new private key of `alg`, PKCS#8 DER.
@@ -403,20 +561,34 @@ fn new_row(alg: Alg, pkcs8: &[u8], seal: &SealKey) -> Result<Row> {
         status: ACTIVE.to_string(),
         created_at: now_rfc3339(),
         retired_at: None,
+        activate_at: None,
     })
 }
 
 /// `None` when every row opens but an algorithm has no active key.
 fn key_set(rows: &[Row], seal: &SealKey) -> Result<Option<KeySet>> {
     let mut signing: [Option<SigningKey>; 2] = [None, None];
+    let mut pending: [Option<(SigningKey, DateTime<Utc>)>; 2] = [None, None];
     let mut verifying = Vec::with_capacity(rows.len());
     for row in rows {
         let (key, encoding) = open_row(row, seal)?;
         if let Some(encoding) = encoding {
-            signing[key.alg as usize] = Some(SigningKey {
+            let slot = key.alg as usize;
+            let signer = SigningKey {
                 kid: row.kid.clone(),
                 key: encoding,
-            });
+            };
+            if row.status == PENDING {
+                let at = row
+                    .activate_at
+                    .as_deref()
+                    .context("no activate_at")
+                    .and_then(parse_time)
+                    .with_context(|| format!("pending OAuth signing key {:?}", row.kid))?;
+                pending[slot] = Some((signer, at));
+            } else {
+                signing[slot] = Some(signer);
+            }
         }
         verifying.push(key);
     }
@@ -425,11 +597,13 @@ fn key_set(rows: &[Row], seal: &SealKey) -> Result<Option<KeySet>> {
     };
     Ok(Some(KeySet {
         signing: [rs256, es256],
+        pending,
         verifying,
     }))
 }
 
-/// The public half derived from the unsealed private key, and the private half for an active row.
+/// The public half derived from the unsealed private key, and the private half for an active or
+/// pending row.
 fn open_row(row: &Row, seal: &SealKey) -> Result<(VerifyingKey, Option<EncodingKey>)> {
     let Some(alg) = Alg::from_name(&row.alg) else {
         bail!(
@@ -452,7 +626,7 @@ fn open_row(row: &Row, seal: &SealKey) -> Result<(VerifyingKey, Option<EncodingK
     if public.kid != row.kid {
         bail!("OAuth signing key {:?} does not match its kid", row.kid);
     }
-    let encoding = if row.status == ACTIVE {
+    let encoding = if row.status == ACTIVE || row.status == PENDING {
         Some(encoding_key(alg, &pkcs8)?)
     } else {
         None
@@ -651,12 +825,12 @@ mod tests {
         assert_eq!(modulus_bits(&jwk), 3072);
         let rotated = rotate(&db, &seal_key(1), Alg::Rs256).await.unwrap();
         let keys = load(&db, &seal_key(1)).await.unwrap();
-        let active = keys
+        let pending = keys
             .public_jwks()
             .into_iter()
-            .find(|k| k["kid"] == rotated.active.as_str())
+            .find(|k| k["kid"] == rotated.pending.as_str())
             .unwrap();
-        assert_eq!(modulus_bits(&active), 3072);
+        assert_eq!(modulus_bits(&pending), 3072);
     }
 
     #[tokio::test]
@@ -675,7 +849,8 @@ mod tests {
         let token = jsonwebtoken::encode(&header, &claims, &keys.signing().key).unwrap();
 
         let rotated = rotate(&db, &seal_key(1), Alg::Rs256).await.unwrap();
-        assert_eq!(rotated.retired, old_kid);
+        assert_eq!(rotated.current, old_kid);
+        promote(&db, rotated.activate_at).await.unwrap();
         let keys = load(&db, &seal_key(1)).await.unwrap();
         let decoded = jsonwebtoken::decode::<Value>(
             &token,
@@ -747,22 +922,22 @@ mod tests {
     async fn rotate_takes_an_alg_and_leaves_the_other_untouched() {
         let db = test_pool().await;
         let before = load_or_bootstrap(&db, &seal_key(1)).await.unwrap();
-        let rotated = rotate(&db, &seal_key(1), Alg::Es256).await.unwrap();
-        assert_eq!(rotated.alg, Alg::Es256);
-        assert_eq!(rotated.retired, before.signing_for(Alg::Es256).kid);
+        let es = rotate(&db, &seal_key(1), Alg::Es256).await.unwrap();
+        assert_eq!(es.alg, Alg::Es256);
+        assert_eq!(es.current, before.signing_for(Alg::Es256).kid);
         let after = load(&db, &seal_key(1)).await.unwrap();
-        assert_eq!(after.signing_for(Alg::Es256).kid, rotated.active);
-        assert_eq!(after.signing().kid, before.signing().kid);
+        assert_eq!(after.signing_at(Alg::Es256, es.activate_at).kid, es.pending);
+        assert_eq!(
+            after.signing_at(Alg::Rs256, es.activate_at).kid,
+            before.signing().kid
+        );
         assert_eq!(counts(&db).await, (3, 2));
 
-        let rotated = rotate(&db, &seal_key(1), Alg::Rs256).await.unwrap();
-        assert_eq!(rotated.retired, before.signing().kid);
+        let rs = rotate(&db, &seal_key(1), Alg::Rs256).await.unwrap();
+        assert_eq!(rs.current, before.signing().kid);
         let last = load(&db, &seal_key(1)).await.unwrap();
-        assert_eq!(last.signing().kid, rotated.active);
-        assert_eq!(
-            last.signing_for(Alg::Es256).kid,
-            after.signing_for(Alg::Es256).kid
-        );
+        assert_eq!(last.signing_at(Alg::Rs256, rs.activate_at).kid, rs.pending);
+        assert_eq!(last.signing_at(Alg::Es256, rs.activate_at).kid, es.pending);
         assert_eq!(counts(&db).await, (4, 2));
     }
 
@@ -971,28 +1146,190 @@ mod tests {
         assert_eq!(counts(&db).await, (1, 0));
     }
 
+    #[test]
+    fn the_activation_delay_is_the_one_the_cli_help_names() {
+        assert_eq!(ACTIVATION_DELAY_SECS, 364);
+    }
+
     #[tokio::test]
-    async fn rotate_leaves_one_active_and_one_retired_key_both_published() {
+    async fn rotate_publishes_a_pending_key_that_signs_from_its_activation_time() {
         let db = test_pool().await;
         let old = load_or_bootstrap(&db, &seal_key(1)).await.unwrap();
+        let before = Utc::now();
         let rotated = rotate(&db, &seal_key(1), Alg::Rs256).await.unwrap();
-        assert_eq!(rotated.retired, old.signing().kid);
-        assert_ne!(rotated.active, rotated.retired);
+        assert_eq!(rotated.current, old.signing().kid);
+        assert_ne!(rotated.pending, rotated.current);
+        let delay = chrono::Duration::seconds(ACTIVATION_DELAY_SECS.cast_signed());
+        assert!(rotated.activate_at >= before + delay);
+        assert!(rotated.activate_at <= Utc::now() + delay);
         assert_eq!(counts(&db).await, (3, 2));
+
         let keys = load(&db, &seal_key(1)).await.unwrap();
-        assert_eq!(keys.signing().kid, rotated.active);
         let es = keys.signing_for(Alg::Es256).kid.as_str();
-        let mut want = vec![rotated.active.as_str(), rotated.retired.as_str(), es];
+        let mut want = vec![rotated.pending.as_str(), rotated.current.as_str(), es];
         want.sort_unstable();
         assert_eq!(keys.kids(), want);
-        let published: Vec<_> = keys
-            .public_jwks()
-            .iter()
-            .map(|k| k["kid"].clone())
+        assert!(keys.verifying(&rotated.pending).is_some());
+        assert_eq!(keys.signing().kid, rotated.current);
+        let just_before = rotated.activate_at - chrono::Duration::milliseconds(1);
+        assert_eq!(
+            keys.signing_at(Alg::Rs256, just_before).kid,
+            rotated.current
+        );
+        assert_eq!(
+            keys.signing_at(Alg::Rs256, rotated.activate_at).kid,
+            rotated.pending
+        );
+        assert_eq!(keys.signing_at(Alg::Es256, rotated.activate_at).kid, es);
+    }
+
+    #[tokio::test]
+    async fn a_pending_key_past_its_activation_time_signs_tokens() {
+        let db = test_pool().await;
+        load_or_bootstrap(&db, &seal_key(1)).await.unwrap();
+        let rotated = rotate(&db, &seal_key(1), Alg::Rs256).await.unwrap();
+        activate_pending_now(&db).await;
+        let keys = load(&db, &seal_key(1)).await.unwrap();
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(keys.signing().kid.clone());
+        let claims = json!({ "sub": "s", "exp": 4_000_000_000_u64 });
+        let token = jsonwebtoken::encode(&header, &claims, &keys.signing().key).unwrap();
+        assert_eq!(keys.signing().kid, rotated.pending);
+        let (alg, key) = keys.verifying(&rotated.pending).unwrap();
+        assert_eq!(alg, Alg::Rs256);
+        jsonwebtoken::decode::<Value>(&token, key, &Validation::new(Algorithm::RS256)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_second_rotation_while_a_key_is_pending_is_refused() {
+        let db = test_pool().await;
+        load_or_bootstrap(&db, &seal_key(1)).await.unwrap();
+        let rotated = rotate(&db, &seal_key(1), Alg::Rs256).await.unwrap();
+        let msg = format!(
+            "{:#}",
+            rotate(&db, &seal_key(1), Alg::Rs256).await.unwrap_err()
+        );
+        assert!(msg.contains("is pending"), "{msg}");
+        assert!(msg.contains(&format!("{:?}", rotated.pending)), "{msg}");
+        assert!(msg.contains(&rfc3339(rotated.activate_at)), "{msg}");
+        assert_eq!(counts(&db).await, (3, 2));
+        // The race past the loaded-rows check is refused inside the transaction.
+        let row = new_row(
+            Alg::Rs256,
+            &generate(Alg::Rs256).await.unwrap(),
+            &seal_key(1),
+        )
+        .unwrap();
+        let msg = format!(
+            "{:#}",
+            insert_pending(&db, Alg::Rs256, rotated.current.clone(), row)
+                .await
+                .unwrap_err()
+        );
+        assert!(msg.contains("is pending"), "{msg}");
+        assert_eq!(counts(&db).await, (3, 2));
+        // The other algorithm still rotates.
+        rotate(&db, &seal_key(1), Alg::Es256).await.unwrap();
+        assert_eq!(counts(&db).await, (4, 2));
+    }
+
+    /// `(status, retired_at)` of `kid`.
+    async fn state(db: &DbPool, kid: &str) -> (String, Option<String>) {
+        async fn run(db: &DbPool, kid: String) -> Result<(String, Option<String>)> {
+            Ok(db_interact!(db, |c| {
+                oauth_signing_keys::table
+                    .find(kid)
+                    .select((oauth_signing_keys::status, oauth_signing_keys::retired_at))
+                    .first(c)
+            })?)
+        }
+        run(db, kid.to_string()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn promotion_activates_a_due_key_and_retires_the_old_one_at_that_time() {
+        let db = test_pool().await;
+        load_or_bootstrap(&db, &seal_key(1)).await.unwrap();
+        let rotated = rotate(&db, &seal_key(1), Alg::Rs256).await.unwrap();
+        let before = load(&db, &seal_key(1)).await.unwrap();
+        let early = rotated.activate_at - chrono::Duration::seconds(1);
+        assert_eq!(promote(&db, early).await.unwrap(), 0);
+        assert_eq!(state(&db, &rotated.pending).await.0, PENDING);
+
+        let at = rotated.activate_at + chrono::Duration::minutes(30);
+        assert_eq!(promote(&db, at).await.unwrap(), 1);
+        assert_eq!(
+            state(&db, &rotated.pending).await,
+            (ACTIVE.to_string(), None)
+        );
+        assert_eq!(
+            state(&db, &rotated.current).await,
+            (RETIRED.to_string(), Some(rfc3339(at)))
+        );
+        assert_eq!(counts(&db).await, (3, 2));
+        assert_eq!(promote(&db, at).await.unwrap(), 0);
+        assert_eq!(counts(&db).await, (3, 2));
+
+        // A set loaded before and one loaded after the promotion pick the same signer.
+        let after = load(&db, &seal_key(1)).await.unwrap();
+        for t in [rotated.activate_at, at] {
+            assert_eq!(before.signing_at(Alg::Rs256, t).kid, rotated.pending);
+            assert_eq!(after.signing_at(Alg::Rs256, t).kid, rotated.pending);
+        }
+        assert!(after.verifying(&rotated.current).is_some());
+        rotate(&db, &seal_key(1), Alg::Rs256).await.unwrap();
+    }
+
+    async fn promote_concurrently(pools: Vec<DbPool>, at: DateTime<Utc>) -> usize {
+        let tasks: Vec<_> = pools
+            .into_iter()
+            .map(|db| tokio::spawn(async move { promote(&db, at).await.unwrap() }))
             .collect();
-        assert_eq!(published.len(), 3);
-        assert!(published.contains(&json!(rotated.retired)));
-        assert!(published.contains(&json!(rotated.active)));
+        let mut promoted = 0;
+        for task in tasks {
+            promoted += task.await.unwrap();
+        }
+        promoted
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_promotions_promote_once() {
+        let db = test_pool().await;
+        load_or_bootstrap(&db, &seal_key(1)).await.unwrap();
+        let rotated = rotate(&db, &seal_key(1), Alg::Rs256).await.unwrap();
+        let promoted = promote_concurrently(vec![db.clone(); 4], rotated.activate_at).await;
+        assert_eq!(promoted, 1);
+        assert_eq!(counts(&db).await, (3, 2));
+        assert_eq!(state(&db, &rotated.current).await.0, RETIRED);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    async fn concurrent_promotions_promote_once_on_postgres() {
+        let _serial = POSTGRES_KEYS.lock().await;
+        let db = crate::db::test_postgres_pool().await;
+        clear(&db).await;
+        load_or_bootstrap(&db, &seal_key(1)).await.unwrap();
+        let rs = rotate(&db, &seal_key(1), Alg::Rs256).await.unwrap();
+        let es = rotate(&db, &seal_key(1), Alg::Es256).await.unwrap();
+        let mut pools = Vec::new();
+        for _ in 0..4 {
+            pools.push(crate::db::test_postgres_pool().await);
+        }
+        let promoted = promote_concurrently(pools, es.activate_at).await;
+        let after = counts(&db).await;
+        let states = (
+            state(&db, &rs.current).await.0,
+            state(&db, &es.current).await.0,
+        );
+        let loaded = load(&db, &seal_key(1)).await;
+        clear(&db).await;
+        assert_eq!(promoted, 2);
+        assert_eq!(after, (4, 2));
+        assert_eq!(states, (RETIRED.to_string(), RETIRED.to_string()));
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.signing_for(Alg::Rs256).kid, rs.pending);
+        assert_eq!(loaded.signing_for(Alg::Es256).kid, es.pending);
     }
 
     #[tokio::test]
@@ -1041,19 +1378,20 @@ mod tests {
         let db = test_pool().await;
         let stale = load_or_bootstrap(&db, &seal_key(1)).await.unwrap();
         let winner = rotate(&db, &seal_key(1), Alg::Rs256).await.unwrap();
+        promote(&db, winner.activate_at).await.unwrap();
         let row = new_row(
             Alg::Rs256,
             &generate(Alg::Rs256).await.unwrap(),
             &seal_key(1),
         )
         .unwrap();
-        let err = swap_active(&db, Alg::Rs256, stale.signing().kid.clone(), row)
+        let err = insert_pending(&db, Alg::Rs256, stale.signing().kid.clone(), row)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("another rotation"), "{err:#}");
         assert_eq!(counts(&db).await, (3, 2));
         let keys = load(&db, &seal_key(1)).await.unwrap();
-        assert_eq!(keys.signing().kid, winner.active);
+        assert_eq!(keys.signing().kid, winner.pending);
     }
 
     #[tokio::test]
@@ -1067,6 +1405,18 @@ mod tests {
             assert!(msg.contains(&kid), "{msg}");
         }
         assert_eq!(counts(&db).await, (2, 2));
+    }
+
+    #[tokio::test]
+    async fn remove_refuses_a_pending_key() {
+        let db = test_pool().await;
+        load_or_bootstrap(&db, &seal_key(1)).await.unwrap();
+        let rotated = rotate(&db, &seal_key(1), Alg::Rs256).await.unwrap();
+        let msg = format!("{:#}", remove(&db, &rotated.pending).await.unwrap_err());
+        assert!(msg.contains("is pending"), "{msg}");
+        let msg = format!("{:#}", remove(&db, &rotated.current).await.unwrap_err());
+        assert!(msg.contains("is active"), "{msg}");
+        assert_eq!(counts(&db).await, (3, 2));
     }
 
     #[tokio::test]
@@ -1084,13 +1434,14 @@ mod tests {
         let db = test_pool().await;
         load_or_bootstrap(&db, &seal_key(1)).await.unwrap();
         let rotated = rotate(&db, &seal_key(1), Alg::Rs256).await.unwrap();
+        promote(&db, rotated.activate_at).await.unwrap();
         assert_eq!(counts(&db).await, (3, 2));
-        remove(&db, &rotated.retired).await.unwrap();
+        remove(&db, &rotated.current).await.unwrap();
         assert_eq!(counts(&db).await, (2, 2));
         let keys = load(&db, &seal_key(1)).await.unwrap();
-        assert!(keys.verifying(&rotated.retired).is_none());
-        assert_eq!(keys.signing().kid, rotated.active);
-        let again = format!("{:#}", remove(&db, &rotated.retired).await.unwrap_err());
+        assert!(keys.verifying(&rotated.current).is_none());
+        assert_eq!(keys.signing().kid, rotated.pending);
+        let again = format!("{:#}", remove(&db, &rotated.current).await.unwrap_err());
         assert!(again.contains("no OAuth signing key"), "{again}");
     }
 
@@ -1154,24 +1505,23 @@ mod tests {
         clear(&db).await;
 
         let booted: Vec<String> = booted.into_iter().map(Result::unwrap).collect();
-        assert!(!rotated.is_empty());
+        // The first stored pending key refuses every later rotation.
+        assert_eq!(rotated.len(), 1, "{refused:?}");
         for msg in &refused {
             assert!(
-                msg.contains("another rotation") || msg.contains(NO_ACTIVE_KEY),
+                msg.contains("another rotation")
+                    || msg.contains(NO_ACTIVE_KEY)
+                    || msg.contains("is pending"),
                 "{msg}"
             );
         }
-        assert_eq!(after, (2 + i64::try_from(rotated.len()).unwrap(), 2));
-        for kid in booted.iter().chain(rotated.iter().map(|r| &r.active)) {
+        assert_eq!(after, (3, 2));
+        for kid in booted.iter().chain(rotated.iter().map(|r| &r.pending)) {
             assert!(stored.contains(kid), "{kid}");
         }
         let loaded = loaded.unwrap();
         assert_eq!(loaded.kids().len(), stored.len());
-        let retired: Vec<&String> = rotated.iter().map(|r| &r.retired).collect();
-        let mut unique = retired.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), retired.len(), "a key was retired twice");
+        assert_eq!(loaded.signing().kid, rotated[0].current);
     }
 
     mod instances {
@@ -1181,7 +1531,7 @@ mod tests {
         use super::*;
         use crate::config::AppConfig;
         use crate::oauth_native::jwt::{self, Typ};
-        use crate::oauth_native::{KEY_RELOAD_INTERVAL, NativeOAuth};
+        use crate::oauth_native::{JwksDoc, KEY_RELOAD_INTERVAL, NativeOAuth};
 
         async fn instance(db: &DbPool) -> Arc<NativeOAuth> {
             let oauth = NativeOAuth::new(
@@ -1200,17 +1550,116 @@ mod tests {
             jwt::sign(&keys, Alg::Rs256, Typ::AccessToken, &claims).unwrap()
         }
 
+        /// The `kid`s of the served JWKS body.
         async fn published(oauth: &NativeOAuth) -> Vec<String> {
-            let keys = oauth.published_keys().await.unwrap();
-            keys.public_jwks()
+            let doc = oauth.published_jwks().await.unwrap();
+            let body: Value = serde_json::from_str(&doc.body).unwrap();
+            body["keys"]
+                .as_array()
+                .unwrap()
                 .iter()
                 .map(|k| k["kid"].as_str().unwrap().to_string())
                 .collect()
         }
 
-        /// Lets the next [`NativeOAuth::reload_keys`] run.
+        /// Lets the next [`NativeOAuth::reload_keys`] and JWKS recheck run.
         async fn age_last_reload(oauth: &NativeOAuth) {
             *oauth.last_reload.lock().await = Instant::now().checked_sub(KEY_RELOAD_INTERVAL);
+            if let Some(doc) = oauth.jwks.load_full() {
+                oauth.jwks.store(Some(Arc::new(JwksDoc {
+                    keys: doc.keys.clone(),
+                    body: doc.body.clone(),
+                    checked: Instant::now().checked_sub(KEY_RELOAD_INTERVAL).unwrap(),
+                })));
+            }
+        }
+
+        fn listings(oauth: &NativeOAuth) -> usize {
+            oauth.kid_listings.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        #[tokio::test]
+        async fn the_jwks_lists_the_stored_kids_once_per_interval() {
+            let db = test_pool().await;
+            let oauth = instance(&db).await;
+            let first = oauth.published_jwks().await.unwrap();
+            let second = oauth.published_jwks().await.unwrap();
+            assert_eq!(listings(&oauth), 1);
+            assert!(Arc::ptr_eq(&first.body, &second.body));
+
+            age_last_reload(&oauth).await;
+            let racers: Vec<_> = (0..8)
+                .map(|_| {
+                    let oauth = oauth.clone();
+                    tokio::spawn(async move { oauth.published_jwks().await.unwrap() })
+                })
+                .collect();
+            for racer in racers {
+                let doc = racer.await.unwrap();
+                assert!(Arc::ptr_eq(&doc.body, &first.body));
+            }
+            assert_eq!(listings(&oauth), 2);
+        }
+
+        #[tokio::test]
+        async fn a_failed_listing_serves_the_last_body_until_the_next_recheck() {
+            let db = test_pool().await;
+            let oauth = instance(&db).await;
+            let first = oauth.published_jwks().await.unwrap();
+            exec(&db, "DROP TABLE oauth_signing_keys").await;
+            age_last_reload(&oauth).await;
+            let second = oauth.published_jwks().await.unwrap();
+            assert!(Arc::ptr_eq(&first.body, &second.body));
+            assert_eq!(listings(&oauth), 2);
+            oauth.published_jwks().await.unwrap();
+            assert_eq!(listings(&oauth), 2);
+        }
+
+        async fn exec(db: &DbPool, sql: &'static str) {
+            async fn run(db: &DbPool, sql: &'static str) -> Result<usize> {
+                Ok(db_interact!(db, |c| { diesel::sql_query(sql).execute(c) })?)
+            }
+            run(db, sql).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_rotated_key_is_published_at_once_and_signs_from_its_activation_time() {
+            let db = test_pool().await;
+            let serving = instance(&db).await;
+            published(&serving).await;
+            let rotated = instance(&db).await.rotate_key(Alg::Rs256).await.unwrap();
+            age_last_reload(&serving).await;
+            let jwks = published(&serving).await;
+            assert!(jwks.contains(&rotated.pending), "{jwks:?}");
+            assert!(jwks.contains(&rotated.current), "{jwks:?}");
+            let keys = serving.keys().unwrap();
+            let claims = json!({ "iss": serving.issuer, "sub": "s-1" });
+            let token = jwt::sign(&keys, Alg::Rs256, Typ::AccessToken, &claims).unwrap();
+            let kid = jsonwebtoken::decode_header(&token).unwrap().kid.unwrap();
+            assert_eq!(kid, rotated.current);
+
+            // An instance that loaded the pending key switches on the clock alone.
+            let loaded_once = instance(&db).await;
+            let keys = loaded_once.keys().unwrap();
+            assert_eq!(keys.signing().kid, rotated.current);
+            assert_eq!(
+                keys.signing_at(Alg::Rs256, rotated.activate_at).kid,
+                rotated.pending
+            );
+            assert_eq!(loads(&loaded_once), 0);
+        }
+
+        #[tokio::test]
+        async fn a_retired_key_stays_in_the_served_jwks() {
+            let db = test_pool().await;
+            let oauth = instance(&db).await;
+            let rotated = oauth.rotate_key(Alg::Rs256).await.unwrap();
+            promote(&db, rotated.activate_at).await.unwrap();
+            age_last_reload(&oauth).await;
+            let jwks = published(&oauth).await;
+            assert!(jwks.contains(&rotated.current), "{jwks:?}");
+            assert!(jwks.contains(&rotated.pending), "{jwks:?}");
+            assert_eq!(oauth.keys().unwrap().signing().kid, rotated.pending);
         }
 
         #[tokio::test]
@@ -1220,30 +1669,36 @@ mod tests {
             let serving = instance(&db).await;
             let verifying = instance(&db).await;
             let rotated = rotating.rotate_key(Alg::Rs256).await.unwrap();
-            assert_eq!(rotating.keys().unwrap().signing().kid, rotated.retired);
+            assert_eq!(rotating.keys().unwrap().signing().kid, rotated.current);
 
             let mut jwks = published(&serving).await;
             jwks.sort_unstable();
             let es = rotating.keys().unwrap().signing_for(Alg::Es256).kid.clone();
-            let mut want = vec![rotated.active.clone(), rotated.retired.clone(), es];
+            let mut want = vec![rotated.pending.clone(), rotated.current.clone(), es];
             want.sort_unstable();
             assert_eq!(jwks, want);
-            assert_eq!(serving.keys().unwrap().signing().kid, rotated.active);
+            let served = serving.keys().unwrap();
+            assert_eq!(served.signing().kid, rotated.current);
+            assert_eq!(
+                served.signing_at(Alg::Rs256, rotated.activate_at).kid,
+                rotated.pending
+            );
 
+            activate_pending_now(&db).await;
             let token = token_from_stored_key(&verifying).await;
             assert!(
                 !verifying
                     .keys()
                     .unwrap()
                     .kids()
-                    .contains(&rotated.active.as_str())
+                    .contains(&rotated.pending.as_str())
             );
             let claims = verifying
                 .verify_jwt(&token, Typ::AccessToken, None)
                 .await
                 .unwrap();
             assert_eq!(claims["sub"], "s-1");
-            assert_eq!(verifying.keys().unwrap().signing().kid, rotated.active);
+            assert_eq!(verifying.keys().unwrap().signing().kid, rotated.pending);
             assert_eq!(published(&verifying).await.len(), 3);
         }
 
@@ -1253,6 +1708,7 @@ mod tests {
             let oauth = instance(&db).await;
             let rs = oauth.rotate_key(Alg::Rs256).await.unwrap();
             let es = oauth.rotate_key(Alg::Es256).await.unwrap();
+            promote(&db, es.activate_at).await.unwrap();
             age_last_reload(&oauth).await;
             assert_eq!(published(&oauth).await.len(), 4);
 
@@ -1266,12 +1722,12 @@ mod tests {
             age_last_reload(&oauth).await;
             let mut left = published(&oauth).await;
             left.sort_unstable();
-            let mut want = vec![rs.active.clone(), es.active.clone()];
+            let mut want = vec![rs.pending.clone(), es.pending.clone()];
             want.sort_unstable();
             assert_eq!(left, want);
             let keys = oauth.keys().unwrap();
-            assert!(keys.verifying(&rs.retired).is_none());
-            assert!(keys.verifying(&es.retired).is_none());
+            assert!(keys.verifying(&rs.current).is_none());
+            assert!(keys.verifying(&es.current).is_none());
         }
 
         #[tokio::test]
@@ -1280,13 +1736,14 @@ mod tests {
             let oauth = instance(&db).await;
             let token = token_from_stored_key(&oauth).await;
             let rotated = oauth.rotate_key(Alg::Rs256).await.unwrap();
+            promote(&db, rotated.activate_at).await.unwrap();
             age_last_reload(&oauth).await;
-            assert!(published(&oauth).await.contains(&rotated.retired));
+            assert!(published(&oauth).await.contains(&rotated.current));
 
-            oauth.remove_key(&rotated.retired).await.unwrap();
+            oauth.remove_key(&rotated.current).await.unwrap();
             age_last_reload(&oauth).await;
-            assert!(!published(&oauth).await.contains(&rotated.retired));
-            assert!(oauth.keys().unwrap().verifying(&rotated.retired).is_none());
+            assert!(!published(&oauth).await.contains(&rotated.current));
+            assert!(oauth.keys().unwrap().verifying(&rotated.current).is_none());
             assert!(
                 oauth
                     .verify_jwt(&token, Typ::AccessToken, None)
@@ -1300,10 +1757,13 @@ mod tests {
             let db = test_pool().await;
             let oauth = instance(&db).await;
             let first = oauth.rotate_key(Alg::Rs256).await.unwrap();
+            activate_pending_now(&db).await;
+            promote(&db, chrono::Utc::now()).await.unwrap();
             oauth.reload_keys().await.unwrap();
-            assert_eq!(oauth.keys().unwrap().signing().kid, first.active);
+            assert_eq!(oauth.keys().unwrap().signing().kid, first.pending);
 
             let second = oauth.rotate_key(Alg::Rs256).await.unwrap();
+            activate_pending_now(&db).await;
             let token = token_from_stored_key(&oauth).await;
             // RSA generation on a loaded machine can outlast the reload interval.
             *oauth.last_reload.lock().await = Some(Instant::now());
@@ -1313,9 +1773,9 @@ mod tests {
                     .await
                     .is_err()
             );
-            assert!(!published(&oauth).await.contains(&second.active));
+            assert!(!published(&oauth).await.contains(&second.pending));
             oauth.reload_keys().await.unwrap();
-            assert_eq!(oauth.keys().unwrap().signing().kid, first.active);
+            assert_eq!(oauth.keys().unwrap().signing().kid, first.pending);
 
             age_last_reload(&oauth).await;
             assert!(
@@ -1324,8 +1784,8 @@ mod tests {
                     .await
                     .is_ok()
             );
-            assert_eq!(oauth.keys().unwrap().signing().kid, second.active);
-            assert!(published(&oauth).await.contains(&second.active));
+            assert_eq!(oauth.keys().unwrap().signing().kid, second.pending);
+            assert!(published(&oauth).await.contains(&second.pending));
         }
 
         fn loads(oauth: &NativeOAuth) -> usize {
@@ -1368,15 +1828,16 @@ mod tests {
             let db = test_pool().await;
             let oauth = instance(&db).await;
             let rotated = instance(&db).await.rotate_key(Alg::Rs256).await.unwrap();
+            activate_pending_now(&db).await;
             let held = hold_connection(&db).await;
             let dropped =
                 tokio::time::timeout(std::time::Duration::from_millis(100), oauth.reload_keys())
                     .await;
             assert!(dropped.is_err());
-            assert_eq!(oauth.keys().unwrap().signing().kid, rotated.retired);
+            assert_eq!(oauth.keys().unwrap().signing().kid, rotated.current);
             drop(held);
             let deadline = Instant::now() + std::time::Duration::from_secs(5);
-            while oauth.keys().unwrap().signing().kid != rotated.active {
+            while oauth.keys().unwrap().signing().kid != rotated.pending {
                 assert!(Instant::now() < deadline, "the reload never stored");
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
@@ -1440,7 +1901,7 @@ mod tests {
             let (kid, jwk) = (planted.kid.clone(), planted.public_jwk.clone());
             insert(&db, planted).await;
 
-            let served = oauth.published_keys().await.unwrap().public_jwks();
+            let served = oauth.published_jwks().await.unwrap().keys.public_jwks();
             assert_eq!(served, real);
             assert!(!served.iter().any(|k| k["kid"] == kid.as_str()));
             let planted_n = serde_json::from_str::<Value>(&jwk).unwrap()["n"].clone();
@@ -1452,7 +1913,7 @@ mod tests {
                 &crate::secrets::Secrets::single(&[0x42; 32]),
             );
             assert!(fresh.init().await.is_err());
-            assert!(fresh.published_keys().await.is_err());
+            assert!(fresh.published_jwks().await.is_err());
         }
     }
 

@@ -42,10 +42,12 @@ fn rotate<'a>(client_id: &'a str, refresh_token: &'a str) -> RefreshExchange<'a>
     }
 }
 
-fn refused(r: Result<Issued>) -> Invalid {
-    let e = r.unwrap_err();
-    *e.downcast_ref::<Invalid>()
-        .unwrap_or_else(|| panic!("not a refusal: {e:#}"))
+fn refused(r: Result<Result<Issued, Invalid>>) -> Invalid {
+    r.unwrap().expect_err("not a refusal")
+}
+
+fn won(r: &Result<Result<Issued, Invalid>>) -> bool {
+    matches!(r, Ok(Ok(_)))
 }
 
 async fn offline_backend() -> Arc<NativeOAuth> {
@@ -60,18 +62,18 @@ fn defaults(o: &NativeOAuth) -> TokenTtls {
         .for_client(&OAuthClient::default(), GrantKind::AuthorizationCode)
 }
 
-async fn redeem(o: &NativeOAuth, x: &CodeExchange<'_>) -> Result<Issued> {
+async fn redeem(o: &NativeOAuth, x: &CodeExchange<'_>) -> Result<Result<Issued, Invalid>> {
     redeem_code(&o.db, x, &defaults(o), Utc::now()).await
 }
 
-async fn rotate_now(o: &NativeOAuth, x: &RefreshExchange<'_>) -> Result<Issued> {
+async fn rotate_now(o: &NativeOAuth, x: &RefreshExchange<'_>) -> Result<Result<Issued, Invalid>> {
     refresh(&o.db, x, &defaults(o), Utc::now()).await
 }
 
 /// A redeemed offline code: the grant id, the code and the refresh token.
 async fn offline_tokens(o: &NativeOAuth) -> (String, String, String) {
     let (grant_id, code) = code_with(o, "app", "alice", OFFLINE, &[API], "").await;
-    let issued = redeem(o, &exchange("app", &code)).await.unwrap();
+    let issued = redeem(o, &exchange("app", &code)).await.unwrap().unwrap();
     (grant_id, code, issued.refresh_token.unwrap())
 }
 
@@ -148,7 +150,7 @@ async fn a_code_redeems_once_and_carries_the_grant() {
         "&nonce=n-1",
     )
     .await;
-    let issued = redeem(&o, &exchange("app", &code)).await.unwrap();
+    let issued = redeem(&o, &exchange("app", &code)).await.unwrap().unwrap();
     assert_eq!(issued.grant.id, grant_id);
     assert_eq!(issued.grant.subject, "alice");
     assert_eq!(issued.scope, strings(&["openid", "email"]));
@@ -176,6 +178,7 @@ async fn a_replayed_code_deletes_its_family() {
     let (_, code, refresh_token) = offline_tokens(&o).await;
     let rotated = rotate_now(&o, &rotate("app", &refresh_token))
         .await
+        .unwrap()
         .unwrap()
         .refresh_token
         .unwrap();
@@ -229,12 +232,12 @@ async fn a_replayed_code_ends_the_access_tokens_of_its_grant() {
     o.init().await.unwrap();
     let (grant_id, code) = code_with(&o, "app", "alice", OFFLINE, &[API], "").await;
     let (_, other) = code_with(&o, "app", "alice", OFFLINE, &[API], "").await;
-    let issued = redeem(&o, &exchange("app", &code)).await.unwrap();
+    let issued = redeem(&o, &exchange("app", &code)).await.unwrap().unwrap();
     let access = access_token(&o, "app", &issued).await;
     let untouched = access_token(
         &o,
         "app",
-        &redeem(&o, &exchange("app", &other)).await.unwrap(),
+        &redeem(&o, &exchange("app", &other)).await.unwrap().unwrap(),
     )
     .await;
     assert!(in_force(&o, &access).await);
@@ -255,7 +258,7 @@ async fn a_second_redeem_read_before_the_first_ends_the_winners_access_token() {
     let (grant_id, code) = code_with(&o, "app", "alice", OFFLINE, &[], "").await;
     let hash = token_hash(&code);
     let stale = find_code(&o.db, &hash).await.unwrap().unwrap();
-    let won = redeem(&o, &exchange("app", &code)).await.unwrap();
+    let won = redeem(&o, &exchange("app", &code)).await.unwrap().unwrap();
     let access = access_token(&o, "app", &won).await;
     assert!(in_force(&o, &access).await);
 
@@ -275,7 +278,10 @@ async fn a_replayed_device_code_keeps_the_access_tokens_of_its_grant() {
     let device_code = approved_device_code(&o).await;
     let hash = token_hash(&device_code);
     let stale = find_code(&o.db, &hash).await.unwrap().unwrap();
-    let issued = redeem_device(&o, "dev", &device_code).await.unwrap();
+    let issued = redeem_device(&o, "dev", &device_code)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(issued.refresh_token.is_some());
     let access = access_token(&o, "dev", &issued).await;
 
@@ -302,12 +308,15 @@ async fn refresh_replay_revokes_the_family_and_the_grant() {
     o.init().await.unwrap();
     let (grant_id, code) = code_with(&o, "app", "alice", OFFLINE, &[API], "").await;
     let (_, other) = code_with(&o, "app", "alice", OFFLINE, &[API], "").await;
-    let issued = redeem(&o, &exchange("app", &code)).await.unwrap();
+    let issued = redeem(&o, &exchange("app", &code)).await.unwrap().unwrap();
     let first = issued.refresh_token.clone().unwrap();
     let from_code = access_token(&o, "app", &issued).await;
-    let rotated = rotate_now(&o, &rotate("app", &first)).await.unwrap();
+    let rotated = rotate_now(&o, &rotate("app", &first))
+        .await
+        .unwrap()
+        .unwrap();
     let from_refresh = access_token(&o, "app", &rotated).await;
-    let untouched = redeem(&o, &exchange("app", &other)).await.unwrap();
+    let untouched = redeem(&o, &exchange("app", &other)).await.unwrap().unwrap();
     let untouched_access = access_token(&o, "app", &untouched).await;
 
     assert_eq!(
@@ -325,10 +334,14 @@ async fn refresh_replay_revokes_the_family_and_the_grant() {
     let token = redeem(&o, &exchange("app", &code))
         .await
         .unwrap()
+        .unwrap()
         .refresh_token
         .unwrap();
     let stale = find_refresh(&o.db, &token).await.unwrap().unwrap();
-    rotate_now(&o, &rotate("app", &token)).await.unwrap();
+    rotate_now(&o, &rotate("app", &token))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         refused(
             rotate_row(
@@ -351,10 +364,13 @@ async fn revoking_a_grants_refresh_tokens_keeps_its_access_tokens_and_other_gran
     let o = offline_backend().await;
     o.init().await.unwrap();
     let (grant_id, code) = code_with(&o, "app", "alice", OFFLINE, &[API], "").await;
-    let issued = redeem(&o, &exchange("app", &code)).await.unwrap();
+    let issued = redeem(&o, &exchange("app", &code)).await.unwrap().unwrap();
     let first = issued.refresh_token.clone().unwrap();
     let from_code = access_token(&o, "app", &issued).await;
-    let rotated = rotate_now(&o, &rotate("app", &first)).await.unwrap();
+    let rotated = rotate_now(&o, &rotate("app", &first))
+        .await
+        .unwrap()
+        .unwrap();
     let newest = rotated.refresh_token.clone().unwrap();
     let from_refresh = access_token(&o, "app", &rotated).await;
     let (_, _, other) = offline_tokens(&o).await;
@@ -372,7 +388,7 @@ async fn revoking_a_grants_refresh_tokens_keeps_its_access_tokens_and_other_gran
         refused(rotate_now(&o, &rotate("app", &newest)).await),
         Invalid::Grant
     );
-    assert!(rotate_now(&o, &rotate("app", &other)).await.is_ok());
+    assert!(won(&rotate_now(&o, &rotate("app", &other)).await));
 }
 
 #[tokio::test]
@@ -422,6 +438,7 @@ async fn refresh_stops_at_the_absolute_lifetime() {
     let first = redeem(&o, &exchange("app", &code))
         .await
         .unwrap()
+        .unwrap()
         .refresh_token
         .unwrap();
     let row = find_refresh(&o.db, &first).await.unwrap().unwrap();
@@ -429,6 +446,7 @@ async fn refresh_stops_at_the_absolute_lifetime() {
 
     let second = rotate_now(&o, &rotate("app", &first))
         .await
+        .unwrap()
         .unwrap()
         .refresh_token
         .unwrap();
@@ -484,8 +502,15 @@ async fn a_failed_earlier_check_leaves_the_code_redeemable() {
         code_verifier: Some(VERIFIER),
         ..exchange("app", &code)
     };
-    assert!(redeem(&o, &ok).await.unwrap().refresh_token.is_some());
-    assert!(rotate_now(&o, &rotate("app", &refresh_token)).await.is_ok());
+    assert!(
+        redeem(&o, &ok)
+            .await
+            .unwrap()
+            .unwrap()
+            .refresh_token
+            .is_some()
+    );
+    assert!(won(&rotate_now(&o, &rotate("app", &refresh_token)).await));
 }
 
 #[tokio::test]
@@ -531,7 +556,7 @@ async fn pkce_matrix() {
         code_verifier: Some(VERIFIER),
         ..exchange("app", &code)
     };
-    assert!(redeem(&o, &ok).await.is_ok());
+    assert!(won(&redeem(&o, &ok).await));
 
     // 128 unreserved characters are a valid verifier.
     let max = "a-._~".repeat(26)[..128].to_string();
@@ -540,7 +565,7 @@ async fn pkce_matrix() {
         code_verifier: Some(&max),
         ..exchange("app", &code)
     };
-    assert!(redeem(&o, &x).await.is_ok());
+    assert!(won(&redeem(&o, &x).await));
 
     let (_, code) = code_with(&o, "app", "alice", &["openid"], &[], "").await;
     let x = CodeExchange {
@@ -548,7 +573,7 @@ async fn pkce_matrix() {
         ..exchange("app", &code)
     };
     assert_eq!(refused(redeem(&o, &x).await), Invalid::Grant);
-    assert!(redeem(&o, &exchange("app", &code)).await.is_ok());
+    assert!(won(&redeem(&o, &exchange("app", &code)).await));
 }
 
 #[tokio::test]
@@ -568,7 +593,7 @@ async fn the_redirect_uri_must_match_byte_for_byte() {
         };
         assert_eq!(refused(redeem(&o, &x).await), Invalid::Grant, "{uri:?}");
     }
-    assert!(redeem(&o, &exchange("app", &code)).await.is_ok());
+    assert!(won(&redeem(&o, &exchange("app", &code)).await));
 }
 
 #[tokio::test]
@@ -598,7 +623,7 @@ async fn code_without_redirect_uri_requires_it_absent() {
         redirect_uri: None,
         ..exchange("app", &code)
     };
-    assert!(redeem(&o, &x).await.is_ok());
+    assert!(won(&redeem(&o, &x).await));
 }
 
 #[tokio::test]
@@ -607,7 +632,10 @@ async fn refresh_rotates_along_a_chain() {
     let (grant_id, _, first) = offline_tokens(&o).await;
     let mut current = first;
     for _ in 0..3 {
-        let issued = rotate_now(&o, &rotate("app", &current)).await.unwrap();
+        let issued = rotate_now(&o, &rotate("app", &current))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(issued.grant.id, grant_id);
         assert_eq!(issued.scope, strings(OFFLINE));
         assert_eq!(issued.audience, strings(&[API]));
@@ -635,10 +663,12 @@ async fn a_replayed_refresh_token_deletes_its_family() {
     let second = rotate_now(&o, &rotate("app", &first))
         .await
         .unwrap()
+        .unwrap()
         .refresh_token
         .unwrap();
     let third = rotate_now(&o, &rotate("app", &second))
         .await
+        .unwrap()
         .unwrap()
         .refresh_token
         .unwrap();
@@ -654,7 +684,7 @@ async fn a_replayed_refresh_token_deletes_its_family() {
         Invalid::Grant
     );
     assert_eq!(refresh_rows(&o.db).await.len(), 1);
-    assert!(rotate_now(&o, &rotate("app", &other)).await.is_ok());
+    assert!(won(&rotate_now(&o, &rotate("app", &other)).await));
 }
 
 #[tokio::test]
@@ -663,6 +693,7 @@ async fn a_used_refresh_token_replayed_days_later_ends_its_family() {
     let (_, _, first) = offline_tokens(&o).await;
     let second = rotate_now(&o, &rotate("app", &first))
         .await
+        .unwrap()
         .unwrap()
         .refresh_token
         .unwrap();
@@ -691,9 +722,9 @@ async fn another_client_cannot_refresh_or_consume() {
         Invalid::Grant
     );
     assert!(refresh_rows(&o.db).await[0].used_at.is_none());
-    assert!(rotate_now(&o, &rotate("app", &token)).await.is_ok());
+    assert!(won(&rotate_now(&o, &rotate("app", &token)).await));
     // A used token presented by another client does not reach the family.
-    assert!(rotate_now(&o, &rotate("other", &token)).await.is_err());
+    assert!(!won(&rotate_now(&o, &rotate("other", &token)).await));
     assert_eq!(refresh_rows(&o.db).await.len(), 2);
 }
 
@@ -736,7 +767,10 @@ async fn a_granted_scope_off_the_client_refuses_without_consuming() {
     let rows = refresh_rows(&o.db).await;
     assert_eq!(rows.len(), 1);
     assert!(rows[0].used_at.is_none());
-    let issued = rotate_now(&o, &rotate("app", &token)).await.unwrap();
+    let issued = rotate_now(&o, &rotate("app", &token))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(issued.scope, strings(OFFLINE));
 }
 
@@ -757,7 +791,10 @@ async fn an_expired_token_off_the_client_scope_is_invalid_grant() {
 async fn a_used_token_off_the_client_scope_still_ends_its_family() {
     let o = offline_backend().await;
     let (_, _, first) = offline_tokens(&o).await;
-    rotate_now(&o, &rotate("app", &first)).await.unwrap();
+    rotate_now(&o, &rotate("app", &first))
+        .await
+        .unwrap()
+        .unwrap();
     let x = RefreshExchange {
         client_scope: Some("openid"),
         ..rotate("app", &first)
@@ -783,13 +820,17 @@ async fn a_narrower_scope_applies_to_the_response_only() {
         scope: Some(&narrow),
         ..rotate("app", &token)
     };
-    let issued = rotate_now(&o, &x).await.unwrap();
+    let issued = rotate_now(&o, &x).await.unwrap().unwrap();
     assert_eq!(issued.scope, narrow);
     let next = issued.refresh_token.unwrap();
     let rows = refresh_rows(&o.db).await;
     assert_eq!(rows[1].scope, rows[0].scope);
     assert_eq!(
-        rotate_now(&o, &rotate("app", &next)).await.unwrap().scope,
+        rotate_now(&o, &rotate("app", &next))
+            .await
+            .unwrap()
+            .unwrap()
+            .scope,
         strings(OFFLINE)
     );
 }
@@ -810,7 +851,12 @@ async fn a_narrower_resource_applies_to_the_response_only() {
         resource: &api,
         ..exchange("app", &code)
     };
-    let token = redeem(&o, &x).await.unwrap().refresh_token.unwrap();
+    let token = redeem(&o, &x)
+        .await
+        .unwrap()
+        .unwrap()
+        .refresh_token
+        .unwrap();
 
     let x = RefreshExchange {
         resource: &unknown,
@@ -821,7 +867,7 @@ async fn a_narrower_resource_applies_to_the_response_only() {
         resource: &api,
         ..rotate("app", &token)
     };
-    let issued = rotate_now(&o, &x).await.unwrap();
+    let issued = rotate_now(&o, &x).await.unwrap().unwrap();
     assert_eq!(issued.audience, api);
 
     // An empty granted audience narrows to nothing.
@@ -850,7 +896,7 @@ async fn a_resource_matches_the_granted_form_canonically() {
             resource: &requested,
             ..exchange("app", &code)
         };
-        let issued = redeem(&o, &x).await.unwrap();
+        let issued = redeem(&o, &x).await.unwrap().unwrap();
         assert_eq!(issued.audience, strings(&[MCP]), "{form}");
         let token = issued.refresh_token.unwrap();
         let x = RefreshExchange {
@@ -858,7 +904,7 @@ async fn a_resource_matches_the_granted_form_canonically() {
             ..rotate("app", &token)
         };
         assert_eq!(
-            rotate_now(&o, &x).await.unwrap().audience,
+            rotate_now(&o, &x).await.unwrap().unwrap().audience,
             strings(&[MCP]),
             "{form}"
         );
@@ -871,7 +917,7 @@ async fn a_resource_matches_the_granted_form_canonically() {
         ..exchange("app", &code)
     };
     assert_eq!(
-        redeem(&o, &x).await.unwrap().audience,
+        redeem(&o, &x).await.unwrap().unwrap().audience,
         strings(&["https://api.example/"])
     );
 
@@ -892,6 +938,7 @@ async fn a_resource_matches_the_granted_form_canonically() {
         assert!(!code_used(&o.db, &code).await);
         let token = redeem(&o, &exchange("app", &code))
             .await
+            .unwrap()
             .unwrap()
             .refresh_token
             .unwrap();
@@ -915,6 +962,7 @@ async fn a_refresh_token_needs_offline_and_the_grant_type() {
         redeem(&o, &exchange("app", &code))
             .await
             .unwrap()
+            .unwrap()
             .refresh_token
             .is_none()
     );
@@ -924,7 +972,14 @@ async fn a_refresh_token_needs_offline_and_the_grant_type() {
         refresh_allowed: false,
         ..exchange("app", &code)
     };
-    assert!(redeem(&o, &x).await.unwrap().refresh_token.is_none());
+    assert!(
+        redeem(&o, &x)
+            .await
+            .unwrap()
+            .unwrap()
+            .refresh_token
+            .is_none()
+    );
 
     o.update_client(
         "app",
@@ -939,6 +994,7 @@ async fn a_refresh_token_needs_offline_and_the_grant_type() {
     assert!(
         redeem(&o, &exchange("app", &code))
             .await
+            .unwrap()
             .unwrap()
             .refresh_token
             .is_some()
@@ -980,7 +1036,7 @@ async fn a_revoked_grant_takes_its_codes_and_refresh_tokens() {
                 .await
                 .unwrap(),
         }
-        assert!(rotate_now(&o, &rotate("app", &token)).await.is_err());
+        assert!(!won(&rotate_now(&o, &rotate("app", &token)).await));
         assert!(refresh_rows(&o.db).await.is_empty());
     }
 }
@@ -1003,10 +1059,11 @@ async fn ending_login_sessions_keeps_refresh_tokens() {
     let token = rotate_now(&o, &rotate("app", &token))
         .await
         .unwrap()
+        .unwrap()
         .refresh_token
         .unwrap();
     o.revoke_login_sessions_for_subject("alice").await.unwrap();
-    assert!(rotate_now(&o, &rotate("app", &token)).await.is_ok());
+    assert!(won(&rotate_now(&o, &rotate("app", &token)).await));
     assert_eq!(
         refused(redeem(&o, &exchange("app", &pending)).await),
         Invalid::Grant
@@ -1026,12 +1083,17 @@ async fn approved_device_code(o: &NativeOAuth) -> String {
         .unwrap();
     let issued = device::create(&o.db, ISSUER, &client, &strings(OFFLINE), Utc::now())
         .await
+        .unwrap()
         .unwrap();
     approve_device(o, &issued.device_code, "alice", OFFLINE).await;
     issued.device_code
 }
 
-async fn redeem_device(o: &NativeOAuth, client_id: &str, secret: &str) -> Result<Issued> {
+async fn redeem_device(
+    o: &NativeOAuth,
+    client_id: &str,
+    secret: &str,
+) -> Result<Result<Issued, Invalid>> {
     redeem_device_code(
         &o.db,
         client_id,
@@ -1064,11 +1126,15 @@ async fn a_device_code_is_refused_at_the_code_grant_and_a_code_at_the_device_gra
     );
     assert!(!code_used(&o.db, &code).await);
 
-    let from_device = redeem_device(&o, "dev", &device_code).await.unwrap();
+    let from_device = redeem_device(&o, "dev", &device_code)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(from_device.nonce.is_none());
     let device_refresh = from_device.refresh_token.unwrap();
     let code_refresh = redeem(&o, &exchange("app", &code))
         .await
+        .unwrap()
         .unwrap()
         .refresh_token
         .unwrap();
@@ -1093,7 +1159,7 @@ async fn a_device_code_is_refused_at_the_code_grant_and_a_code_at_the_device_gra
         refused(rotate_now(&o, &rotate("dev", &device_refresh)).await),
         Invalid::Grant
     );
-    assert!(rotate_now(&o, &rotate("app", &code_refresh)).await.is_ok());
+    assert!(won(&rotate_now(&o, &rotate("app", &code_refresh)).await));
     assert_eq!(
         refused(redeem(&o, &exchange("app", &code)).await),
         Invalid::Grant
@@ -1110,7 +1176,7 @@ async fn a_device_code_of_another_client_changes_nothing() {
         Invalid::Grant
     );
     assert!(!code_used(&o.db, &device_code).await);
-    assert!(redeem_device(&o, "dev", &device_code).await.is_ok());
+    assert!(won(&redeem_device(&o, "dev", &device_code).await));
 }
 
 #[tokio::test]
@@ -1119,12 +1185,12 @@ async fn concurrent_redeems_of_one_code_or_token_win_once_on_sqlite() {
     let (_, code) = code_with(&o, "app", "alice", OFFLINE, &[], "").await;
     let x = exchange("app", &code);
     let (a, b) = tokio::join!(redeem(&o, &x), redeem(&o, &x));
-    assert_eq!([a, b].into_iter().filter(Result::is_ok).count(), 1);
+    assert_eq!([a, b].into_iter().filter(won).count(), 1);
 
     let (_, _, token) = offline_tokens(&o).await;
     let x = rotate("app", &token);
     let (a, b) = tokio::join!(rotate_now(&o, &x), rotate_now(&o, &x));
-    assert_eq!([a, b].into_iter().filter(Result::is_ok).count(), 1);
+    assert_eq!([a, b].into_iter().filter(won).count(), 1);
 }
 
 #[tokio::test]
@@ -1158,6 +1224,7 @@ async fn concurrent_redeems_of_one_code_or_token_win_once_on_postgres() {
     let token = redeem(&o, &exchange(&client_id, &second_code))
         .await
         .unwrap()
+        .unwrap()
         .refresh_token
         .unwrap();
 
@@ -1165,10 +1232,10 @@ async fn concurrent_redeems_of_one_code_or_token_win_once_on_postgres() {
     let b = backend_on(&crate::db::test_postgres_pool().await).await;
     let x = exchange(&client_id, &code);
     let (ra, rb) = tokio::join!(redeem(&a, &x), redeem(&b, &x));
-    let codes_won = [ra, rb].into_iter().filter(Result::is_ok).count();
+    let codes_won = [ra, rb].into_iter().filter(won).count();
     let x = rotate(&client_id, &token);
     let (ra, rb) = tokio::join!(rotate_now(&a, &x), rotate_now(&b, &x));
-    let refreshes_won = [ra, rb].into_iter().filter(Result::is_ok).count();
+    let refreshes_won = [ra, rb].into_iter().filter(won).count();
 
     o.delete_client(&client_id).await.unwrap();
     o.revoke_login_sessions_for_subject(&subject).await.unwrap();
@@ -1225,10 +1292,12 @@ async fn a_replay_racing_a_rotation_leaves_no_usable_token_on_postgres() {
         let used = redeem(&o, &exchange(&client_id, &code))
             .await
             .unwrap()
+            .unwrap()
             .refresh_token
             .unwrap();
         let newest = rotate_now(&o, &rotate(&client_id, &used))
             .await
+            .unwrap()
             .unwrap()
             .refresh_token
             .unwrap();
@@ -1241,10 +1310,10 @@ async fn a_replay_racing_a_rotation_leaves_no_usable_token_on_postgres() {
                 tokio::join!(rotate_now(&b, &x_replay), rotate_now(&a, &x_rotate));
             (rotated, replayed)
         };
-        assert!(replayed.is_err());
+        assert!(!won(&replayed));
         let usable = usable_in_family(&setup, &family).await;
         if usable != 0 {
-            leaks.push((round, rotated.is_ok(), usable));
+            leaks.push((round, won(&rotated), usable));
         }
     }
 
@@ -1275,6 +1344,7 @@ async fn a_rotation_racing_a_family_revoke_leaves_nothing_in_force_on_postgres()
         let token = redeem(&o, &exchange(&client_id, &code))
             .await
             .unwrap()
+            .unwrap()
             .refresh_token
             .unwrap();
         let family = family_of(&setup, &token).await;
@@ -1296,7 +1366,7 @@ async fn a_rotation_racing_a_family_revoke_leaves_nothing_in_force_on_postgres()
             .tokens_revoked_at
             .is_some();
         if usable != 0 || !grant_revoked {
-            leaks.push((round, rotated.is_ok(), usable, grant_revoked));
+            leaks.push((round, won(&rotated), usable, grant_revoked));
         }
     }
 
@@ -1326,6 +1396,7 @@ async fn a_rotation_racing_a_grant_refresh_revoke_leaves_nothing_usable_on_postg
         let token = redeem(&o, &exchange(&client_id, &code))
             .await
             .unwrap()
+            .unwrap()
             .refresh_token
             .unwrap();
         let family = family_of(&setup, &token).await;
@@ -1341,7 +1412,7 @@ async fn a_rotation_racing_a_grant_refresh_revoke_leaves_nothing_usable_on_postg
         revoked.unwrap();
         let usable = usable_in_family(&setup, &family).await;
         if usable != 0 {
-            leaks.push((round, rotated.is_ok(), usable));
+            leaks.push((round, won(&rotated), usable));
         }
     }
 

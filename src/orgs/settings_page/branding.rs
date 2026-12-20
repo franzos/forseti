@@ -516,8 +516,6 @@ pub(super) async fn logo_upload(
         }
         state
             .logo_cache
-            .lock()
-            .await
             .remove(&crate::logo_cache::org_key(&org_id));
         let _ = audit::log(
             &state.db,
@@ -546,8 +544,6 @@ pub(super) async fn logo_upload(
     }
     state
         .logo_cache
-        .lock()
-        .await
         .remove(&crate::logo_cache::org_key(&org_id));
 
     let _ = audit::log(

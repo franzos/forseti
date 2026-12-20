@@ -806,8 +806,8 @@ mod tests {
             .body(axum::body::Body::empty())
             .unwrap();
         req.extensions_mut()
-            .insert(crate::orgs::middleware::CachedWhoami(WhoamiOutcome::Ok(
-                Box::new(session),
+            .insert(crate::orgs::middleware::CachedWhoami(std::sync::Arc::new(
+                WhoamiOutcome::Ok(Box::new(session)),
             )));
         let resp = router.oneshot(req).await.unwrap();
         let status = resp.status();

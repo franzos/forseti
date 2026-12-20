@@ -14,6 +14,7 @@ use crate::backend::{IdentityBackend, IdentityImpl, OAuthImpl};
 use crate::commercial::LicenseHandle;
 use crate::config::AppConfig;
 use crate::db::DbPool;
+use crate::limits::AppLimits;
 use crate::logo_cache::LogoCache;
 use crate::webhook::{SigningKey, WorkerHandle};
 
@@ -48,6 +49,18 @@ struct CachedProviders {
 #[derive(Clone, Default)]
 pub struct ProviderCache(Arc<Mutex<Option<CachedProviders>>>);
 
+/// The cached doc when fresh, or the stale doc when another caller already
+/// claimed the refresh. `None` tells the caller to fetch: the cache is cold, or
+/// the entry was stale and this caller now owns the refresh.
+fn claim_discovery(slot: &mut Option<CachedDiscovery>, now: Instant) -> Option<CachedDiscovery> {
+    let c = slot.as_mut()?;
+    if now < c.next_refresh_at {
+        return Some(c.clone());
+    }
+    c.next_refresh_at = now + DISCOVERY_RETRY;
+    None
+}
+
 /// Shared application state passed to every handler via `State<AppState>`.
 #[derive(Clone)]
 pub struct AppState {
@@ -69,10 +82,16 @@ pub struct AppState {
     pub discovery: DiscoveryCache,
     /// Cached upstream provider ids offered by Kratos; see [`AppState::idp_provider_ids`].
     pub idp_providers: ProviderCache,
-    /// Bounded in-process cache of served org logo blobs; see [`crate::logo_cache`].
-    pub logo_cache: Arc<Mutex<LogoCache>>,
+    /// Byte-bounded, TTL'd in-process cache of served logo blobs; see [`crate::logo_cache`].
+    pub(crate) logo_cache: LogoCache,
     /// Prometheus render handle backing `/metrics`; see [`crate::metrics`].
     pub metrics_handle: metrics_exporter_prometheus::PrometheusHandle,
+    /// App-wide keyed quotas sized from config; see [`crate::limits`].
+    pub(crate) limits: Arc<AppLimits>,
+    /// Identity ids whose Default-org floor was ensured recently; see [`crate::orgs::middleware`].
+    pub(crate) floor_seen: moka::sync::Cache<String, ()>,
+    /// The `[email]` transport; see [`crate::mailer`].
+    pub(crate) mailer: Arc<crate::mailer::Transport>,
 }
 
 impl AppState {
@@ -86,6 +105,8 @@ impl AppState {
     ) -> Self {
         let cookie_secret = crate::secrets::Secrets::single(cookie_secret);
         let oauth = crate::backend::build_oauth(&cfg, &db, &cookie_secret);
+        let limits = Arc::new(AppLimits::new(&cfg));
+        let mailer = Arc::new(crate::mailer::Transport::new(&cfg).expect("test [email] builds"));
         Self {
             cfg: Arc::new(cfg),
             identity,
@@ -101,10 +122,13 @@ impl AppState {
             ip_salt: "test-salt".into(),
             discovery: DiscoveryCache::default(),
             idp_providers: ProviderCache::default(),
-            logo_cache: Arc::new(Mutex::new(LogoCache::default())),
+            logo_cache: LogoCache::default(),
             metrics_handle: metrics_exporter_prometheus::PrometheusBuilder::new()
                 .build_recorder()
                 .handle(),
+            limits,
+            floor_seen: crate::orgs::middleware::floor_seen_cache(),
+            mailer,
         }
     }
 
@@ -126,17 +150,12 @@ impl AppState {
         self.cached_discovery().await.map(|c| c.raw)
     }
 
-    /// Shared cache/refresh policy: serve fresh, refresh when stale, serve stale with a retry
-    /// backoff while Hydra is down. The lock is released before the network fetch; a cold-boot
-    /// double-fetch is idempotent.
+    /// Shared cache/refresh policy: serve fresh; when stale, one caller refreshes while the others
+    /// get the stale doc; serve stale with a retry backoff while Hydra is down. The lock is
+    /// released before the network fetch; a cold-boot double-fetch is idempotent.
     async fn cached_discovery(&self) -> Option<CachedDiscovery> {
-        {
-            let guard = self.discovery.0.lock().await;
-            if let Some(c) = guard.as_ref()
-                && Instant::now() < c.next_refresh_at
-            {
-                return Some(c.clone());
-            }
+        if let Some(c) = claim_discovery(&mut *self.discovery.0.lock().await, Instant::now()) {
+            return Some(c);
         }
         match self.oauth.fetch_discovery().await {
             Ok((doc, raw)) => {
@@ -233,5 +252,48 @@ impl AppState {
     pub fn flash_redirect(&self, target: &str, msg: &str) -> Response {
         let cookie = self.store_flash(target, msg);
         crate::flash::redirect_with_cookie(target, &cookie)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cached(next_refresh_at: Instant, issuer: &str) -> CachedDiscovery {
+        CachedDiscovery {
+            next_refresh_at,
+            doc: OidcDiscovery {
+                issuer: issuer.to_string(),
+                ..OidcDiscovery::default()
+            },
+            raw: Arc::new(serde_json::Value::Null),
+        }
+    }
+
+    #[test]
+    fn cold_cache_always_fetches() {
+        let mut slot = None;
+        let now = Instant::now();
+        assert!(claim_discovery(&mut slot, now).is_none());
+        assert!(claim_discovery(&mut slot, now).is_none());
+    }
+
+    #[test]
+    fn fresh_entry_is_served() {
+        let now = Instant::now();
+        let mut slot = Some(cached(now + DISCOVERY_TTL, "fresh"));
+        let got = claim_discovery(&mut slot, now).expect("fresh doc");
+        assert_eq!(got.doc.issuer, "fresh");
+    }
+
+    #[test]
+    fn stale_entry_refreshes_once_then_serves_stale() {
+        let now = Instant::now();
+        let mut slot = Some(cached(now, "stale"));
+
+        assert!(claim_discovery(&mut slot, now).is_none());
+        let second = claim_discovery(&mut slot, now).expect("stale doc while refresh claimed");
+        assert_eq!(second.doc.issuer, "stale");
+        assert!(claim_discovery(&mut slot, now + DISCOVERY_RETRY).is_none());
     }
 }

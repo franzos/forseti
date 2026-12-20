@@ -27,7 +27,6 @@ use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::{Cookie, SameSite};
-use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
 use rand::RngExt;
 use rand::distr::Alphanumeric;
@@ -35,6 +34,7 @@ use serde::de::DeserializeOwned;
 use sha2::Sha256;
 
 use crate::secrets::Secrets;
+use crate::signed_cookie::derive_subkey;
 use crate::state::AppState;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -77,16 +77,8 @@ pub fn url_origin(url: &str) -> Option<String> {
     origin.is_tuple().then(|| origin.ascii_serialization())
 }
 
-fn derive_key(secret: &[u8]) -> [u8; 32] {
-    let mut key = [0u8; 32];
-    Hkdf::<Sha256>::new(None, secret)
-        .expand(CSRF_KEY_INFO, &mut key)
-        .expect("HKDF expand of 32 bytes is within OKM length bound");
-    key
-}
-
 fn sign_random(secret: &[u8], random: &str) -> String {
-    let key = derive_key(secret);
+    let key = derive_subkey(secret, CSRF_KEY_INFO);
     let mut mac = HmacSha256::new_from_slice(&key).expect("HMAC-SHA256 accepts any key length");
     mac.update(random.as_bytes());
     hex::encode(mac.finalize().into_bytes())
@@ -107,7 +99,7 @@ pub fn token_is_valid(secrets: &Secrets, token: &str) -> bool {
     // Every entry is checked, so the time taken does not say which one matched.
     let mut valid = false;
     for secret in secrets.all() {
-        let key = derive_key(secret);
+        let key = derive_subkey(secret, CSRF_KEY_INFO);
         let mut mac = HmacSha256::new_from_slice(&key).expect("HMAC-SHA256 accepts any key length");
         mac.update(random.as_bytes());
         valid |= mac.verify_slice(&tag).is_ok();
@@ -505,6 +497,19 @@ mod tests {
         assert!(!token_is_valid(
             &Secrets::single(b"different-secret"),
             &token
+        ));
+    }
+
+    // Pinned so a key-derivation change can't silently invalidate every CSRF cookie in the field.
+    #[test]
+    fn csrf_signature_bytes_are_pinned() {
+        assert_eq!(
+            sign_random(b"csrf-test-operator-secret", "pinned-random"),
+            "c837b28b7ba7567bd1320653cad7ea840aa25981e7411a1102caa0ae0016d16f"
+        );
+        assert!(token_is_valid(
+            &secret(),
+            "pinned-random.c837b28b7ba7567bd1320653cad7ea840aa25981e7411a1102caa0ae0016d16f"
         ));
     }
 

@@ -21,7 +21,7 @@ use super::grantless::{Grantless, mint_grantless};
 use super::jwt::{self, AccessTokenFor, IdTokenFor, Typ};
 use super::keys::Alg;
 use super::lifetimes::{GrantKind, TokenTtls};
-use super::tokens::{self, CodeExchange, Invalid, Issued, RefreshExchange};
+use super::tokens::{self, CodeExchange, Issued, RefreshExchange};
 use super::trusted_issuers::{self, GrantError};
 use super::{NativeOAuth, from_json};
 use crate::backend::oauth::OAuthClient;
@@ -467,29 +467,26 @@ pub(super) async fn token(
                 return invalid_request("device_code is missing");
             };
             match device::poll(&oauth.db, &client, device_code, &resource, &ttls, now).await {
-                Ok(polled) => match polled.into_issued() {
-                    Ok(issued) => Ok(issued),
+                Ok(Ok(polled)) => match polled.into_issued() {
+                    Ok(issued) => Ok(Ok(issued)),
                     Err((error, description)) => {
                         return json_error(StatusCode::BAD_REQUEST, error, description);
                     }
                 },
+                Ok(Err(t)) => Ok(Err(t)),
                 Err(e) => Err(e),
             }
         }
     };
     let issued = match result {
-        Ok(issued) => issued,
+        Ok(Ok(issued)) => issued,
+        Ok(Err(t)) => {
+            tracing::info!(client_id, grant_type, error = %t, "oauth token request refused");
+            return json_error(StatusCode::BAD_REQUEST, t.code(), t.description());
+        }
         Err(e) => {
-            return match e.downcast_ref::<Invalid>() {
-                Some(t) => {
-                    tracing::info!(client_id, grant_type, error = %t, "oauth token request refused");
-                    json_error(StatusCode::BAD_REQUEST, t.code(), t.description())
-                }
-                None => {
-                    tracing::error!(error = ?e, client_id, grant_type, "oauth token request failed");
-                    server_error()
-                }
-            };
+            tracing::error!(error = ?e, client_id, grant_type, "oauth token request failed");
+            return server_error();
         }
     };
     match mint(oauth, &client, &issued, &ttls, now).await {

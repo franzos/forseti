@@ -167,7 +167,7 @@ pub(crate) async fn serve(
     }
 
     let cache_key = crate::logo_cache::org_key(&org.id);
-    let cached = state.logo_cache.lock().await.get(&cache_key);
+    let cached = state.logo_cache.get(&cache_key);
     let logo = match cached {
         Some(logo) => logo,
         None => match get(&state.db, &org.id).await {
@@ -177,11 +177,7 @@ pub(crate) async fn serve(
                     content_type: row.content_type,
                     bytes: axum::body::Bytes::from(row.bytes),
                 });
-                state
-                    .logo_cache
-                    .lock()
-                    .await
-                    .insert(cache_key, Arc::clone(&logo));
+                state.logo_cache.insert(cache_key, Arc::clone(&logo));
                 logo
             }
             Ok(None) => return shared_not_found(),

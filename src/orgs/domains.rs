@@ -487,6 +487,7 @@ fn challenge_email_recently_sent(domain: &str) -> bool {
 /// traceable back to the paying account rather than an anonymous spam vector.
 /// Rate-limited per destination domain ([`challenge_email_recently_sent`]).
 pub async fn send_domain_challenge_emails(
+    mailer: &crate::mailer::Transport,
     cfg: &crate::config::AppConfig,
     domain: &str,
     token: &str,
@@ -506,9 +507,7 @@ pub async fn send_domain_challenge_emails(
     );
     for local in ["admin", "postmaster"] {
         let to = format!("{local}@{domain}");
-        if let Err(e) =
-            crate::mailer::send_text(cfg.email.as_ref(), &cfg.self_, &to, &subject, &body).await
-        {
+        if let Err(e) = mailer.send_text(&to, &subject, &body).await {
             tracing::warn!(error = ?e, recipient = %to, "domain verification courier dispatch failed");
         }
     }

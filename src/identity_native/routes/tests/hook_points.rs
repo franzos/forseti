@@ -53,18 +53,17 @@ fn interrupting(flow: FlowKind, url: String, methods: &[&str]) -> HookConfig {
     }
 }
 
-/// Providers at `stub`, sign-in by code, the code second factor and `hooks`.
+/// Providers at `stub`, sign-in by code and `hooks`.
 async fn hooked(stub: &OidcStub, hooks: Vec<HookConfig>) -> App {
     let mut cfg = stub_cfg(stub);
     cfg.identity.code_passwordless_enabled = true;
-    cfg.identity.code_mfa_enabled = true;
     cfg.identity.hooks = hooks;
     app_with(cfg).await
 }
 
 /// One pass of the webhook worker.
 async fn drain(app: &App) {
-    let auth = app.backend.hook_auth();
+    let auth = app.backend.hook_resolver();
     crate::webhook::drain_once(
         &app.db,
         crate::outbound::client(false),
@@ -185,11 +184,10 @@ enum SignIn {
     Totp,
     Lookup,
     Webauthn,
-    StepUpCode,
 }
 
 impl SignIn {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 7] = [
         Self::Password,
         Self::Passkey,
         Self::Oidc,
@@ -197,7 +195,6 @@ impl SignIn {
         Self::Totp,
         Self::Lookup,
         Self::Webauthn,
-        Self::StepUpCode,
     ];
 
     fn method(self) -> &'static str {
@@ -205,7 +202,7 @@ impl SignIn {
             Self::Password => "password",
             Self::Passkey => "passkey",
             Self::Oidc => "oidc",
-            Self::Code | Self::StepUpCode => "code",
+            Self::Code => "code",
             Self::Totp => "totp",
             Self::Lookup => "lookup_secret",
             Self::Webauthn => "webauthn",
@@ -222,10 +219,7 @@ impl SignIn {
     }
 
     fn step_up(self) -> bool {
-        matches!(
-            self,
-            Self::Totp | Self::Lookup | Self::Webauthn | Self::StepUpCode
-        )
+        matches!(self, Self::Totp | Self::Lookup | Self::Webauthn)
     }
 }
 
@@ -273,7 +267,7 @@ async fn sign_in(app: &App, stub: &OidcStub, how: SignIn, email: &str) -> Attemp
                 "csrf_token={token}&method=lookup_secret&lookup_secret={}",
                 lookup[0]
             ),
-            SignIn::Webauthn => {
+            _ => {
                 let options = shown(
                     app,
                     FlowKind::Login,
@@ -287,12 +281,6 @@ async fn sign_in(app: &App, stub: &OidcStub, how: SignIn, email: &str) -> Attemp
                     "csrf_token={token}&lookup_secret=&webauthn_login={}",
                     form_value(&response)
                 )
-            }
-            _ => {
-                let asked = format!("csrf_token={token}&address={}", form_value(email));
-                app.post(&uri, &cookie, &asked).await;
-                let code = app.backend.mailed(email).await.pop().expect("a code").code;
-                format!("csrf_token={token}&method=code&code={code}")
             }
         };
         let resp = app.post(&uri, &cookie, &body).await;
@@ -1038,7 +1026,6 @@ async fn what_changes_while_the_hook_runs_is_checked_before_the_session() {
     for (how, meanwhile) in [
         (SignIn::Code, Meanwhile::Deactivate),
         (SignIn::Code, Meanwhile::ChangeAddress),
-        (SignIn::StepUpCode, Meanwhile::ChangeAddress),
         (SignIn::Passkey, Meanwhile::RemoveKeys),
         (SignIn::Webauthn, Meanwhile::RemoveKeys),
         (SignIn::Totp, Meanwhile::RemoveTotp),

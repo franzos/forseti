@@ -432,9 +432,9 @@ mod tests {
             );
             let insert_hook = format!(
                 "INSERT INTO webhook_outbox (id, event_id, url, payload, state, next_attempt_at, \
-                 created_at, kind, method, headers, hook_ref) VALUES ('{hook}', 'e', \
+                 created_at, kind, method, hook_ref) VALUES ('{hook}', 'e', \
                  'https://hooks.test/h', '{{}}', 'CONFIRMED', '{now}', '{now}', 'hook', 'POST', \
-                 '{{}}', 'ref')"
+                 'ref')"
             );
             diesel::sql_query(insert_set).execute(c).unwrap();
             diesel::sql_query(&insert_hook).execute(c).unwrap();
@@ -485,6 +485,129 @@ mod tests {
             "SELECT COUNT(*) FROM pg_indexes WHERE tablename = 'webhook_outbox' AND indexname IN \
              ('idx_webhook_outbox_state_next', 'idx_webhook_outbox_event')"
         );
+    }
+
+    /// Runs `20261219000000_audit_org_target_indexes` down and up again on `$conn`.
+    macro_rules! audit_indexes_round_trip {
+        ($conn:ty, $c:expr, $migrations:expr, $indexes:literal) => {{
+            let c: &mut $conn = $c;
+            c.run_pending_migrations($migrations).unwrap();
+            let all = MigrationSource::<<$conn as Connection>::Backend>::migrations(&$migrations)
+                .unwrap();
+            let m = all
+                .iter()
+                .find(|m| m.name().to_string().starts_with("20261219000000"))
+                .expect("audit_org_target_indexes migration");
+            let count = |c: &mut $conn| -> i64 {
+                diesel::select(diesel::dsl::sql::<BigInt>(&format!("({})", $indexes)))
+                    .get_result(c)
+                    .unwrap()
+            };
+            assert_eq!(count(c), 2);
+            c.revert_migration(&**m).unwrap();
+            assert_eq!(count(c), 0);
+            c.run_migration(&**m).unwrap();
+            assert_eq!(count(c), 2);
+        }};
+    }
+
+    #[test]
+    fn the_audit_indexes_migration_goes_down_and_up_on_sqlite() {
+        let mut c = SqliteConnection::establish(":memory:").unwrap();
+        audit_indexes_round_trip!(
+            SqliteConnection,
+            &mut c,
+            SQLITE_MIGRATIONS,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN \
+             ('idx_audit_org', 'idx_audit_target_id')"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    fn the_audit_indexes_migration_goes_down_and_up_on_postgres() {
+        let url = std::env::var("FORSETI_TEST_POSTGRES_URL").expect("FORSETI_TEST_POSTGRES_URL");
+        let mut c = PgConnection::establish(&url).unwrap();
+        audit_indexes_round_trip!(
+            PgConnection,
+            &mut c,
+            POSTGRES_MIGRATIONS,
+            "SELECT COUNT(*) FROM pg_indexes WHERE tablename = 'audit_events' AND indexname IN \
+             ('idx_audit_org', 'idx_audit_target_id')"
+        );
+    }
+
+    /// Runs `20261219000001_oauth_signing_key_activation` down and up again on `$conn` with an
+    /// active and a pending key.
+    macro_rules! signing_key_activation_round_trip {
+        ($conn:ty, $c:expr, $migrations:expr) => {{
+            let c: &mut $conn = $c;
+            c.run_pending_migrations($migrations).unwrap();
+            let all = MigrationSource::<<$conn as Connection>::Backend>::migrations(&$migrations)
+                .unwrap();
+            let m = all
+                .iter()
+                .find(|m| m.name().to_string().starts_with("20261219000001"))
+                .expect("oauth_signing_key_activation migration");
+            let count = |c: &mut $conn, filter: String| -> i64 {
+                diesel::select(diesel::dsl::sql::<BigInt>(&format!(
+                    "(SELECT COUNT(*) FROM oauth_signing_keys WHERE {filter})"
+                )))
+                .get_result(c)
+                .unwrap()
+            };
+            let suffix = uuid::Uuid::new_v4();
+            let (active, pending) = (format!("a-{suffix}"), format!("p-{suffix}"));
+            let alg = format!("T{suffix}");
+            let now = now_rfc3339();
+            let insert = |kid: &str, status: &str, activate_at: &str| {
+                format!(
+                    "INSERT INTO oauth_signing_keys (kid, alg, public_jwk, private_sealed, status, \
+                     created_at, retired_at, activate_at) VALUES ('{kid}', '{alg}', '{{}}', 'x', \
+                     '{status}', '{now}', NULL, {activate_at})"
+                )
+            };
+            diesel::sql_query(insert(&active, "active", "NULL"))
+                .execute(c)
+                .unwrap();
+            diesel::sql_query(insert(&pending, "pending", &format!("'{now}'")))
+                .execute(c)
+                .unwrap();
+            let second = insert(&format!("q-{suffix}"), "pending", &format!("'{now}'"));
+            assert!(diesel::sql_query(&second).execute(c).is_err());
+
+            c.revert_migration(&**m).unwrap();
+            assert_eq!(
+                count(
+                    c,
+                    format!(
+                        "kid = '{pending}' AND status = 'retired' AND retired_at LIKE '____-__-__T__:__:__.000000+00:00'"
+                    )
+                ),
+                1
+            );
+            assert_eq!(count(c, format!("kid = '{active}' AND status = 'active'")), 1);
+
+            c.run_migration(&**m).unwrap();
+            assert_eq!(count(c, format!("alg = '{alg}' AND activate_at IS NULL")), 2);
+            diesel::sql_query(format!("DELETE FROM oauth_signing_keys WHERE alg = '{alg}'"))
+                .execute(c)
+                .unwrap();
+        }};
+    }
+
+    #[test]
+    fn the_signing_key_activation_migration_goes_down_and_up_on_sqlite() {
+        let mut c = SqliteConnection::establish(":memory:").unwrap();
+        signing_key_activation_round_trip!(SqliteConnection, &mut c, SQLITE_MIGRATIONS);
+    }
+
+    #[test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    fn the_signing_key_activation_migration_goes_down_and_up_on_postgres() {
+        let url = std::env::var("FORSETI_TEST_POSTGRES_URL").expect("FORSETI_TEST_POSTGRES_URL");
+        let mut c = PgConnection::establish(&url).unwrap();
+        signing_key_activation_round_trip!(PgConnection, &mut c, POSTGRES_MIGRATIONS);
     }
 
     fn at(nanos: u32) -> DateTime<Utc> {

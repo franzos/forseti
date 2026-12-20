@@ -229,6 +229,7 @@ pub(super) async fn domains_add(
         Ok(domains::AddDomainOutcome::Added) => {
             if method == "email" {
                 domains::send_domain_challenge_emails(
+                    &state.mailer,
                     &state.cfg,
                     &domain,
                     &token,

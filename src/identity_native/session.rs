@@ -507,9 +507,9 @@ async fn load_with_identity(
     })?)
 }
 
-/// Kratos's whoami under `highest_available`: a session of an identity with a second factor, as
-/// [`store::keys::second_factor_available`] counts it, needs AAL2.
-pub(super) async fn whoami(db: &DbPool, token: &str, code_mfa: bool) -> Result<WhoamiOutcome> {
+/// Kratos's whoami under `highest_available`: a session of an identity with TOTP or a security
+/// key needs AAL2.
+pub(super) async fn whoami(db: &DbPool, token: &str) -> Result<WhoamiOutcome> {
     let found = load_with_identity(db, By::TokenHash(codes::session_token_hash(token))).await?;
     let now = crate::db::now_rfc3339();
     let Some((session, identity, creds)) = found else {
@@ -525,13 +525,9 @@ pub(super) async fn whoami(db: &DbPool, token: &str, code_mfa: bool) -> Result<W
             return Ok(WhoamiOutcome::None);
         }
     };
-    let aal2_available = store::keys::second_factor_available(
-        creds
-            .iter()
-            .any(|c| matches!(c.kind.as_str(), "totp" | "webauthn")),
-        identity.email_verified_at.is_some(),
-        code_mfa,
-    );
+    let aal2_available = creds
+        .iter()
+        .any(|c| matches!(c.kind.as_str(), "totp" | "webauthn"));
     if aal2_available && aal < Aal::Aal2 {
         return Ok(WhoamiOutcome::InsufficientAal);
     }
@@ -1536,29 +1532,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn with_code_mfa_a_verified_address_requires_aal2() {
+    async fn a_verified_address_is_no_second_factor() {
         let (db, backend) = setup().await;
-        let verified = identity(&db, "cv@x.test").await;
-        let unverified = store::create(&db, "cu@x.test", None, None, false)
-            .await
-            .unwrap()
-            .unwrap()
-            .id;
-        for id in [&verified, &unverified] {
-            add_credential(&db, id, "password").await;
-        }
-        let verified = sign_in(&backend, &verified).await.token;
-        let unverified = sign_in(&backend, &unverified).await.token;
+        let id = identity(&db, "cv@x.test").await;
+        add_credential(&db, &id, "password").await;
+        let token = sign_in(&backend, &id).await.token;
         assert!(matches!(
-            super::whoami(&db, &verified, true).await.unwrap(),
-            WhoamiOutcome::InsufficientAal
-        ));
-        assert!(matches!(
-            super::whoami(&db, &verified, false).await.unwrap(),
-            WhoamiOutcome::Ok(_)
-        ));
-        assert!(matches!(
-            super::whoami(&db, &unverified, true).await.unwrap(),
+            super::whoami(&db, &token).await.unwrap(),
             WhoamiOutcome::Ok(_)
         ));
     }

@@ -287,7 +287,8 @@ impl OrgHarness {
             Some(actor) => WhoamiOutcome::Ok(Box::new(actor.session())),
             None => WhoamiOutcome::None,
         };
-        req.extensions_mut().insert(CachedWhoami(whoami));
+        req.extensions_mut()
+            .insert(CachedWhoami(std::sync::Arc::new(whoami)));
         let resp = self
             .router
             .clone()

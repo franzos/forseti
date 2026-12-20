@@ -10,7 +10,7 @@
 
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use diesel::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -63,7 +63,12 @@ struct RevealRow {
 }
 
 fn prune_cutoff(ttl_seconds: u64) -> String {
-    crate::db::rfc3339(Utc::now() - chrono::Duration::seconds(ttl_seconds as i64))
+    let secs = i64::try_from(ttl_seconds).unwrap_or(i64::MAX);
+    let ttl = TimeDelta::try_seconds(secs).unwrap_or(TimeDelta::MAX);
+    let cutoff = Utc::now()
+        .checked_sub_signed(ttl)
+        .unwrap_or(DateTime::<Utc>::MIN_UTC);
+    crate::db::rfc3339(cutoff)
 }
 
 /// Store a reveal payload and return an opaque token to embed in the redirect URL (treat like a session id).
@@ -437,5 +442,14 @@ mod tests {
             false,
         );
         assert_eq!(msg, "");
+    }
+
+    #[test]
+    fn prune_cutoff_clamps_oversized_ttls_into_the_past() {
+        let now = crate::db::rfc3339(Utc::now());
+        for ttl in [u64::MAX, i64::MAX as u64, i64::MAX as u64 / 1000 + 1] {
+            assert!(prune_cutoff(ttl) < now, "ttl {ttl}");
+        }
+        assert!(prune_cutoff(TTL) < now);
     }
 }

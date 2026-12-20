@@ -45,5 +45,5 @@ pub use validate::{guarded_resolver, is_blocked_ip, validate_webhook_url};
 #[cfg(all(test, feature = "identity-native"))]
 pub(crate) use worker::drain_once;
 #[cfg(feature = "identity-native")]
-pub(crate) use worker::{HookAuth, HookCall, transport_error};
+pub(crate) use worker::{HookCall, HookResolver, HookTarget, transport_error};
 pub use worker::{WorkerHandle, spawn_reconcile, spawn_worker};

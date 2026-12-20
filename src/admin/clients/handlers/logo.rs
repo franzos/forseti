@@ -108,7 +108,7 @@ pub async fn logo_upload(
             &format!("Could not save the client logo: {e}"),
         );
     }
-    invalidate(&state, &id).await;
+    invalidate(&state, &id);
 
     let _ = audit::log(
         &state.db,
@@ -136,7 +136,7 @@ async fn remove_logo(
             &format!("Could not remove the client logo: {e}"),
         );
     }
-    invalidate(state, id).await;
+    invalidate(state, id);
 
     let _ = audit::log(
         &state.db,
@@ -148,12 +148,8 @@ async fn remove_logo(
     state.flash_redirect(&show_url(id, scope), "Client logo removed.")
 }
 
-async fn invalidate(state: &AppState, id: &str) {
-    state
-        .logo_cache
-        .lock()
-        .await
-        .remove(&crate::logo_cache::client_key(id));
+fn invalidate(state: &AppState, id: &str) {
+    state.logo_cache.remove(&crate::logo_cache::client_key(id));
 }
 
 fn show_url(id: &str, scope: &AdminScope) -> String {

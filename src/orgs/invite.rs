@@ -129,7 +129,7 @@ async fn post_invite_for(
         _ => Role::Member,
     };
     let send_failed = crate::i18n::lookup(&locale, "org-invite-send-failed");
-    if !crate::mailer::is_enabled(state.cfg.email.as_ref()) {
+    if !state.mailer.is_enabled() {
         tracing::warn!(org_id = %org_id, "invite refused: [email] is not enabled");
         return back_to_members(&state, &org_id, &send_failed).await;
     }
@@ -140,7 +140,7 @@ async fn post_invite_for(
     // owner is a paying customer, not an anonymous caller, so the audit trail
     // (every mint is logged with its actor) is the real backstop — these caps
     // just bound the blast radius.
-    if !invite_recipient_quota(&state).admit(&email) {
+    if !state.limits.invite_recipient.admit(&email) {
         return back_to_members(
             &state,
             &org_id,
@@ -148,7 +148,7 @@ async fn post_invite_for(
         )
         .await;
     }
-    if !invite_org_quota(&state).admit(&org_id) {
+    if !state.limits.invite_org.admit(&org_id) {
         return back_to_members(
             &state,
             &org_id,
@@ -185,6 +185,7 @@ async fn post_invite_for(
         .map(|o| o.name.clone())
         .unwrap_or_else(|| org_id.clone());
     if let Err(e) = send_invite_email(
+        &state.mailer,
         &email,
         &accept_url,
         &state.cfg,
@@ -754,6 +755,7 @@ fn render_invalid_invite_themed(
 /// courier endpoint in v26+ (405), so Forseti mail uses its own `[email]`
 /// provider config.
 pub async fn send_invite_email(
+    mailer: &crate::mailer::Transport,
     recipient: &str,
     accept_url: &str,
     cfg: &crate::config::AppConfig,
@@ -769,7 +771,7 @@ pub async fn send_invite_email(
         accept_url,
         cfg.orgs.invite_ttl_days,
     );
-    crate::mailer::send_text(cfg.email.as_ref(), &cfg.self_, recipient, &subject, &body).await
+    mailer.send_text(recipient, &subject, &body).await
 }
 
 /// Pure `(subject, body)` builder, split from [`send_invite_email`] so tests
@@ -789,28 +791,6 @@ pub(crate) fn build_invite_email(
         "Hello,\n\n{inviter_email} has invited you to join \"{org_name}\" on {brand_name} as {role}.\n\nAccept the invite by visiting:\n\n  {accept_url}\n\nThis invite expires in {ttl_days} days.\n\nIf you weren't expecting this email, you can safely ignore it.\n",
     );
     (subject, body)
-}
-
-/// Per-recipient invite quota, sized from `[orgs].invites_per_recipient_per_hour`.
-fn invite_recipient_quota(state: &AppState) -> &'static crate::rate_limit::KeyedQuota {
-    static Q: std::sync::OnceLock<crate::rate_limit::KeyedQuota> = std::sync::OnceLock::new();
-    Q.get_or_init(|| {
-        crate::rate_limit::KeyedQuota::new(
-            std::time::Duration::from_secs(3600),
-            state.cfg.orgs.invites_per_recipient_per_hour,
-        )
-    })
-}
-
-/// Per-org invite quota, sized from `[orgs].invites_per_org_per_hour`.
-fn invite_org_quota(state: &AppState) -> &'static crate::rate_limit::KeyedQuota {
-    static Q: std::sync::OnceLock<crate::rate_limit::KeyedQuota> = std::sync::OnceLock::new();
-    Q.get_or_init(|| {
-        crate::rate_limit::KeyedQuota::new(
-            std::time::Duration::from_secs(3600),
-            state.cfg.orgs.invites_per_org_per_hour,
-        )
-    })
 }
 
 #[cfg(test)]
@@ -1020,7 +1000,6 @@ mod accept_tests {
 mod invite_post_tests {
     use axum::http::{StatusCode, header};
 
-    use super::{invite_org_quota, invite_recipient_quota};
     use crate::audit::action;
     use crate::config::AppConfig;
     use crate::orgs::db::invite_token_hash;
@@ -1044,7 +1023,7 @@ mod invite_post_tests {
     #[tokio::test]
     async fn invite_is_refused_when_mail_is_off() {
         let h = OrgHarness::new().await;
-        assert!(!crate::mailer::is_enabled(h.state.cfg.email.as_ref()));
+        assert!(!h.state.mailer.is_enabled());
         let owner = owned_org(&h, "org-mailoff", "mailoff").await;
         let email = "refused@mailoff.test";
         let resp = h
@@ -1071,10 +1050,10 @@ mod invite_post_tests {
 
         let orgs_cfg = &h.state.cfg.orgs;
         for _ in 0..orgs_cfg.invites_per_recipient_per_hour {
-            assert!(invite_recipient_quota(&h.state).admit(email));
+            assert!(h.state.limits.invite_recipient.admit(email));
         }
         for _ in 0..orgs_cfg.invites_per_org_per_hour {
-            assert!(invite_org_quota(&h.state).admit("org-mailoff"));
+            assert!(h.state.limits.invite_org.admit("org-mailoff"));
         }
     }
 

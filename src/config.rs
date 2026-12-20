@@ -1162,10 +1162,6 @@ pub struct IdentityConfig {
     #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
     #[serde(default)]
     pub code_passwordless_enabled: bool,
-    /// A code mailed to a verified address counts as a second factor (Kratos `code.mfa_enabled`).
-    #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
-    #[serde(default)]
-    pub code_mfa_enabled: bool,
     /// Flow webhooks, `[[identity.hooks]]`, in Kratos's `web_hook` shape.
     #[cfg_attr(not(feature = "identity-native"), allow(dead_code))]
     #[serde(default)]
@@ -1344,7 +1340,6 @@ impl Default for IdentityConfig {
             mail_template_dir: None,
             hook_header_allowlist: default_hook_header_allowlist(),
             code_passwordless_enabled: false,
-            code_mfa_enabled: false,
             hooks: Vec::new(),
         }
     }
@@ -1354,6 +1349,107 @@ impl IdentityConfig {
     pub fn privileged_window(&self) -> chrono::Duration {
         chrono::Duration::minutes(i64::from(self.privileged_session_minutes))
     }
+}
+
+/// `[identity]` keys only the native identity backend reads that differ from their default.
+#[cfg(feature = "identity-ory")]
+pub fn native_only_identity_keys_set(identity: &IdentityConfig) -> Vec<&'static str> {
+    let IdentityConfig {
+        unverified_ttl_days: _,
+        privileged_session_minutes: _,
+        // Warned about on its own, with the Kratos setting that replaces it.
+        registration_enabled: _,
+        session_lifespan_hours,
+        password_min_length,
+        password_breach_check,
+        login_ip_rate_per_minute,
+        login_ip_rate_per_hour,
+        login_identifier_rate_per_15m,
+        oidc_providers,
+        mail_template_dir,
+        hook_header_allowlist,
+        code_passwordless_enabled,
+        hooks,
+    } = identity;
+    let d = IdentityConfig::default();
+    [
+        (
+            "session_lifespan_hours",
+            *session_lifespan_hours != d.session_lifespan_hours,
+        ),
+        (
+            "password_min_length",
+            *password_min_length != d.password_min_length,
+        ),
+        (
+            "password_breach_check",
+            *password_breach_check != d.password_breach_check,
+        ),
+        (
+            "login_ip_rate_per_minute",
+            *login_ip_rate_per_minute != d.login_ip_rate_per_minute,
+        ),
+        (
+            "login_ip_rate_per_hour",
+            *login_ip_rate_per_hour != d.login_ip_rate_per_hour,
+        ),
+        (
+            "login_identifier_rate_per_15m",
+            *login_identifier_rate_per_15m != d.login_identifier_rate_per_15m,
+        ),
+        ("oidc_providers", !oidc_providers.is_empty()),
+        ("mail_template_dir", mail_template_dir.is_some()),
+        (
+            "hook_header_allowlist",
+            *hook_header_allowlist != d.hook_header_allowlist,
+        ),
+        (
+            "code_passwordless_enabled",
+            *code_passwordless_enabled != d.code_passwordless_enabled,
+        ),
+        ("hooks", !hooks.is_empty()),
+    ]
+    .into_iter()
+    .filter_map(|(key, set)| set.then_some(key))
+    .collect()
+}
+
+/// `[oauth]` keys only the built-in OAuth server reads that are set.
+#[cfg(feature = "oauth-ory")]
+pub fn native_only_oauth_keys_set(oauth: &OAuthConfig) -> Vec<&'static str> {
+    let OAuthConfig {
+        scope_descriptions: _,
+        allowed_resource_audiences: _,
+        device_verify_ip_rate_per_minute: _,
+        device_verify_ip_rate_per_hour: _,
+        login_session_remember_for: _,
+        cimd: _,
+        token_rate_per_minute,
+        token_rate_per_hour,
+        access_token_ttl_secs,
+        id_token_ttl_secs,
+        refresh_token_ttl_secs,
+        refresh_token_max_age_secs,
+        jwt_bearer_assertion_max_age_secs,
+    } = oauth;
+    [
+        ("token_rate_per_minute", token_rate_per_minute.is_some()),
+        ("token_rate_per_hour", token_rate_per_hour.is_some()),
+        ("access_token_ttl_secs", access_token_ttl_secs.is_some()),
+        ("id_token_ttl_secs", id_token_ttl_secs.is_some()),
+        ("refresh_token_ttl_secs", refresh_token_ttl_secs.is_some()),
+        (
+            "refresh_token_max_age_secs",
+            refresh_token_max_age_secs.is_some(),
+        ),
+        (
+            "jwt_bearer_assertion_max_age_secs",
+            jwt_bearer_assertion_max_age_secs.is_some(),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(key, set)| set.then_some(key))
+    .collect()
 }
 
 fn default_unverified_ttl_days() -> i64 {
@@ -1875,8 +1971,8 @@ impl AppConfig {
     /// unknown providers at deserialize and credentials-over-plaintext in
     /// `build()`; this covers the app-side gaps: an enabled API provider with a
     /// blank token/api_key (serde accepts `""`, env is meant to fill it), a
-    /// missing `from_address`, and any transport/credential error surfaced by
-    /// building the mailer once here instead of on first send.
+    /// missing `from_address`, and any transport/credential error polymail's
+    /// `build()` reports.
     fn validate_email(&self) -> anyhow::Result<()> {
         use polymail::ProviderConfig;
         let Some(email) = self.email.as_ref() else {
@@ -2919,6 +3015,14 @@ mod tests {
     }
 
     #[test]
+    fn an_emailed_code_is_no_second_factor_setting() {
+        let err = parse_with("[identity]\ncode_mfa_enabled = true")
+            .expect_err("unknown [identity] key")
+            .to_string();
+        assert!(err.contains("code_mfa_enabled"), "{err}");
+    }
+
+    #[test]
     fn unknown_key_in_a_section_names_the_key() {
         parse_with("").expect("base config parses");
         let err = parse_with("[proxy]\ntrust_forwarded = true")
@@ -3238,5 +3342,71 @@ mod tests {
             ..WebhookConfig::default()
         };
         assert!(edges.validate().is_ok());
+    }
+
+    #[test]
+    fn identity_default_matches_an_empty_table() {
+        let parsed: IdentityConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            format!("{parsed:?}"),
+            format!("{:?}", IdentityConfig::default())
+        );
+    }
+
+    #[cfg(feature = "identity-ory")]
+    #[test]
+    fn native_only_identity_keys_are_listed_when_set() {
+        assert!(native_only_identity_keys_set(&IdentityConfig::default()).is_empty());
+        let shared: IdentityConfig = serde_json::from_str(
+            r#"{"unverified_ttl_days": 30, "privileged_session_minutes": 5, "registration_enabled": false}"#,
+        )
+        .unwrap();
+        assert!(native_only_identity_keys_set(&shared).is_empty());
+        for (key, value) in [
+            ("session_lifespan_hours", "48"),
+            ("password_min_length", "12"),
+            ("password_breach_check", "false"),
+            ("login_ip_rate_per_minute", "0"),
+            ("login_ip_rate_per_hour", "0"),
+            ("login_identifier_rate_per_15m", "0"),
+            (
+                "oidc_providers",
+                r#"[{"id": "gh", "kind": "github", "client_id": "c"}]"#,
+            ),
+            ("mail_template_dir", r#""/etc/forseti/mail""#),
+            ("hook_header_allowlist", r#"["accept"]"#),
+            ("code_passwordless_enabled", "true"),
+            (
+                "hooks",
+                r#"[{"flow": "login", "url": "https://h.example/", "method": "POST"}]"#,
+            ),
+        ] {
+            let identity: IdentityConfig =
+                serde_json::from_str(&format!(r#"{{"{key}": {value}}}"#)).unwrap();
+            assert_eq!(native_only_identity_keys_set(&identity), [key], "{key}");
+        }
+    }
+
+    #[cfg(feature = "oauth-ory")]
+    #[test]
+    fn native_only_oauth_keys_are_listed_when_set() {
+        assert!(native_only_oauth_keys_set(&OAuthConfig::default()).is_empty());
+        let shared: OAuthConfig = serde_json::from_str(
+            r#"{"device_verify_ip_rate_per_minute": 5, "login_session_remember_for": 60}"#,
+        )
+        .unwrap();
+        assert!(native_only_oauth_keys_set(&shared).is_empty());
+        for key in [
+            "token_rate_per_minute",
+            "token_rate_per_hour",
+            "access_token_ttl_secs",
+            "id_token_ttl_secs",
+            "refresh_token_ttl_secs",
+            "refresh_token_max_age_secs",
+            "jwt_bearer_assertion_max_age_secs",
+        ] {
+            let oauth: OAuthConfig = serde_json::from_str(&format!(r#"{{"{key}": 300}}"#)).unwrap();
+            assert_eq!(native_only_oauth_keys_set(&oauth), [key], "{key}");
+        }
     }
 }

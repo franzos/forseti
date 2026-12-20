@@ -829,11 +829,12 @@ async fn a_hint_signed_by_a_retired_or_a_freshly_rotated_key_verifies() {
         .rotate_key(crate::oauth_native::Alg::Rs256)
         .await
         .unwrap();
+    crate::oauth_native::keys::activate_pending_now(&db).await;
     elsewhere.reload_keys().await.unwrap();
     let after = id_token(&elsewhere, "app", "alice", &sid, 3600);
     let kid = |t: &str| jsonwebtoken::decode_header(t).unwrap().kid.unwrap();
-    assert_eq!(kid(&before), rotated.retired);
-    assert_eq!(kid(&after), rotated.active);
+    assert_eq!(kid(&before), rotated.current);
+    assert_eq!(kid(&after), rotated.pending);
 
     opened(&o, &with_hint(&after), None).await;
     o.reload_keys().await.unwrap();
@@ -1267,6 +1268,7 @@ async fn issued_and_logout_tokens(o: &NativeOAuth, client_id: &str, sink: &Sink)
     };
     let issued = tokens::redeem_code(&o.db, &exchange, &ttls, now)
         .await
+        .unwrap()
         .unwrap();
     let body = token_endpoint::mint(o, &client, &issued, &ttls, now)
         .await

@@ -68,7 +68,9 @@ pub(crate) async fn resolve_session_from_parts(
         .map_err(SessionFailure::KratosError)?;
     parts
         .extensions
-        .insert(crate::orgs::middleware::CachedWhoami(outcome.clone()));
+        .insert(crate::orgs::middleware::CachedWhoami(std::sync::Arc::new(
+            outcome.clone(),
+        )));
     required_session_from_outcome(outcome, path)
 }
 
@@ -126,7 +128,7 @@ fn return_to_target(uri: &axum::http::Uri) -> String {
 fn cached_whoami(extensions: &axum::http::Extensions) -> Option<WhoamiOutcome> {
     extensions
         .get::<crate::orgs::middleware::CachedWhoami>()
-        .map(|c| c.0.clone())
+        .map(|c| WhoamiOutcome::clone(&c.0))
 }
 
 /// Pull the [`AppState`] out of any state `S` that exposes it (infallible here, so the `.expect` is centralised).
@@ -388,7 +390,8 @@ mod tests {
         let router =
             crate::admin::router().with_state(AppState::for_test(cfg, db, identity, &[0x42; 32]));
         let mut req = Request::get(uri).body(Body::empty()).unwrap();
-        req.extensions_mut().insert(CachedWhoami(outcome));
+        req.extensions_mut()
+            .insert(CachedWhoami(std::sync::Arc::new(outcome)));
         let resp = router.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{uri}");
         resp.headers()[header::LOCATION]

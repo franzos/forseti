@@ -29,12 +29,6 @@ use crate::state::AppState;
 
 const PAGE: &str = "/settings/resource-claims";
 
-/// Link starts per identity, on top of the per-IP limit on the route.
-static START_QUOTA: std::sync::LazyLock<crate::rate_limit::KeyedQuota> =
-    std::sync::LazyLock::new(|| {
-        crate::rate_limit::KeyedQuota::new(std::time::Duration::from_secs(600), 10)
-    });
-
 /// What one link round trip is bound to. The PKCE verifier and nonce are
 /// derived from `state`, so nothing here is secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,7 +317,7 @@ pub(crate) async fn settings_resource_claims_start(
     if !address_is_verified(sess.session.addresses(), &sess.email) {
         return fail(attempt, "address_unverified", "kratos-4000010").await;
     }
-    if !START_QUOTA.admit(&sess.identity_id) {
+    if !state.limits.resource_claim_start.admit(&sess.identity_id) {
         return fail(attempt, "rate_limited", "flash-claim-rate-limited").await;
     }
     let Some((row, ss)) = usable_row(&state, &sess.identity_id, id).await else {

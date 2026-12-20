@@ -160,17 +160,8 @@ pub async fn list_memberships_limited(
     identity_id: &str,
     limit: i64,
 ) -> anyhow::Result<Vec<Membership>> {
-    let id = identity_id.to_string();
-    let rows: Vec<(OrgMember, Org)> = db_interact!(db, |conn| {
-        organization_members::table
-            .inner_join(organizations::table)
-            .filter(organization_members::identity_id.eq(&id))
-            .order(organization_members::added_at.asc())
-            .limit(limit)
-            .select((OrgMember::as_select(), Org::as_select()))
-            .load(conn)
-    })?;
-    let mut out: Vec<Membership> = rows
+    Ok(list_membership_rows(db, identity_id, limit)
+        .await?
         .into_iter()
         .map(|(m, o)| Membership {
             org_id: m.org_id,
@@ -183,9 +174,28 @@ pub async fn list_memberships_limited(
             brand_secondary: o.brand_secondary,
             has_logo: o.has_logo,
         })
-        .collect();
-    out.sort_by_key(|a| a.name.to_lowercase());
-    Ok(out)
+        .collect())
+}
+
+/// The identity's member rows with their orgs, at most `limit`, ordered by
+/// org name.
+pub async fn list_membership_rows(
+    db: &DbPool,
+    identity_id: &str,
+    limit: i64,
+) -> anyhow::Result<Vec<(OrgMember, Org)>> {
+    let id = identity_id.to_string();
+    let mut rows: Vec<(OrgMember, Org)> = db_interact!(db, |conn| {
+        organization_members::table
+            .inner_join(organizations::table)
+            .filter(organization_members::identity_id.eq(&id))
+            .order(organization_members::added_at.asc())
+            .limit(limit)
+            .select((OrgMember::as_select(), Org::as_select()))
+            .load(conn)
+    })?;
+    rows.sort_by_key(|(_, o)| o.name.to_lowercase());
+    Ok(rows)
 }
 
 /// Both facts the Default floor decision needs, in a single query: the

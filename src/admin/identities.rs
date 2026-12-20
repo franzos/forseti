@@ -1005,8 +1005,8 @@ mod tests {
             ..Default::default()
         };
         req.extensions_mut()
-            .insert(crate::orgs::middleware::CachedWhoami(WhoamiOutcome::Ok(
-                Box::new(session),
+            .insert(crate::orgs::middleware::CachedWhoami(std::sync::Arc::new(
+                WhoamiOutcome::Ok(Box::new(session)),
             )));
         let csrf = format!("{}={CSRF}", crate::csrf::CSRF_COOKIE_NAME);
         let cookie = match req.headers().get(header::COOKIE) {

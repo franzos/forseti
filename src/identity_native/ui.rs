@@ -122,13 +122,12 @@ pub(super) enum Login<'a> {
         password: bool,
     },
     /// Second factor; `lookup` only alongside TOTP or a security key, `key` the options for one of
-    /// the identity's security keys, `code` the verified address a code can be mailed to. With
-    /// none of them only the CSRF token and message 1010004 remain.
+    /// the identity's security keys. With none of them only the CSRF token and message 1010004
+    /// remain.
     SecondFactor {
         totp: bool,
         lookup: bool,
         key: Option<&'a str>,
-        code: Option<&'a str>,
     },
 }
 
@@ -389,9 +388,7 @@ fn login_nodes(login: &Login<'_>, csrf: Node, nodes: &mut Vec<Node>, messages: &
                 nodes.push(method("password", 1_010_001, "Sign in"));
             }
         }
-        Login::SecondFactor {
-            totp, lookup, code, ..
-        } => {
+        Login::SecondFactor { totp, lookup, .. } => {
             messages.push(
                 Message::info(
                     1_010_004,
@@ -418,19 +415,6 @@ fn login_nodes(login: &Login<'_>, csrf: Node, nodes: &mut Vec<Node>, messages: &
                     1_010_010,
                     "Use backup recovery code",
                 ));
-            }
-            if let Some(address) = code {
-                let context = json!({ "address": address, "channel": "email" });
-                nodes.push(
-                    input("code", "address", "submit")
-                        .value(address)
-                        .label(json!({
-                            "id": 1_010_023,
-                            "text": format!("Send code to {address}"),
-                            "type": "info",
-                            "context": context,
-                        })),
-                );
             }
         }
     }
@@ -1248,7 +1232,6 @@ mod tests {
                     totp: false,
                     lookup: false,
                     key: None,
-                    code: None,
                 }),
             ),
             (
@@ -1257,7 +1240,6 @@ mod tests {
                     totp: true,
                     lookup: false,
                     key: None,
-                    code: None,
                 }),
             ),
             (
@@ -1266,7 +1248,6 @@ mod tests {
                     totp: true,
                     lookup: true,
                     key: None,
-                    code: None,
                 }),
             ),
             (
@@ -1629,7 +1610,6 @@ mod tests {
                 totp: true,
                 lookup: false,
                 key: None,
-                code: None,
             }),
         );
         assert!(oidc_nodes(&doc).is_empty());
@@ -1774,7 +1754,6 @@ mod tests {
                 totp: true,
                 lookup: false,
                 key: None,
-                code: None,
             }),
             Screen::Registration(super::Registration::Password {
                 traits: TRAITS,
@@ -1881,55 +1860,6 @@ mod tests {
         );
     }
 
-    /// Kratos v26.2.0 `populateChooseMethodFlow` at AAL2: one `address` submit per address.
-    #[test]
-    fn the_second_factor_offers_a_code_to_the_verified_address() {
-        let login = case("login", FlowKind::Login);
-        let step_up = |code| {
-            native(
-                &login,
-                &Screen::Login(Login::SecondFactor {
-                    totp: true,
-                    lookup: false,
-                    key: None,
-                    code,
-                }),
-            )
-        };
-        let (with, without) = (step_up(Some("ann@example.com")), step_up(None));
-        let added: Vec<_> = tuples(&with, false)
-            .difference(&tuples(&without, false))
-            .cloned()
-            .collect();
-        assert_eq!(
-            added,
-            [(
-                "code".to_string(),
-                "input".to_string(),
-                "address".to_string(),
-                "submit".to_string(),
-                1_010_023,
-                false
-            )]
-        );
-        assert_eq!(message_ids(&with), [1_010_004]);
-        let node = with["ui"]["nodes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|n| n["attributes"]["name"] == "address")
-            .unwrap();
-        assert_eq!(node["attributes"]["value"], "ann@example.com");
-        assert_eq!(
-            node["meta"]["label"]["context"],
-            json!({ "address": "ann@example.com", "channel": "email" })
-        );
-        assert_eq!(
-            node["meta"]["label"]["text"],
-            "Send code to ann@example.com"
-        );
-    }
-
     #[test]
     fn the_current_password_input_comes_before_the_new_one() {
         let screen = |current_password| {
@@ -1988,7 +1918,6 @@ mod tests {
                 totp: false,
                 lookup: true,
                 key: Some(OPTIONS),
-                code: None,
             }),
         );
         let trigger = node(&doc, "webauthn_login_trigger");
