@@ -314,12 +314,14 @@ offline        = "Stay signed in by issuing refresh tokens"
 
 ### `[oauth]` — built-in server rate limits
 
-Read only by the built-in OAuth server (`oauth-native`); the Hydra build ignores them and logs `[oauth].<key> has no effect on this build` at boot for each one set. Each applies per client IP to the token, device authorization, revocation, introspection, userinfo and JWKS endpoints, one bucket per endpoint (see [Rate limits](./operator-guide-native-oauth.md#rate-limits)).
+Read only by the built-in OAuth server (`oauth-native`); the Hydra build ignores them and logs `[oauth].<key> has no effect on this build` at boot for each one set. Each applies per client IP, one bucket per endpoint (see [Rate limits](./operator-guide-native-oauth.md#rate-limits)): `token_rate_per_*` to the token, device authorization, revocation, introspection, userinfo and JWKS endpoints, `authorize_rate_per_*` to the authorization endpoints (one bucket) and the logout endpoint.
 
 | Key                     | Type | Default | Description                                                                 |
 |-------------------------|------|---------|-----------------------------------------------------------------------------|
 | `token_rate_per_minute` | u32  | `300`   | Max requests per minute. `0` disables this bucket.                          |
 | `token_rate_per_hour`   | u32  | `3000`  | Max requests per hour, in parallel with the per-minute bucket. `0` disables. |
+| `authorize_rate_per_minute` | u32 | `120` | Max authorization or logout requests per minute. `0` disables this bucket. |
+| `authorize_rate_per_hour`   | u32 | `1200` | Max authorization or logout requests per hour, in parallel with the per-minute bucket. `0` disables. |
 
 ### `[oauth]` — built-in server assertions
 

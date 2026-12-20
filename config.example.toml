@@ -152,6 +152,11 @@ support_email = "support@example.com"
 # `oauth-native`. Defaults are 300/min and 3000/hour. Set to 0 to disable
 # that bucket.
 #
+# `authorize_rate_per_minute` / `authorize_rate_per_hour` cap requests from a
+# single IP to the built-in OAuth server's authorization endpoints (one
+# bucket) and its logout endpoint. Read only with `oauth-native`. Defaults are
+# 120/min and 1200/hour. Set to 0 to disable that bucket.
+#
 # `access_token_ttl_secs`, `id_token_ttl_secs` and `refresh_token_ttl_secs`
 # are the built-in OAuth server's token lifetimes in seconds; a refresh token's
 # counts from each rotation. `refresh_token_max_age_secs` ends every refresh
@@ -183,6 +188,8 @@ support_email = "support@example.com"
 # device_verify_ip_rate_per_hour   = 120
 # token_rate_per_minute            = 300
 # token_rate_per_hour              = 3000
+# authorize_rate_per_minute        = 120
+# authorize_rate_per_hour          = 1200
 # access_token_ttl_secs            = 300
 # id_token_ttl_secs                = 3600
 # refresh_token_ttl_secs           = 2592000

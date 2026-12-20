@@ -32,7 +32,8 @@ use crate::page_chrome::ReqLocale;
 use crate::rate_limit::{self, KeyedQuota};
 use crate::state::AppState;
 
-/// Per-IP limits shared by the authorization and resume endpoints, and separately of logout.
+/// Defaults of `[oauth].authorize_rate_per_*`: per-IP limits shared by the authorization and
+/// resume endpoints, and separately of logout.
 const AUTHORIZE_RATE_PER_MINUTE: u32 = 120;
 const AUTHORIZE_RATE_PER_HOUR: u32 = 1200;
 /// Defaults of `[oauth].token_rate_per_*`: per-IP limits of the token endpoint, and separately
@@ -127,6 +128,7 @@ pub(crate) fn router(cfg: &AppConfig) -> Router<AppState> {
         .route_layer(no_store());
     let key_set = Router::new().route("/.well-known/jwks.json", get(jwks));
     let (per_minute, per_hour) = token_limits(&cfg.oauth);
+    let (authorize_per_minute, authorize_per_hour) = authorize_limits(&cfg.oauth);
     let rate_limited = |r: Router<AppState>| {
         rate_limit::route_dual_window(
             r,
@@ -158,15 +160,15 @@ pub(crate) fn router(cfg: &AppConfig) -> Router<AppState> {
         .merge(rate_limit::route_dual_window(
             flow,
             &cfg.proxy,
-            AUTHORIZE_RATE_PER_MINUTE,
-            AUTHORIZE_RATE_PER_HOUR,
+            authorize_per_minute,
+            authorize_per_hour,
             rate_limit::plain_text_error("authorization"),
         ))
         .merge(rate_limit::route_dual_window(
             end_session,
             &cfg.proxy,
-            AUTHORIZE_RATE_PER_MINUTE,
-            AUTHORIZE_RATE_PER_HOUR,
+            authorize_per_minute,
+            authorize_per_hour,
             rate_limit::plain_text_error("logout"),
         ))
         .merge(cross_origin)
@@ -185,6 +187,16 @@ pub(crate) fn internal_router(cfg: &AppConfig) -> Router<AppState> {
         per_minute,
         per_hour,
         token_endpoint::rate_limited,
+    )
+}
+
+/// `[oauth].authorize_rate_per_*` (per minute, per hour), or the defaults when unset.
+fn authorize_limits(cfg: &crate::config::OAuthConfig) -> (u32, u32) {
+    (
+        cfg.authorize_rate_per_minute
+            .unwrap_or(AUTHORIZE_RATE_PER_MINUTE),
+        cfg.authorize_rate_per_hour
+            .unwrap_or(AUTHORIZE_RATE_PER_HOUR),
     )
 }
 
@@ -527,6 +539,21 @@ mod tests {
             .merge(super::router(&state.cfg))
             .with_state(state.clone());
         (app, state)
+    }
+
+    #[test]
+    fn authorize_limits_use_config_or_default() {
+        let mut oauth = crate::config::OAuthConfig::default();
+        assert_eq!(
+            super::authorize_limits(&oauth),
+            (
+                super::AUTHORIZE_RATE_PER_MINUTE,
+                super::AUTHORIZE_RATE_PER_HOUR
+            )
+        );
+        oauth.authorize_rate_per_minute = Some(7);
+        oauth.authorize_rate_per_hour = Some(0);
+        assert_eq!(super::authorize_limits(&oauth), (7, 0));
     }
 
     #[test]

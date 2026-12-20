@@ -291,11 +291,11 @@ Per client IP, resolved through `[proxy]`; past a bucket the answer is a `429` w
 
 | Endpoint | Limit |
 |---|---|
-| `/oauth2/authorize`, `/oauth2/auth`, `/oauth2/auth/resume/*`, together | 120 per minute, 1200 per hour |
+| `/oauth2/authorize`, `/oauth2/auth`, `/oauth2/auth/resume/*`, together | `[oauth].authorize_rate_per_*`, default 120 per minute, 1200 per hour |
 | Authorization requests naming a CIMD client, within the above | `[oauth.cimd].ip_rate_per_*`, default 10 per minute, 100 per hour |
 | `request_uri` fetches, per client id and client IP | 10 per minute per instance |
 | `request_uri` fetches, per client id | 600 per minute per instance |
-| `/oauth2/sessions/logout` | 120 per minute, 1200 per hour |
+| `/oauth2/sessions/logout` | `[oauth].authorize_rate_per_*`, default 120 per minute, 1200 per hour |
 | `/oauth2/token` | `[oauth].token_rate_per_*`, default 300 per minute, 3000 per hour |
 | `/oauth2/device/auth` | `[oauth].token_rate_per_*`, default 300 per minute, 3000 per hour |
 | `/oauth2/revoke` | `[oauth].token_rate_per_*`, default 300 per minute, 3000 per hour |
@@ -303,7 +303,7 @@ Per client IP, resolved through `[proxy]`; past a bucket the answer is a `429` w
 | `/userinfo` | `[oauth].token_rate_per_*`, default 300 per minute, 3000 per hour |
 | `/.well-known/jwks.json` | `[oauth].token_rate_per_*`, default 300 per minute, 3000 per hour |
 
-Each row is a bucket of its own. `[oauth].token_rate_per_minute` and `token_rate_per_hour` set the window sizes of the last six rows; `0` turns that window off, and values above 1000 and 10000 are clamped. Client secret checks against an Argon2id hash at the token, device authorization, revocation and introspection endpoints share one limit of one Argon2 run per CPU at a time, with password hashing too when the identity backend is native; a request that waits longer than 3 seconds for a slot gets `503` with `Retry-After: 3` and the same JSON body as a `429`.
+Each row is a bucket of its own. `[oauth].authorize_rate_per_minute` and `authorize_rate_per_hour` set the window sizes of the authorization and logout rows, `[oauth].token_rate_per_minute` and `token_rate_per_hour` those of the last six rows; `0` turns that window off, and values above 1000 and 10000 are clamped. Client secret checks against an Argon2id hash at the token, device authorization, revocation and introspection endpoints share one limit of one Argon2 run per CPU at a time, with password hashing too when the identity backend is native; a request that waits longer than 3 seconds for a slot gets `503` with `Retry-After: 3` and the same JSON body as a `429`.
 
 ## Maintenance
 

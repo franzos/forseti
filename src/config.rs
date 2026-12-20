@@ -565,6 +565,17 @@ pub struct OAuthConfig {
     /// `0` to disable the per-hour bucket. Read only with `oauth-native`.
     #[serde(default)]
     pub token_rate_per_hour: Option<u32>,
+    /// Per-IP rate limit on the built-in OAuth server's authorization
+    /// endpoints (one bucket) and its logout endpoint (another), max requests
+    /// per minute. `None` falls back to 120. Set to `0` to disable the
+    /// per-minute bucket. Read only with `oauth-native`.
+    #[serde(default)]
+    pub authorize_rate_per_minute: Option<u32>,
+    /// Per-IP rate limit on the same endpoints, max requests per hour, in
+    /// parallel with the per-minute bucket. `None` falls back to 1200. Set to
+    /// `0` to disable the per-hour bucket. Read only with `oauth-native`.
+    #[serde(default)]
+    pub authorize_rate_per_hour: Option<u32>,
     /// Access token lifetime of the built-in OAuth server, in seconds. `None`
     /// falls back to 300. Read only with `oauth-native`.
     #[serde(default)]
@@ -1426,6 +1437,8 @@ pub fn native_only_oauth_keys_set(oauth: &OAuthConfig) -> Vec<&'static str> {
         cimd: _,
         token_rate_per_minute,
         token_rate_per_hour,
+        authorize_rate_per_minute,
+        authorize_rate_per_hour,
         access_token_ttl_secs,
         id_token_ttl_secs,
         refresh_token_ttl_secs,
@@ -1435,6 +1448,11 @@ pub fn native_only_oauth_keys_set(oauth: &OAuthConfig) -> Vec<&'static str> {
     [
         ("token_rate_per_minute", token_rate_per_minute.is_some()),
         ("token_rate_per_hour", token_rate_per_hour.is_some()),
+        (
+            "authorize_rate_per_minute",
+            authorize_rate_per_minute.is_some(),
+        ),
+        ("authorize_rate_per_hour", authorize_rate_per_hour.is_some()),
         ("access_token_ttl_secs", access_token_ttl_secs.is_some()),
         ("id_token_ttl_secs", id_token_ttl_secs.is_some()),
         ("refresh_token_ttl_secs", refresh_token_ttl_secs.is_some()),
@@ -2058,7 +2076,7 @@ impl AppConfig {
             *value = clamp_rate(field, *value, ceiling);
         }
 
-        let optional: [(&str, &mut Option<u32>, u32); 18] = [
+        let optional: [(&str, &mut Option<u32>, u32); 20] = [
             (
                 "oauth.cimd.ip_rate_per_minute",
                 &mut self.oauth.cimd.ip_rate_per_minute,
@@ -2097,6 +2115,16 @@ impl AppConfig {
             (
                 "oauth.token_rate_per_hour",
                 &mut self.oauth.token_rate_per_hour,
+                RATE_LIMIT_PER_HOUR_CEILING,
+            ),
+            (
+                "oauth.authorize_rate_per_minute",
+                &mut self.oauth.authorize_rate_per_minute,
+                RATE_LIMIT_PER_MINUTE_CEILING,
+            ),
+            (
+                "oauth.authorize_rate_per_hour",
+                &mut self.oauth.authorize_rate_per_hour,
                 RATE_LIMIT_PER_HOUR_CEILING,
             ),
             (
@@ -2566,10 +2594,14 @@ mod tests {
         let mut cfg = AppConfig::test_fixture();
         cfg.oauth.token_rate_per_minute = Some(1_000_000);
         cfg.oauth.token_rate_per_hour = Some(u32::MAX);
+        cfg.oauth.authorize_rate_per_minute = Some(1_000_000);
+        cfg.oauth.authorize_rate_per_hour = Some(u32::MAX);
         cfg.posix.resolver_rate_per_minute = 5_000;
         cfg.clamp_rate_limits();
         assert_eq!(cfg.oauth.token_rate_per_minute, Some(1_000));
         assert_eq!(cfg.oauth.token_rate_per_hour, Some(10_000));
+        assert_eq!(cfg.oauth.authorize_rate_per_minute, Some(1_000));
+        assert_eq!(cfg.oauth.authorize_rate_per_hour, Some(10_000));
         assert_eq!(cfg.posix.resolver_rate_per_minute, 1_000);
 
         let mut off = AppConfig::test_fixture();
@@ -3399,6 +3431,8 @@ mod tests {
         for key in [
             "token_rate_per_minute",
             "token_rate_per_hour",
+            "authorize_rate_per_minute",
+            "authorize_rate_per_hour",
             "access_token_ttl_secs",
             "id_token_ttl_secs",
             "refresh_token_ttl_secs",
