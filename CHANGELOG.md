@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.2.46] - 2026-12-20
+
+### Added
+- Native identity: localised mail templates, replaceable from `[identity].mail_template_dir`
+- Native identity: sign-in by emailed code (`code_passwordless_enabled`)
+- Native identity: `[[identity.hooks]]` webhooks on flow completion
+- Kratos build: boot warning for each `[identity]` and `[oauth]` key it ignores
+
+### Changed
+- Built-in OAuth: the JWKS answers `Cache-Control: public, max-age=300`
+- Built-in OAuth: a rotated signing key starts signing 364 seconds after `rotate-oauth-key`
+- Logo cache: 64 MiB, entries expire after 60 seconds
+- Keyed rate limits track up to 100,000 keys
+- Audit log: indexes on organization and target id
+- The mail transport is built once and reused
+
+### Fixed
+- Linked providers page wrote to the database on every load
+- A very large `reveal_ttl_seconds` pruned every pending secret reveal
+- Dashboard, authorized apps and data export ran one query per row
+
 ## [0.2.45] - 2026-12-18
 
 ### Added
