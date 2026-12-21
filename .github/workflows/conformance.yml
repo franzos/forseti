@@ -30,7 +30,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          key: identity-native,oauth-native
+          key: native-native
 
       # Forseti posts back-channel logout tokens to the suite under this name.
       - name: Map host.containers.internal to loopback

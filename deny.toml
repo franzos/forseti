@@ -11,6 +11,8 @@ all-features = true
 version = 2
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "warn"
+# Stated: the default differs between cargo-deny versions.
+unmaintained = "workspace"
 ignore = [
   # chrono is unmaintained; the advisory names no vulnerability. Forseti
   # uses it for timestamps and diesel's date columns. Drops when both
