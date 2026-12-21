@@ -31,6 +31,8 @@ pub(crate) struct AuthorizedAppView {
     pub(crate) client_uri: String,
     pub(crate) logo_uri: String,
     pub(crate) scopes: Vec<ScopeChip>,
+    /// Raw names granted through the `claims` request parameter, both targets.
+    pub(crate) claims: Vec<String>,
     pub(crate) granted_at: String,
     pub(crate) granted_at_pretty: String,
     pub(crate) verified: bool,
@@ -165,6 +167,7 @@ fn collapse_sessions_to_apps(
                 client_uri,
                 logo_uri,
                 scopes: Vec::new(),
+                claims: Vec::new(),
                 granted_at: granted_at.clone(),
                 granted_at_pretty: humanise_timestamp(locale, &granted_at),
                 verified,
@@ -186,6 +189,16 @@ fn collapse_sessions_to_apps(
                     name: scope,
                     description,
                 });
+            }
+        }
+        for name in s
+            .granted_claims
+            .id_token
+            .iter()
+            .chain(&s.granted_claims.userinfo)
+        {
+            if !entry.claims.contains(name) {
+                entry.claims.push(name.clone());
             }
         }
     }
@@ -233,4 +246,115 @@ pub(crate) async fn settings_authorized_apps_revoke(
         .await;
     }
     state.flash_redirect("/settings/authorized-apps", &msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::backend::oauth::{ConsentRequest, ConsentSession, OAuthClient};
+    use crate::oauth::claims_request::ClaimNames;
+    use crate::state::AppState;
+
+    const CHIP: &str = "font-label-sm text-label-sm bg-surface-container border border-outline-variant rounded-full px-2.5 py-0.5 text-on-surface-variant";
+
+    fn session(handled_at: &str, scope: &[&str], claims: ClaimNames) -> ConsentSession {
+        ConsentSession {
+            consent_request: Some(ConsentRequest {
+                client: Some(OAuthClient {
+                    client_id: Some("app".to_string()),
+                    ..OAuthClient::default()
+                }),
+                ..ConsentRequest::default()
+            }),
+            grant_scope: Some(scope.iter().map(|s| (*s).to_string()).collect()),
+            handled_at: Some(handled_at.to_string()),
+            granted_claims: claims,
+            ..ConsentSession::default()
+        }
+    }
+
+    /// The authorized-apps page for `sessions`, with every scope described as `desc <scope>`.
+    async fn page(sessions: Vec<ConsentSession>) -> String {
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        for s in ["openid", "email", "profile"] {
+            cfg.oauth
+                .scope_descriptions
+                .insert(s.to_string(), format!("desc {s}"));
+        }
+        let secret = [0x42; 32];
+        let db = crate::db::test_pool().await;
+        let identity =
+            crate::backend::build_identity(&cfg, &db, &crate::secrets::Secrets::single(&secret));
+        let state = AppState::for_test(cfg, db, identity, &secret);
+        let locale = crate::locale::default_locale();
+        let chrome = crate::page_chrome::PageChrome::from_brand_with_admin(
+            state.cfg.brand.clone(),
+            String::new(),
+            "csrf".to_string(),
+            false,
+            locale.clone(),
+        );
+        let page = super::SettingsAuthorizedAppsTemplate {
+            chrome,
+            apps: super::collapse_sessions_to_apps(&state, &locale, sessions),
+            flash: String::new(),
+            referrer_banner: None,
+        };
+        askama::Template::render(&page).unwrap()
+    }
+
+    fn scope_chips(scopes: &[&str]) -> Vec<String> {
+        let mut lines = vec![
+            r#"                    <ul class="flex flex-wrap gap-1.5 mt-1">"#.to_string(),
+            " ".repeat(22),
+        ];
+        for s in scopes {
+            lines.push(format!(r#"                        <li class="{CHIP}""#));
+            lines.push(format!(
+                r#"                            title="{s}">desc {s}</li>"#
+            ));
+            lines.push(" ".repeat(22));
+        }
+        lines
+    }
+
+    #[tokio::test]
+    async fn the_page_shows_granted_claim_names_and_is_unchanged_without_them() {
+        let plain = page(vec![session(
+            "2026-12-01T00:00:00Z",
+            &["openid", "email"],
+            ClaimNames::default(),
+        )])
+        .await;
+        let mut list = scope_chips(&["openid", "email"]);
+        list.push("                    </ul>".to_string());
+        assert!(plain.contains(&list.join("\n")), "{plain}");
+
+        let with = page(vec![
+            session(
+                "2026-12-01T00:00:00Z",
+                &["openid", "email"],
+                ClaimNames {
+                    id_token: vec!["name".to_string()],
+                    userinfo: vec!["name".to_string(), "given_name".to_string()],
+                },
+            ),
+            session(
+                "2026-12-02T00:00:00Z",
+                &["openid"],
+                ClaimNames {
+                    id_token: vec![],
+                    userinfo: vec!["picture".to_string()],
+                },
+            ),
+        ])
+        .await;
+        let mut list = scope_chips(&["openid", "email"]);
+        for name in ["name", "given_name", "picture"] {
+            list.push(format!(
+                r#"                        <li class="{CHIP}">{name}</li>"#
+            ));
+        }
+        list.push("                    </ul>".to_string());
+        assert!(with.contains(&list.join("\n")), "{with}");
+    }
 }

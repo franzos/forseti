@@ -5,12 +5,12 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use chrono::{SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::common::{INTERNAL, PORTAL, browser_client, forseti_db_path};
+use crate::native_clients::{NewClient, delete_client, insert_client, now, strings};
 
 const REDIRECT_URI: &str = "http://127.0.0.1:5555/callback";
 
@@ -36,62 +36,6 @@ fn conn() -> Connection {
     conn
 }
 
-fn now() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false)
-}
-
-fn strings(v: &[&str]) -> String {
-    serde_json::to_string(v).expect("encode a string list")
-}
-
-/// The fields a client fixture writes; everything else stays NULL.
-struct NewClient<'a> {
-    name: &'a str,
-    auth_method: &'a str,
-    grant_types: &'a [&'a str],
-    response_types: &'a [&'a str],
-    scope: &'a str,
-    redirect_uris: &'a [&'a str],
-    audience: Option<&'a [&'a str]>,
-    backchannel_logout_uri: Option<&'a str>,
-    extra: Value,
-}
-
-/// Inserts the client; returns its id and, unless it authenticates with `none`, its secret.
-fn insert_client(c: &NewClient<'_>) -> (String, Option<String>) {
-    let id = uuid::Uuid::new_v4().to_string();
-    let secret = (c.auth_method != "none").then(|| uuid::Uuid::new_v4().simple().to_string());
-    let hash = secret
-        .as_deref()
-        .map(|s| forseti::native_test_support::hash_secret(s).expect("hash the client secret"));
-    let now = now();
-    conn()
-        .execute(
-            "INSERT INTO oauth_clients (client_id, client_name, secret_hash, \
-             token_endpoint_auth_method, redirect_uris, grant_types, response_types, audience, \
-             scope, backchannel_logout_uri, backchannel_logout_session_required, extra, \
-             created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
-            params![
-                id,
-                c.name,
-                hash,
-                c.auth_method,
-                strings(c.redirect_uris),
-                strings(c.grant_types),
-                strings(c.response_types),
-                c.audience.map(strings),
-                c.scope,
-                c.backchannel_logout_uri,
-                c.backchannel_logout_uri.map(|_| 1),
-                c.extra.to_string(),
-                now
-            ],
-        )
-        .unwrap_or_else(|e| panic!("insert OAuth client {}: {e}", c.name));
-    (id, secret)
-}
-
 /// Register an OAuth2 client for tests, as the Ory helper registers it with Hydra.
 ///
 /// Returns `(client_id, client_secret, redirect_uri)`. The redirect URI is the unreachable
@@ -105,17 +49,21 @@ pub async fn oauth_create_test_client_with_audience(
     scopes: &[&str],
     audience: &[&str],
 ) -> (String, String, String) {
-    let (id, secret) = insert_client(&NewClient {
-        name: "integration-test-client",
-        auth_method: "client_secret_post",
-        grant_types: &["authorization_code", "refresh_token"],
-        response_types: &["code", "id_token"],
-        scope: &scopes.join(" "),
-        redirect_uris: &[REDIRECT_URI],
-        audience: Some(audience),
-        backchannel_logout_uri: None,
-        extra: json!({ "subject_type": "public" }),
-    });
+    let (id, secret) = insert_client(
+        &conn(),
+        &NewClient {
+            name: "integration-test-client",
+            auth_method: "client_secret_post",
+            grant_types: &["authorization_code", "refresh_token"],
+            response_types: &["code", "id_token"],
+            scope: &scopes.join(" "),
+            redirect_uris: &[REDIRECT_URI],
+            audience: Some(audience),
+            backchannel_logout_uri: None,
+            extra: json!({ "subject_type": "public" }),
+            ..NewClient::default()
+        },
+    );
     (
         id,
         secret.expect("a confidential client has a secret"),
@@ -138,17 +86,21 @@ pub async fn oauth_patch_client_audience(client_id: &str, audience: &[&str]) {
 fn introspection_client() -> &'static (String, String) {
     static CLIENT: OnceLock<(String, String)> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        let (id, secret) = insert_client(&NewClient {
-            name: "integration-introspection-client",
-            auth_method: "client_secret_basic",
-            grant_types: &["authorization_code"],
-            response_types: &["code"],
-            scope: "openid",
-            redirect_uris: &[REDIRECT_URI],
-            audience: None,
-            backchannel_logout_uri: None,
-            extra: json!({}),
-        });
+        let (id, secret) = insert_client(
+            &conn(),
+            &NewClient {
+                name: "integration-introspection-client",
+                auth_method: "client_secret_basic",
+                grant_types: &["authorization_code"],
+                response_types: &["code"],
+                scope: "openid",
+                redirect_uris: &[REDIRECT_URI],
+                audience: None,
+                backchannel_logout_uri: None,
+                extra: json!({}),
+                ..NewClient::default()
+            },
+        );
         (id, secret.expect("a confidential client has a secret"))
     })
 }
@@ -270,10 +222,7 @@ pub async fn oauth_set_client_name(client_id: &str, name: &str) {
 
 /// Delete a client; its flows and grants cascade. Best-effort.
 pub async fn oauth_delete_client(client_id: &str) {
-    let _ = conn().execute(
-        "DELETE FROM oauth_clients WHERE client_id = ?1",
-        params![client_id],
-    );
+    let _ = delete_client(&conn(), client_id);
 }
 
 /// How many clients carry `client_name`.
@@ -347,17 +296,21 @@ pub async fn oauth_admin_create_public_client(
     redirect_uris: &[&str],
     audience: &[&str],
 ) -> String {
-    insert_client(&NewClient {
-        name,
-        auth_method: "none",
-        grant_types: &["authorization_code", "refresh_token"],
-        response_types: &["code"],
-        scope,
-        redirect_uris,
-        audience: Some(audience),
-        backchannel_logout_uri: None,
-        extra: json!({}),
-    })
+    insert_client(
+        &conn(),
+        &NewClient {
+            name,
+            auth_method: "none",
+            grant_types: &["authorization_code", "refresh_token"],
+            response_types: &["code"],
+            scope,
+            redirect_uris,
+            audience: Some(audience),
+            backchannel_logout_uri: None,
+            extra: json!({}),
+            ..NewClient::default()
+        },
+    )
     .0
 }
 
@@ -367,17 +320,22 @@ pub async fn oauth_create_backchannel_client(
     scopes: &[&str],
     backchannel_logout_uri: &str,
 ) -> (String, String, String) {
-    let (id, secret) = insert_client(&NewClient {
-        name: "integration-test-backchannel",
-        auth_method: "client_secret_post",
-        grant_types: &["authorization_code", "refresh_token"],
-        response_types: &["code"],
-        scope: &scopes.join(" "),
-        redirect_uris: &[REDIRECT_URI],
-        audience: None,
-        backchannel_logout_uri: Some(backchannel_logout_uri),
-        extra: json!({}),
-    });
+    let (id, secret) = insert_client(
+        &conn(),
+        &NewClient {
+            name: "integration-test-backchannel",
+            auth_method: "client_secret_post",
+            grant_types: &["authorization_code", "refresh_token"],
+            response_types: &["code"],
+            scope: &scopes.join(" "),
+            redirect_uris: &[REDIRECT_URI],
+            audience: None,
+            backchannel_logout_uri: Some(backchannel_logout_uri),
+            backchannel_logout_session_required: Some(true),
+            extra: json!({}),
+            ..NewClient::default()
+        },
+    );
     (
         id,
         secret.expect("a confidential client has a secret"),

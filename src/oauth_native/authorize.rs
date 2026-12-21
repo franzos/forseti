@@ -13,8 +13,9 @@ use serde_json::Value;
 use super::clients::{
     AUTH_NONE, REQUEST_OBJECT_ALG_FIELD, REQUEST_URIS_FIELD, has_whitespace_or_control,
 };
-use super::{NativeOAuth, assertion};
+use super::{NativeOAuth, assertion, claims};
 use crate::backend::oauth::{OAuthClient, OidcContext};
+use crate::oauth::claims_request::ClaimsRequest;
 
 pub(crate) const AUTHORIZE_PATH: &str = "/oauth2/authorize";
 
@@ -73,7 +74,7 @@ const OBJECT_TYPES: [&str; 3] = [
     "oauth-authz-req+jwt",
     "application/oauth-authz-req+jwt",
 ];
-/// Single-valued parameters a request object may set, as strings. `max_age` and the
+/// Single-valued parameters a request object may set, as strings. `max_age`, `claims` and the
 /// [`REPEATABLE`] ones are converted apart; `client_id` and `response_type` are only compared.
 const OBJECT_STRING_PARAMS: [&str; 15] = [
     "redirect_uri",
@@ -197,6 +198,8 @@ pub(crate) struct AuthorizeRequest {
     pub(crate) audience: Vec<String>,
     /// Absolute URIs as sent; granting them is the consent handler's call.
     pub(crate) resource: Vec<String>,
+    /// Within the client's registered scope.
+    pub(crate) claims: ClaimsRequest,
 }
 
 impl AuthorizeRequest {
@@ -209,12 +212,13 @@ impl AuthorizeRequest {
             .map(|(_, name)| name.to_string())
             .collect();
         OidcContext {
-            acr_values: non_empty(&self.acr_values),
+            acr_values: non_empty(&self.claims.acr_values(&self.acr_values)),
             login_hint: self.login_hint.clone(),
             ui_locales: non_empty(&self.ui_locales),
             prompt,
             max_age: self.max_age.and_then(|n| i64::try_from(n).ok()),
             id_token_hint: self.id_token_hint.clone(),
+            claims: self.claims.clone(),
         }
     }
 }
@@ -336,6 +340,13 @@ pub(crate) fn validate(
             "a requested scope is not allowed for this client",
         );
     }
+    let claims = match query.get("claims") {
+        None => ClaimsRequest::default(),
+        Some(raw) => match claims::parse(raw) {
+            Some(claims) => claims.restricted_to(&allowed),
+            None => return fail(&delivery, InvalidRequest, "claims must be a JSON object"),
+        },
+    };
 
     let public = client.token_endpoint_auth_method.as_deref() == Some(AUTH_NONE);
     let code_challenge = match (
@@ -439,6 +450,7 @@ pub(crate) fn validate(
         idp_hint: owned("idp_hint"),
         audience,
         resource,
+        claims,
     })
 }
 
@@ -768,6 +780,11 @@ fn merge(
                     None => return refuse("a request object resource or audience is not a string"),
                 },
                 _ => return refuse("a request object resource or audience is not a string"),
+            }
+        } else if name == "claims" {
+            match value {
+                Value::Object(_) => vec![value.to_string()],
+                _ => return refuse("the request object's claims is not a JSON object"),
             }
         } else {
             continue;

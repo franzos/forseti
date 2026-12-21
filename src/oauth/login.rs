@@ -11,6 +11,7 @@ use crate::backend::identity::{Aal, WhoamiOutcome, address_is_verified};
 use crate::backend::oauth::{LoginAccept, LoginRequest};
 use crate::db::DbPool;
 use crate::extractors::OptionalSession;
+use crate::oauth::claims_request::effective_scope;
 use crate::signed_cookie::unix_seconds_now;
 use crate::state::AppState;
 
@@ -364,8 +365,9 @@ pub(crate) async fn oauth_login(
     // An app that asked for `email` gets `email_verified: false` for an
     // unproven address and has to drop it, so the user verifies here first and
     // comes back; the alternative is an account the app cannot match by email.
+    let gate_scope = gate_scope(&req);
     let email = session.email();
-    if wants_email(req.requested_scope.as_deref())
+    if wants_email(Some(&gate_scope))
         && !email.is_empty()
         && !address_is_verified(session.addresses(), &email)
     {
@@ -393,7 +395,7 @@ pub(crate) async fn oauth_login(
         || crate::cookies::read_cookie(&headers_for_reauth, USERNAME_SKIPPED_COOKIE).as_deref()
             == Some(subject.as_str());
     if !skip_username
-        && wants_profile(req.requested_scope.as_deref())
+        && wants_profile(Some(&gate_scope))
         && session.is_new_account(chrono::Utc::now())
         && crate::profiles::fetch(&state.db, &subject)
             .await
@@ -508,6 +510,15 @@ async fn reject(state: &AppState, challenge: &str, error: &str, description: &st
             Redirect::to("/error").into_response()
         }
     }
+}
+
+/// The requested scope plus the covering scope of each name the `claims` parameter requests.
+fn gate_scope(req: &LoginRequest) -> Vec<String> {
+    let requested = req.requested_scope.as_deref().unwrap_or_default();
+    req.oidc_context.as_ref().map_or_else(
+        || requested.to_vec(),
+        |c| effective_scope(requested, &c.claims.extra_names(requested)),
+    )
 }
 
 /// `preferred_username` rides the `profile` scope; without it the handle

@@ -192,39 +192,14 @@ async fn userinfo_follows_the_access_token_scope() {
     .expect("authorization code on callback");
     let tokens = exchange_code_for_tokens(&client_id, &secret, &redirect_uri, &code).await;
 
-    let userinfo = |token: String| async move {
-        let res = browser_client()
-            .get(format!("{}/userinfo", oauth_public()))
-            .bearer_auth(token)
-            .send()
-            .await
-            .expect("userinfo transport");
-        assert!(res.status().is_success(), "userinfo: {}", res.status());
-        res.json::<serde_json::Value>()
-            .await
-            .expect("userinfo body")
-    };
-    let full = userinfo(tokens["access_token"].as_str().unwrap().to_string()).await;
+    let full = userinfo(&tokens).await;
     assert_eq!(full["sub"].as_str(), Some(user.identity_id.as_str()));
     assert_eq!(full["email"].as_str(), Some(user.email.as_str()));
     assert!(full["email_verified"].is_boolean(), "{full}");
     assert_eq!(full["name"].as_str(), Some("Test User"));
 
-    let res = browser_client()
-        .post(format!("{}/oauth2/token", oauth_public()))
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("client_id", client_id.as_str()),
-            ("client_secret", secret.as_str()),
-            ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
-            ("scope", "openid offline"),
-        ])
-        .send()
-        .await
-        .expect("refresh transport");
-    assert!(res.status().is_success(), "refresh: {}", res.status());
-    let narrowed: serde_json::Value = res.json().await.expect("refresh body");
-    let info = userinfo(narrowed["access_token"].as_str().unwrap().to_string()).await;
+    let narrowed = refresh_with_scope(&client_id, &secret, &tokens, "openid offline").await;
+    let info = userinfo(&narrowed).await;
     assert_eq!(
         info,
         serde_json::json!({"sub": user.identity_id}),
@@ -233,6 +208,142 @@ async fn userinfo_follows_the_access_token_scope() {
 
     oauth_delete_client(&client_id).await;
     user.cleanup().await;
+}
+
+/// `claims` names single claims of scopes the request leaves out: `id_token.email` lands in the
+/// ID token only, `userinfo.name` at `/userinfo` only and survives a narrowing refresh, and the
+/// consent page offers each covering scope as a `grant_claim_scope` row the user can untick.
+#[cfg(feature = "oauth-native")]
+#[tokio::test]
+async fn claims_parameter_releases_only_the_named_claims() {
+    assert!(portal_reachable().await);
+
+    let user = register_test_user("claims-param").await;
+    let (client_id, secret, redirect_uri) =
+        oauth_create_test_client(&["openid", "offline", "email", "profile"]).await;
+    let claims = r#"{"id_token":{"email":null},"userinfo":{"name":{"essential":true}}}"#;
+    let auth_url = oauth_auth_url(
+        &client_id,
+        &redirect_uri,
+        "openid offline",
+        &format!("&claims={}", form_urlencode(claims)),
+    );
+
+    let (consent_challenge, csrf, body) = drive_to_consent(&user.client, &auth_url).await;
+    assert_eq!(
+        body.matches(r#"name="grant_claim_scope""#).count(),
+        2,
+        "one claims row per covering scope; page: {body}"
+    );
+    for scope in ["email", "profile"] {
+        assert!(
+            body.contains(&format!(r#"id="claim-scope-{scope}""#)),
+            "claims row for {scope}; page: {body}"
+        );
+        assert!(
+            !body.contains(&format!(r#"id="scope-{scope}""#)),
+            "{scope} is not a requested scope; page: {body}"
+        );
+    }
+    let loc = consent_submit_chase_callback(
+        &user.manual_client,
+        &csrf,
+        &consent_challenge,
+        "accept",
+        &["openid", "offline"],
+        false,
+        &[
+            ("grant_claim_scope", "email"),
+            ("grant_claim_scope", "profile"),
+        ],
+    )
+    .await
+    .expect("callback after accept");
+    let code = extract_query_param(&loc, "code").expect("authorization code on callback");
+    let tokens = exchange_code_for_tokens(&client_id, &secret, &redirect_uri, &code).await;
+
+    let id_token = decode_jwt_claims(tokens["id_token"].as_str().expect("id_token"));
+    assert_eq!(id_token["email"].as_str(), Some(user.email.as_str()));
+    for absent in ["email_verified", "name", "given_name"] {
+        assert!(id_token.get(absent).is_none(), "{absent} in {id_token}");
+    }
+    let expected = serde_json::json!({"sub": user.identity_id, "name": "Test User"});
+    assert_eq!(userinfo(&tokens).await, expected);
+
+    let narrowed = refresh_with_scope(&client_id, &secret, &tokens, "openid").await;
+    assert_eq!(
+        userinfo(&narrowed).await,
+        expected,
+        "userinfo claims survive a narrowing refresh"
+    );
+
+    // Not remembered, so the same request shows the page again.
+    let (consent_challenge, csrf, body) = drive_to_consent(&user.client, &auth_url).await;
+    assert_eq!(body.matches(r#"name="grant_claim_scope""#).count(), 2);
+    let loc = consent_submit_chase_callback(
+        &user.manual_client,
+        &csrf,
+        &consent_challenge,
+        "accept",
+        &["openid", "offline"],
+        false,
+        &[],
+    )
+    .await
+    .expect("callback after accept");
+    let code = extract_query_param(&loc, "code").expect("authorization code on callback");
+    let tokens = exchange_code_for_tokens(&client_id, &secret, &redirect_uri, &code).await;
+    let id_token = decode_jwt_claims(tokens["id_token"].as_str().expect("id_token"));
+    for absent in ["email", "email_verified", "name"] {
+        assert!(id_token.get(absent).is_none(), "{absent} in {id_token}");
+    }
+    assert_eq!(
+        userinfo(&tokens).await,
+        serde_json::json!({"sub": user.identity_id})
+    );
+
+    oauth_delete_client(&client_id).await;
+    user.cleanup().await;
+}
+
+/// `/userinfo` for the access token of a token response.
+#[cfg(feature = "oauth-native")]
+async fn userinfo(tokens: &serde_json::Value) -> serde_json::Value {
+    let res = browser_client()
+        .get(format!("{}/userinfo", oauth_public()))
+        .bearer_auth(tokens["access_token"].as_str().expect("access_token"))
+        .send()
+        .await
+        .expect("userinfo transport");
+    assert!(res.status().is_success(), "userinfo: {}", res.status());
+    res.json().await.expect("userinfo body")
+}
+
+/// Redeem the refresh token of a token response for `scope`.
+#[cfg(feature = "oauth-native")]
+async fn refresh_with_scope(
+    client_id: &str,
+    secret: &str,
+    tokens: &serde_json::Value,
+    scope: &str,
+) -> serde_json::Value {
+    let res = browser_client()
+        .post(format!("{}/oauth2/token", oauth_public()))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id),
+            ("client_secret", secret),
+            (
+                "refresh_token",
+                tokens["refresh_token"].as_str().expect("refresh_token"),
+            ),
+            ("scope", scope),
+        ])
+        .send()
+        .await
+        .expect("refresh transport");
+    assert!(res.status().is_success(), "refresh: {}", res.status());
+    res.json().await.expect("refresh body")
 }
 
 /// A remembered grant must surface on `/settings/authorized-apps`, and the

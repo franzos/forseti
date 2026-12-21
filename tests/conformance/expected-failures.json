@@ -1,0 +1,130 @@
+[
+  {
+    "plan": "basic",
+    "test-name": "oidcc-scope-profile",
+    "variant": {
+      "client_auth_type": "client_secret_basic",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "response_mode": "default",
+      "client_registration": "static_client"
+    },
+    "configuration-filename": "/conf/forseti-native.json",
+    "current-block": "",
+    "condition": "VerifyScopesReturnedInUserInfoClaims",
+    "expected-result": "warning",
+    "comment": "The test identity holds name, given_name and family_name; the other profile claims are absent, and an absent claim is omitted."
+  },
+  {
+    "plan": "basic",
+    "test-name": "oidcc-scope-email",
+    "variant": {
+      "client_auth_type": "client_secret_basic",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "response_mode": "default",
+      "client_registration": "static_client"
+    },
+    "configuration-filename": "/conf/forseti-native.json",
+    "current-block": "Verify authorization endpoint response",
+    "condition": "EnsureIdTokenDoesNotContainEmailForScopeEmail",
+    "expected-result": "warning",
+    "comment": "email is in the ID token for scope=email. Relying parties read it there, OIDC Core 5.4 allows it, and Hydra does the same."
+  },
+  {
+    "plan": "basic",
+    "test-name": "oidcc-alternate-happy-flow",
+    "variant": {
+      "client_auth_type": "client_secret_basic",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "response_mode": "default",
+      "client_registration": "static_client"
+    },
+    "configuration-filename": "/conf/forseti-native.json",
+    "current-block": "Verify authorization endpoint response",
+    "condition": "EnsureIdTokenDoesNotContainEmailForScopeEmail",
+    "expected-result": "warning",
+    "comment": "email is in the ID token for scope=email. Relying parties read it there, OIDC Core 5.4 allows it, and Hydra does the same."
+  },
+  {
+    "plan": "formpost",
+    "test-name": "oidcc-scope-profile",
+    "variant": {
+      "client_auth_type": "client_secret_basic",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "response_mode": "form_post",
+      "client_registration": "static_client"
+    },
+    "configuration-filename": "/conf/forseti-native.json",
+    "current-block": "",
+    "condition": "VerifyScopesReturnedInUserInfoClaims",
+    "expected-result": "warning",
+    "comment": "The test identity holds name, given_name and family_name; the other profile claims are absent, and an absent claim is omitted."
+  },
+  {
+    "plan": "formpost",
+    "test-name": "oidcc-scope-email",
+    "variant": {
+      "client_auth_type": "client_secret_basic",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "response_mode": "form_post",
+      "client_registration": "static_client"
+    },
+    "configuration-filename": "/conf/forseti-native.json",
+    "current-block": "Verify authorization endpoint response",
+    "condition": "EnsureIdTokenDoesNotContainEmailForScopeEmail",
+    "expected-result": "warning",
+    "comment": "email is in the ID token for scope=email. Relying parties read it there, OIDC Core 5.4 allows it, and Hydra does the same."
+  },
+  {
+    "plan": "formpost",
+    "test-name": "oidcc-alternate-happy-flow",
+    "variant": {
+      "client_auth_type": "client_secret_basic",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "response_mode": "form_post",
+      "client_registration": "static_client"
+    },
+    "configuration-filename": "/conf/forseti-native.json",
+    "current-block": "Verify authorization endpoint response",
+    "condition": "EnsureIdTokenDoesNotContainEmailForScopeEmail",
+    "expected-result": "warning",
+    "comment": "email is in the ID token for scope=email. Relying parties read it there, OIDC Core 5.4 allows it, and Hydra does the same."
+  },
+  {
+    "plan": "bc-logout",
+    "test-name": "oidcc-backchannel-rp-initiated-logout",
+    "variant": {
+      "client_auth_type": "client_secret_basic",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "response_mode": "default",
+      "client_registration": "static_client"
+    },
+    "configuration-filename": "/conf/forseti-native.json",
+    "current-block": "Verify backchannel logout request",
+    "condition": "EnsureIncomingTls12WithSecureCipherOrTls13",
+    "expected-result": "warning",
+    "comment": "The back-channel POST reaches the suite through its plain-http front on 8089, so the suite sees no TLS."
+  },
+  {
+    "plan": "bc-logout",
+    "test-name": "oidcc-backchannel-rp-initiated-logout",
+    "variant": {
+      "client_auth_type": "client_secret_basic",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "response_mode": "default",
+      "client_registration": "static_client"
+    },
+    "configuration-filename": "/conf/forseti-native.json",
+    "current-block": "Verify backchannel logout request",
+    "condition": "EnsureIncomingTls13",
+    "expected-result": "warning",
+    "comment": "The back-channel POST reaches the suite through its plain-http front on 8089, so the suite sees no TLS."
+  }
+]

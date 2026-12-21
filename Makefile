@@ -23,12 +23,23 @@ endif
 	stack-reset stack-logs seed-admin seed-admin-native seed-admin-native-oauth \
 	seed-admin-kratos-native-oauth \
 	e2e e2e-native e2e-native-oauth e2e-expired e2e-licensed e2e-licensed-native e2e-trace license-fixtures \
-	test-linux-host linux-test-seed linux-test-unseed linux-test-build
+	test-linux-host linux-test-seed linux-test-unseed linux-test-build conformance
 
 # Compose engine. Defaults to podman-compose for local GUIX dev; CI overrides
 # with `COMPOSE="docker compose"`.
 COMPOSE      ?= podman-compose
 COMPOSE_FILE := infra/docker-compose.yml
+
+# Container engine for `make conformance`.
+CONTAINER ?= podman
+
+# run.sh needs openssl, git, curl and jq, and the built binaries need the manifest's
+# shared objects. No-op outside GUIX, e.g. in CI.
+ifeq ($(shell command -v guix 2>/dev/null),)
+CONFORMANCE_RUN := bash tests/conformance/run.sh
+else
+CONFORMANCE_RUN := guix shell -m manifest.scm bash openssl git curl jq -- bash -c 'LD_LIBRARY_PATH=$$GUIX_ENVIRONMENT/lib exec bash tests/conformance/run.sh'
+endif
 
 # One readiness probe per Ory service is enough to know the stack is live.
 # Kratos and Hydra have no compose healthcheck (only the Postgres services do),
@@ -100,6 +111,11 @@ KRATOS_NATIVE_OAUTH_CONFIG ?= config.ci.kratos-native-oauth.toml
 run-kratos-native-oauth: ## Run the portal (debug) with Kratos identity and the native OAuth backend
 	FORSETI_CONFIG_PATH="$${FORSETI_CONFIG_PATH:-$(KRATOS_NATIVE_OAUTH_CONFIG)}" \
 		cargo run $(NATIVE_OAUTH_FEATURES)
+
+# Does not build Forseti: `cargo build --bin forseti $(ALL_NATIVE_FEATURES)` first. Needs no stack.
+conformance: ## OpenID conformance plans against a fully native Forseti (PLANS="basic config", KEEP=1; see tests/conformance/README.md)
+	cargo build $(ALL_NATIVE_FEATURES) --example seed_conformance_native
+	CONTAINER="$(CONTAINER)" $(CONFORMANCE_RUN)
 
 # cargo-fuzz needs nightly, which Guix doesn't ship; run it in a container.
 # FUZZ_SECS bounds the run; TARGET is any name under fuzz/fuzz_targets.

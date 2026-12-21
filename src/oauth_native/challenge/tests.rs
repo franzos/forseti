@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use serde_json::json;
+
 use super::*;
 use crate::backend::OAuthBackend;
 use crate::backend::oauth::{ChallengeGone, ConsentRequest, LoginRequest, OAuthClient};
@@ -404,6 +406,167 @@ async fn matching_hint_completes() {
     to_consent(&o, &s, "alice", true).await;
 }
 
+fn with_claims(claims: &str) -> String {
+    format!("&claims={}", crate::web::urlencode(claims))
+}
+
+fn login_at(subject: &str, acr: &str) -> LoginAccept {
+    LoginAccept {
+        acr: Some(acr.to_string()),
+        ..login_accept(subject, true)
+    }
+}
+
+/// Accepts the login of `s` as `subject` at `acr` and resumes it: the error, if refused.
+async fn claims_outcome(o: &NativeOAuth, s: &Started, subject: &str, acr: &str) -> Option<String> {
+    let r = o
+        .accept_login_request(&s.challenge, login_at(subject, acr))
+        .await
+        .unwrap();
+    match resume(o, s, &r).await.unwrap() {
+        Resumed::Consent { .. } => None,
+        Resumed::Error {
+            error,
+            description,
+            delivery,
+            ..
+        } => {
+            assert_eq!(delivery.redirect_uri, REDIRECT);
+            assert_eq!(delivery.state.as_deref(), Some("xyz"));
+            Some(format!("{error}: {description}"))
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+const SUB_MISMATCH: &str =
+    "login_required: The signed-in user is not the one the claims parameter names.";
+const ACR_UNMET: &str = "access_denied: The required authentication context could not be met.";
+
+#[tokio::test]
+async fn accept_login_refuses_a_sub_mismatch_with_login_required() {
+    let o = backend().await;
+    register(&o, "app").await;
+    let bob = with_claims(r#"{"id_token":{"sub":{"value":"bob"}}}"#);
+    let s = start(&o, "app", &bob).await;
+    assert_eq!(
+        claims_outcome(&o, &s, "alice", "aal1").await.as_deref(),
+        Some(SUB_MISMATCH)
+    );
+    assert!(
+        sessions::find(&o.db, &sid_of(&o.db, &s.id).await)
+            .await
+            .unwrap()
+            .is_none(),
+        "no OP session for a refused login"
+    );
+
+    let either = with_claims(r#"{"id_token":{"sub":{"values":["bob","carol"]}}}"#);
+    let s = start(&o, "app", &either).await;
+    assert_eq!(
+        claims_outcome(&o, &s, "alice", "aal1").await.as_deref(),
+        Some(SUB_MISMATCH)
+    );
+    for admitted in [
+        r#"{"id_token":{"sub":{"value":"alice"}}}"#,
+        r#"{"id_token":{"sub":{"values":["bob","alice"]}}}"#,
+        r#"{"id_token":{"sub":{"essential":true}}}"#,
+        r#"{"id_token":{"sub":null}}"#,
+    ] {
+        let s = start(&o, "app", &with_claims(admitted)).await;
+        assert_eq!(
+            claims_outcome(&o, &s, "alice", "aal1").await,
+            None,
+            "{admitted}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn accept_login_refuses_an_unmet_essential_acr_with_access_denied() {
+    let o = backend().await;
+    register(&o, "app").await;
+    for (claims, acr, refused) in [
+        (r#"{"essential":true,"values":["aal2"]}"#, "aal1", true),
+        (r#"{"essential":true,"value":"aal2"}"#, "aal1", true),
+        (
+            r#"{"essential":true,"values":["urn:example:loa"]}"#,
+            "aal2",
+            true,
+        ),
+        (r#"{"essential":true,"values":["aal2"]}"#, "aal2", false),
+        (
+            r#"{"essential":true,"values":["aal2","aal1"]}"#,
+            "aal1",
+            false,
+        ),
+        (r#"{"values":["aal2"]}"#, "aal1", false),
+        (r#"{"essential":true}"#, "aal1", false),
+    ] {
+        let extra = with_claims(&format!(r#"{{"id_token":{{"acr":{claims}}}}}"#));
+        let s = start(&o, "app", &extra).await;
+        let expected = refused.then_some(ACR_UNMET);
+        assert_eq!(
+            claims_outcome(&o, &s, "alice", acr).await.as_deref(),
+            expected,
+            "{claims} at {acr}"
+        );
+    }
+    assert_eq!(grant_count(&o.db, "alice").await, 0);
+}
+
+#[tokio::test]
+async fn essential_aal1_with_an_aal2_session_is_admitted() {
+    let o = backend().await;
+    register(&o, "app").await;
+    let extra = with_claims(r#"{"id_token":{"acr":{"essential":true,"values":["aal1"]}}}"#);
+    let s = start(&o, "app", &extra).await;
+    let r = o
+        .accept_login_request(&s.challenge, login_at("alice", "aal2"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        resume(&o, &s, &r).await.unwrap(),
+        Resumed::Consent { .. }
+    ));
+    let id = s.id.clone();
+    let stored: anyhow::Result<Option<String>> = async {
+        Ok(db_interact!(&o.db, |c| {
+            oauth_authorize_requests::table
+                .find(id)
+                .select(oauth_authorize_requests::login_result)
+                .first(c)
+        })?)
+    }
+    .await;
+    let login: LoginResult = from_json(&stored.unwrap().unwrap()).unwrap();
+    assert_eq!(login.acr.as_deref(), Some("aal2"));
+}
+
+#[tokio::test]
+async fn a_skipped_login_gets_the_same_claims_refusals() {
+    let o = backend().await;
+    register(&o, "app").await;
+    let session = alices_session(&o).await;
+    for (claims, expected) in [
+        (r#"{"id_token":{"sub":{"value":"bob"}}}"#, SUB_MISMATCH),
+        (
+            r#"{"id_token":{"acr":{"essential":true,"values":["aal2"]}}}"#,
+            ACR_UNMET,
+        ),
+    ] {
+        let raw = raw_query("app", &with_claims(claims));
+        let s = start_raw(&o, &raw, Some(&session)).await;
+        assert!(o.get_login_request(&s.challenge).await.unwrap().skip);
+        assert_eq!(
+            claims_outcome(&o, &s, "alice", "aal1").await.as_deref(),
+            Some(expected),
+            "{claims}"
+        );
+    }
+    assert_eq!(grant_count(&o.db, "alice").await, 0);
+}
+
 #[tokio::test]
 async fn auth_time_is_the_handlers_session_time() {
     let o = backend().await;
@@ -796,6 +959,7 @@ async fn consent_accept_goes_through_the_trait_with_the_grant_path() {
             path,
             serde_json::json!({}),
             Map::new(),
+            crate::oauth::claims_request::GrantedClaims::default(),
         )
         .await
         .unwrap();
@@ -1343,6 +1507,7 @@ async fn a_device_request_always_shows_the_consent_screen() {
             GrantPath::Auto,
             serde_json::json!({}),
             serde_json::Map::new(),
+            crate::oauth::claims_request::GrantedClaims::default(),
         )
         .await
         .unwrap_err();
@@ -1463,4 +1628,138 @@ fn a_stored_context_without_prompt_max_age_or_hint_still_loads() {
     assert!(s.prompt.is_empty());
     assert_eq!(s.max_age, None);
     assert_eq!(s.id_token_hint, None);
+}
+
+#[test]
+fn stored_context_defaults_claims_for_old_rows() {
+    let s: StoredOidcContext = serde_json::from_str(
+        r#"{"acr_values":null,"login_hint":null,"ui_locales":null,"prompt":[],"max_age":null,"id_token_hint":null}"#,
+    )
+    .unwrap();
+    assert_eq!(s.claims, ClaimsRequest::default());
+}
+
+#[tokio::test]
+async fn claims_reach_the_login_and_consent_requests() {
+    let o = backend().await;
+    register(&o, "app").await;
+    let json = r#"{"id_token":{"email":{"essential":true}},"userinfo":{"name":null}}"#;
+    let s = start(
+        &o,
+        "app",
+        &format!("&claims={}", crate::web::urlencode(json)),
+    )
+    .await;
+    let login = o.get_login_request(&s.challenge).await.unwrap();
+    let claims = login.oidc_context.unwrap().claims;
+    assert_eq!(claims.id_token.keys().collect::<Vec<_>>(), ["email"]);
+    assert!(claims.id_token["email"].essential);
+    assert_eq!(claims.userinfo.keys().collect::<Vec<_>>(), ["name"]);
+
+    let consent = to_consent(&o, &s, "alice", false).await;
+    let consent = o.get_consent_request(&consent).await.unwrap();
+    assert_eq!(consent.oidc_context.unwrap().claims, claims);
+}
+
+fn granted(id_token: &[&str], userinfo: &[&str], values: Value) -> GrantedClaims {
+    GrantedClaims {
+        names: crate::oauth::claims_request::ClaimNames {
+            id_token: strings(id_token),
+            userinfo: strings(userinfo),
+        },
+        userinfo: values.as_object().unwrap().clone(),
+    }
+}
+
+async fn accept_with_claims(
+    o: &NativeOAuth,
+    consent: &str,
+    claims: GrantedClaims,
+) -> Result<RedirectTo> {
+    o.accept_consent_request(
+        consent,
+        strings(&["openid"]),
+        vec![],
+        GrantPath::Interactive { remember: true },
+        json!({}),
+        Map::new(),
+        claims,
+    )
+    .await
+}
+
+async fn start_with_claims(o: &NativeOAuth) -> Started {
+    register(o, "app").await;
+    let json = r#"{"id_token":{"email":null},"userinfo":{"name":null,"given_name":null}}"#;
+    start(
+        o,
+        "app",
+        &format!("&claims={}", crate::web::urlencode(json)),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn accept_consent_stores_granted_names_and_userinfo_claims() {
+    let o = backend().await;
+    let s = start_with_claims(&o).await;
+    let consent = to_consent(&o, &s, "alice", true).await;
+    accept_with_claims(
+        &o,
+        &consent,
+        granted(
+            &["email"],
+            &["name", "given_name"],
+            json!({"name": "Alice"}),
+        ),
+    )
+    .await
+    .unwrap();
+    let id = s.id.clone();
+    let r: Result<(String, String)> = async {
+        Ok(db_interact!(o.db, |c| {
+            oauth_consent_grants::table
+                .find(id)
+                .select((
+                    oauth_consent_grants::granted_claims,
+                    oauth_consent_grants::userinfo_claims,
+                ))
+                .first::<(String, String)>(c)
+        })?)
+    }
+    .await;
+    let (names, values) = r.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&names).unwrap(),
+        json!({"id_token": ["email"], "userinfo": ["name", "given_name"]})
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&values).unwrap(),
+        json!({"name": "Alice"})
+    );
+}
+
+#[tokio::test]
+async fn accept_consent_refuses_a_claim_not_requested() {
+    let o = backend().await;
+    let s = start_with_claims(&o).await;
+    let consent = to_consent(&o, &s, "alice", true).await;
+    let before = flow_state(&o.db, &s.id).await;
+    for claims in [
+        granted(&["name"], &[], json!({})),
+        granted(&[], &["email"], json!({})),
+        granted(&[], &["name"], json!({"email": "alice@example.com"})),
+        granted(&[], &[], json!({"name": "Alice"})),
+    ] {
+        let e = accept_with_claims(&o, &consent, claims.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal(&e),
+            Some(ChallengeError::ClaimNotRequested),
+            "{claims:?}"
+        );
+        assert_eq!(flow_state(&o.db, &s.id).await, before);
+    }
+    assert_eq!(grant_count(&o.db, "alice").await, 0);
 }

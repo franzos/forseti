@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use diesel::prelude::*;
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 
 use super::authorize::{self, AuthorizeQuery};
 use super::challenge::{self, ChallengeError, Resumed};
@@ -14,6 +14,7 @@ use crate::backend::oauth::{GrantPath, LoginAccept, OAuthClient, RedirectTo};
 use crate::config::AppConfig;
 use crate::db::DbPool;
 use crate::db_interact;
+use crate::oauth::claims_request::GrantedClaims;
 use crate::schema::{
     oauth_authorization_codes, oauth_authorize_requests, oauth_consent_grants, oauth_login_sessions,
 };
@@ -178,15 +179,38 @@ pub(super) async fn accept_consent(
     audience: &[&str],
     remember: bool,
 ) -> anyhow::Result<RedirectTo> {
+    accept_consent_with(
+        o,
+        consent,
+        scope,
+        audience,
+        GrantPath::Interactive { remember },
+        json!({"email": "alice@example.com"}),
+        GrantedClaims::default(),
+    )
+    .await
+}
+
+/// [`accept_consent`] on `path` with the ID token `snapshot` and the `claims` granted.
+pub(super) async fn accept_consent_with(
+    o: &NativeOAuth,
+    consent: &str,
+    scope: &[&str],
+    audience: &[&str],
+    path: GrantPath,
+    snapshot: Value,
+    claims: GrantedClaims,
+) -> anyhow::Result<RedirectTo> {
     let mut access = Map::new();
     access.insert("tenant".to_string(), json!("t1"));
     o.accept_consent_request(
         consent,
         scope.iter().map(|s| (*s).to_string()).collect(),
         audience.iter().map(|a| (*a).to_string()).collect(),
-        GrantPath::Interactive { remember },
-        json!({"email": "alice@example.com"}),
+        path,
+        snapshot,
         access,
+        claims,
     )
     .await
 }
@@ -236,6 +260,33 @@ pub(super) async fn code_with(
     let s = start_raw(o, &raw, None).await;
     let consent = to_consent(o, &s, subject, true).await;
     let r = accept_consent(o, &consent, scope, audience, true)
+        .await
+        .unwrap();
+    match resume(o, &s, &r).await.unwrap() {
+        Resumed::Code { code, .. } => (s.id, code),
+        other => panic!("expected a code, got {other:?}"),
+    }
+}
+
+/// A code of `basic` for `alice` with `scope` and the `claims` request, remembered and granted with
+/// the ID token `snapshot` and `granted`. The grant id and the code.
+pub(super) async fn code_with_claims(
+    o: &NativeOAuth,
+    scope: &[&str],
+    claims: &str,
+    snapshot: Value,
+    granted: GrantedClaims,
+) -> (String, String) {
+    let raw = format!(
+        "client_id=basic&redirect_uri={}&response_type=code&scope={}&state=xyz&claims={}",
+        crate::web::urlencode(REDIRECT),
+        scope.join("+"),
+        crate::web::urlencode(claims),
+    );
+    let s = start_raw(o, &raw, None).await;
+    let consent = to_consent(o, &s, "alice", true).await;
+    let path = GrantPath::Interactive { remember: true };
+    let r = accept_consent_with(o, &consent, scope, &[API], path, snapshot, granted)
         .await
         .unwrap();
     match resume(o, &s, &r).await.unwrap() {
@@ -457,6 +508,7 @@ pub(super) async fn accept_auto(o: &NativeOAuth, consent: &str) -> RedirectTo {
         GrantPath::Auto,
         json!({"email": "alice@example.com"}),
         Map::new(),
+        crate::oauth::claims_request::GrantedClaims::default(),
     )
     .await
     .unwrap()
@@ -547,6 +599,8 @@ pub(super) async fn approve_device(
         handled_at: crate::db::rfc3339(now),
         auto_granted: 0,
         tokens_revoked_at: None,
+        granted_claims: "{}".to_string(),
+        userinfo_claims: "{}".to_string(),
     };
     let auth_time = crate::db::rfc3339(now);
     let (_, mut code) = grants::new_code(

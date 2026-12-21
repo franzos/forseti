@@ -5,6 +5,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::oauth::claims_request::{ClaimNames, ClaimsRequest};
+
 /// The per-client token lifespan fields both backends honour, each a Go duration in
 /// [`OAuthClient::extra`].
 pub const LIFESPAN_FIELDS: [&str; 11] = [
@@ -85,6 +87,9 @@ pub struct OidcContext {
     pub max_age: Option<i64>,
     #[serde(default)]
     pub id_token_hint: Option<String>,
+    /// Set by the native server only; a Hydra payload never fills it.
+    #[serde(skip)]
+    pub claims: ClaimsRequest,
 }
 
 /// A pending login challenge.
@@ -143,6 +148,9 @@ pub struct ConsentSession {
     pub handled_at: Option<String>,
     pub remember: Option<bool>,
     pub remember_for: Option<i64>,
+    /// Set by the native server only; a Hydra payload never fills it.
+    #[serde(skip)]
+    pub granted_claims: ClaimNames,
 }
 
 /// Where to send the browser after a challenge is accepted or rejected.

@@ -772,7 +772,7 @@ Sample events:
 - `admin.identity.disabled` / `admin.identity.deleted` — actor + identity_id
 - `admin.session.revoked` — actor + session_id
 - `account.self_deleted` — actor + event_id + webhook_targets count
-- `oauth.consent.granted` / `oauth.consent.denied` — actor + client_id + scope
+- `oauth.consent.granted` / `oauth.consent.denied` — actor + client_id + scope; on the built-in server, a grant that includes claims named through the `claims` request parameter also carries `claims`, the claim names per target (`{"id_token": [...], "userinfo": [...]}`), names only
 - `auth.logout`, `session.revoked`, `sessions.bulk_revoked` — actor
 - `org.invite.created` / `org.invite.accepted` / `org.invite.revoked` — actor + org_id + invitee email + role
 - `org.member.added` / `org.member.removed` / `org.member.role_changed` — actor + identity_id + org_id (+ new role for role_changed)

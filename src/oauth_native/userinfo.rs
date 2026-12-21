@@ -1,6 +1,7 @@
 //! The userinfo endpoint (OIDC Core section 5.3): `sub` and the consent-time ID token claims of
-//! the grant an access token names that the token's scope releases, unless the token was
-//! revoked. Bearer token use and errors follow RFC 6750.
+//! the grant an access token names that the token's scope releases, plus the grant's userinfo
+//! claims from the `claims` request parameter, unless the token was revoked. Bearer token use and
+//! errors follow RFC 6750.
 
 use axum::body::Body;
 use axum::extract::State;
@@ -131,6 +132,18 @@ async fn answer(state: &AppState, token: &str) -> Response {
             return server_error();
         }
     };
+    // OIDC Core 5.5: claims requested for userinfo add to what the scope releases, whatever the scope.
+    match from_json::<serde_json::Map<String, Value>>(&grant.userinfo_claims) {
+        Ok(extra) => {
+            for (name, value) in extra {
+                info.entry(name).or_insert(value);
+            }
+        }
+        Err(e) => {
+            tracing::error!(error = ?e, "oauth grant userinfo claims unreadable");
+            return server_error();
+        }
+    }
     info.insert("sub".to_string(), json!(grant.subject));
     (
         StatusCode::OK,

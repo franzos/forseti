@@ -8,6 +8,7 @@ use crate::backend::oauth::{
     IdTokenClaims, JwkSummary, LoginAccept, LoginRequest, LogoutAccepted, LogoutRequest,
     OAuthClient, OidcDiscovery, RedirectTo,
 };
+use crate::oauth::claims_request::GrantedClaims;
 
 impl OAuthBackend for NativeOAuth {
     async fn get_login_request(&self, challenge: &str) -> Result<LoginRequest> {
@@ -43,6 +44,7 @@ impl OAuthBackend for NativeOAuth {
         path: GrantPath,
         id_token_session: Value,
         access_token_session: Map<String, Value>,
+        claims: GrantedClaims,
     ) -> Result<RedirectTo> {
         challenge::accept_consent(
             self,
@@ -52,6 +54,7 @@ impl OAuthBackend for NativeOAuth {
             path,
             id_token_session,
             access_token_session,
+            claims,
         )
         .await
     }

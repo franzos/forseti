@@ -357,7 +357,7 @@ fn project_consents(sessions: Vec<ConsentSession>) -> Vec<Value> {
         .into_iter()
         .map(|s| {
             let client = s.consent_request.as_ref().and_then(|r| r.client.as_ref());
-            json!({
+            let mut row = json!({
                 "consent_request_id": s.consent_request_id,
                 "client_id": client.and_then(|c| c.client_id.clone()),
                 "client_name": client.and_then(|c| c.client_name.clone()),
@@ -367,7 +367,11 @@ fn project_consents(sessions: Vec<ConsentSession>) -> Vec<Value> {
                 "remember": s.remember,
                 "remember_for": s.remember_for,
                 "login_session_id": s.consent_request.as_ref().and_then(|r| r.login_session_id.clone()),
-            })
+            });
+            if !s.granted_claims.is_empty() {
+                row["claims"] = json!(s.granted_claims);
+            }
+            row
         })
         .collect()
 }
@@ -487,6 +491,7 @@ mod tests {
         VerifiableAddress,
     };
     use crate::backend::oauth::{ConsentRequest, OAuthClient};
+    use crate::oauth::claims_request::ClaimNames;
 
     const SECRET_KEYS: &[&str] = &[
         "verifier",
@@ -857,6 +862,7 @@ mod tests {
             handled_at: Some("2026-05-01T12:00:00Z".to_string()),
             remember: Some(true),
             remember_for: Some(0),
+            granted_claims: ClaimNames::default(),
         };
 
         let nameless_client = OAuthClient {
@@ -923,6 +929,24 @@ mod tests {
     fn export_consents_projection_is_pinned() {
         let out = json!(project_consents(consents_fixture()));
         assert_eq!(pretty(&out), EXPECTED_CONSENTS);
+    }
+
+    #[test]
+    fn export_consents_list_the_granted_claim_names() {
+        let mut sessions = consents_fixture();
+        sessions[0].granted_claims = ClaimNames {
+            id_token: vec!["email".to_string()],
+            userinfo: vec!["name".to_string(), "given_name".to_string()],
+        };
+        let out = project_consents(sessions);
+        assert_eq!(
+            out[0]["claims"],
+            json!({"id_token": ["email"], "userinfo": ["name", "given_name"]})
+        );
+        let mut without = out[0].clone();
+        without.as_object_mut().unwrap().remove("claims");
+        assert_eq!(without, project_consents(consents_fixture())[0]);
+        assert!(out[1..].iter().all(|row| row.get("claims").is_none()));
     }
 
     // The export format is a published contract: adapt the fixtures, never these literals.

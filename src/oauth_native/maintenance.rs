@@ -735,6 +735,7 @@ mod tests {
             ..Default::default()
         };
         let openid = ["openid".to_string()];
+        let claims = crate::oauth::claims_request::ClaimsRequest::default();
         let skip = super::super::grants::consent_skip(
             db,
             "sub",
@@ -742,6 +743,7 @@ mod tests {
             "https://app.example/cb",
             &openid,
             &[],
+            &claims,
             false,
         );
         assert!(skip.await.unwrap());

@@ -17,6 +17,7 @@ use crate::backend::oauth::GrantPath;
 use crate::csrf::CsrfForm;
 use crate::extractors::{Csrf, OptionalSession};
 use crate::locale::LanguageIdentifier;
+use crate::oauth::claims_request::{ClaimNames, ClaimsRequest, GrantedClaims, effective_scope};
 use crate::oauth::continue_nav;
 use crate::oauth_client_metadata;
 use crate::page_chrome::PageChrome;
@@ -50,6 +51,10 @@ struct ConsentScopeView {
     /// template disables the checkbox and emits a hidden duplicate so it's
     /// still POSTed.
     required: bool,
+    /// A covering scope shown for the `claims` names in `claims` only; it posts
+    /// `grant_claim_scope`, never `grant_scope`.
+    claims_only: bool,
+    claims: Vec<String>,
 }
 
 /// One remembered account offered in the consent-screen chooser.
@@ -147,6 +152,8 @@ pub(crate) async fn oauth_consent(
         .clone()
         .unwrap_or_default();
     let subject = req.subject.clone().unwrap_or_default();
+    let claims_request = claims_request_of(&req);
+    let extra_claims = claims_request.extra_names(&requested_scope);
 
     let client_skip_consent = req
         .client
@@ -241,6 +248,8 @@ pub(crate) async fn oauth_consent(
                 consent_locale: locale,
                 login_session_id: req.login_session_id.as_deref(),
                 consent_request_id: req.consent_request_id.as_deref(),
+                claims: &claims_request,
+                granted_claims: extra_claims,
             },
         )
         .await
@@ -311,30 +320,30 @@ pub(crate) async fn oauth_consent(
         &resolved_audience,
     )
     .await;
-    let scopes: Vec<ConsentScopeView> = shown_scope
+    let mut scopes: Vec<ConsentScopeView> = shown_scope
         .iter()
         .map(|s| ConsentScopeView {
             name: s.clone(),
-            description: state
-                .cfg
-                .oauth
-                .scope_descriptions
-                .get(s)
-                .cloned()
-                .or_else(|| {
-                    // Built-in scope: look up the locale-aware description.
-                    // Unknown scopes (no default_scope_description entry) fall through to the raw name.
-                    // Operator-supplied scope_descriptions (above) stay English per spec decision D3.
-                    super::default_scope_description(s)
-                        .map(|_| crate::i18n::lookup(&locale, &format!("consent-scope-{s}")))
-                })
-                .unwrap_or_else(|| s.clone()),
+            description: scope_description(&state, &locale, s),
             // `openid` is mandatory: Hydra rejects the accept if it's missing
             // from `grant_scope`, so the template disables the checkbox and
             // emits a hidden duplicate to keep it in the POST.
             required: s == "openid",
+            claims_only: false,
+            claims: Vec::new(),
         })
         .collect();
+    scopes.extend(
+        claim_rows(&extra_claims)
+            .into_iter()
+            .map(|(scope, claims)| ConsentScopeView {
+                name: scope.to_string(),
+                description: scope_description(&state, &locale, scope),
+                required: false,
+                claims_only: true,
+                claims,
+            }),
+    );
 
     // Subject email for the "Signed in as ..." line, via the admin API; the
     // session was checked against `subject` above.
@@ -442,6 +451,53 @@ pub(crate) async fn oauth_consent(
     })
 }
 
+/// The scope's operator-supplied description, else its translated built-in one, else its name.
+fn scope_description(state: &AppState, locale: &LanguageIdentifier, scope: &str) -> String {
+    state
+        .cfg
+        .oauth
+        .scope_descriptions
+        .get(scope)
+        .cloned()
+        .or_else(|| {
+            // Built-in scope: look up the locale-aware description.
+            // Unknown scopes (no default_scope_description entry) fall through to the raw name.
+            // Operator-supplied scope_descriptions (above) stay English per spec decision D3.
+            super::default_scope_description(scope)
+                .map(|_| crate::i18n::lookup(locale, &format!("consent-scope-{scope}")))
+        })
+        .unwrap_or_else(|| scope.to_string())
+}
+
+/// The request's `claims` parameter; always empty on the Ory build.
+fn claims_request_of(req: &crate::backend::oauth::ConsentRequest) -> ClaimsRequest {
+    req.oidc_context
+        .as_ref()
+        .map(|c| c.claims.clone())
+        .unwrap_or_default()
+}
+
+/// `extra`'s names of either target grouped by covering scope, in [`SCOPE_CLAIMS`] order.
+fn claim_rows(extra: &ClaimNames) -> Vec<(&'static str, Vec<String>)> {
+    SCOPE_CLAIMS
+        .iter()
+        .filter_map(|(scope, names)| {
+            let named: Vec<String> = names
+                .iter()
+                .filter(|n| {
+                    extra
+                        .id_token
+                        .iter()
+                        .chain(&extra.userinfo)
+                        .any(|e| e == *n)
+                })
+                .map(|n| (*n).to_string())
+                .collect();
+            (!named.is_empty()).then_some((*scope, named))
+        })
+        .collect()
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct OAuthConsentForm {
     consent_challenge: String,
@@ -452,6 +508,9 @@ pub(crate) struct OAuthConsentForm {
     /// `Vec` because the field repeats once per granted scope.
     #[serde(default, rename = "grant_scope")]
     grant_scope: Vec<String>,
+    /// The covering scopes of the ticked `claims` rows; only a filter over the stored request.
+    #[serde(default)]
+    grant_claim_scope: Vec<String>,
     remember: Option<String>,
     remember_account: Option<String>,
 }
@@ -586,10 +645,11 @@ pub(crate) async fn oauth_consent_submit(
     // that used Hydra's non-standard `audience=` param instead.
     let request_url = req.request_url.clone().unwrap_or_default();
     let captured_audience = requested_audience.clone();
-    let grant_scope = intersect_requested_scope(
-        form.grant_scope,
-        &req.requested_scope.clone().unwrap_or_default(),
-    );
+    let requested_scope = req.requested_scope.clone().unwrap_or_default();
+    let grant_scope = intersect_requested_scope(form.grant_scope, &requested_scope);
+    let claims_request = claims_request_of(&req);
+    let granted_claims =
+        ticked_claim_names(&claims_request, &requested_scope, &form.grant_claim_scope);
 
     // Re-compute the consent locale from the same inputs the GET handler used
     // so the locale claim fallback is consistent between both code paths.
@@ -621,17 +681,21 @@ pub(crate) async fn oauth_consent_submit(
             consent_locale,
             login_session_id: req.login_session_id.as_deref(),
             consent_request_id: req.consent_request_id.as_deref(),
+            claims: &claims_request,
+            granted_claims,
         },
     )
     .await;
 
-    let (mut redirect, granted_scope, groups_count, groups_truncated) = match outcome {
+    let (mut redirect, granted_scope, granted_names, groups_count, groups_truncated) = match outcome
+    {
         FinalizeOutcome::Granted {
             redirect,
             scope,
+            claims,
             groups_count,
             groups_truncated,
-        } => (redirect, scope, groups_count, groups_truncated),
+        } => (redirect, scope, claims, groups_count, groups_truncated),
         FinalizeOutcome::Rejected { redirect } => return redirect,
     };
 
@@ -654,15 +718,19 @@ pub(crate) async fn oauth_consent_submit(
     }
 
     let actor_email = lookup_identity_email(&state, &subject).await;
+    let mut metadata = audit_metadata!(
+        "scope" => granted_scope.join(" "),
+        "remember" => remember,
+        "groups_count" => groups_count as i64,
+        "groups_truncated" => groups_truncated,
+    );
+    if !granted_names.is_empty() {
+        metadata = metadata.merge(audit_metadata!("claims" => granted_names));
+    }
     let mut ev = AuditEvent::new(action::OAUTH_CONSENT_GRANTED)
         .actor_user(&subject, &actor_email)
         .with_ctx(&actx)
-        .metadata(audit_metadata!(
-            "scope" => granted_scope.join(" "),
-            "remember" => remember,
-            "groups_count" => groups_count as i64,
-            "groups_truncated" => groups_truncated,
-        ));
+        .metadata(metadata);
     if !client_id.is_empty() {
         ev = ev.target(target_kind::OAUTH_CLIENT, client_id.clone());
     }
@@ -773,6 +841,15 @@ fn intersect_requested_scope(granted: Vec<String>, requested: &[String]) -> Vec<
         .into_iter()
         .filter(|s| requested.iter().any(|r| r == s))
         .collect()
+}
+
+/// The stored request's extra claim names whose covering scope the user ticked.
+fn ticked_claim_names(
+    claims: &ClaimsRequest,
+    requested_scope: &[String],
+    ticked: &[String],
+) -> ClaimNames {
+    claims.extra_names(requested_scope).within(ticked)
 }
 
 /// Tear down the Kratos session and restart the OAuth flow with
@@ -1224,6 +1301,7 @@ enum FinalizeOutcome {
         redirect: Response,
         /// The scopes Hydra was told to grant, after downscoping.
         scope: Vec<String>,
+        claims: ClaimNames,
         groups_count: usize,
         groups_truncated: bool,
     },
@@ -1300,6 +1378,10 @@ struct ConsentGrant<'a> {
     /// revoke the grant.
     login_session_id: Option<&'a str>,
     consent_request_id: Option<&'a str>,
+    /// The request's `claims` parameter, for the `value`/`values` of each granted name.
+    claims: &'a ClaimsRequest,
+    /// The names of `claims` granted beyond what `grant_scope` releases.
+    granted_claims: ClaimNames,
 }
 
 /// Build the id_token claims from identity traits + granted scopes, then
@@ -1319,6 +1401,8 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
         consent_locale,
         login_session_id,
         consent_request_id,
+        claims,
+        granted_claims,
     } = grant;
     let user_approved = path.user_approved();
     let client_audience =
@@ -1367,9 +1451,11 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
             "consent: could not register the granted audience on the client; the refresh grant will fail",
         );
     }
+    // What the identity is read for; `release` narrows the result to `grant_scope` and the names.
+    let read_scope = effective_scope(&grant_scope, &granted_claims);
     // Fan out identity + org memberships in parallel; the membership fetch
     // is skipped unless the grant scope consumes it.
-    let needs_org_claims = grant_scope
+    let needs_org_claims = read_scope
         .iter()
         .any(|s| s == "org" || s == "orgs" || s == "groups");
     let identity_fut = state.identity.admin_get_identity(subject);
@@ -1455,7 +1541,7 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
     // granted; skips the DB hit otherwise. With the feature off, `profile`
     // still carries the handle, and nothing else from the row.
     let profiles_enabled = state.cfg.profiles.enabled;
-    let profile_needed = grant_scope
+    let profile_needed = read_scope
         .iter()
         .any(|s| s == "profile" || (profiles_enabled && s == "extended_profile"));
     let profile = if profile_needed {
@@ -1471,7 +1557,7 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
     // the scope is granted and an active org resolved. A failed lookup fails
     // the consent: RPs like Forgejo read `groups: []` as "remove from every
     // group", so an empty claim isn't a safe stand-in.
-    let wants_groups = grant_scope.iter().any(|s| s == "groups");
+    let wants_groups = read_scope.iter().any(|s| s == "groups");
     let (group_slugs, groups_truncated) = match active.as_ref().filter(|_| wants_groups) {
         Some(m) => {
             match crate::orgs::teams::group_slugs_for_identity(&state.db, &m.org_id, subject).await
@@ -1502,9 +1588,9 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
         );
     }
 
-    let id_token_session = build_id_token_claims(
+    let all_claims = build_id_token_claims(
         identity.as_ref(),
-        &grant_scope,
+        &read_scope,
         &memberships,
         active.as_ref(),
         profile.as_ref(),
@@ -1513,9 +1599,12 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
         orgs_truncated,
         &consent_locale,
     );
+    let (id_token_session, granted_claims) =
+        released_for_grant(claims, all_claims, &grant_scope, granted_claims);
 
     let claim_keys = access_token_claim_keys(state, &grant_audience).await;
     let access_token_session = build_access_token_claims(identity.as_ref(), &claim_keys);
+    let granted_names = granted_claims.names.clone();
 
     let accepted = state
         .oauth
@@ -1526,6 +1615,7 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
             path,
             id_token_session,
             access_token_session,
+            granted_claims,
         )
         .await;
     match accepted {
@@ -1547,6 +1637,7 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
             FinalizeOutcome::Granted {
                 redirect: continue_nav::continue_to(&redirect.redirect_to, &consent_locale),
                 scope: grant_scope,
+                claims: granted_names,
                 groups_count: group_slugs.len(),
                 groups_truncated,
             }
@@ -1565,6 +1656,17 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
             }
         }
     }
+}
+
+/// The ID token snapshot out of `all`, and the names with the `/userinfo` values the grant records.
+fn released_for_grant(
+    claims: &ClaimsRequest,
+    all: serde_json::Value,
+    grant_scope: &[String],
+    names: ClaimNames,
+) -> (serde_json::Value, GrantedClaims) {
+    let (id_token, userinfo) = claims.release(all, grant_scope, &names);
+    (id_token, GrantedClaims { names, userinfo })
 }
 
 /// Sort, de-dup, and cap team slugs for the `groups` claim. Returns the final
@@ -1969,6 +2071,251 @@ mod tests {
             .query_pairs()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.into_owned())
+    }
+
+    /// The consent page for `openid email` plus `extra` rows.
+    fn consent_html(extra: &crate::oauth::claims_request::ClaimNames) -> String {
+        let chrome = crate::page_chrome::PageChrome::from_brand_with_admin(
+            crate::config::AppConfig::test_fixture().brand,
+            String::new(),
+            "csrf".to_string(),
+            false,
+            en(),
+        );
+        let mut scopes: Vec<super::ConsentScopeView> = ["openid", "email"]
+            .iter()
+            .map(|s| super::ConsentScopeView {
+                name: (*s).to_string(),
+                description: format!("desc {s}"),
+                required: *s == "openid",
+                claims_only: false,
+                claims: Vec::new(),
+            })
+            .collect();
+        scopes.extend(super::claim_rows(extra).into_iter().map(|(s, claims)| {
+            super::ConsentScopeView {
+                name: s.to_string(),
+                description: format!("desc {s}"),
+                required: false,
+                claims_only: true,
+                claims,
+            }
+        }));
+        let page = super::ConsentTemplate {
+            chrome,
+            consent_intro: "intro".to_string(),
+            client_name: "App".to_string(),
+            subject_email: "a@example.com".to_string(),
+            challenge: "ch".to_string(),
+            scopes,
+            verified: true,
+            org_vouched: false,
+            granted_audience: Vec::new(),
+            client_id: "c".to_string(),
+            has_logo: false,
+            known_accounts: Vec::new(),
+            cimd_host: String::new(),
+            can_remember: true,
+            cimd_client_name: String::new(),
+        };
+        askama::Template::render(&page).unwrap()
+    }
+
+    #[test]
+    fn the_consent_page_shows_claims_rows_and_is_unchanged_without_them() {
+        let plain = consent_html(&Default::default());
+        let list: String = [
+            r#"      <ul class="flex flex-col gap-stack-sm">"#,
+            "        ",
+            r#"          <li class="flex items-start gap-stack-sm">"#,
+            "            ",
+            "            ",
+            r#"              <input type="hidden" name="grant_scope" value="openid">"#,
+            r#"              <input type="checkbox""#,
+            r#"                     id="scope-openid""#,
+            "                     checked",
+            "                     disabled",
+            r#"                     class="mt-0.5 rounded border-outline-variant text-primary focus:ring-primary disabled:opacity-60">"#,
+            r#"              <label for="scope-openid""#,
+            r#"                     class="flex-1 font-body-sm text-body-sm text-on-surface">"#,
+            "                desc openid",
+            r#"                <span class="block font-label-sm text-label-sm text-on-surface-variant""#,
+            r#"                      title="Required for sign-in">Required for sign-in</span>"#,
+            "              </label>",
+            "            ",
+            "          </li>",
+            "        ",
+            r#"          <li class="flex items-start gap-stack-sm">"#,
+            "            ",
+            "            ",
+            r#"              <input type="checkbox""#,
+            r#"                     id="scope-email""#,
+            r#"                     name="grant_scope""#,
+            r#"                     value="email""#,
+            "                     checked",
+            r#"                     class="mt-0.5 rounded border-outline-variant text-primary focus:ring-primary">"#,
+            r#"              <label for="scope-email""#,
+            r#"                     class="flex-1 font-body-sm text-body-sm text-on-surface">desc email</label>"#,
+            "            ",
+            "          </li>",
+            "        ",
+            "      </ul>",
+        ]
+        .join("\n");
+        assert!(plain.contains(&list), "{plain}");
+        assert!(!plain.contains("grant_claim_scope"));
+
+        let extra = crate::oauth::claims_request::ClaimNames {
+            id_token: vec!["name".to_string()],
+            userinfo: vec!["given_name".to_string(), "name".to_string()],
+        };
+        let with = consent_html(&extra);
+        let row = [
+            r#"              <input type="checkbox""#,
+            r#"                     id="claim-scope-profile""#,
+            r#"                     name="grant_claim_scope""#,
+            r#"                     value="profile""#,
+            "                     checked",
+            r#"                     class="mt-0.5 rounded border-outline-variant text-primary focus:ring-primary">"#,
+            r#"              <label for="claim-scope-profile""#,
+            r#"                     class="flex-1 font-body-sm text-body-sm text-on-surface">"#,
+            "                desc profile",
+            r#"                <span class="block font-label-sm text-label-sm text-on-surface-variant">name, given_name</span>"#,
+            "              </label>",
+        ]
+        .join("\n");
+        assert!(with.contains(&row), "{with}");
+        assert_eq!(with.matches("<li ").count(), 3);
+        assert!(!with.contains(
+            r#"name="grant_scope"
+                     value="profile""#
+        ));
+    }
+
+    #[test]
+    fn claim_rows_group_both_targets_by_covering_scope_once() {
+        let extra = crate::oauth::claims_request::ClaimNames {
+            id_token: vec!["email".to_string(), "name".to_string()],
+            userinfo: vec!["groups".to_string(), "name".to_string()],
+        };
+        assert_eq!(
+            super::claim_rows(&extra),
+            vec![
+                ("email", vec!["email".to_string()]),
+                ("profile", vec!["name".to_string()]),
+                ("groups", vec!["groups".to_string()]),
+            ]
+        );
+        assert!(super::claim_rows(&Default::default()).is_empty());
+    }
+
+    /// A request naming `id_token` and `userinfo` claims with null specs.
+    fn claims_request(
+        id_token: &[&str],
+        userinfo: &[&str],
+    ) -> crate::oauth::claims_request::ClaimsRequest {
+        let target = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| ((*n).to_string(), Default::default()))
+                .collect()
+        };
+        crate::oauth::claims_request::ClaimsRequest {
+            id_token: target(id_token),
+            userinfo: target(userinfo),
+        }
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn forged_grant_claim_scope_cannot_widen_the_request() {
+        let request = claims_request(&["sub"], &["email", "name"]);
+        let ticked = |scope: &[&str], ticked: &[&str]| {
+            super::ticked_claim_names(&request, &strings(scope), &strings(ticked))
+        };
+        let all = ticked(
+            &["openid"],
+            &["openid", "email", "profile", "groups", "orgs", "admin"],
+        );
+        assert!(all.id_token.is_empty());
+        assert_eq!(all.userinfo, strings(&["email", "name"]));
+        assert_eq!(
+            ticked(&["openid"], &["email"]).userinfo,
+            strings(&["email"])
+        );
+        assert!(
+            ticked(&["openid"], &["groups", "admin", "sub"])
+                .userinfo
+                .is_empty()
+        );
+        // A requested scope releases its own claims; its name is not an extra one to tick.
+        assert_eq!(
+            ticked(&["openid", "profile"], &["email", "profile"]).userinfo,
+            strings(&["email"])
+        );
+        let none = super::ticked_claim_names(
+            &Default::default(),
+            &strings(&["openid"]),
+            &strings(&["email", "profile"]),
+        );
+        assert_eq!(none, Default::default());
+    }
+
+    #[test]
+    fn auto_grant_records_every_extra_name_and_userinfo_values() {
+        let mut request = claims_request(&["email", "acr"], &["name", "orgs", "website"]);
+        request.userinfo.get_mut("name").unwrap().value = Some(serde_json::json!("Someone Else"));
+        let requested = strings(&["openid"]);
+        let names = request.extra_names(&requested);
+        let all = serde_json::json!({
+            "email": "x@example.com",
+            "email_verified": true,
+            "name": "Jo Doe",
+            "given_name": "Jo",
+            "orgs": [],
+        });
+        let (id_token, granted) = super::released_for_grant(&request, all, &requested, names);
+        assert_eq!(granted.names.id_token, strings(&["email"]));
+        assert_eq!(
+            granted.names.userinfo,
+            strings(&["name", "orgs", "website"])
+        );
+        assert_eq!(
+            serde_json::Value::Object(granted.userinfo),
+            serde_json::json!({"orgs": []})
+        );
+        assert_eq!(id_token, serde_json::json!({"email": "x@example.com"}));
+    }
+
+    #[test]
+    fn a_claims_release_trips_no_debug_assert() {
+        use crate::oauth::claims_request::{ClaimNames, effective_scope};
+        let grant_scope = strings(&["openid"]);
+        let names = ClaimNames {
+            id_token: strings(&["email", "org"]),
+            userinfo: strings(&["name", "bio", "groups", "orgs"]),
+        };
+        let request = claims_request(&["email", "org"], &["name", "bio", "groups", "orgs"]);
+        let read = effective_scope(&grant_scope, &names);
+        let read: Vec<&str> = read.iter().map(String::as_str).collect();
+        let all = full_claims(&read);
+        let (id_token, granted) = super::released_for_grant(&request, all, &grant_scope, names);
+        let keys = |m: &serde_json::Map<String, serde_json::Value>| -> Vec<String> {
+            let mut k: Vec<String> = m.keys().cloned().collect();
+            k.sort();
+            k
+        };
+        assert_eq!(
+            keys(id_token.as_object().unwrap()),
+            strings(&["email", "org"])
+        );
+        assert_eq!(
+            keys(&granted.userinfo),
+            strings(&["bio", "groups", "name", "orgs"])
+        );
     }
 
     #[test]
@@ -3056,6 +3403,16 @@ mod tests {
 
     /// Claim keys for `scope` from an identity, profile and org fixture that fills every claim.
     fn full_claim_keys(scope: &[&str]) -> std::collections::BTreeSet<String> {
+        full_claims(scope)
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// The claims for `scope` from an identity, profile and org fixture that fills every claim.
+    fn full_claims(scope: &[&str]) -> serde_json::Value {
         let identity = Identity {
             id: "id".to_string(),
             traits: Some(serde_json::json!({
@@ -3085,7 +3442,7 @@ mod tests {
         };
         let memberships = sample_memberships(2);
         let scope: Vec<String> = scope.iter().map(|s| (*s).to_string()).collect();
-        let v = build_id_token_claims(
+        build_id_token_claims(
             Some(&identity),
             &scope,
             &memberships,
@@ -3095,8 +3452,7 @@ mod tests {
             true,
             true,
             &en(),
-        );
-        v.as_object().unwrap().keys().cloned().collect()
+        )
     }
 
     #[test]

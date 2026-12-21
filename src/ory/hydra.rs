@@ -18,6 +18,7 @@ use crate::backend::oauth::{
     GrantPath, IdTokenClaims, JwkSummary, LoginAccept, LoginRequest, LogoutAccepted, LogoutRequest,
     OAuthClient, OidcContext, OidcDiscovery, RedirectTo, TokenSet,
 };
+use crate::oauth::claims_request::GrantedClaims;
 use crate::web::urlencode;
 
 fn decode<T: DeserializeOwned>(v: Value) -> Result<T, CallError> {
@@ -578,6 +579,7 @@ impl OAuthBackend for HydraBackend {
         path: GrantPath,
         id_token_session: Value,
         access_token_session: Map<String, Value>,
+        _claims: GrantedClaims,
     ) -> Result<RedirectTo> {
         let body = AcceptConsentBody {
             grant_access_token_audience: grant_audience,

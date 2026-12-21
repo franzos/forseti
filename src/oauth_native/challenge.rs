@@ -4,6 +4,8 @@
 //! Every transition is a conditional `UPDATE ... WHERE state = <expected>`; its row count decides
 //! the outcome, so of two concurrent accepts or resumes exactly one wins on either backend.
 
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
@@ -21,6 +23,7 @@ use crate::backend::oauth::{
     ChallengeGone, ConsentRequest, GrantPath, LoginAccept, LoginRequest, OidcContext, RedirectTo,
 };
 use crate::db::{DbPool, rfc3339};
+use crate::oauth::claims_request::{ClaimSpec, ClaimsRequest, GrantedClaims};
 use crate::schema::{
     oauth_authorization_codes, oauth_authorize_requests, oauth_consent_grants, oauth_device_codes,
     oauth_login_sessions,
@@ -72,6 +75,8 @@ pub(crate) enum ChallengeError {
     ScopeNotRequested,
     OpenidRequired,
     AudienceTooLarge,
+    /// A granted claim name the request's `claims` parameter does not name for that target.
+    ClaimNotRequested,
     /// A device request accepted without the consent screen.
     ConsentRequired,
 }
@@ -89,6 +94,7 @@ impl std::fmt::Display for ChallengeError {
             Self::ScopeNotRequested => "granted scope was not requested",
             Self::OpenidRequired => "requested openid scope was not granted",
             Self::AudienceTooLarge => "granted audience exceeds 20 entries",
+            Self::ClaimNotRequested => "granted claim was not requested",
             Self::ConsentRequired => "a device authorization needs the user's consent",
         })
     }
@@ -173,6 +179,7 @@ impl FlowRow {
             prompt: s.prompt,
             max_age: s.max_age,
             id_token_hint: s.id_token_hint,
+            claims: s.claims,
         })
     }
 }
@@ -188,6 +195,8 @@ struct StoredOidcContext {
     max_age: Option<i64>,
     #[serde(default)]
     id_token_hint: Option<String>,
+    #[serde(default)]
+    claims: ClaimsRequest,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -347,6 +356,7 @@ pub(super) async fn create(
             prompt: oidc.prompt,
             max_age: oidc.max_age,
             id_token_hint: oidc.id_token_hint,
+            claims: oidc.claims,
         })?,
         session_id: remembered.map_or_else(|| uuid::Uuid::new_v4().to_string(), |s| s.sid.clone()),
         skip_login: i32::from(remembered.is_some()),
@@ -403,6 +413,7 @@ pub(super) async fn accept_user_code(oauth: &NativeOAuth, user_code: &str) -> Re
             prompt: Vec::new(),
             max_age: None,
             id_token_hint: None,
+            claims: ClaimsRequest::default(),
         })?,
         session_id: uuid::Uuid::new_v4().to_string(),
         skip_login: 0,
@@ -572,17 +583,32 @@ pub(super) async fn accept_login(
     } else {
         auth_time.min(now)
     };
-    let hint = row.oidc_context()?.id_token_hint;
-    if !matches_hint(oauth, hint.as_deref(), &row.client_id, subject).await {
-        let by = Lookup::Login(token_hash(challenge));
-        return reject(
-            oauth,
-            by,
-            LOGIN,
+    let OidcContext {
+        id_token_hint,
+        claims,
+        ..
+    } = row.oidc_context()?;
+    let refusal = if !matches_hint(oauth, id_token_hint.as_deref(), &row.client_id, subject).await {
+        Some((
             "login_required",
             "The signed-in user is not the one id_token_hint names.",
-        )
-        .await;
+        ))
+    } else if !claims.admits_sub(subject) {
+        Some((
+            "login_required",
+            "The signed-in user is not the one the claims parameter names.",
+        ))
+    } else if !claims.admits_acr(acr.as_deref()) {
+        Some((
+            "access_denied",
+            "The required authentication context could not be met.",
+        ))
+    } else {
+        None
+    };
+    if let Some((error, description)) = refusal {
+        let by = Lookup::Login(token_hash(challenge));
+        return reject(oauth, by, LOGIN, error, description).await;
     }
     let window = sessions::remember_window(remember_for);
     let amr_json = to_json(&amr)?;
@@ -766,6 +792,26 @@ fn checked_grant(
     Ok((scope, audience))
 }
 
+/// Each granted name, and each userinfo value, within what the request names for its target.
+fn checked_claims(
+    requested: &ClaimsRequest,
+    granted: &GrantedClaims,
+) -> Result<(), ChallengeError> {
+    let names = &granted.names;
+    let within = |list: &[String], target: &BTreeMap<String, ClaimSpec>| {
+        list.iter().all(|n| target.contains_key(n))
+    };
+    if within(&names.id_token, &requested.id_token)
+        && within(&names.userinfo, &requested.userinfo)
+        && granted.userinfo.keys().all(|k| names.userinfo.contains(k))
+    {
+        Ok(())
+    } else {
+        Err(ChallengeError::ClaimNotRequested)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn accept_consent(
     oauth: &NativeOAuth,
     challenge: &str,
@@ -774,6 +820,7 @@ pub(super) async fn accept_consent(
     path: GrantPath,
     id_token_session: Value,
     access_token_session: Map<String, Value>,
+    claims: GrantedClaims,
 ) -> Result<RedirectTo> {
     let db = &oauth.db;
     let row = pending(db, Lookup::Consent(token_hash(challenge)), CONSENT).await?;
@@ -783,6 +830,7 @@ pub(super) async fn accept_consent(
     let flow_id = row.id.clone();
     let requested: Vec<String> = from_json(&row.requested_scope)?;
     let (scope, audience) = checked_grant(&requested, grant_scope, grant_audience)?;
+    checked_claims(&row.oidc_context()?.claims, &claims)?;
     let remember = path.remember();
     let skipped = row.skip_consent.unwrap_or(0);
     // An automatic accept of a request reported as skipped builds on an earlier grant.
@@ -802,6 +850,8 @@ pub(super) async fn accept_consent(
         handled_at: now.clone(),
         auto_granted: i32::from(auto_granted),
         tokens_revoked_at: None,
+        granted_claims: to_json(&claims.names)?,
+        userinfo_claims: to_json(&claims.userinfo)?,
     };
     let result = to_json(&ConsentResult {
         grant_scope: scope,
@@ -909,7 +959,8 @@ async fn to_consent(db: &DbPool, row: FlowRow, verifier_hash: String) -> Result<
         .ok_or(ChallengeError::Unknown)?;
     let login: LoginResult = from_json(row.login_result.as_deref().unwrap_or("null"))?;
     let subject = row.subject.clone().ok_or(ChallengeError::EmptySubject)?;
-    let prompt_consent = row.oidc_context()?.prompt.iter().any(|p| p == "consent");
+    let oidc = row.oidc_context()?;
+    let prompt_consent = oidc.prompt.iter().any(|p| p == "consent");
     let mut required_audience: Vec<String> = from_json(&row.requested_audience)?;
     required_audience.extend(from_json::<Vec<String>>(&row.requested_resource)?);
     let skip = !row.is_device()
@@ -920,6 +971,7 @@ async fn to_consent(db: &DbPool, row: FlowRow, verifier_hash: String) -> Result<
             &row.redirect_uri,
             &from_json::<Vec<String>>(&row.requested_scope)?,
             &required_audience,
+            &oidc.claims,
             prompt_consent,
         )
         .await?;

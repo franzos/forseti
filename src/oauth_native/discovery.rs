@@ -47,6 +47,7 @@ pub(crate) fn document(
         "jwks_uri": format!("{issuer}/.well-known/jwks.json"),
         "scopes_supported": scopes,
         "claims_supported": SUPPORTED_CLAIMS,
+        "claims_parameter_supported": true,
         "response_types_supported": ["code"],
         "response_modes_supported": ["query", "form_post"],
         "grant_types_supported": [
@@ -117,6 +118,7 @@ mod tests {
                     "website", "preferred_username", "locale", "updated_at", "org", "orgs",
                     "groups", "bio", "pronouns", "links"
                 ],
+                "claims_parameter_supported": true,
                 "response_types_supported": ["code"],
                 "response_modes_supported": ["query", "form_post"],
                 "grant_types_supported": [

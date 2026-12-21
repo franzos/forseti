@@ -3,6 +3,9 @@ use tower::ServiceExt;
 
 use super::*;
 use crate::backend::OAuthBackend;
+use crate::backend::oauth::GrantPath;
+use crate::oauth::claims_request::{ClaimNames, GrantedClaims};
+use crate::oauth_native::challenge::Resumed;
 use crate::oauth_native::jwt;
 use crate::oauth_native::test_support::*;
 
@@ -28,17 +31,35 @@ async fn send(app: &axum::Router, req: Request<Body>) -> Answer {
 /// The token response for a fresh code of `basic` with `scope`, and the grant id.
 async fn tokens(app: &axum::Router, state: &AppState, scope: &[&str]) -> (Value, String) {
     let (grant_id, code) = code_with(&state.oauth, "basic", "alice", scope, &[API], "").await;
-    let body = token_request(
+    (redeem(app, &code).await, grant_id)
+}
+
+/// The token response for `code` of `basic`.
+async fn redeem(app: &axum::Router, code: &str) -> Value {
+    token_request(
         app,
         &[
             ("grant_type", "authorization_code"),
-            ("code", code.as_str()),
+            ("code", code),
             ("redirect_uri", REDIRECT),
             ("client_id", "basic"),
         ],
     )
-    .await;
-    (body, grant_id)
+    .await
+}
+
+/// `values` granted as userinfo claims of the `claims` parameter.
+fn userinfo_grant(values: Value) -> GrantedClaims {
+    let Value::Object(userinfo) = values else {
+        panic!("not an object: {values}");
+    };
+    GrantedClaims {
+        names: ClaimNames {
+            id_token: vec![],
+            userinfo: userinfo.keys().cloned().collect(),
+        },
+        userinfo,
+    }
 }
 
 /// A successful token endpoint response for `pairs`, authenticated as `basic`.
@@ -154,6 +175,111 @@ async fn a_narrowed_token_gets_only_the_claims_of_its_scope() {
     // The grant snapshot holds `email`; a code for `openid` alone still releases only `sub`.
     let (t, _) = tokens(&app, &state, &["openid"]).await;
     let a = send(&app, get_with(t["access_token"].as_str().unwrap())).await;
+    assert_eq!(a.body, json!({"sub": "alice"}));
+}
+
+#[tokio::test]
+async fn userinfo_adds_the_stored_userinfo_claims() {
+    let (app, state) = token_app().await;
+    let granted = userinfo_grant(json!({"name": "Alice", "email": "stale@example.com"}));
+    let (_, code) = code_with_claims(
+        &state.oauth,
+        &["openid", "email"],
+        r#"{"userinfo":{"name":null,"email":null}}"#,
+        json!({"email": "alice@example.com"}),
+        granted.clone(),
+    )
+    .await;
+    let t = redeem(&app, &code).await;
+    let a = send(&app, get_with(t["access_token"].as_str().unwrap())).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert_eq!(
+        a.body,
+        json!({"sub": "alice", "email": "alice@example.com", "name": "Alice"})
+    );
+
+    // A consent skipped on that remembered grant stores the values again for its own tokens.
+    let raw = format!(
+        "client_id=basic&redirect_uri={}&response_type=code&scope=openid&state=xyz&claims={}",
+        crate::web::urlencode(REDIRECT),
+        crate::web::urlencode(r#"{"userinfo":{"name":null}}"#),
+    );
+    let o = &state.oauth;
+    let s = start_raw(o, &raw, None).await;
+    let consent = to_consent(o, &s, "alice", true).await;
+    assert_eq!(
+        o.get_consent_request(&consent).await.unwrap().skip,
+        Some(true)
+    );
+    let granted = userinfo_grant(json!({"name": "Alice"}));
+    let r = accept_consent_with(
+        o,
+        &consent,
+        &["openid"],
+        &[API],
+        GrantPath::Auto,
+        json!({}),
+        granted,
+    )
+    .await
+    .unwrap();
+    let code = match resume(o, &s, &r).await.unwrap() {
+        Resumed::Code { code, .. } => code,
+        other => panic!("expected a code, got {other:?}"),
+    };
+    let t = redeem(&app, &code).await;
+    let a = send(&app, get_with(t["access_token"].as_str().unwrap())).await;
+    assert_eq!(a.body, json!({"sub": "alice", "name": "Alice"}));
+}
+
+#[tokio::test]
+async fn userinfo_claims_survive_a_narrowing_refresh() {
+    let (app, state) = token_app().await;
+    let (_, code) = code_with_claims(
+        &state.oauth,
+        OFFLINE,
+        r#"{"userinfo":{"name":null}}"#,
+        json!({"email": "alice@example.com"}),
+        userinfo_grant(json!({"name": "Alice"})),
+    )
+    .await;
+    let t = redeem(&app, &code).await;
+    let refreshed = token_request(
+        &app,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", t["refresh_token"].as_str().unwrap()),
+            ("scope", "openid"),
+        ],
+    )
+    .await;
+    assert_eq!(refreshed["scope"], "openid");
+    let a = send(&app, get_with(refreshed["access_token"].as_str().unwrap())).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert_eq!(a.body, json!({"sub": "alice", "name": "Alice"}));
+}
+
+#[tokio::test]
+async fn id_token_only_claims_stay_out_of_userinfo() {
+    let (app, state) = token_app().await;
+    let granted = GrantedClaims {
+        names: ClaimNames {
+            id_token: vec!["name".to_string()],
+            userinfo: vec![],
+        },
+        ..GrantedClaims::default()
+    };
+    let (_, code) = code_with_claims(
+        &state.oauth,
+        &["openid"],
+        r#"{"id_token":{"name":null}}"#,
+        json!({"name": "Alice"}),
+        granted,
+    )
+    .await;
+    let t = redeem(&app, &code).await;
+    let a = send(&app, get_with(t["access_token"].as_str().unwrap())).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
     assert_eq!(a.body, json!({"sub": "alice"}));
 }
 

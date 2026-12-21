@@ -1,0 +1,1571 @@
+{
+  "alias": "forseti-native",
+  "description": "Forseti, native identity and native OAuth. The client key in this file is published and test-only.",
+  "server": {
+    "discoveryUrl": "https://localhost:3443/.well-known/openid-configuration",
+    "login_hint": "conformance@example.com",
+    "allow_unexpected_metadata_fields": [
+      "idp_hints_supported"
+    ]
+  },
+  "client": {
+    "client_id": "conformance-a",
+    "client_secret": "secret-conformance-a",
+    "jwks": {
+      "keys": [
+        {
+          "alg": "RS256",
+          "d": "DnqeSbCDlydMZeRqimMEc9G85jIUHeKml69hUxTkkm4hFr2GwzO8Mz1pMMlftv_QqhpSvKslDO5ftKUAxUi09CnueiVquZeWvLKH6M2-ylKunF9XLIaUJOI3Rbtgzelaadx0K-CChq57S2XhE-u1IlgvJyf52y6aqNR0Di-4L5Up4-kgx6eTkv7P8MQOndG1UdhRpLdqaLEqB9Mvcck771jmM1p0tW17MkpgYaad4Pa6ezwGq8WjwB3Z-ad4hTJSZM45JMdRHPwzkBGlVwJu7l6AXP4noEZTTV1MIwIkrWZwjER6W__BW9VbI2kSWizphKfg3VqRPMIujcnY4eYvgQ",
+          "dp": "yEOpn0yAOwbJBMuDIQZAeWi3IcN3i471m4EGGEc7fC8YznuCy6Rk30MN7OVsNv6q3L8XLLJVW90WY5vVc0d13tZfJcmEbtFFzdQS_IqOpJTgJGh0vooM4alrjjYxaK5n2a0H7ggIEfgnYTEao251goMWN2atdxLYhZChFanVS7c",
+          "dq": "WTAe8vSy4FbQkvIAg0-wsuOj51E370_EHYfaaOQYJxlkLTcbBig1lX7GG9FfoqXDY-u4m-3F-P1xxdN2jVi-k1ozQqjiDOn0CYw4XLaa_DBIUdVEavFJUr0lhVV0DXeVBWElKIaqkvgpiSz_DijLD24ptaw6Z9td70KG7fm2baE",
+          "e": "AQAB",
+          "kid": "forseti-conformance-test-only",
+          "kty": "RSA",
+          "n": "sAzD4q-aiLvez071NY3EGcBj7VVRBn7uKF6ooWZJ3uGs1FVfgBI1t1BJoI-mWLLyUUOUCusWtNXCZj5hkbDiTytYoUoKBZ6OHqWxUOpq9nnSjK3PvQUQ-lFRyNdek7fSjp9NDZ20KLQyPo9Ew4c4zpKL_Ci0QJ2VA3j3Gev5gexEUOuQp-wA3kU8cR3OnQl3GtlqH4I-TRi1wmGySvpOwozp5kQ5nH1Vm5sMBUSXHfBhwG2a_fnK1BsMsPqKJ6VNSue-pndgOn0ygyuzlEEs6o3KAmuiAnAplXf_yFuh7aq2FV9mvFvEMimlASyFf5HxvwkoLxslK4hMKwv45rUD5w",
+          "p": "543eDuxPeGRbYEM9yu_zWi1pUEGoZwq0cgtqeTOuaUX4Os5rR_5y2minHEZfReWa2tC-UxVZimRpfZm5WUzIAE7nPJnXmMvp-TTlftNulS2PrinkKi2_5DTwXeEBi0idPzsD8EzqoeZOo2-5WKHgMvwo5QbmjrIjXbfY5b2cmUc",
+          "q": "wqLNc0HRAS6pmhXwAIwb8sXYC5GeOmyuzEOvKOV9NbnnujHwTv-usMjeV3lo_ysBrTgjdYOKhYGSHNcph6UPSQlFeUM40HET0LVIIks8IVd5d4kv88X3oQ7PLyPxVCAbhn4q5IHFCpFzIpaqF1a_V-gkG8W6Hd40_mjr5RohkGE",
+          "qi": "fdMIv8lnwFhmRKcCYYFgB9n8P87eDijCprMQyfXIkzbF5NqhiyHEFDIBMD3r-ArgYd_JX52FvJoBgkkablIBv7xqaw2Y2pGH7m6ec0KXnogSAu7jJmzqY252lmssUJDQJ-pHdSYDB8WlM8QscbPU6Ws1ureXY6-mbvopK5JddK8",
+          "use": "sig"
+        }
+      ]
+    }
+  },
+  "client2": {
+    "client_id": "conformance-b",
+    "client_secret": "secret-conformance-b",
+    "jwks": {
+      "keys": [
+        {
+          "alg": "RS256",
+          "d": "DnqeSbCDlydMZeRqimMEc9G85jIUHeKml69hUxTkkm4hFr2GwzO8Mz1pMMlftv_QqhpSvKslDO5ftKUAxUi09CnueiVquZeWvLKH6M2-ylKunF9XLIaUJOI3Rbtgzelaadx0K-CChq57S2XhE-u1IlgvJyf52y6aqNR0Di-4L5Up4-kgx6eTkv7P8MQOndG1UdhRpLdqaLEqB9Mvcck771jmM1p0tW17MkpgYaad4Pa6ezwGq8WjwB3Z-ad4hTJSZM45JMdRHPwzkBGlVwJu7l6AXP4noEZTTV1MIwIkrWZwjER6W__BW9VbI2kSWizphKfg3VqRPMIujcnY4eYvgQ",
+          "dp": "yEOpn0yAOwbJBMuDIQZAeWi3IcN3i471m4EGGEc7fC8YznuCy6Rk30MN7OVsNv6q3L8XLLJVW90WY5vVc0d13tZfJcmEbtFFzdQS_IqOpJTgJGh0vooM4alrjjYxaK5n2a0H7ggIEfgnYTEao251goMWN2atdxLYhZChFanVS7c",
+          "dq": "WTAe8vSy4FbQkvIAg0-wsuOj51E370_EHYfaaOQYJxlkLTcbBig1lX7GG9FfoqXDY-u4m-3F-P1xxdN2jVi-k1ozQqjiDOn0CYw4XLaa_DBIUdVEavFJUr0lhVV0DXeVBWElKIaqkvgpiSz_DijLD24ptaw6Z9td70KG7fm2baE",
+          "e": "AQAB",
+          "kid": "forseti-conformance-test-only",
+          "kty": "RSA",
+          "n": "sAzD4q-aiLvez071NY3EGcBj7VVRBn7uKF6ooWZJ3uGs1FVfgBI1t1BJoI-mWLLyUUOUCusWtNXCZj5hkbDiTytYoUoKBZ6OHqWxUOpq9nnSjK3PvQUQ-lFRyNdek7fSjp9NDZ20KLQyPo9Ew4c4zpKL_Ci0QJ2VA3j3Gev5gexEUOuQp-wA3kU8cR3OnQl3GtlqH4I-TRi1wmGySvpOwozp5kQ5nH1Vm5sMBUSXHfBhwG2a_fnK1BsMsPqKJ6VNSue-pndgOn0ygyuzlEEs6o3KAmuiAnAplXf_yFuh7aq2FV9mvFvEMimlASyFf5HxvwkoLxslK4hMKwv45rUD5w",
+          "p": "543eDuxPeGRbYEM9yu_zWi1pUEGoZwq0cgtqeTOuaUX4Os5rR_5y2minHEZfReWa2tC-UxVZimRpfZm5WUzIAE7nPJnXmMvp-TTlftNulS2PrinkKi2_5DTwXeEBi0idPzsD8EzqoeZOo2-5WKHgMvwo5QbmjrIjXbfY5b2cmUc",
+          "q": "wqLNc0HRAS6pmhXwAIwb8sXYC5GeOmyuzEOvKOV9NbnnujHwTv-usMjeV3lo_ysBrTgjdYOKhYGSHNcph6UPSQlFeUM40HET0LVIIks8IVd5d4kv88X3oQ7PLyPxVCAbhn4q5IHFCpFzIpaqF1a_V-gkG8W6Hd40_mjr5RohkGE",
+          "qi": "fdMIv8lnwFhmRKcCYYFgB9n8P87eDijCprMQyfXIkzbF5NqhiyHEFDIBMD3r-ArgYd_JX52FvJoBgkkablIBv7xqaw2Y2pGH7m6ec0KXnogSAu7jJmzqY252lmssUJDQJ-pHdSYDB8WlM8QscbPU6Ws1ureXY6-mbvopK5JddK8",
+          "use": "sig"
+        }
+      ]
+    }
+  },
+  "client_secret_post": {
+    "client_id": "conformance-c",
+    "client_secret": "secret-conformance-c"
+  },
+  "browser": [
+    {
+      "match": "https://localhost:3443/oauth2/authorize*",
+      "tasks": [
+        {
+          "task": "Login",
+          "optional": true,
+          "match": "https://localhost:3443/login*",
+          "commands": [
+            [
+              "wait",
+              "xpath",
+              "//*",
+              10,
+              "[A-Za-z]",
+              "update-image-placeholder-optional"
+            ],
+            [
+              "text",
+              "css",
+              "input[name='identifier']:not([type='hidden'])",
+              "conformance@example.com",
+              "optional"
+            ],
+            [
+              "text",
+              "name",
+              "password",
+              "Conformance-Pass-2026!",
+              "optional"
+            ],
+            [
+              "click",
+              "css",
+              "button[name='method'][value='password']"
+            ]
+          ]
+        },
+        {
+          "task": "Skip username onboarding",
+          "optional": true,
+          "match": "https://localhost:3443/onboarding/username*",
+          "commands": [
+            [
+              "click",
+              "css",
+              "a[class*='hover:underline']"
+            ]
+          ]
+        },
+        {
+          "task": "Consent",
+          "optional": true,
+          "match": "https://localhost:3443/oauth/consent*",
+          "commands": [
+            [
+              "click",
+              "css",
+              "input[name='remember']",
+              "optional"
+            ],
+            [
+              "click",
+              "css",
+              "button[name='decision'][value='accept']",
+              "optional"
+            ]
+          ]
+        },
+        {
+          "task": "Continue",
+          "optional": true,
+          "match": "https://localhost:3443/oauth/*",
+          "commands": [
+            [
+              "click",
+              "css",
+              "a[href*='/oauth2/auth/resume/']",
+              "optional"
+            ]
+          ]
+        },
+        {
+          "task": "Verify Complete",
+          "match": "*/test/a/forseti-native/callback*",
+          "commands": [
+            [
+              "wait",
+              "id",
+              "submission_complete",
+              10
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "match": "https://localhost:3443/oauth2/sessions/logout*",
+      "tasks": [
+        {
+          "task": "Confirm logout",
+          "optional": true,
+          "match": "https://localhost:3443/oauth/logout*",
+          "commands": [
+            [
+              "click",
+              "css",
+              "form[action='/oauth/logout'] button[type='submit']"
+            ]
+          ]
+        },
+        {
+          "task": "Verify Complete",
+          "match": "*/test/a/forseti-native/post_logout_redirect*"
+        }
+      ]
+    }
+  ],
+  "override": {
+    "oidcc-ensure-registered-redirect-uri": {
+      "browser": [
+        {
+          "match": "https://localhost:3443/oauth2/authorize*",
+          "tasks": [
+            {
+              "task": "Login",
+              "optional": true,
+              "match": "https://localhost:3443/login*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder-optional"
+                ],
+                [
+                  "text",
+                  "css",
+                  "input[name='identifier']:not([type='hidden'])",
+                  "conformance@example.com",
+                  "optional"
+                ],
+                [
+                  "text",
+                  "name",
+                  "password",
+                  "Conformance-Pass-2026!",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='method'][value='password']"
+                ]
+              ]
+            },
+            {
+              "task": "Skip username onboarding",
+              "optional": true,
+              "match": "https://localhost:3443/onboarding/username*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[class*='hover:underline']"
+                ]
+              ]
+            },
+            {
+              "task": "Consent",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/consent*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "input[name='remember']",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='decision'][value='accept']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Expect error page",
+              "match": "https://localhost:3443/error*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder"
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "oidcc-ensure-redirect-uri-in-authorization-request": {
+      "browser": [
+        {
+          "match": "https://localhost:3443/oauth2/authorize*",
+          "tasks": [
+            {
+              "task": "Login",
+              "optional": true,
+              "match": "https://localhost:3443/login*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder-optional"
+                ],
+                [
+                  "text",
+                  "css",
+                  "input[name='identifier']:not([type='hidden'])",
+                  "conformance@example.com",
+                  "optional"
+                ],
+                [
+                  "text",
+                  "name",
+                  "password",
+                  "Conformance-Pass-2026!",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='method'][value='password']"
+                ]
+              ]
+            },
+            {
+              "task": "Skip username onboarding",
+              "optional": true,
+              "match": "https://localhost:3443/onboarding/username*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[class*='hover:underline']"
+                ]
+              ]
+            },
+            {
+              "task": "Consent",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/consent*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "input[name='remember']",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='decision'][value='accept']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Expect error page",
+              "match": "https://localhost:3443/error*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder"
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "oidcc-redirect-uri-query-added": {
+      "browser": [
+        {
+          "match": "https://localhost:3443/oauth2/authorize*",
+          "tasks": [
+            {
+              "task": "Login",
+              "optional": true,
+              "match": "https://localhost:3443/login*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder-optional"
+                ],
+                [
+                  "text",
+                  "css",
+                  "input[name='identifier']:not([type='hidden'])",
+                  "conformance@example.com",
+                  "optional"
+                ],
+                [
+                  "text",
+                  "name",
+                  "password",
+                  "Conformance-Pass-2026!",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='method'][value='password']"
+                ]
+              ]
+            },
+            {
+              "task": "Skip username onboarding",
+              "optional": true,
+              "match": "https://localhost:3443/onboarding/username*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[class*='hover:underline']"
+                ]
+              ]
+            },
+            {
+              "task": "Consent",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/consent*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "input[name='remember']",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='decision'][value='accept']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Expect error page",
+              "match": "https://localhost:3443/error*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder"
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "oidcc-redirect-uri-query-mismatch": {
+      "browser": [
+        {
+          "match": "https://localhost:3443/oauth2/authorize*",
+          "tasks": [
+            {
+              "task": "Login",
+              "optional": true,
+              "match": "https://localhost:3443/login*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder-optional"
+                ],
+                [
+                  "text",
+                  "css",
+                  "input[name='identifier']:not([type='hidden'])",
+                  "conformance@example.com",
+                  "optional"
+                ],
+                [
+                  "text",
+                  "name",
+                  "password",
+                  "Conformance-Pass-2026!",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='method'][value='password']"
+                ]
+              ]
+            },
+            {
+              "task": "Skip username onboarding",
+              "optional": true,
+              "match": "https://localhost:3443/onboarding/username*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[class*='hover:underline']"
+                ]
+              ]
+            },
+            {
+              "task": "Consent",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/consent*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "input[name='remember']",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='decision'][value='accept']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Expect error page",
+              "match": "https://localhost:3443/error*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder"
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "oidcc-rp-initiated-logout-bad-id-token-hint": {
+      "browser": [
+        {
+          "match": "https://localhost:3443/oauth2/authorize*",
+          "tasks": [
+            {
+              "task": "Login",
+              "optional": true,
+              "match": "https://localhost:3443/login*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder-optional"
+                ],
+                [
+                  "text",
+                  "css",
+                  "input[name='identifier']:not([type='hidden'])",
+                  "conformance@example.com",
+                  "optional"
+                ],
+                [
+                  "text",
+                  "name",
+                  "password",
+                  "Conformance-Pass-2026!",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='method'][value='password']"
+                ]
+              ]
+            },
+            {
+              "task": "Skip username onboarding",
+              "optional": true,
+              "match": "https://localhost:3443/onboarding/username*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[class*='hover:underline']"
+                ]
+              ]
+            },
+            {
+              "task": "Consent",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/consent*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "input[name='remember']",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='decision'][value='accept']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Continue",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[href*='/oauth2/auth/resume/']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Verify Complete",
+              "match": "*/test/a/forseti-native/callback*",
+              "commands": [
+                [
+                  "wait",
+                  "id",
+                  "submission_complete",
+                  10
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "match": "https://localhost:3443/oauth2/sessions/logout*",
+          "tasks": [
+            {
+              "task": "Confirm logout",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/logout*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "form[action='/oauth/logout'] button[type='submit']"
+                ]
+              ]
+            },
+            {
+              "task": "Expect OP page after logout",
+              "match": "https://localhost:3443/*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder"
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "oidcc-rp-initiated-logout-bad-post-logout-redirect-uri": {
+      "browser": [
+        {
+          "match": "https://localhost:3443/oauth2/authorize*",
+          "tasks": [
+            {
+              "task": "Login",
+              "optional": true,
+              "match": "https://localhost:3443/login*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder-optional"
+                ],
+                [
+                  "text",
+                  "css",
+                  "input[name='identifier']:not([type='hidden'])",
+                  "conformance@example.com",
+                  "optional"
+                ],
+                [
+                  "text",
+                  "name",
+                  "password",
+                  "Conformance-Pass-2026!",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='method'][value='password']"
+                ]
+              ]
+            },
+            {
+              "task": "Skip username onboarding",
+              "optional": true,
+              "match": "https://localhost:3443/onboarding/username*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[class*='hover:underline']"
+                ]
+              ]
+            },
+            {
+              "task": "Consent",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/consent*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "input[name='remember']",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='decision'][value='accept']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Continue",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[href*='/oauth2/auth/resume/']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Verify Complete",
+              "match": "*/test/a/forseti-native/callback*",
+              "commands": [
+                [
+                  "wait",
+                  "id",
+                  "submission_complete",
+                  10
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "match": "https://localhost:3443/oauth2/sessions/logout*",
+          "tasks": [
+            {
+              "task": "Confirm logout",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/logout*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "form[action='/oauth/logout'] button[type='submit']"
+                ]
+              ]
+            },
+            {
+              "task": "Expect OP page after logout",
+              "match": "https://localhost:3443/*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder"
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "oidcc-rp-initiated-logout-modified-id-token-hint": {
+      "browser": [
+        {
+          "match": "https://localhost:3443/oauth2/authorize*",
+          "tasks": [
+            {
+              "task": "Login",
+              "optional": true,
+              "match": "https://localhost:3443/login*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder-optional"
+                ],
+                [
+                  "text",
+                  "css",
+                  "input[name='identifier']:not([type='hidden'])",
+                  "conformance@example.com",
+                  "optional"
+                ],
+                [
+                  "text",
+                  "name",
+                  "password",
+                  "Conformance-Pass-2026!",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='method'][value='password']"
+                ]
+              ]
+            },
+            {
+              "task": "Skip username onboarding",
+              "optional": true,
+              "match": "https://localhost:3443/onboarding/username*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[class*='hover:underline']"
+                ]
+              ]
+            },
+            {
+              "task": "Consent",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/consent*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "input[name='remember']",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='decision'][value='accept']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Continue",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[href*='/oauth2/auth/resume/']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Verify Complete",
+              "match": "*/test/a/forseti-native/callback*",
+              "commands": [
+                [
+                  "wait",
+                  "id",
+                  "submission_complete",
+                  10
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "match": "https://localhost:3443/oauth2/sessions/logout*",
+          "tasks": [
+            {
+              "task": "Confirm logout",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/logout*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "form[action='/oauth/logout'] button[type='submit']"
+                ]
+              ]
+            },
+            {
+              "task": "Expect OP page after logout",
+              "match": "https://localhost:3443/*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder"
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "oidcc-rp-initiated-logout-no-id-token-hint": {
+      "browser": [
+        {
+          "match": "https://localhost:3443/oauth2/authorize*",
+          "tasks": [
+            {
+              "task": "Login",
+              "optional": true,
+              "match": "https://localhost:3443/login*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder-optional"
+                ],
+                [
+                  "text",
+                  "css",
+                  "input[name='identifier']:not([type='hidden'])",
+                  "conformance@example.com",
+                  "optional"
+                ],
+                [
+                  "text",
+                  "name",
+                  "password",
+                  "Conformance-Pass-2026!",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='method'][value='password']"
+                ]
+              ]
+            },
+            {
+              "task": "Skip username onboarding",
+              "optional": true,
+              "match": "https://localhost:3443/onboarding/username*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[class*='hover:underline']"
+                ]
+              ]
+            },
+            {
+              "task": "Consent",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/consent*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "input[name='remember']",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='decision'][value='accept']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Continue",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[href*='/oauth2/auth/resume/']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Verify Complete",
+              "match": "*/test/a/forseti-native/callback*",
+              "commands": [
+                [
+                  "wait",
+                  "id",
+                  "submission_complete",
+                  10
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "match": "https://localhost:3443/oauth2/sessions/logout*",
+          "tasks": [
+            {
+              "task": "Confirm logout",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/logout*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "form[action='/oauth/logout'] button[type='submit']"
+                ]
+              ]
+            },
+            {
+              "task": "Expect OP page after logout",
+              "match": "https://localhost:3443/*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder"
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "oidcc-rp-initiated-logout-no-params": {
+      "browser": [
+        {
+          "match": "https://localhost:3443/oauth2/authorize*",
+          "tasks": [
+            {
+              "task": "Login",
+              "optional": true,
+              "match": "https://localhost:3443/login*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder-optional"
+                ],
+                [
+                  "text",
+                  "css",
+                  "input[name='identifier']:not([type='hidden'])",
+                  "conformance@example.com",
+                  "optional"
+                ],
+                [
+                  "text",
+                  "name",
+                  "password",
+                  "Conformance-Pass-2026!",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='method'][value='password']"
+                ]
+              ]
+            },
+            {
+              "task": "Skip username onboarding",
+              "optional": true,
+              "match": "https://localhost:3443/onboarding/username*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[class*='hover:underline']"
+                ]
+              ]
+            },
+            {
+              "task": "Consent",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/consent*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "input[name='remember']",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='decision'][value='accept']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Continue",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[href*='/oauth2/auth/resume/']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Verify Complete",
+              "match": "*/test/a/forseti-native/callback*",
+              "commands": [
+                [
+                  "wait",
+                  "id",
+                  "submission_complete",
+                  10
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "match": "https://localhost:3443/oauth2/sessions/logout*",
+          "tasks": [
+            {
+              "task": "Confirm logout",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/logout*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "form[action='/oauth/logout'] button[type='submit']"
+                ]
+              ]
+            },
+            {
+              "task": "Expect OP page after logout",
+              "match": "https://localhost:3443/*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder"
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "oidcc-rp-initiated-logout-no-post-logout-redirect-uri": {
+      "browser": [
+        {
+          "match": "https://localhost:3443/oauth2/authorize*",
+          "tasks": [
+            {
+              "task": "Login",
+              "optional": true,
+              "match": "https://localhost:3443/login*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder-optional"
+                ],
+                [
+                  "text",
+                  "css",
+                  "input[name='identifier']:not([type='hidden'])",
+                  "conformance@example.com",
+                  "optional"
+                ],
+                [
+                  "text",
+                  "name",
+                  "password",
+                  "Conformance-Pass-2026!",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='method'][value='password']"
+                ]
+              ]
+            },
+            {
+              "task": "Skip username onboarding",
+              "optional": true,
+              "match": "https://localhost:3443/onboarding/username*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[class*='hover:underline']"
+                ]
+              ]
+            },
+            {
+              "task": "Consent",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/consent*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "input[name='remember']",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='decision'][value='accept']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Continue",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[href*='/oauth2/auth/resume/']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Verify Complete",
+              "match": "*/test/a/forseti-native/callback*",
+              "commands": [
+                [
+                  "wait",
+                  "id",
+                  "submission_complete",
+                  10
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "match": "https://localhost:3443/oauth2/sessions/logout*",
+          "tasks": [
+            {
+              "task": "Confirm logout",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/logout*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "form[action='/oauth/logout'] button[type='submit']"
+                ]
+              ]
+            },
+            {
+              "task": "Expect OP page after logout",
+              "match": "https://localhost:3443/*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder"
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "oidcc-rp-initiated-logout-only-state": {
+      "browser": [
+        {
+          "match": "https://localhost:3443/oauth2/authorize*",
+          "tasks": [
+            {
+              "task": "Login",
+              "optional": true,
+              "match": "https://localhost:3443/login*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder-optional"
+                ],
+                [
+                  "text",
+                  "css",
+                  "input[name='identifier']:not([type='hidden'])",
+                  "conformance@example.com",
+                  "optional"
+                ],
+                [
+                  "text",
+                  "name",
+                  "password",
+                  "Conformance-Pass-2026!",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='method'][value='password']"
+                ]
+              ]
+            },
+            {
+              "task": "Skip username onboarding",
+              "optional": true,
+              "match": "https://localhost:3443/onboarding/username*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[class*='hover:underline']"
+                ]
+              ]
+            },
+            {
+              "task": "Consent",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/consent*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "input[name='remember']",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='decision'][value='accept']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Continue",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[href*='/oauth2/auth/resume/']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Verify Complete",
+              "match": "*/test/a/forseti-native/callback*",
+              "commands": [
+                [
+                  "wait",
+                  "id",
+                  "submission_complete",
+                  10
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "match": "https://localhost:3443/oauth2/sessions/logout*",
+          "tasks": [
+            {
+              "task": "Confirm logout",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/logout*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "form[action='/oauth/logout'] button[type='submit']"
+                ]
+              ]
+            },
+            {
+              "task": "Expect OP page after logout",
+              "match": "https://localhost:3443/*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder"
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "oidcc-rp-initiated-logout-query-added-to-post-logout-redirect-uri": {
+      "browser": [
+        {
+          "match": "https://localhost:3443/oauth2/authorize*",
+          "tasks": [
+            {
+              "task": "Login",
+              "optional": true,
+              "match": "https://localhost:3443/login*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder-optional"
+                ],
+                [
+                  "text",
+                  "css",
+                  "input[name='identifier']:not([type='hidden'])",
+                  "conformance@example.com",
+                  "optional"
+                ],
+                [
+                  "text",
+                  "name",
+                  "password",
+                  "Conformance-Pass-2026!",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='method'][value='password']"
+                ]
+              ]
+            },
+            {
+              "task": "Skip username onboarding",
+              "optional": true,
+              "match": "https://localhost:3443/onboarding/username*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[class*='hover:underline']"
+                ]
+              ]
+            },
+            {
+              "task": "Consent",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/consent*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "input[name='remember']",
+                  "optional"
+                ],
+                [
+                  "click",
+                  "css",
+                  "button[name='decision'][value='accept']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Continue",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "a[href*='/oauth2/auth/resume/']",
+                  "optional"
+                ]
+              ]
+            },
+            {
+              "task": "Verify Complete",
+              "match": "*/test/a/forseti-native/callback*",
+              "commands": [
+                [
+                  "wait",
+                  "id",
+                  "submission_complete",
+                  10
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "match": "https://localhost:3443/oauth2/sessions/logout*",
+          "tasks": [
+            {
+              "task": "Confirm logout",
+              "optional": true,
+              "match": "https://localhost:3443/oauth/logout*",
+              "commands": [
+                [
+                  "click",
+                  "css",
+                  "form[action='/oauth/logout'] button[type='submit']"
+                ]
+              ]
+            },
+            {
+              "task": "Expect OP page after logout",
+              "match": "https://localhost:3443/*",
+              "commands": [
+                [
+                  "wait",
+                  "xpath",
+                  "//*",
+                  10,
+                  "[A-Za-z]",
+                  "update-image-placeholder"
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -77,7 +77,8 @@ This page lists the known differences. When a gap closes, its row changes in the
 | Access tokens | JWT (`typ: JWT`) or opaque | JWT only (`typ: at+jwt`, RFC 9068) |
 | Pairwise subjects | Yes | No |
 | Signed UserInfo, `rat` claim, `/credentials` | Yes | No |
-| `/userinfo` body | The ID token claims of the session, whatever the token's scope | `sub` and the consent-time ID token claims the token's scope releases |
+| `/userinfo` body | The ID token claims of the session, whatever the token's scope | `sub` and the consent-time ID token claims the token's scope releases, plus the `userinfo` claims of a granted `claims` request |
+| `claims` request parameter (OIDC Core section 5.5) | No; discovery says `claims_parameter_supported: false` and the parameter is ignored | Yes; single claims by name, each shown on the consent screen under its scope |
 | Request objects | Yes; `organization_id`, `idp_hint` and `resource` inside one are not read | Signed RS256 or ES256 only; every parameter is read |
 | `private_key_jwt` assertion | Token endpoint URL as `aud`; RS, PS or ES, 256 to 512 | The issuer as the only `aud`; RS256 or ES256 |
 | Token and refresh hooks | Yes | No |

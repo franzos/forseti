@@ -696,6 +696,83 @@ mod tests {
         signing_key_activation_round_trip!(PgConnection, &mut c, POSTGRES_MIGRATIONS);
     }
 
+    /// Runs `20261221000000_oauth_grant_claims` down and up again on `$conn` with a grant written
+    /// before it.
+    macro_rules! grant_claims_round_trip {
+        ($conn:ty, $c:expr, $migrations:expr) => {{
+            let c: &mut $conn = $c;
+            c.run_pending_migrations($migrations).unwrap();
+            let all = MigrationSource::<<$conn as Connection>::Backend>::migrations(&$migrations)
+                .unwrap();
+            let m = all
+                .iter()
+                .find(|m| m.name().to_string().starts_with("20261221000000"))
+                .expect("oauth_grant_claims migration");
+            let suffix = uuid::Uuid::new_v4();
+            let (client, grant) = (format!("c-{suffix}"), format!("g-{suffix}"));
+            let now = now_rfc3339();
+            let column = |c: &mut $conn, name: &str| -> String {
+                diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(&format!(
+                    "(SELECT {name} FROM oauth_consent_grants WHERE id = '{grant}')"
+                )))
+                .get_result(c)
+                .unwrap()
+            };
+
+            c.revert_migration(&**m).unwrap();
+            diesel::sql_query(format!(
+                "INSERT INTO oauth_clients (client_id, token_endpoint_auth_method, extra, \
+                 created_at, updated_at) VALUES ('{client}', 'none', '{{}}', '{now}', '{now}')"
+            ))
+            .execute(c)
+            .unwrap();
+            diesel::sql_query(format!(
+                "INSERT INTO oauth_consent_grants (id, client_id, subject, session_id, scope, \
+                 audience, id_token_claims, access_token_claims, remember, skipped, handled_at) \
+                 VALUES ('{grant}', '{client}', 'alice', 'sid', '[]', '[]', '{{}}', '{{}}', 1, 0, \
+                 '{now}')"
+            ))
+            .execute(c)
+            .unwrap();
+
+            c.run_migration(&**m).unwrap();
+            let names = column(c, "granted_claims");
+            let values = column(c, "userinfo_claims");
+            assert_eq!(
+                serde_json::from_str::<crate::oauth::claims_request::ClaimNames>(&names).unwrap(),
+                crate::oauth::claims_request::ClaimNames::default()
+            );
+            assert_eq!(values, "{}");
+
+            c.revert_migration(&**m).unwrap();
+            assert!(
+                diesel::sql_query("SELECT granted_claims FROM oauth_consent_grants")
+                    .execute(c)
+                    .is_err()
+            );
+            c.run_migration(&**m).unwrap();
+            diesel::sql_query(format!(
+                "DELETE FROM oauth_clients WHERE client_id = '{client}'"
+            ))
+            .execute(c)
+            .unwrap();
+        }};
+    }
+
+    #[test]
+    fn the_grant_claims_migration_goes_down_and_up_on_sqlite() {
+        let mut c = SqliteConnection::establish(":memory:").unwrap();
+        grant_claims_round_trip!(SqliteConnection, &mut c, SQLITE_MIGRATIONS);
+    }
+
+    #[test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    fn the_grant_claims_migration_goes_down_and_up_on_postgres() {
+        let url = std::env::var("FORSETI_TEST_POSTGRES_URL").expect("FORSETI_TEST_POSTGRES_URL");
+        let mut c = PgConnection::establish(&url).unwrap();
+        grant_claims_round_trip!(PgConnection, &mut c, POSTGRES_MIGRATIONS);
+    }
+
     fn at(nanos: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
             .unwrap()

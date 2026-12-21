@@ -142,6 +142,7 @@ async fn consent_skip_needs_a_covering_remembered_unskipped_grant() {
                 REDIRECT,
                 &scope,
                 &audience,
+                &ClaimsRequest::default(),
                 prompt_consent,
             )
             .await
@@ -176,6 +177,7 @@ async fn consent_skip_needs_a_covering_remembered_unskipped_grant() {
             REDIRECT,
             &strings(&["openid"]),
             &[],
+            &ClaimsRequest::default(),
             false
         )
         .await
@@ -197,6 +199,7 @@ async fn consent_skip_needs_a_covering_remembered_unskipped_grant() {
             uri,
             &strings(&["openid"]),
             &[],
+            &ClaimsRequest::default(),
             false,
         )
         .await
@@ -226,6 +229,7 @@ async fn a_skipped_grant_never_makes_the_next_consent_skip() {
         REDIRECT,
         &strings(&["openid"]),
         &[],
+        &ClaimsRequest::default(),
         false,
     )
     .await
@@ -249,6 +253,7 @@ async fn an_auto_grant_is_listed_but_no_basis_for_consent_skip() {
             REDIRECT,
             &strings(&["openid"]),
             &[],
+            &ClaimsRequest::default(),
             false,
         )
         .await
@@ -396,4 +401,115 @@ async fn requested_resources_must_be_in_the_remembered_audience_to_skip() {
     ));
     assert_eq!(skip_for(api.clone()).await, Some(true));
     assert_eq!(skip_for(format!("{api}{other}")).await, Some(false));
+}
+
+/// Whether a request by `subject` with `extra` on the query reports consent `skip`.
+async fn skip_with(o: &crate::oauth_native::NativeOAuth, subject: &str, extra: &str) -> bool {
+    let raw = format!(
+        "client_id=app&redirect_uri={}&response_type=code&state=xyz{extra}",
+        crate::web::urlencode(REDIRECT),
+    );
+    let s = start_raw(o, &raw, None).await;
+    let consent = to_consent(o, &s, subject, true).await;
+    o.get_consent_request(&consent).await.unwrap().skip == Some(true)
+}
+
+fn claims(scope: &str, claims: &str) -> String {
+    format!("&scope={scope}&claims={}", crate::web::urlencode(claims))
+}
+
+async fn plant_granted_claims(db: &DbPool, grant_id: &str, names: &str) {
+    let (id, names) = (grant_id.to_string(), names.to_string());
+    let r: Result<usize> = async {
+        Ok(db_interact!(db, |c| {
+            diesel::update(oauth_consent_grants::table.find(id))
+                .set(oauth_consent_grants::granted_claims.eq(names))
+                .execute(c)
+        })?)
+    }
+    .await;
+    assert_eq!(r.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn consent_skip_needs_claims_covered_by_scope_or_granted_names() {
+    let o = backend().await;
+    register(&o, "app").await;
+    code_with(&o, "app", "alice", &["openid", "profile"], &[], "").await;
+    assert!(skip_with(&o, "alice", "&scope=openid").await);
+    for covered in [
+        r#"{"userinfo":{"name":null}}"#,
+        r#"{"id_token":{"name":{"essential":true}}}"#,
+        r#"{"id_token":{"sub":null,"acr":{"values":["aal1"]}}}"#,
+    ] {
+        assert!(
+            skip_with(&o, "alice", &claims("openid", covered)).await,
+            "{covered}"
+        );
+    }
+    let email = claims("openid", r#"{"userinfo":{"email":null}}"#);
+    assert!(!skip_with(&o, "alice", &email).await);
+
+    // A granted name with no stored value (the identity lacks it) still covers.
+    let (grant, _) = code_with(&o, "app", "bob", &["openid"], &[], "").await;
+    plant_granted_claims(&o.db, &grant, r#"{"id_token":[],"userinfo":["picture"]}"#).await;
+    for target in ["userinfo", "id_token"] {
+        let picture = claims("openid", &format!(r#"{{"{target}":{{"picture":null}}}}"#));
+        assert!(skip_with(&o, "bob", &picture).await, "{target}");
+    }
+}
+
+#[tokio::test]
+async fn a_grant_with_other_names_does_not_cover() {
+    let o = backend().await;
+    register(&o, "app").await;
+    let (grant, _) = code_with(&o, "app", "alice", &["openid"], &[], "").await;
+    plant_granted_claims(&o.db, &grant, r#"{"id_token":["picture"],"userinfo":[]}"#).await;
+    for uncovered in [
+        r#"{"userinfo":{"name":null}}"#,
+        r#"{"id_token":{"email":null}}"#,
+        r#"{"userinfo":{"picture":null,"name":null}}"#,
+    ] {
+        assert!(
+            !skip_with(&o, "alice", &claims("openid", uncovered)).await,
+            "{uncovered}"
+        );
+    }
+    let none = format!(
+        "{}&prompt=none",
+        claims("openid", r#"{"userinfo":{"name":null}}"#)
+    );
+    assert!(!skip_with(&o, "alice", &none).await, "prompt=none");
+
+    // A grant stored before claims were recorded holds `{}`.
+    let (grant, _) = code_with(&o, "app", "bob", &["openid", "email"], &[], "").await;
+    plant_granted_claims(&o.db, &grant, "{}").await;
+    let email = claims("openid", r#"{"userinfo":{"email":null}}"#);
+    assert!(skip_with(&o, "bob", &email).await);
+    let name = claims("openid", r#"{"userinfo":{"name":null}}"#);
+    assert!(!skip_with(&o, "bob", &name).await);
+}
+
+#[tokio::test]
+async fn listed_grants_carry_their_granted_claim_names() {
+    let o = backend().await;
+    register(&o, "app").await;
+    let (old, _) = code_with(&o, "app", "alice", &["openid"], &[], "").await;
+    plant_granted_claims(&o.db, &old, "{}").await;
+    let (named, _) = code_with(&o, "app", "bob", &["openid"], &[], "").await;
+    plant_granted_claims(&o.db, &named, r#"{"id_token":["name"],"userinfo":[]}"#).await;
+    let names = async |subject: &str, id: &str| {
+        let listed = list_by_subject(&o.db, subject).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].consent_request_id.as_deref(), Some(id));
+        listed[0].granted_claims.clone()
+    };
+    assert_eq!(names("alice", &old).await, ClaimNames::default());
+    assert_eq!(
+        names("bob", &named).await,
+        ClaimNames {
+            id_token: vec!["name".to_string()],
+            userinfo: vec![],
+        }
+    );
 }

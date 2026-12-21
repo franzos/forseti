@@ -10,6 +10,7 @@ use super::{CODE_TTL_SECS, from_json, random_token, token_hash};
 use crate::backend::oauth::{ConsentRequest, ConsentSession, OAuthClient};
 use crate::db::{DbPool, rfc3339};
 use crate::db_interact;
+use crate::oauth::claims_request::{ClaimNames, ClaimsRequest};
 use crate::schema::{oauth_authorization_codes, oauth_consent_grants};
 
 #[derive(Queryable, Selectable, Insertable, Debug, Clone)]
@@ -31,6 +32,10 @@ pub(super) struct GrantRow {
     /// When a refresh token of the grant was revoked or its authorization code replayed; once set,
     /// none of its access tokens is active.
     pub(super) tokens_revoked_at: Option<String>,
+    /// The `ClaimNames` granted through the `claims` request parameter.
+    pub(super) granted_claims: String,
+    /// The claim values `/userinfo` adds to what the token's scope releases.
+    pub(super) userinfo_claims: String,
 }
 
 #[derive(Insertable, Debug)]
@@ -106,7 +111,9 @@ fn identity_is_assured(client: &OAuthClient, redirect_uri: &str) -> bool {
 
 /// Whether the newest remembered, unskipped, user-confirmed grant of `subject` to `client` covers
 /// the request, so the consent request reports `skip`. `audience` holds the requested `audience` and
-/// `resource` values alike; each must be in the grant's audience.
+/// `resource` values alike; each must be in the grant's audience. Each name in `claims` must be
+/// covered by the grant's scope or its granted claim names.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn consent_skip(
     db: &DbPool,
     subject: &str,
@@ -114,6 +121,7 @@ pub(super) async fn consent_skip(
     redirect_uri: &str,
     scope: &[String],
     audience: &[String],
+    claims: &ClaimsRequest,
     prompt_consent: bool,
 ) -> Result<bool> {
     if prompt_consent || !identity_is_assured(client, redirect_uri) {
@@ -131,17 +139,23 @@ pub(super) async fn consent_skip(
             .filter(oauth_consent_grants::skipped.eq(0))
             .filter(oauth_consent_grants::auto_granted.eq(0))
             .order(oauth_consent_grants::handled_at.desc())
-            .select((oauth_consent_grants::scope, oauth_consent_grants::audience))
-            .first::<(String, String)>(c)
+            .select((
+                oauth_consent_grants::scope,
+                oauth_consent_grants::audience,
+                oauth_consent_grants::granted_claims,
+            ))
+            .first::<(String, String, String)>(c)
             .optional()
     })?;
-    let Some((granted_scope, granted_audience)) = newest else {
+    let Some((granted_scope, granted_audience, granted_claims)) = newest else {
         return Ok(false);
     };
     let granted_scope: Vec<String> = from_json(&granted_scope)?;
     let granted_audience: Vec<String> = from_json(&granted_audience)?;
+    let granted_claims: ClaimNames = from_json(&granted_claims)?;
     Ok(scope.iter().all(|s| granted_scope.contains(s))
-        && audience.iter().all(|a| granted_audience.contains(a)))
+        && audience.iter().all(|a| granted_audience.contains(a))
+        && claims.covered_by(&granted_scope, &granted_claims))
 }
 
 /// Unskipped grants of `subject`, remembered or not, newest first, optionally under one `sid`.
@@ -181,6 +195,7 @@ async fn listed(db: &DbPool, subject: &str, sid: Option<&str>) -> Result<Vec<Con
             handled_at: Some(row.handled_at),
             remember: Some(row.remember != 0),
             remember_for: Some(0),
+            granted_claims: from_json(&row.granted_claims)?,
         });
     }
     Ok(out)

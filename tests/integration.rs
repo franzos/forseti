@@ -47,6 +47,10 @@ mod native_seed;
 mod oauth_ory;
 
 #[cfg(feature = "oauth-native")]
+#[path = "support/native_clients.rs"]
+mod native_clients;
+
+#[cfg(feature = "oauth-native")]
 #[path = "support/oauth_native.rs"]
 mod oauth_native;
 

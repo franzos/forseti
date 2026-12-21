@@ -1,6 +1,7 @@
 use chrono::{Duration, TimeZone, Utc};
 
 use super::*;
+use crate::oauth::claims_request::ClaimSpec;
 
 const REDIRECT: &str = "https://app.example/cb";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
@@ -464,6 +465,7 @@ fn only_known_object_claims_become_parameters() {
         names,
         [
             "audience",
+            "claims",
             "client_id",
             "custom",
             "max_age",
@@ -864,6 +866,7 @@ fn carries_what_the_handlers_read() {
             prompt: Vec::new(),
             max_age: None,
             id_token_hint: Some("eyJ.e30.sig".to_string()),
+            claims: ClaimsRequest::default(),
         }
     );
     assert_eq!(ok(&[]).oidc_context(), OidcContext::default());
@@ -882,6 +885,249 @@ fn oidc_context_orders_prompt_and_converts_max_age() {
             .max_age,
         None
     );
+}
+
+const ISSUER: &str = "https://id.example.com";
+
+fn claims_of(c: &OAuthClient, json: &str) -> ClaimsRequest {
+    check(c, &raw(&[("claims", json)]))
+        .unwrap_or_else(|e| panic!("{json}: {e:?}"))
+        .claims
+}
+
+fn names(target: &std::collections::BTreeMap<String, ClaimSpec>) -> Vec<&str> {
+    target.keys().map(String::as_str).collect()
+}
+
+#[test]
+fn claims_parse_per_target() {
+    let json = r#"{
+        "id_token": {
+            "sub": {"value": "user-1"},
+            "acr": {"essential": true, "values": ["aal2", "aal1"]},
+            "email": null
+        },
+        "userinfo": {"email_verified": {"essential": true}, "sub": null, "acr": null}
+    }"#;
+    let c = claims_of(&client(), json);
+    assert_eq!(names(&c.id_token), ["acr", "email", "sub"]);
+    assert_eq!(
+        c.id_token["sub"],
+        ClaimSpec {
+            value: Some(serde_json::json!("user-1")),
+            ..ClaimSpec::default()
+        }
+    );
+    assert_eq!(
+        c.id_token["acr"],
+        ClaimSpec {
+            essential: true,
+            values: vec![serde_json::json!("aal2"), serde_json::json!("aal1")],
+            ..ClaimSpec::default()
+        }
+    );
+    assert_eq!(c.id_token["email"], ClaimSpec::default());
+    // `sub` and `acr` are kept under `id_token` only.
+    assert_eq!(names(&c.userinfo), ["email_verified"]);
+    assert!(c.userinfo["email_verified"].essential);
+    assert_eq!(ok(&[("claims", json)]).oidc_context().claims, c);
+    assert_eq!(ok(&[]).claims, ClaimsRequest::default());
+}
+
+#[test]
+fn oidc_context_merges_acr_from_claims() {
+    let acr = |acr_values: Option<&str>, claims: Option<&str>| {
+        let mut extra = Vec::new();
+        if let Some(v) = acr_values {
+            extra.push(("acr_values", v));
+        }
+        if let Some(c) = claims {
+            extra.push(("claims", c));
+        }
+        ok(&extra).oidc_context().acr_values
+    };
+    let s = |v: &[&str]| Some(v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>());
+    let essential = r#"{"id_token":{"acr":{"essential":true,"values":["aal2","aal2"]}}}"#;
+    assert_eq!(acr(Some("aal1"), Some(essential)), s(&["aal2"]));
+    let essential_value = r#"{"id_token":{"acr":{"essential":true,"value":"aal2"}}}"#;
+    assert_eq!(acr(None, Some(essential_value)), s(&["aal2"]));
+    let voluntary = r#"{"id_token":{"acr":{"values":["aal2","aal1"]}}}"#;
+    assert_eq!(acr(Some("aal1"), Some(voluntary)), s(&["aal1", "aal2"]));
+    assert_eq!(acr(None, Some(voluntary)), s(&["aal2", "aal1"]));
+    for unconstrained in [
+        r#"{"id_token":{"acr":null}}"#,
+        r#"{"id_token":{"acr":{"essential":true}}}"#,
+        r#"{"id_token":{"acr":{"essential":true,"values":[2]}}}"#,
+        r#"{"userinfo":{"acr":{"essential":true,"value":"aal2"}}}"#,
+    ] {
+        assert_eq!(
+            acr(Some("aal1"), Some(unconstrained)),
+            s(&["aal1"]),
+            "{unconstrained}"
+        );
+        assert_eq!(acr(None, Some(unconstrained)), None, "{unconstrained}");
+    }
+    assert_eq!(acr(Some("aal2 aal1"), None), s(&["aal2", "aal1"]));
+}
+
+#[test]
+fn claims_ignore_unknown_members_names_and_language_tags() {
+    let json = r#"{
+        "id_token": {
+            "email#de": null,
+            "nickname": null,
+            "iss": null,
+            "email_verified": 5,
+            "email": {"essential": "yes", "values": "x", "value": null, "extra": 1}
+        },
+        "userinfo": "all",
+        "essential": true,
+        "other": {"email": null}
+    }"#;
+    let c = claims_of(&client(), json);
+    assert_eq!(names(&c.id_token), ["email"]);
+    assert_eq!(c.id_token["email"], ClaimSpec::default());
+    assert!(c.userinfo.is_empty());
+    for json in ["{}", r#"{"userinfo": [], "id_token": null}"#] {
+        assert_eq!(
+            claims_of(&client(), json),
+            ClaimsRequest::default(),
+            "{json}"
+        );
+    }
+}
+
+#[test]
+fn claims_that_is_not_an_object_is_invalid_request() {
+    for json in ["[]", "\"x\"", "null", "1", r#"{"userinfo": {"#, "{} x"] {
+        let e = redirected(&client(), &raw(&[("claims", json)]));
+        assert_eq!(e.error, ErrorCode::InvalidRequest, "{json}");
+        assert_eq!(e.delivery.state.as_deref(), Some("xyz"), "{json}");
+    }
+    let once = raw(&[("claims", "{}")]);
+    let e = redirected(
+        &client(),
+        &format!("{once}&{}", encode(&[("claims", "{}")])),
+    );
+    assert_eq!(e.error, ErrorCode::InvalidRequest);
+    // A lone empty value is omitted.
+    let r = check(&client(), &format!("{}&claims=", raw(&[]))).unwrap();
+    assert_eq!(r.claims, ClaimsRequest::default());
+}
+
+#[test]
+fn claims_outside_the_clients_scope_are_dropped() {
+    let json = r#"{
+        "id_token": {"sub": null, "acr": null, "name": null, "email": null},
+        "userinfo": {"groups": null, "email_verified": null, "picture": null}
+    }"#;
+    let c = claims_of(&client(), json);
+    assert_eq!(names(&c.id_token), ["acr", "email", "sub"]);
+    assert_eq!(names(&c.userinfo), ["email_verified"]);
+
+    let profile = OAuthClient {
+        scope: Some("openid profile".to_string()),
+        ..client()
+    };
+    let c = claims_of(&profile, json);
+    assert_eq!(names(&c.id_token), ["acr", "name", "sub"]);
+    assert_eq!(names(&c.userinfo), ["picture"]);
+}
+
+#[test]
+fn request_object_claims_replace_the_query_claims() {
+    let query = AuthorizeQuery::parse(&raw(&[
+        ("request", "x"),
+        ("claims", r#"{"userinfo": {"email": null}}"#),
+    ]));
+    let object = serde_json::json!({
+        "client_id": "app", "response_type": "code",
+        "claims": {"id_token": {"email_verified": {"essential": true}}},
+    });
+    let merged = merge(&query, &object, false, ISSUER, 0).unwrap();
+    assert_eq!(merged.count("claims"), 1);
+    let c = validate(&merged, Some(&client())).unwrap().claims;
+    assert!(c.userinfo.is_empty());
+    assert_eq!(names(&c.id_token), ["email_verified"]);
+    assert!(c.id_token["email_verified"].essential);
+
+    let object = serde_json::json!({ "client_id": "app", "response_type": "code" });
+    let merged = merge(&query, &object, false, ISSUER, 0).unwrap();
+    let c = validate(&merged, Some(&client())).unwrap().claims;
+    assert_eq!(names(&c.userinfo), ["email"]);
+}
+
+#[test]
+fn jar_object_drops_the_query_claims() {
+    let query = AuthorizeQuery::parse(&raw(&[
+        ("request", "x"),
+        ("claims", r#"{"userinfo": {"email": null}}"#),
+    ]));
+    let object = serde_json::json!({
+        "client_id": "app", "response_type": "code", "redirect_uri": REDIRECT, "scope": "openid",
+    });
+    let merged = merge(&query, &object, true, ISSUER, 0).unwrap();
+    assert_eq!(merged.get("claims"), None);
+    let r = validate(&merged, Some(&client())).unwrap();
+    assert_eq!(r.claims, ClaimsRequest::default());
+}
+
+#[test]
+fn a_request_object_claims_member_that_is_not_an_object_is_invalid_request_object() {
+    let query = AuthorizeQuery::parse(&raw(&[("request", "x")]));
+    for claims in [
+        serde_json::json!(r#"{"userinfo": {"email": null}}"#),
+        serde_json::json!([]),
+        serde_json::json!(null),
+        serde_json::json!(1),
+    ] {
+        let object = serde_json::json!({
+            "client_id": "app", "response_type": "code", "claims": claims,
+        });
+        for jar in [false, true] {
+            assert_eq!(
+                merge(&query, &object, jar, ISSUER, 0).unwrap_err().0,
+                ErrorCode::InvalidRequestObject,
+                "{claims} jar={jar}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_deeply_nested_or_64_kib_claims_value_is_parsed_or_refused_without_a_panic() {
+    let nested = |depth: usize| {
+        format!(
+            r#"{{"userinfo": {{"email": {{"value": {}{}}}}}}}"#,
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    };
+    let kept = claims_of(&client(), &nested(4));
+    assert_eq!(names(&kept.userinfo), ["email"]);
+    let stored = serde_json::to_string(&serde_json::json!({ "claims": kept })).unwrap();
+    assert!(serde_json::from_str::<serde_json::Value>(&stored).is_ok());
+    // Deeper values parse (serde_json stops at 128 levels) and the claim is dropped.
+    for depth in [5, 100, 120] {
+        assert!(
+            claims_of(&client(), &nested(depth)).userinfo.is_empty(),
+            "{depth}"
+        );
+    }
+    for depth in [200, 100_000] {
+        assert_eq!(
+            code(&[("claims", &nested(depth))]),
+            ErrorCode::InvalidRequest,
+            "{depth}"
+        );
+    }
+
+    let long = "a".repeat(64 * 1024);
+    let big =
+        format!(r#"{{"userinfo": {{"email": {{"values": ["{long}"]}}, "filler": "{long}"}}}}"#);
+    let c = claims_of(&client(), &big);
+    assert_eq!(names(&c.userinfo), ["email"]);
+    assert_eq!(c.userinfo["email"].values, [serde_json::json!(long)]);
 }
 
 fn now() -> DateTime<Utc> {

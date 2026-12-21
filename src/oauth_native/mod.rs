@@ -23,6 +23,7 @@ mod assertion;
 mod authorize;
 mod backend;
 mod challenge;
+mod claims;
 pub(crate) mod clients;
 mod device;
 mod discovery;

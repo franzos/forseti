@@ -912,7 +912,13 @@ the newest `handled_at` and the union of granted scopes. Each row shows the
 client name, logo (or a placeholder), client URI, scope chips (using the
 descriptions configured in `oauth.scope_descriptions`), the relative grant
 timestamp, and a "Verified" badge when the client's `metadata.verified`
-flag is set.
+flag is set. On the built-in server, the claim names granted through the
+`claims` request parameter (`ConsentSession.granted_claims`, read from
+`oauth_consent_grants.granted_claims`) follow the scope chips as one raw-name
+chip each, unioned across both targets and the client's grants. Hydra
+supplies none, so its rows show scope chips only. The data export lists the
+same names under `claims` on each grant in `hydra_consents`, with the key
+left out when a grant has none.
 
 Ory calls:
 
@@ -1277,7 +1283,7 @@ With `--features oauth-native`, `OAuthImpl` is `NativeOAuth` (`src/oauth_native/
 
 - **Authorize** (`authorize_get`, `src/oauth_native/routes.rs:189`; GET at `/oauth2/authorize` and `/oauth2/auth`, a POST is answered with a 303 to the same request as a GET, `authorize_post`, `:226`): a URL-shaped `client_id` first goes through `resolve_cimd` (`:210`), which admits it under the CIMD per-IP limit (`CimdIpLimit`, `:46`) and calls `oauth::cimd::resolve` (see [CIMD authorization shim](#cimd-authorization-shim-get-oauth2authorize)); a request with a repeated parameter skips it. Then `authorize_request` (`:233`): `validate` (`src/oauth_native/authorize.rs:294`) checks the client and redirect URI first (a failure there goes to `/error`), then everything else answers at the redirect URI with `iss`. `checked_redirect_uri` (`:796`) takes the client's only registered URI for a request without `redirect_uri` and without `openid`, and the request and code rows store `redirect_uri_sent = 0`. An `id_token_hint` must pass `NativeOAuth::verify_hint`, have the requesting `client_id` as its single audience (`logout::hint_audience`) and carry a `sub`, else `invalid_request` at the redirect URI. `login_step` (`:949`) reads the `forseti_op` cookie's login session and decides skip, show login, `/oauth/register` (`prompt=create`) or `login_required`. Before that, `prompt=create` while `IdentityBackend::registration_enabled` is `false` is `invalid_request` at the redirect URI, and the discovery route passes the same flag to `discovery::document`, which then leaves `create` out of `prompt_values_supported`; `NativeOAuth::fetch_discovery` always lists it. `challenge::create` (`src/oauth_native/challenge.rs:305`) stores the request, and the browser gets a 303 to `/oauth/login?login_challenge=...` (or `/oauth/register`) plus a `forseti_flow` cookie with `Path=/oauth2/auth/resume/{flow_id}` binding that one request to it (`challenge::bind`, `:258`): its payload is the SHA-256 of the browser's signed `forseti_browser` value (`__Host-` prefixed on https, `Path=/`, 30 days), which `sessions::browser_value` mints when the browser has no valid one.
 - **Login accept** (`accept_login`, `src/oauth_native/challenge.rs:526`): takes a `LoginAccept` whose `auth_time` the login handler reads off the identity session (`reauth::session_auth_time`, now when absent). A fresh login stores that time, capped at now, as the login result's and the new login session's `auth_time`; a skipped login keeps the stored session's. When the stored request carries an `id_token_hint` that no longer verifies, was issued to another client or names another `sub` (`matches_hint`, `:641`), the request is rejected with `login_required` instead, skipped or not. Otherwise it moves the request to `login_accepted`, writes the login session for a fresh login, and returns `/oauth2/auth/resume/{flow_id}?verifier=...` as `redirect_to`. The Hydra impl drops `auth_time`; Hydra stamps its own.
-- **Resume** (`resume`, `src/oauth_native/routes.rs:349`; `challenge::resume`, `src/oauth_native/challenge.rs:848`): a path id that isn't the verifier's request is refused, and only a browser holding a valid binding cookie for that path whose payload matches its own `forseti_browser` value (`challenge::is_bound`, `:272`) may consume the verifier; a refused resume consumes nothing. From `login_accepted`, `to_consent` (`:896`) computes the consent skip (`grants::consent_skip`, `src/oauth_native/grants.rs:112`, which ignores `auto_granted` grants), sets `forseti_op` for a fresh remembered login and redirects to `/oauth/consent?consent_challenge=...`. From `consent_accepted`, `issue_code` (`:954`) stores the code against the grant `accept_consent` (`:769`) wrote, and `response::success` (`src/oauth_native/response.rs:36`) delivers `code`, `state` and `iss` by query redirect or `form_post`. For a skipped login `issue_code` reads the request's `oauth_login_sessions` row after the consume, in the same transaction, so no code is issued under a `sid` a back-channel logout can no longer reach; a missing row answers `access_denied` with "The sign-in session ended.", and a missing grant `access_denied` with "The consent was revoked.", both at the redirect URI with `state` and `iss`. A rejected request goes back through `deliver_rejection` (`:1001`). The code and error responses clear the binding cookie.
+- **Resume** (`resume`, `src/oauth_native/routes.rs:349`; `challenge::resume`, `src/oauth_native/challenge.rs:848`): a path id that isn't the verifier's request is refused, and only a browser holding a valid binding cookie for that path whose payload matches its own `forseti_browser` value (`challenge::is_bound`, `:272`) may consume the verifier; a refused resume consumes nothing. From `login_accepted`, `to_consent` (`:896`) computes the consent skip (`grants::consent_skip`, `src/oauth_native/grants.rs:112`, which ignores `auto_granted` grants and needs every requested `claims` name covered by the grant's scope or its `granted_claims`, `ClaimsRequest::covered_by` in `src/oauth_native/claims.rs`), sets `forseti_op` for a fresh remembered login and redirects to `/oauth/consent?consent_challenge=...`. From `consent_accepted`, `issue_code` (`:954`) stores the code against the grant `accept_consent` (`:769`) wrote, and `response::success` (`src/oauth_native/response.rs:36`) delivers `code`, `state` and `iss` by query redirect or `form_post`. For a skipped login `issue_code` reads the request's `oauth_login_sessions` row after the consume, in the same transaction, so no code is issued under a `sid` a back-channel logout can no longer reach; a missing row answers `access_denied` with "The sign-in session ended.", and a missing grant `access_denied` with "The consent was revoked.", both at the redirect URI with `state` and `iss`. A rejected request goes back through `deliver_rejection` (`:1001`). The code and error responses clear the binding cookie.
 - **Login and consent reads** (`get_login_request`, `get_consent_request`, `src/oauth_native/challenge.rs:510`, `:707`): a live request already past the challenge's step answers `ChallengeGone` with the stored authorize request URL as `redirect_to` (`pending_or`, `gone`, `:488`, `:503`), so a reload restarts the request on the live OP session. Accept and reject of such a challenge answer `ChallengeError::Used`; an expired or unknown one is `ChallengeError::Unknown`.
 - **Consent accept** (`accept_consent_request`, `src/oauth_native/backend.rs:41`, into `accept_consent`): `finalize_consent` passes the handler's `GrantPath` through the trait; a grant reached on the no-screen path (`GrantPath::Auto`) without an earlier grant is stored with `auto_granted = 1` and never backs a later consent skip.
 - **Token** (`token`, `src/oauth_native/token_endpoint.rs:345`): `authenticate_client` (`:256`) authenticates the client by its registered method (Basic with an empty secret counts as a bare `client_id`, so it authenticates only a `none` client, as in fosite), `Lifetimes::for_client` (`src/oauth_native/lifetimes.rs`) picks the token lifetimes for the client and grant, then the code is redeemed (`redeem_code`, `src/oauth_native/tokens.rs:404`; `redirect_uri` byte for byte, or absent when the code row has `redirect_uri_sent = 0`), the refresh token rotated (`refresh`, `:610`) or the device code redeemed (`redeem_device_code`, `:427`; both redemptions share `consume`, `:450`), then `mint` (`src/oauth_native/token_endpoint.rs:525`) signs the `at+jwt` access token and, with `openid`, the ID token. A replayed code or refresh token deletes the refresh tokens of its family; a replayed authorization code or refresh token also sets the grant's `tokens_revoked_at`. A refresh token expires at the latest at the grant's `handled_at` plus `[oauth].refresh_token_max_age_secs`, and a refresh past that is `invalid_grant`.
@@ -1564,6 +1570,19 @@ shown in the "Signed in as ..." line is fetched out-of-band via
 `kratos::admin_get_identity` (the Kratos session cookie may not be
 scoped to this path, and we already trust `subject` from Hydra).
 
+**`claims` rows** (built-in OAuth build; the Hydra build's context never
+carries a `claims` request): `claims_request_of` reads the stored
+`ClaimsRequest` (`src/oauth/claims_request.rs`), and `extra_names` picks the
+requested names whose covering scope (`covering_scope`, over `SCOPE_CLAIMS`)
+was not requested. `claim_rows` groups them into one extra
+`ConsentScopeView` per covering scope, `claims_only: true`, with the
+scope's existing description and the names under it; the template renders
+it as a ticked `grant_claim_scope=<scope>` checkbox (`claim-scope-<scope>`),
+never as `grant_scope`. On submit, `ticked_claim_names` keeps the stored
+request's extra names whose covering scope was ticked
+(`extra_names(requested).within(ticked)`), so the form only filters and
+cannot add a name. The auto-grant path grants every extra name.
+
 **CIMD client identity**: when the metadata row has `source = 'cimd'`,
 the client_id URL's host renders as the primary identity line
 (`cimd_host`, `src/oauth/consent.rs:203`) with the document's
@@ -1595,7 +1614,17 @@ parameters. A failed fetch answers `/error` and rejects nothing.
   `GrantPath::Interactive { remember: form.remember == "true" }`; the
   auto-grant passes `GrantPath::Auto` (`src/backend/oauth.rs:141`). Hydra
   sends `path.remember()` as `remember`, which is true for `Auto`; the
-  built-in build stores the path on the grant. Once the accept succeeds, the consent
+  built-in build stores the path on the grant. With granted claim names,
+  the identity is read for `effective_scope(grant_scope, names)` and
+  `released_for_grant` narrows the result through `ClaimsRequest::release`:
+  the id_token snapshot is the granted scopes' claims plus the granted
+  `id_token` names that are present and admitted by `value`/`values`, and
+  `GrantedClaims` carries the names and the granted `userinfo` values not
+  already in the snapshot. Hydra ignores `GrantedClaims`; the built-in build
+  checks each name against the flow's request (`ClaimNotRequested`) and
+  writes them to `oauth_consent_grants.granted_claims` and
+  `userinfo_claims`, which `/userinfo` adds whatever the token's scope.
+  Once the accept succeeds, the consent
   request is recorded against its login session (`op_sessions::record_consent`,
   `hydra_consent_grants`) so a security event ending that `sid` can revoke
   the grant (see [Logout](#logout)). The auto-grant path records it the same
@@ -1635,7 +1664,10 @@ Both decisions emit an audit row (`oauth.consent.granted` or
 `oauth.consent.denied`) with the user as actor. `actor_email` is resolved
 via `lookup_identity_email` (`src/oauth/consent.rs:1136`) — a best-effort
 admin lookup that returns empty if Kratos is unreachable, in which case
-the row still carries `actor_id`.
+the row still carries `actor_id`. The `oauth.consent.granted` metadata holds
+`scope`, `remember`, `groups_count` and `groups_truncated`, plus `claims`
+(the granted claim names per target, from `FinalizeOutcome::Granted`) when
+the user granted any through the `claims` request parameter.
 
 id_token claim mapping (`build_id_token_claims`):
 
@@ -1684,7 +1716,7 @@ sequenceDiagram
     else interactive
         P->>K: admin_get_identity(subject) (for email display)
         P-->>U: render consent.html
-        U->>P: POST /oauth/consent (decision=accept|deny, grant_scope[], remember)
+        U->>P: POST /oauth/consent (decision=accept|deny, grant_scope[], grant_claim_scope[], remember)
         P->>H: get_consent_request(c2), check session subject
         alt decision=deny
             P->>H: reject_consent_request(access_denied)

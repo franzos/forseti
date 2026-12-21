@@ -1119,6 +1119,7 @@ mod tests {
                 crate::backend::oauth::GrantPath::Interactive { remember: true },
                 serde_json::json!({}),
                 serde_json::Map::new(),
+                crate::oauth::claims_request::GrantedClaims::default(),
             )
             .await
             .unwrap()
@@ -1443,6 +1444,7 @@ mod tests {
                 crate::backend::oauth::GrantPath::Interactive { remember: false },
                 serde_json::json!({}),
                 serde_json::Map::new(),
+                crate::oauth::claims_request::GrantedClaims::default(),
             )
             .await
             .unwrap()
@@ -1472,6 +1474,317 @@ mod tests {
     fn only_binding(browser: &Browser) -> String {
         let [path] = <[String; 1]>::try_from(browser.binding_paths()).unwrap();
         path
+    }
+
+    /// `GET /oauth/consent` for `challenge`, signed in as `alice`: the status and the body.
+    async fn consent_page(state: &AppState, challenge: &str) -> (StatusCode, String) {
+        use crate::backend::identity::{Identity, Session, WhoamiOutcome};
+        let app = axum::Router::new()
+            .route(
+                "/oauth/consent",
+                axum::routing::get(crate::oauth::consent::oauth_consent),
+            )
+            .with_state(state.clone());
+        let session = Session {
+            id: "sess-alice".to_string(),
+            active: Some(true),
+            identity: Some(Box::new(Identity {
+                id: "alice".to_string(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let mut req = Request::get(format!("/oauth/consent?consent_challenge={challenge}"))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(crate::orgs::middleware::CachedWhoami(std::sync::Arc::new(
+                WhoamiOutcome::Ok(Box::new(session)),
+            )));
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    /// `(skipped, granted_claims, userinfo_claims)` of the grants of `alice`, oldest first.
+    async fn claim_grants(state: &AppState) -> Vec<(i32, String, String)> {
+        use crate::schema::oauth_consent_grants as g;
+        use diesel::prelude::*;
+        let r: anyhow::Result<_> = async {
+            Ok(crate::db_interact!(state.db, |c| {
+                g::table
+                    .filter(g::subject.eq("alice"))
+                    .order(g::handled_at.asc())
+                    .select((g::skipped, g::granted_claims, g::userinfo_claims))
+                    .load::<(i32, String, String)>(c)
+            })?)
+        }
+        .await;
+        r.unwrap()
+    }
+
+    /// Posts the consent form as `alice` with `fields`, then the metadata of the
+    /// `oauth.consent.granted` audit row.
+    async fn consent_granted_metadata(
+        state: &AppState,
+        challenge: &str,
+        fields: &str,
+    ) -> serde_json::Value {
+        use crate::backend::identity::{Identity, Session, WhoamiOutcome};
+        let app = axum::Router::new()
+            .route(
+                "/oauth/consent",
+                axum::routing::post(crate::oauth::consent::oauth_consent_submit),
+            )
+            .with_state(state.clone());
+        let session = Session {
+            id: "sess-alice".to_string(),
+            active: Some(true),
+            identity: Some(Box::new(Identity {
+                id: "alice".to_string(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let mut req = Request::post("/oauth/consent")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(
+                header::COOKIE,
+                format!("{}=csrf", crate::csrf::CSRF_COOKIE_NAME),
+            )
+            .body(Body::from(format!(
+                "_csrf=csrf&consent_challenge={challenge}&decision=accept&grant_scope=openid{fields}"
+            )))
+            .unwrap();
+        req.extensions_mut()
+            .insert(crate::orgs::middleware::CachedWhoami(std::sync::Arc::new(
+                WhoamiOutcome::Ok(Box::new(session)),
+            )));
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        use crate::schema::audit_events as a;
+        use diesel::prelude::*;
+        let r: anyhow::Result<_> = async {
+            Ok(crate::db_interact!(state.db, |c| {
+                a::table
+                    .filter(a::action.eq(crate::audit::action::OAUTH_CONSENT_GRANTED))
+                    .select(a::metadata)
+                    .first::<String>(c)
+            })?)
+        }
+        .await;
+        serde_json::from_str(&r.unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_consent_audit_row_carries_the_granted_claim_names_only_when_there_are_some() {
+        let (app, state) = flow_app().await;
+        let email = format!(
+            "&claims={}",
+            crate::web::urlencode(r#"{"id_token":{"email":null},"userinfo":{"email":null}}"#)
+        );
+        let mut browser = Browser::default();
+        let challenge = authorize(&app, &mut browser, &email).await;
+        let consent = to_consent(&app, &state, &mut browser, &challenge).await;
+        let metadata = consent_granted_metadata(&state, &consent, "&grant_claim_scope=email").await;
+        assert_eq!(
+            metadata,
+            serde_json::json!({
+                "scope": "openid",
+                "remember": false,
+                "groups_count": 0,
+                "groups_truncated": false,
+                "claims": {"id_token": ["email"], "userinfo": ["email"]},
+            })
+        );
+
+        let (app, state) = flow_app().await;
+        let mut browser = Browser::default();
+        let challenge = authorize(&app, &mut browser, &email).await;
+        let consent = to_consent(&app, &state, &mut browser, &challenge).await;
+        let unticked = consent_granted_metadata(&state, &consent, "").await;
+        assert_eq!(
+            unticked.to_string(),
+            r#"{"scope":"openid","remember":false,"groups_count":0,"groups_truncated":false}"#
+        );
+    }
+
+    fn is_consent_page(body: &str) -> bool {
+        body.contains(r#"name="decision""#) && body.contains(r#"value="accept""#)
+    }
+
+    #[tokio::test]
+    async fn a_claims_request_for_email_sends_an_unverified_address_to_verification() {
+        use crate::backend::identity::{Identity, Session, VerifiableAddress};
+        use crate::extractors::OptionalSession;
+        use crate::oauth::login::{OAuthLoginQuery, oauth_login};
+
+        let (app, state) = flow_app().await;
+        let login = async |challenge: &str| {
+            let uri: axum::http::Uri = format!("/oauth/login?login_challenge={challenge}")
+                .parse()
+                .unwrap();
+            let query = axum::extract::Query::<OAuthLoginQuery>::try_from_uri(&uri).unwrap();
+            let identity = Identity {
+                id: "alice".to_string(),
+                traits: Some(serde_json::json!({"email": "alice@example.com"})),
+                verifiable_addresses: Some(vec![VerifiableAddress {
+                    value: "alice@example.com".to_string(),
+                    via: "email".to_string(),
+                    status: "pending".to_string(),
+                    ..VerifiableAddress::default()
+                }]),
+                ..Identity::default()
+            };
+            let session = OptionalSession::Ok {
+                session: Box::new(Session {
+                    id: "browser-session".to_string(),
+                    identity: Some(Box::new(identity)),
+                    ..Session::default()
+                }),
+                identity_id: "alice".to_string(),
+                email: "alice@example.com".to_string(),
+            };
+            let resp = oauth_login(
+                axum::extract::State(state.clone()),
+                query,
+                uri,
+                axum::http::HeaderMap::new(),
+                session,
+            )
+            .await;
+            location(&resp)
+        };
+
+        let claims = crate::web::urlencode(r#"{"id_token":{"email":null}}"#);
+        let challenge =
+            authorize(&app, &mut Browser::default(), &format!("&claims={claims}")).await;
+        let to = login(&challenge).await;
+        assert!(to.starts_with("/verification?return_to="), "{to}");
+
+        let challenge = authorize(&app, &mut Browser::default(), "").await;
+        let to = login(&challenge).await;
+        assert!(
+            to.starts_with("https://id.example.com/oauth2/auth/resume/"),
+            "{to}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_remembered_claims_grant_is_reused_only_while_it_covers_the_request() {
+        let (app, state) = app().await;
+        state
+            .oauth
+            .create_client(crate::backend::oauth::OAuthClient {
+                scope: Some("openid email orgs".to_string()),
+                ..client("app")
+            })
+            .await
+            .unwrap();
+        assert!(
+            crate::oauth_client_metadata::backfill_legacy_admin(&state.db, "app")
+                .await
+                .unwrap()
+        );
+        let orgs = format!(
+            "&claims={}",
+            crate::web::urlencode(r#"{"userinfo":{"orgs":null}}"#)
+        );
+        let mut browser = Browser::default();
+
+        let challenge = authorize(&app, &mut browser, &orgs).await;
+        let consent = to_consent(&app, &state, &mut browser, &challenge).await;
+        let (status, body) = consent_page(&state, &consent).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(is_consent_page(&body), "{body}");
+        assert!(
+            body.contains(r#"name="grant_claim_scope""#) && body.contains(r#"value="orgs""#),
+            "{body}"
+        );
+        let mut granted = crate::oauth::claims_request::GrantedClaims::default();
+        granted.names.userinfo = vec!["orgs".to_string()];
+        granted
+            .userinfo
+            .insert("orgs".to_string(), serde_json::json!([]));
+        state
+            .oauth
+            .accept_consent_request(
+                &consent,
+                vec!["openid".to_string()],
+                vec![],
+                crate::backend::oauth::GrantPath::Interactive { remember: true },
+                serde_json::json!({}),
+                serde_json::Map::new(),
+                granted,
+            )
+            .await
+            .unwrap();
+
+        let challenge = authorize(&app, &mut browser, &orgs).await;
+        let consent = to_consent(&app, &state, &mut browser, &challenge).await;
+        let (status, body) = consent_page(&state, &consent).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!is_consent_page(&body), "{body}");
+        let grants = claim_grants(&state).await;
+        assert_eq!(grants.len(), 2);
+        assert_eq!(
+            grants[1],
+            (
+                1,
+                r#"{"id_token":[],"userinfo":["orgs"]}"#.to_string(),
+                r#"{"orgs":[]}"#.to_string()
+            )
+        );
+
+        let both = format!(
+            "&claims={}",
+            crate::web::urlencode(r#"{"userinfo":{"orgs":null,"email":null}}"#)
+        );
+        let challenge = authorize(&app, &mut browser, &both).await;
+        let consent = to_consent(&app, &state, &mut browser, &challenge).await;
+        let (status, body) = consent_page(&state, &consent).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(is_consent_page(&body), "{body}");
+        assert!(body.contains(r#"id="claim-scope-email""#), "{body}");
+        assert_eq!(claim_grants(&state).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_skip_consent_client_is_granted_every_extra_name() {
+        let (app, state) = app().await;
+        state
+            .oauth
+            .create_client(crate::backend::oauth::OAuthClient {
+                scope: Some("openid email orgs".to_string()),
+                skip_consent: Some(true),
+                ..client("app")
+            })
+            .await
+            .unwrap();
+        crate::oauth_client_metadata::backfill_legacy_admin(&state.db, "app")
+            .await
+            .unwrap();
+        let claims = format!(
+            "&claims={}",
+            crate::web::urlencode(r#"{"id_token":{"email":null},"userinfo":{"orgs":null}}"#)
+        );
+        let mut browser = Browser::default();
+        let challenge = authorize(&app, &mut browser, &claims).await;
+        let consent = to_consent(&app, &state, &mut browser, &challenge).await;
+        let (status, body) = consent_page(&state, &consent).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!is_consent_page(&body), "{body}");
+        assert_eq!(
+            claim_grants(&state).await,
+            vec![(
+                0,
+                r#"{"id_token":["email"],"userinfo":["orgs"]}"#.to_string(),
+                r#"{"orgs":[]}"#.to_string()
+            )]
+        );
     }
 
     #[tokio::test]

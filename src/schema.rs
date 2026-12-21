@@ -560,6 +560,8 @@ diesel::table! {
         handled_at -> Text,
         auto_granted -> Integer,
         tokens_revoked_at -> Nullable<Text>,
+        granted_claims -> Text,
+        userinfo_claims -> Text,
     }
 }
 

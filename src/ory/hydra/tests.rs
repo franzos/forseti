@@ -1184,6 +1184,7 @@ async fn accept_consent_request_sends_the_body() {
             GrantPath::Auto,
             json!({"email": "a@example.com"}),
             Map::new(),
+            crate::oauth::claims_request::GrantedClaims::default(),
         )
         .await
         .unwrap();
@@ -1195,6 +1196,7 @@ async fn accept_consent_request_sends_the_body() {
             GrantPath::Interactive { remember: false },
             Value::Null,
             object(json!({"org": "o"})),
+            crate::oauth::claims_request::GrantedClaims::default(),
         )
         .await
         .unwrap();
@@ -1719,6 +1721,7 @@ fn fixture_consent_session() -> ConsentSession {
         handled_at: Some("2026-11-20T19:44:40.00246Z".into()),
         remember: Some(true),
         remember_for: Some(0),
+        granted_claims: Default::default(),
     }
 }
 

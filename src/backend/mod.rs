@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 use crate::config::AppConfig;
 use crate::db::DbPool;
 use crate::flow_view::Flow;
+use crate::oauth::claims_request::GrantedClaims;
 use crate::secrets::Secrets;
 
 use identity::{
@@ -221,6 +222,7 @@ pub trait OAuthBackend: Send + Sync + 'static {
         error_description: &str,
     ) -> Result<RedirectTo>;
     async fn get_consent_request(&self, challenge: &str) -> Result<ConsentRequest>;
+    #[allow(clippy::too_many_arguments)]
     async fn accept_consent_request(
         &self,
         challenge: &str,
@@ -229,6 +231,7 @@ pub trait OAuthBackend: Send + Sync + 'static {
         path: GrantPath,
         id_token_session: Value,
         access_token_session: Map<String, Value>,
+        claims: GrantedClaims,
     ) -> Result<RedirectTo>;
     async fn reject_consent_request(
         &self,

@@ -2557,6 +2557,7 @@ pub async fn consent_accept_chase_code(
         "accept",
         grant_scopes,
         remember,
+        &[],
     )
     .await?;
     extract_query_param(&loc, "code")
@@ -2569,7 +2570,7 @@ pub async fn consent_deny_chase_location(
     csrf: &str,
     consent_challenge: &str,
 ) -> Option<String> {
-    consent_submit_chase_callback(client, csrf, consent_challenge, "deny", &[], false).await
+    consent_submit_chase_callback(client, csrf, consent_challenge, "deny", &[], false, &[]).await
 }
 
 /// The next URL in a flow chain, from either a 3xx `Location` or the
@@ -2625,16 +2626,17 @@ pub fn continue_target(body: &str, base: &reqwest::Url) -> Option<reqwest::Url> 
 }
 
 /// Shared worker behind [`consent_accept_chase_code`] /
-/// [`consent_deny_chase_location`]. POSTs the consent form then walks each
-/// hop (the `client` must have redirects disabled) until one pointing at
-/// `/callback` surfaces, returning that URL verbatim.
-async fn consent_submit_chase_callback(
+/// [`consent_deny_chase_location`]. POSTs the consent form plus the `extra`
+/// fields, then walks each hop (the `client` must have redirects disabled)
+/// until one pointing at `/callback` surfaces, returning that URL verbatim.
+pub async fn consent_submit_chase_callback(
     client: &Client,
     csrf: &str,
     consent_challenge: &str,
     decision: &str,
     grant_scopes: &[&str],
     remember: bool,
+    extra: &[(&str, &str)],
 ) -> Option<String> {
     let mut body = vec![
         ("_csrf", csrf.to_string()),
@@ -2646,6 +2648,9 @@ async fn consent_submit_chase_callback(
     }
     for s in grant_scopes {
         body.push(("grant_scope", (*s).to_string()));
+    }
+    for (k, v) in extra {
+        body.push((*k, (*v).to_string()));
     }
     let body_str: String = body
         .iter()

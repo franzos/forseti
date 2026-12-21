@@ -94,12 +94,15 @@
                   <p class="font-label-sm text-label-sm text-on-surface-variant"
                      title="{{ app.granted_at }}">{{ chrome.t("settings-apps-access-granted-prefix") }} {{ app.granted_at_pretty }}</p>
 
-                  {% if !app.scopes.is_empty() %}
+                  {% if !app.scopes.is_empty() || !app.claims.is_empty() %}
                     <ul class="flex flex-wrap gap-1.5 mt-1">
                       {% for scope in app.scopes %}
                         <li class="font-label-sm text-label-sm bg-surface-container border border-outline-variant rounded-full px-2.5 py-0.5 text-on-surface-variant"
                             title="{{ scope.name }}">{{ scope.description }}</li>
                       {% endfor %}
+                      {%- for claim in app.claims %}
+                        <li class="font-label-sm text-label-sm bg-surface-container border border-outline-variant rounded-full px-2.5 py-0.5 text-on-surface-variant">{{ claim }}</li>
+                      {%- endfor %}
                     </ul>
                   {% endif %}
                 </div>

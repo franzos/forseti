@@ -595,6 +595,53 @@ async fn refresh_returns_new_tokens_and_an_id_token_without_nonce() {
 }
 
 #[tokio::test]
+async fn id_token_carries_the_claims_extras_on_code_and_refresh() {
+    let (app, state) = app().await;
+    let keys = &state.oauth.keys().unwrap();
+    let granted = crate::oauth::claims_request::GrantedClaims {
+        names: crate::oauth::claims_request::ClaimNames {
+            id_token: vec!["name".to_string()],
+            userinfo: vec![],
+        },
+        ..Default::default()
+    };
+    let (_, code) = code_with_claims(
+        &state.oauth,
+        OFFLINE,
+        r#"{"id_token":{"name":null}}"#,
+        json!({"email": "alice@example.com", "name": "Alice"}),
+        granted,
+    )
+    .await;
+    let basic = Some(("basic", "basic-secret"));
+    let id_token = |a: &Answer| {
+        assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+        jwt::verify(
+            keys,
+            ISSUER,
+            a.body["id_token"].as_str().unwrap(),
+            Typ::IdToken,
+            Some("basic"),
+        )
+        .unwrap()
+    };
+    let first = post_token(&app, &code_form(&code, &[]), basic).await;
+    assert_eq!(id_token(&first)["name"], "Alice");
+
+    let refresh = form(&[
+        ("grant_type", "refresh_token"),
+        (
+            "refresh_token",
+            first.body["refresh_token"].as_str().unwrap(),
+        ),
+        ("scope", "openid"),
+    ]);
+    let a = post_token(&app, &refresh, basic).await;
+    assert_eq!(a.body["scope"], "openid");
+    assert_eq!(id_token(&a)["name"], "Alice");
+}
+
+#[tokio::test]
 async fn a_refresh_follows_the_client_scope() {
     let (app, state) = app().await;
     let code = code_for(&state, "basic", "").await;

@@ -321,6 +321,7 @@ async fn a_device_authorization_approved_in_the_browser_redeems_at_the_token_end
             crate::backend::oauth::GrantPath::Interactive { remember: false },
             json!({"email": "alice@example.com"}),
             serde_json::Map::new(),
+            crate::oauth::claims_request::GrantedClaims::default(),
         )
         .await
         .unwrap()

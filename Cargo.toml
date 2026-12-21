@@ -300,6 +300,10 @@ futures = "0.3"
 name = "seed_admin_native"
 required-features = ["identity-native"]
 
+[[example]]
+name = "seed_conformance_native"
+required-features = ["identity-native", "oauth-native"]
+
 [[test]]
 name = "integration"
 path = "tests/integration.rs"

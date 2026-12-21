@@ -1,0 +1,53 @@
+name: Conformance
+
+# Weekly OpenID conformance run (Basic and Config plans) against the fully
+# native build. Not a gate: it never runs on PRs or in the release path.
+# `make conformance` reproduces it locally (tests/conformance/README.md).
+on:
+  schedule:
+    - cron: "50 4 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: conformance
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  conformance:
+    name: openid conformance (basic, config)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      FORSETI_CONFIG_PATH: config.ci.native-oauth.toml
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          key: identity-native,oauth-native
+
+      # Forseti posts back-channel logout tokens to the suite under this name.
+      - name: Map host.containers.internal to loopback
+        run: echo "127.0.0.1 host.containers.internal" | sudo tee -a /etc/hosts
+
+      - name: Build Forseti
+        run: cargo build --locked --bin forseti --no-default-features --features identity-native,oauth-native
+
+      - name: Run the conformance plans
+        run: make conformance
+
+      - name: Upload the suite export and logs
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: conformance-results
+          path: |
+            target/conformance/results/
+            target/conformance/*.log
+          if-no-files-found: ignore

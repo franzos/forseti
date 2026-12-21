@@ -1,0 +1,132 @@
+[
+  {
+    "plan": "basic",
+    "test-name": "oidcc-scope-address",
+    "variant": {
+      "client_auth_type": "client_secret_basic",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "response_mode": "default",
+      "client_registration": "static_client"
+    },
+    "configuration-filename": "/conf/forseti-native.json",
+    "comment": "The address and phone scopes are not served; scopes_supported does not list them."
+  },
+  {
+    "plan": "basic",
+    "test-name": "oidcc-scope-phone",
+    "variant": {
+      "client_auth_type": "client_secret_basic",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "response_mode": "default",
+      "client_registration": "static_client"
+    },
+    "configuration-filename": "/conf/forseti-native.json",
+    "comment": "The address and phone scopes are not served; scopes_supported does not list them."
+  },
+  {
+    "plan": "basic",
+    "test-name": "oidcc-scope-all",
+    "variant": {
+      "client_auth_type": "client_secret_basic",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "response_mode": "default",
+      "client_registration": "static_client"
+    },
+    "configuration-filename": "/conf/forseti-native.json",
+    "comment": "The address and phone scopes are not served; scopes_supported does not list them."
+  },
+  {
+    "plan": "basic",
+    "test-name": "oidcc-unsigned-request-object-supported-correctly-or-rejected-as-unsupported",
+    "variant": {
+      "client_auth_type": "client_secret_basic",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "response_mode": "default",
+      "client_registration": "static_client"
+    },
+    "configuration-filename": "/conf/forseti-native.json",
+    "comment": "Unsigned request objects are refused: none is not in request_object_signing_alg_values_supported."
+  },
+  {
+    "plan": "basic",
+    "test-name": "oidcc-ensure-request-object-with-redirect-uri",
+    "variant": {
+      "client_auth_type": "client_secret_basic",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "response_mode": "default",
+      "client_registration": "static_client"
+    },
+    "configuration-filename": "/conf/forseti-native.json",
+    "comment": "Unsigned request objects are refused: none is not in request_object_signing_alg_values_supported."
+  },
+  {
+    "plan": "formpost",
+    "test-name": "oidcc-scope-address",
+    "variant": {
+      "client_auth_type": "client_secret_basic",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "response_mode": "form_post",
+      "client_registration": "static_client"
+    },
+    "configuration-filename": "/conf/forseti-native.json",
+    "comment": "The address and phone scopes are not served; scopes_supported does not list them."
+  },
+  {
+    "plan": "formpost",
+    "test-name": "oidcc-scope-phone",
+    "variant": {
+      "client_auth_type": "client_secret_basic",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "response_mode": "form_post",
+      "client_registration": "static_client"
+    },
+    "configuration-filename": "/conf/forseti-native.json",
+    "comment": "The address and phone scopes are not served; scopes_supported does not list them."
+  },
+  {
+    "plan": "formpost",
+    "test-name": "oidcc-scope-all",
+    "variant": {
+      "client_auth_type": "client_secret_basic",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "response_mode": "form_post",
+      "client_registration": "static_client"
+    },
+    "configuration-filename": "/conf/forseti-native.json",
+    "comment": "The address and phone scopes are not served; scopes_supported does not list them."
+  },
+  {
+    "plan": "formpost",
+    "test-name": "oidcc-unsigned-request-object-supported-correctly-or-rejected-as-unsupported",
+    "variant": {
+      "client_auth_type": "client_secret_basic",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "response_mode": "form_post",
+      "client_registration": "static_client"
+    },
+    "configuration-filename": "/conf/forseti-native.json",
+    "comment": "Unsigned request objects are refused: none is not in request_object_signing_alg_values_supported."
+  },
+  {
+    "plan": "formpost",
+    "test-name": "oidcc-ensure-request-object-with-redirect-uri",
+    "variant": {
+      "client_auth_type": "client_secret_basic",
+      "server_metadata": "discovery",
+      "response_type": "code",
+      "response_mode": "form_post",
+      "client_registration": "static_client"
+    },
+    "configuration-filename": "/conf/forseti-native.json",
+    "comment": "Unsigned request objects are refused: none is not in request_object_signing_alg_values_supported."
+  }
+]

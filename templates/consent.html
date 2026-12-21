@@ -181,6 +181,18 @@
                 <span class="block font-label-sm text-label-sm text-on-surface-variant"
                       title="{{ chrome.t("consent-required-for-signin") }}">{{ chrome.t("consent-required-for-signin") }}</span>
               </label>
+            {% else if scope.claims_only %}
+              <input type="checkbox"
+                     id="claim-scope-{{ scope.name }}"
+                     name="grant_claim_scope"
+                     value="{{ scope.name }}"
+                     checked
+                     class="mt-0.5 rounded border-outline-variant text-primary focus:ring-primary">
+              <label for="claim-scope-{{ scope.name }}"
+                     class="flex-1 font-body-sm text-body-sm text-on-surface">
+                {{ scope.description }}
+                <span class="block font-label-sm text-label-sm text-on-surface-variant">{{ scope.claims.join(", ") }}</span>
+              </label>
             {% else %}
               <input type="checkbox"
                      id="scope-{{ scope.name }}"
