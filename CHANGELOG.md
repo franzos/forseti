@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.2.47] - 2026-12-21
+
+### Added
+- Built-in OAuth: the `claims` request parameter (OIDC Core 5.5)
+- Granted claim names in the consent audit event, authorized apps and data export
+- Built-in OAuth: `[oauth].authorize_rate_per_minute` and `authorize_rate_per_hour`
+- Native identity: notice mail when a password is disabled after 100 failures
+- Audit events `org.deleted` and `org.domain.policy_changed`
+
+### Changed
+- Webhook outbox: delivered and aborted rows are deleted after 30 days
+- Async hooks read `headers` and `auth` from the config at delivery
+- SAML: a login issued for another organisation is refused
+
+### Fixed
+- A second submit of a logout form ends on the signed-out page
+
 ## [0.2.46] - 2026-12-20
 
 ### Added
