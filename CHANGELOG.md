@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.48] - 2026-12-21
+
+### Fixed
+- CI: dependency advisory check and build caches (no change to Forseti itself)
+
 ## [0.2.47] - 2026-12-21
 
 ### Added
