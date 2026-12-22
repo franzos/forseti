@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.2.49] - 2026-12-22
+
+### Added
+- Device grant (RFC 8628) for any client registered with the device code grant
+- Consent screen says where the user is sent back to
+- A reviewed CIMD client shows its badge on consent, admin and authorized apps
+- Warning log for registry scopes without a description
+
+### Changed
+- Post-logout redirect URIs follow the redirect URI scheme rule
+- Built-in OAuth: remembered-login cookie is `__Host-forseti_op` over https; remembered logins end once
+- `__Host-` session cookie names for Kratos and Hydra are accepted
+- CIMD per-IP limit counts unseen client ids and rejected requests, not sign-ins to known clients
+- A remembered login of another user restarts the sign-in instead of failing
+- A device sign-in always shows the consent screen, with a device notice
+- Built-in OAuth: a device verification completes only in the browser that confirmed the code
+- CIMD documents: at most 20 redirect URIs of 512 bytes each
+
+### Fixed
+- Built-in OAuth: a rejected sign-in returns its error to the client from any browser
+- Hydra build: other requests can't evict a pending `localhost` sign-in's redirect port
+- Built-in OAuth: an abandoned device code can be confirmed again
+- Deleting a client deletes its trust record
+- Authorize POST with a raw `#` in a parameter value
+- A consent granted without a screen registers its audience on the client
+- Loopback redirect ports are stored for `localhost` only
+
 ## [0.2.48] - 2026-12-21
 
 ### Fixed
