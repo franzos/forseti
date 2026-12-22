@@ -471,6 +471,27 @@ pub async fn password_login_aal1(client: &Client, email: &str, password: &str) {
     );
 }
 
+/// Submits `password` on the re-authentication page at `url`; returns the response unfollowed.
+pub async fn password_reauth(
+    client: &Client,
+    url: &str,
+    email: &str,
+    password: &str,
+) -> reqwest::Response {
+    let (_, form) = page_form(client, url, "password").await;
+    let fields = form.fields(&[
+        ("identifier", email),
+        ("password", password),
+        ("method", "password"),
+    ]);
+    client
+        .post(&form.action)
+        .form(&fields)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {}: {e}", form.action))
+}
+
 /// Raise `client`'s session to AAL2 with `totp_code` through the second-factor login page.
 pub async fn totp_step_up(client: &Client, totp_code: &str) {
     assert!(

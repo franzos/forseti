@@ -98,14 +98,6 @@ impl OAuthBackend for NativeOAuth {
         device::poll_token(self, client_id, client_secret, device_code).await
     }
 
-    async fn accept_user_code_request(
-        &self,
-        _device_challenge: &str,
-        user_code: &str,
-    ) -> Result<RedirectTo> {
-        device::accept_user_code(self, user_code).await
-    }
-
     async fn verify_id_token(
         &self,
         id_token: &str,

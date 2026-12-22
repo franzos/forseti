@@ -16,8 +16,14 @@ import { expect } from '@playwright/test';
 
 export const isNative = process.env.FORSETI_IDENTITY_BACKEND === 'native';
 
-/** Name of the session cookie the identity backend sets on the portal origin. */
-export const SESSION_COOKIE = isNative ? 'forseti_session' : 'ory_kratos_session';
+/** Names the identity backend's session cookie can carry on the portal origin. */
+export const SESSION_COOKIES = isNative
+  ? ['forseti_session', '__Host-forseti_session']
+  : ['ory_kratos_session', '__Host-ory_kratos_session'];
+
+export function isSessionCookie(name: string): boolean {
+  return SESSION_COOKIES.includes(name);
+}
 
 /** Storage state of the admin session `global-setup.ts` signs in on native. */
 export const ADMIN_STATE = join(tmpdir(), 'forseti-e2e-admin-state.json');
@@ -36,8 +42,8 @@ interface SessionCookie {
  */
 export function adminSessionCookies(): SessionCookie[] {
   const state = JSON.parse(readFileSync(ADMIN_STATE, 'utf8')) as { cookies: SessionCookie[] };
-  const cookies = state.cookies.filter((c) => c.name === SESSION_COOKIE);
-  if (cookies.length === 0) throw new Error(`no ${SESSION_COOKIE} cookie in ${ADMIN_STATE}`);
+  const cookies = state.cookies.filter((c) => isSessionCookie(c.name));
+  if (cookies.length === 0) throw new Error(`no session cookie in ${ADMIN_STATE}`);
   return cookies.map(({ name, value, domain, path }) => ({ name, value, domain, path }));
 }
 
@@ -45,7 +51,7 @@ export function adminSessionCookies(): SessionCookie[] {
 export async function holdsSharedAdminSession(context: BrowserContext): Promise<boolean> {
   if (!isNative) return false;
   const admin = new Set(adminSessionCookies().map((c) => c.value));
-  return (await context.cookies()).some((c) => c.name === SESSION_COOKIE && admin.has(c.value));
+  return (await context.cookies()).some((c) => isSessionCookie(c.name) && admin.has(c.value));
 }
 
 const KRATOS_ADMIN = process.env.KRATOS_ADMIN || 'http://host.containers.internal:4434';

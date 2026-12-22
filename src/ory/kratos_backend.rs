@@ -17,6 +17,8 @@ use crate::config::AppConfig;
 use crate::flow_view::Flow;
 
 const SESSION_COOKIE: &str = "ory_kratos_session";
+/// Set by `session.cookie.name` in the Kratos config on https deployments.
+const SESSION_COOKIE_HOST: &str = "__Host-ory_kratos_session";
 
 pub struct KratosBackend {
     pub(super) clients: Arc<KratosClients>,
@@ -65,20 +67,32 @@ impl IdentityBackend for KratosBackend {
     }
 
     fn has_session_cookie(&self, headers: &HeaderMap) -> bool {
-        crate::cookies::read_cookie(headers, SESSION_COOKIE).is_some()
+        [SESSION_COOKIE, SESSION_COOKIE_HOST]
+            .into_iter()
+            .any(|name| crate::cookies::read_cookie(headers, name).is_some())
     }
 
     // Attributes match what Kratos emits in the single-host topology; a no-op when Kratos is on another origin.
-    fn clear_session_cookie(&self, secure: bool) -> String {
-        let mut s = Cookie::build((SESSION_COOKIE, ""))
-            .path("/")
-            .same_site(SameSite::Lax)
-            .http_only(true)
-            .secure(secure)
-            .build()
-            .to_string();
-        s.push_str("; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
-        s
+    fn clear_session_cookie(&self, secure: bool) -> Vec<String> {
+        let names: &[&str] = if secure {
+            &[SESSION_COOKIE, SESSION_COOKIE_HOST]
+        } else {
+            &[SESSION_COOKIE]
+        };
+        names
+            .iter()
+            .map(|&name| {
+                let mut s = Cookie::build((name, ""))
+                    .path("/")
+                    .same_site(SameSite::Lax)
+                    .http_only(true)
+                    .secure(secure)
+                    .build()
+                    .to_string();
+                s.push_str("; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+                s
+            })
+            .collect()
     }
 
     async fn tear_down_session(&self, cookie: &str) {
@@ -367,13 +381,17 @@ mod tests {
     #[test]
     fn has_session_cookie_matches_read_cookie() {
         let backend = kratos();
-        let cases: [&[&str]; 6] = [
+        let cases: [&[&str]; 10] = [
             &[],
             &["ory_kratos_session=abc"],
             &["a=1; ory_kratos_session=abc; b=2"],
             &["a=1", "ory_kratos_session=abc"],
             &["ory_kratos_session_x=abc; ory_session=1"],
             &["ory_kratos_session="],
+            &["__Host-ory_kratos_session=abc"],
+            &["a=1", "__Host-ory_kratos_session=abc; b=2"],
+            &["__Host-ory_kratos_session="],
+            &["__Secure-ory_kratos_session=abc; host-ory_kratos_session=1"],
         ];
         for lines in cases {
             let mut headers = HeaderMap::new();
@@ -382,10 +400,14 @@ mod tests {
             }
             assert_eq!(
                 backend.has_session_cookie(&headers),
-                crate::cookies::read_cookie(&headers, "ory_kratos_session").is_some(),
+                crate::cookies::read_cookie(&headers, "ory_kratos_session").is_some()
+                    || crate::cookies::read_cookie(&headers, "__Host-ory_kratos_session").is_some(),
                 "{lines:?}"
             );
         }
+        let mut headers = HeaderMap::new();
+        headers.append(COOKIE, "__Host-ory_kratos_session=abc".parse().unwrap());
+        assert!(backend.has_session_cookie(&headers));
     }
 
     #[tokio::test]
@@ -491,13 +513,17 @@ mod tests {
         let backend = kratos();
         assert_eq!(
             backend.clear_session_cookie(true),
-            "ory_kratos_session=; HttpOnly; SameSite=Lax; Secure; Path=/; \
-             Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+            [
+                "ory_kratos_session=; HttpOnly; SameSite=Lax; Secure; Path=/; \
+                 Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+                "__Host-ory_kratos_session=; HttpOnly; SameSite=Lax; Secure; Path=/; \
+                 Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            ]
         );
         assert_eq!(
             backend.clear_session_cookie(false),
-            "ory_kratos_session=; HttpOnly; SameSite=Lax; Path=/; \
-             Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+            ["ory_kratos_session=; HttpOnly; SameSite=Lax; Path=/; \
+              Expires=Thu, 01 Jan 1970 00:00:00 GMT"]
         );
     }
 }

@@ -71,7 +71,8 @@ This page lists the known differences. When a gap closes, its row changes in the
 | Implicit and hybrid flows, `response_mode=fragment` | Yes | No |
 | Refresh tokens | Yes | Yes, rotated, with replay detection |
 | Refresh token lifetime | `ttl.refresh_token` from each rotation, with no limit on the chain | `[oauth].refresh_token_ttl_secs` from each rotation, and every refresh token of a grant ends `[oauth].refresh_token_max_age_secs` (default 90 days) after consent |
-| Device grant (Linux host sign-in) | Yes | Yes |
+| Device grant (RFC 8628), for any client with the device code grant and for Linux host sign-in | Yes | Yes |
+| Device verification page | The user enters through Hydra's `verification_uri`; a deny leaves the code pending until it expires | Open at `/oauth/device`; bound to the browser that confirmed the code; the first approve or deny settles the code |
 | Client credentials | Yes | Yes |
 | JWT bearer grant (RFC 7523) | Through Hydra's admin API; no admin page in Forseti | Yes, managed on `/admin/trusted-issuers` |
 | Access tokens | JWT (`typ: JWT`) or opaque | JWT only (`typ: at+jwt`, RFC 9068) |

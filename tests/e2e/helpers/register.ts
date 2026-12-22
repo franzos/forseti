@@ -7,7 +7,7 @@
 // claim the email.
 import type { Page } from '@playwright/test';
 import { expect } from '@playwright/test';
-import { holdsSharedAdminSession, requireIdentityId, SESSION_COOKIE } from './identity';
+import { holdsSharedAdminSession, requireIdentityId, SESSION_COOKIES } from './identity';
 
 export interface RegisteredUser {
   email: string;
@@ -103,7 +103,7 @@ export async function skipUsernameStep(page: Page, email: string): Promise<void>
 export async function logout(page: Page): Promise<void> {
   // Signing out would revoke the native admin session every later spec reuses.
   if (await holdsSharedAdminSession(page.context())) {
-    await page.context().clearCookies({ name: SESSION_COOKIE });
+    for (const name of SESSION_COOKIES) await page.context().clearCookies({ name });
     await page.goto('/');
     return;
   }

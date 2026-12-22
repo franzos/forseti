@@ -233,40 +233,78 @@ fn cookie_headers(set_cookie: &str) -> HeaderMap {
 #[test]
 fn the_op_cookie_round_trips_and_refuses_tampering_and_other_keys() {
     let secret = crate::secrets::Secrets::single(&[0x42; 32]);
-    let set = set_op_cookie(&secret, "sid-1", 3600, true);
-    assert!(set.starts_with("forseti_op="), "{set}");
-    for attr in [
-        "HttpOnly",
-        "SameSite=Lax",
-        "Path=/oauth2",
-        "Secure",
-        "Max-Age=3600",
+    for (secure, name, path) in [
+        (true, "__Host-forseti_op", "Path=/;"),
+        (false, "forseti_op", "Path=/oauth2;"),
     ] {
-        assert!(set.contains(attr), "{attr}: {set}");
+        let set = set_op_cookie(&secret, "sid-1", 3600, secure);
+        assert!(set.starts_with(&format!("{name}=")), "{set}");
+        for attr in ["HttpOnly", "SameSite=Lax", path, "Max-Age=3600"] {
+            assert!(set.contains(attr), "{attr}: {set}");
+        }
+        assert_eq!(set.contains("Secure"), secure, "{set}");
+        assert!(!set.contains("Domain"), "{set}");
+        assert_eq!(
+            read_op_cookie(&secret, &cookie_headers(&set), secure).as_deref(),
+            Some("sid-1")
+        );
+        assert_eq!(
+            read_op_cookie(
+                &crate::secrets::Secrets::single(&[0x43; 32]),
+                &cookie_headers(&set),
+                secure
+            ),
+            None
+        );
+
+        let pair = set.split(';').next().unwrap();
+        let mut tampered = pair.to_string();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == '0' { '1' } else { '0' });
+        assert_eq!(
+            read_op_cookie(&secret, &cookie_headers(&tampered), secure),
+            None
+        );
+        let foreign = set.replace(&hex::encode("sid-1"), &hex::encode("sid-2"));
+        assert_eq!(
+            read_op_cookie(&secret, &cookie_headers(&foreign), secure),
+            None
+        );
+
+        let clear = clear_op_cookie(secure);
+        assert!(
+            clear.starts_with(&format!("{name}=;")) && clear.contains(path),
+            "{clear}"
+        );
+        assert!(clear.contains("Expires=Thu, 01 Jan 1970"), "{clear}");
     }
-    assert!(!set_op_cookie(&secret, "sid-1", 3600, false).contains("Secure"));
+}
+
+#[test]
+fn a_bare_op_cookie_is_ignored_over_https() {
+    let secret = crate::secrets::Secrets::single(&[0x42; 32]);
+    let bare = set_op_cookie(&secret, "sid-1", 3600, false);
+    assert_eq!(read_op_cookie(&secret, &cookie_headers(&bare), true), None);
+    let renamed = bare.replacen("forseti_op=", "__Host-forseti_op=", 1);
     assert_eq!(
-        read_op_cookie(&secret, &cookie_headers(&set)).as_deref(),
-        Some("sid-1")
-    );
-    assert_eq!(
-        read_op_cookie(
-            &crate::secrets::Secrets::single(&[0x43; 32]),
-            &cookie_headers(&set)
-        ),
+        read_op_cookie(&secret, &cookie_headers(&renamed), true),
         None
     );
+}
 
-    let pair = set.split(';').next().unwrap();
-    let mut tampered = pair.to_string();
-    let last = tampered.pop().unwrap();
-    tampered.push(if last == '0' { '1' } else { '0' });
-    assert_eq!(read_op_cookie(&secret, &cookie_headers(&tampered)), None);
-    let foreign = set.replace(&hex::encode("sid-1"), &hex::encode("sid-2"));
-    assert_eq!(read_op_cookie(&secret, &cookie_headers(&foreign)), None);
-
-    let clear = clear_op_cookie(true);
-    assert!(clear.contains("forseti_op=;") && clear.contains("Expires=Thu, 01 Jan 1970"));
+#[test]
+fn a_host_prefixed_op_cookie_is_ignored_over_http() {
+    let secret = crate::secrets::Secrets::single(&[0x42; 32]);
+    let prefixed = set_op_cookie(&secret, "sid-1", 3600, true);
+    assert_eq!(
+        read_op_cookie(&secret, &cookie_headers(&prefixed), false),
+        None
+    );
+    let renamed = prefixed.replacen("__Host-forseti_op=", "forseti_op=", 1);
+    assert_eq!(
+        read_op_cookie(&secret, &cookie_headers(&renamed), false),
+        None
+    );
 }
 
 #[tokio::test]

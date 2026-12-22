@@ -61,7 +61,7 @@ pub(crate) fn canonical_resource(raw: &str) -> Option<String> {
 
 /// What a refused [`redirect_scheme_allowed`] says.
 pub(crate) const HTTP_REDIRECT_RULE: &str =
-    "an http redirect URI must be on localhost, 127.0.0.1 or [::1]";
+    "an http redirect or post-logout redirect URI must be on localhost, 127.0.0.1 or [::1]";
 
 /// RFC 9700 2.6: an `http` redirect URI only on a loopback host, unless `allow_private`
 /// (`[oauth.cimd].allow_private_targets`). The URI's shape is checked elsewhere.

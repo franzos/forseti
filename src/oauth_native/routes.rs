@@ -1,7 +1,6 @@
 //! Public routes of the native authorization server. Mounted outside the CSRF layer.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Query, RawQuery, State};
@@ -25,11 +24,11 @@ use super::userinfo::{self, USERINFO_PATH};
 use super::{clients, sessions};
 use crate::audit::AuditCtx;
 use crate::backend::IdentityBackend;
-use crate::config::{AppConfig, CimdConfig};
+use crate::config::AppConfig;
 use crate::locale::LanguageIdentifier;
 use crate::oauth::cimd;
 use crate::page_chrome::ReqLocale;
-use crate::rate_limit::{self, KeyedQuota};
+use crate::rate_limit;
 use crate::state::AppState;
 
 /// Defaults of `[oauth].authorize_rate_per_*`: per-IP limits shared by the authorization and
@@ -40,56 +39,6 @@ const AUTHORIZE_RATE_PER_HOUR: u32 = 1200;
 /// of device authorization, revocation, introspection, userinfo and the JWKS.
 const TOKEN_RATE_PER_MINUTE: u32 = 300;
 const TOKEN_RATE_PER_HOUR: u32 = 3000;
-
-/// Per-IP limit on authorization requests that name a CIMD client, from
-/// `[oauth.cimd].ip_rate_per_*`. A zero window is off.
-struct CimdIpLimit {
-    minute: KeyedQuota,
-    hour: KeyedQuota,
-    enabled: bool,
-}
-
-impl CimdIpLimit {
-    fn new(cfg: &CimdConfig) -> Self {
-        let per_minute = cfg
-            .ip_rate_per_minute
-            .unwrap_or(cimd::DEFAULT_CIMD_IP_RATE_PER_MINUTE);
-        let per_hour = cfg
-            .ip_rate_per_hour
-            .unwrap_or(cimd::DEFAULT_CIMD_IP_RATE_PER_HOUR);
-        let quota = |secs, limit: u32| {
-            KeyedQuota::bounded(
-                std::time::Duration::from_secs(secs),
-                limit as usize,
-                rate_limit::MAX_KEYS,
-            )
-        };
-        Self {
-            minute: quota(60, per_minute),
-            hour: quota(3600, per_hour),
-            enabled: per_minute > 0 || per_hour > 0,
-        }
-    }
-
-    /// `Err` is the 429. Without a client address the request is refused, as the governor
-    /// layers refuse a request whose key cannot be extracted.
-    fn admit(&self, ip: Option<IpAddr>) -> Result<(), Response> {
-        if !self.enabled {
-            return Ok(());
-        }
-        let Some(ip) = ip else {
-            return Err(rate_limit::too_many_requests(None));
-        };
-        let key = crate::client_ip::limiter_key(ip).to_string();
-        self.minute
-            .try_admit(&key)
-            .and_then(|()| self.hour.try_admit(&key))
-            .map_err(|wait| {
-                tracing::trace!("cimd: per-IP authorization limit triggered");
-                rate_limit::too_many_requests(Some(rate_limit::retry_after_secs(wait)))
-            })
-    }
-}
 
 fn no_store() -> SetResponseHeaderLayer<HeaderValue> {
     SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
@@ -139,8 +88,7 @@ pub(crate) fn router(cfg: &AppConfig) -> Router<AppState> {
         .route("/oauth2/auth", get(authorize_get).post(authorize_post))
         .route(AUTHORIZE_PATH, get(authorize_get).post(authorize_post))
         .route(RESUME_ROUTE, get(resume))
-        .route_layer(no_store())
-        .layer(Extension(Arc::new(CimdIpLimit::new(&cfg.oauth.cimd))));
+        .route_layer(no_store());
     let end_session = Router::new()
         .route(LOGOUT_PATH, get(logout::get).post(logout::post))
         .route_layer(no_store());
@@ -214,7 +162,6 @@ async fn authorize_get(
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    Extension(cimd_limit): Extension<Arc<CimdIpLimit>>,
     actx: AuditCtx,
     ReqLocale(locale): ReqLocale,
 ) -> Response {
@@ -222,7 +169,7 @@ async fn authorize_get(
     let query = AuthorizeQuery::parse(raw);
     let peer = peer.map(|Extension(ConnectInfo(addr))| addr.ip());
     let ip = crate::client_ip::client_ip(&headers, &state.cfg.proxy, peer);
-    if let Err(resp) = resolve_cimd(&state, &actx, &query, &cimd_limit, ip).await {
+    if let Err(resp) = resolve_cimd(&state, &actx, &query, ip).await {
         return resp;
     }
     authorize_request(&state, raw, &query, &headers, ip, &locale).await
@@ -234,15 +181,13 @@ async fn resolve_cimd(
     state: &AppState,
     actx: &AuditCtx,
     query: &AuthorizeQuery,
-    limit: &CimdIpLimit,
     ip: Option<IpAddr>,
 ) -> Result<(), Response> {
     let allow_private = state.cfg.oauth.cimd.allow_private_targets;
     if query.has_duplicate() || !cimd::client_id_is_cimd(query.client_id(), allow_private) {
         return Ok(());
     }
-    limit.admit(ip)?;
-    cimd::resolve(state, actx, query.pairs()).await
+    cimd::resolve(state, actx, query.pairs(), ip).await
 }
 
 /// The body alone is the request; it is answered with the same request as a GET.
@@ -313,7 +258,7 @@ async fn authorize_request(
 
     let secure = state.cfg.self_.is_https();
     let now = Utc::now();
-    let named = sessions::read_op_cookie(&oauth.cookie_secret, headers);
+    let named = sessions::read_op_cookie(&oauth.cookie_secret, headers, secure);
     let remembered = match &named {
         Some(sid) => match sessions::find(&oauth.db, sid).await {
             Ok(s) => s.filter(|s| s.expires_at > now),
@@ -446,8 +391,10 @@ async fn resume(
             crate::web::append_set_cookie(&mut resp, Some(challenge::unbind(&flow_id, secure)));
             resp
         }
-        Ok(Resumed::Device { approved }) => {
-            Redirect::to(&challenge::device_done_url(issuer, approved)).into_response()
+        Ok(Resumed::Device(end)) => {
+            let mut resp = Redirect::to(&challenge::device_done_url(issuer, end)).into_response();
+            crate::web::append_set_cookie(&mut resp, Some(challenge::unbind(&flow_id, secure)));
+            resp
         }
         Err(e) => {
             tracing::info!(error = %e, "authorization resume refused");
@@ -1074,7 +1021,7 @@ mod tests {
         let resp = victim.get(&app, &local(&resume)).await;
         assert_eq!(location(&resp), "/error");
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
-        assert!(set_cookie(&resp, "forseti_op").is_none());
+        assert!(set_cookie(&resp, "__Host-forseti_op").is_none());
 
         // The verifier is untouched: only the browser holding the binding can still use it.
         let resp = attacker.get(&app, &local(&resume)).await;
@@ -1082,6 +1029,34 @@ mod tests {
             location(&resp).starts_with("https://id.example.com/oauth/consent?consent_challenge=")
         );
         let resp = attacker.get(&app, &local(&resume)).await;
+        assert_eq!(location(&resp), "/error");
+    }
+
+    #[tokio::test]
+    async fn a_rejection_reaches_the_client_from_a_browser_without_the_binding() {
+        let (app, state) = flow_app().await;
+        let mut owner = Browser::default();
+        let challenge = authorize(&app, &mut owner, "").await;
+        let consent = to_consent(&app, &state, &mut owner, &challenge).await;
+        let resume = state
+            .oauth
+            .reject_consent_request(&consent, "access_denied", "x")
+            .await
+            .unwrap()
+            .redirect_to;
+
+        let mut other = Browser::default();
+        let resp = other.get(&app, &local(&resume)).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let to = location(&resp);
+        assert!(to.starts_with(&format!("{REDIRECT}?")), "{to}");
+        assert_eq!(param(&to, "error").as_deref(), Some("access_denied"));
+        assert_eq!(param(&to, "state").as_deref(), Some("xyz"));
+        assert_eq!(param(&to, "iss").as_deref(), Some("https://id.example.com"));
+        assert!(param(&to, "code").is_none());
+        assert!(set_cookie(&resp, "__Host-forseti_op").is_none());
+
+        let resp = owner.get(&app, &local(&resume)).await;
         assert_eq!(location(&resp), "/error");
     }
 
@@ -1097,15 +1072,15 @@ mod tests {
         let resp = browser.get(&app, &local(&resume)).await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
-        let op = set_cookie(&resp, "forseti_op").unwrap();
+        let op = set_cookie(&resp, "__Host-forseti_op").unwrap();
         for attr in [
             "HttpOnly",
             "SameSite=Lax",
-            "Path=/oauth2",
+            "Path=/",
             "Max-Age=86400",
             "Secure",
         ] {
-            assert!(op.contains(attr), "{attr}: {op}");
+            assert!(op.split("; ").any(|a| a == attr), "{attr}: {op}");
         }
         let consent = param(&location(&resp), "consent_challenge").unwrap();
         let req = state.oauth.get_consent_request(&consent).await.unwrap();
@@ -1163,7 +1138,7 @@ mod tests {
             .unwrap();
         let resume = accept_login(state, &challenge).await;
         browser.get(app, &local(&resume)).await;
-        assert!(browser.has("forseti_op"));
+        assert!(browser.has("__Host-forseti_op"));
         sid
     }
 
@@ -1204,7 +1179,7 @@ mod tests {
         state.oauth.revoke_login_session_by_sid(&sid).await.unwrap();
 
         let resp = browser.get(&app, &authorize_query("")).await;
-        let cleared = set_cookie(&resp, "forseti_op").unwrap();
+        let cleared = set_cookie(&resp, "__Host-forseti_op").unwrap();
         assert!(cleared.contains("Expires=Thu, 01 Jan 1970"), "{cleared}");
         let challenge = param(&location(&resp), "login_challenge").unwrap();
         assert!(
@@ -1787,6 +1762,134 @@ mod tests {
         );
     }
 
+    /// [`flow_app`] with `POST /oauth/device` and a device client `tv`.
+    async fn device_app() -> (axum::Router, AppState) {
+        let (app, state) = flow_app().await;
+        let tv = crate::oauth_native::test_support::device_client(
+            "tv",
+            crate::oauth_native::clients::AUTH_BASIC,
+        );
+        state.oauth.create_client(tv).await.unwrap();
+        let verify = axum::Router::new()
+            .route(
+                "/oauth/device",
+                axum::routing::post(crate::oauth::device_verify::device_verify_submit),
+            )
+            .with_state(state.clone());
+        (app.merge(verify), state)
+    }
+
+    /// `POST /oauth/device` with `user_code` in `browser`, signed in as `alice`.
+    async fn confirm_code(
+        app: &axum::Router,
+        browser: &mut Browser,
+        user_code: &str,
+    ) -> axum::response::Response {
+        use crate::backend::identity::{Identity, Session, WhoamiOutcome};
+        let csrf = (crate::csrf::CSRF_COOKIE_NAME.to_string(), "/".to_string());
+        browser.cookies.insert(csrf, "csrf".to_string());
+        let session = Session {
+            id: "sess-alice".to_string(),
+            active: Some(true),
+            identity: Some(Box::new(Identity {
+                id: "alice".to_string(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let mut req = Request::post("/oauth/device")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf=csrf&user_code={}",
+                crate::web::urlencode(user_code)
+            )))
+            .unwrap();
+        req.extensions_mut()
+            .insert(crate::orgs::middleware::CachedWhoami(std::sync::Arc::new(
+                WhoamiOutcome::Ok(Box::new(session)),
+            )));
+        browser.send(app, req).await
+    }
+
+    #[tokio::test]
+    async fn a_device_login_url_completes_only_in_the_browser_that_confirmed_the_code() {
+        let (app, state) = device_app().await;
+        let a =
+            crate::oauth_native::test_support::start_device(&state.oauth, "tv", &["openid"]).await;
+        let (mut owner, mut other) = (Browser::default(), Browser::default());
+        let resp = confirm_code(&app, &mut owner, &a.user_code).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let login = location(&resp);
+        assert!(
+            login.starts_with("https://id.example.com/oauth/login?login_challenge="),
+            "{login}"
+        );
+        let binding = binding_set(&resp).unwrap();
+        for attr in ["HttpOnly", "SameSite=Lax", "Secure", "Max-Age=1800"] {
+            assert!(binding.contains(attr), "{attr}: {binding}");
+        }
+        assert!(owner.browser_cookie().is_some());
+        let path = only_binding(&owner);
+
+        // Whoever signs in on the login URL, only the browser that confirmed the code goes on.
+        let resume = accept_login(&state, &param(&login, "login_challenge").unwrap()).await;
+        assert!(resume.contains(&path), "{resume}");
+        let resp = other.get(&app, &local(&resume)).await;
+        assert_eq!(location(&resp), "/error");
+        let resp = owner.get(&app, &local(&resume)).await;
+        let to = location(&resp);
+        assert!(
+            to.starts_with("https://id.example.com/oauth/consent?consent_challenge="),
+            "{to}"
+        );
+        assert!(set_cookie(&resp, "__Host-forseti_op").is_none());
+
+        let accepted = crate::oauth_native::test_support::accept_consent(
+            &state.oauth,
+            &param(&to, "consent_challenge").unwrap(),
+            &["openid"],
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+        let resp = other.get(&app, &local(&accepted.redirect_to)).await;
+        assert_eq!(location(&resp), "/error");
+        let resp = owner.get(&app, &local(&accepted.redirect_to)).await;
+        assert_eq!(location(&resp), "https://id.example.com/oauth/device/done");
+        assert!(cleared(&resp, &path));
+        assert!(owner.binding_paths().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_user_code_binds_nothing() {
+        let (app, state) = device_app().await;
+        let a =
+            crate::oauth_native::test_support::start_device(&state.oauth, "tv", &["openid"]).await;
+        let resp = confirm_code(&app, &mut Browser::default(), &a.user_code).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let resp = confirm_code(&app, &mut Browser::default(), &a.user_code).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::SEE_OTHER,
+            "a confirmed code stays confirmable until it is settled"
+        );
+        crate::oauth_native::test_support::approve_device(
+            &state.oauth,
+            &a.device_code,
+            "alice",
+            &["openid"],
+        )
+        .await;
+        for code in ["BCDF-GHJK", a.user_code.as_str()] {
+            let mut browser = Browser::default();
+            let resp = confirm_code(&app, &mut browser, code).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{code}");
+            assert!(binding_set(&resp).is_none(), "{code}");
+            assert!(browser.browser_cookie().is_none(), "{code}");
+        }
+    }
+
     #[tokio::test]
     async fn the_binding_survives_the_hop_to_consent_and_goes_with_the_code() {
         let (app, state) = flow_app().await;
@@ -1933,7 +2036,7 @@ mod tests {
             let resp = victim.get(&app, &local(&resume)).await;
             assert!(victim.sent.contains(&planted));
             assert_eq!(location(&resp), "/error");
-            assert!(set_cookie(&resp, "forseti_op").is_none());
+            assert!(set_cookie(&resp, "__Host-forseti_op").is_none());
             assert!(set_cookie(&resp, "__Host-forseti_browser").is_none());
         }
 
@@ -1962,7 +2065,7 @@ mod tests {
         let resp = attacker.get(&app, &local(&resume)).await;
         assert!(attacker.sent.contains("forseti_flow="));
         assert_eq!(location(&resp), "/error");
-        assert!(set_cookie(&resp, "forseti_op").is_none());
+        assert!(set_cookie(&resp, "__Host-forseti_op").is_none());
 
         let resp = owner.get(&app, &local(&resume)).await;
         assert!(
@@ -1986,7 +2089,7 @@ mod tests {
         let resp = attacker.get(&app, &swapped).await;
         assert!(attacker.sent.contains("forseti_flow="));
         assert_eq!(location(&resp), "/error");
-        assert!(set_cookie(&resp, "forseti_op").is_none());
+        assert!(set_cookie(&resp, "__Host-forseti_op").is_none());
         assert!(set_cookie(&resp, "forseti_flow").is_none());
 
         // The same within one browser holding both bindings.
@@ -2191,34 +2294,62 @@ mod tests {
         assert!(is_login_page(&resp), "{:?}", resp.headers());
     }
 
-    #[test]
-    fn the_cimd_limit_refuses_a_request_without_an_address() {
-        let limit = super::CimdIpLimit::new(&crate::config::CimdConfig::default());
-        let refused = limit.admit(None).unwrap_err();
-        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert!(limit.admit(Some("192.0.2.7".parse().unwrap())).is_ok());
-
-        let off = super::CimdIpLimit::new(&crate::config::CimdConfig {
-            ip_rate_per_minute: Some(0),
-            ip_rate_per_hour: Some(0),
-            ..Default::default()
-        });
-        assert!(off.admit(None).is_ok());
+    #[tokio::test]
+    async fn a_known_cimd_client_is_not_charged_against_the_cimd_limit() {
+        let (app, state) = cimd_app(Some(1)).await;
+        let url = serve_cimd_doc().await;
+        crate::oauth_client_metadata::insert_or_get_cimd(&state.db, &url, chrono::Utc::now())
+            .await
+            .unwrap();
+        let mut browser = Browser::default();
+        for _ in 0..3 {
+            let resp = browser
+                .get(&app, &cimd_query(&url, "http://127.0.0.1/callback", ""))
+                .await;
+            assert!(is_login_page(&resp), "{:?}", resp.headers());
+        }
     }
 
-    #[test]
-    fn the_cimd_limit_admits_a_10_001st_address() {
-        let limit = super::CimdIpLimit::new(&crate::config::CimdConfig {
-            ip_rate_per_minute: Some(1),
-            ..Default::default()
-        });
-        let base = u32::from(std::net::Ipv4Addr::new(10, 0, 0, 0));
-        for n in 0..10_000 {
-            let ip = std::net::Ipv4Addr::from(base + n);
-            assert!(limit.admit(Some(ip.into())).is_ok(), "{ip}");
-        }
-        let next = std::net::Ipv4Addr::from(base + 10_000);
-        assert!(limit.admit(Some(next.into())).is_ok());
+    #[tokio::test]
+    async fn a_known_cimd_clients_rejections_are_limited_and_never_block_its_sign_in() {
+        let (app, state) = cimd_app(Some(1)).await;
+        let url = serve_cimd_doc().await;
+        crate::oauth_client_metadata::insert_or_get_cimd(&state.db, &url, chrono::Utc::now())
+            .await
+            .unwrap();
+        let mut browser = Browser::default();
+        let mismatch = cimd_query(&url, "https://elsewhere.example/cb", "");
+        let resp = browser.get(&app, &mismatch).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp = browser.get(&app, &mismatch).await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp.headers().contains_key(header::RETRY_AFTER));
+
+        let resp = browser
+            .get(&app, &cimd_query(&url, "http://127.0.0.1/callback", ""))
+            .await;
+        assert!(is_login_page(&resp), "{:?}", resp.headers());
+    }
+
+    #[tokio::test]
+    async fn an_unseen_cimd_client_is_refused_at_the_cimd_limit() {
+        let (app, _) = cimd_app(Some(1)).await;
+        let mut browser = Browser::default();
+        let resp = browser
+            .get(
+                &app,
+                &cimd_query(&serve_cimd_doc().await, "http://127.0.0.1/callback", ""),
+            )
+            .await;
+        assert!(is_login_page(&resp), "{:?}", resp.headers());
+        let resp = browser
+            .get(
+                &app,
+                &cimd_query(&serve_cimd_doc().await, "http://127.0.0.1/callback", ""),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp.headers().contains_key(header::RETRY_AFTER));
     }
 
     #[tokio::test]

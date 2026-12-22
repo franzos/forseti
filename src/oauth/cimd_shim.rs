@@ -1,36 +1,33 @@
 //! Forseti's authorization endpoint (`/oauth2/authorize`) in front of Hydra's
-//! `/oauth2/auth`. URL-shaped client_ids are resolved by [`cimd::resolve`]
-//! (rate-limited per IP); every other client_id passes straight through,
-//! unlimited. A POST (OIDC Core 3.1.2.1) becomes a GET with a 303, since Hydra
-//! resumes a flow from the request URL, and `prompt=create` (Initiating User
-//! Registration 1.0) becomes Hydra's `prompt=registration`.
+//! `/oauth2/auth`. URL-shaped client_ids are resolved by [`cimd::resolve`],
+//! which charges the per-IP limit for client_ids not seen before and for
+//! rejected requests naming a known one; every other client_id passes
+//! straight through, unlimited. A POST (OIDC Core 3.1.2.1)
+//! becomes a GET with a 303, since Hydra resumes a flow from the request URL,
+//! and `prompt=create` (Initiating User Registration 1.0) becomes Hydra's
+//! `prompt=registration`.
 
-use axum::Router;
+use std::net::{IpAddr, SocketAddr};
+
 use axum::body::Bytes;
-use axum::extract::{RawQuery, Request, State};
-use axum::http::{Method, StatusCode, header};
+use axum::extract::{ConnectInfo, RawQuery, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::{Extension, Router};
 
 use super::cimd::{self, client_id_is_cimd};
 use crate::audit::AuditCtx;
-use crate::config::{HydraConfig, OAuthConfig, ProxyConfig};
-use crate::rate_limit;
+use crate::config::{HydraConfig, OAuthConfig};
 use crate::state::AppState;
 
 /// Cap on a POSTed authorization request; the parameters fit a URL anyway.
 const AUTHORIZE_FORM_LIMIT: usize = 16 * 1024;
 
-pub(crate) fn router(
-    oauth_cfg: &OAuthConfig,
-    proxy_cfg: &ProxyConfig,
-    hydra_cfg: &HydraConfig,
-) -> Router<AppState> {
+pub(crate) fn router(oauth_cfg: &OAuthConfig, hydra_cfg: &HydraConfig) -> Router<AppState> {
     let r = Router::new().route("/oauth2/authorize", get(authorize).post(authorize_post));
-    let cimd = &oauth_cfg.cimd;
-    // Outermost, so only a CIMD-shaped request reaches the limiter below.
-    let allow_private = cimd.allow_private_targets;
+    let allow_private = oauth_cfg.cimd.allow_private_targets;
     let hydra_cfg = hydra_cfg.clone();
     let passthrough = axum::middleware::from_fn(move |req: Request, next: Next| {
         let hydra_cfg = hydra_cfg.clone();
@@ -58,16 +55,7 @@ pub(crate) fn router(
             next.run(req).await
         }
     });
-    let limited = rate_limit::dual_window(
-        r,
-        proxy_cfg,
-        cimd.ip_rate_per_minute
-            .unwrap_or(cimd::DEFAULT_CIMD_IP_RATE_PER_MINUTE),
-        cimd.ip_rate_per_hour
-            .unwrap_or(cimd::DEFAULT_CIMD_IP_RATE_PER_HOUR),
-        rate_limit::plain_text_error("cimd_authorize"),
-    );
-    limited.layer(passthrough)
+    r.layer(passthrough)
 }
 
 fn form_param(form: &[u8], name: &str) -> Option<String> {
@@ -94,21 +82,41 @@ enum AuthorizeOrigin<'a> {
 async fn authorize(
     State(state): State<AppState>,
     actx: AuditCtx,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     RawQuery(query): RawQuery,
 ) -> Response {
     let raw_query = query.unwrap_or_default();
+    let ip = client_ip(&state, &headers, peer);
     authorize_core(
         &state,
         &actx,
         raw_query.as_bytes(),
         AuthorizeOrigin::Get(&raw_query),
+        ip,
     )
     .await
 }
 
 /// A CIMD-shaped POST, replayed here by the passthrough layer.
-async fn authorize_post(State(state): State<AppState>, actx: AuditCtx, body: Bytes) -> Response {
-    authorize_core(&state, &actx, &body, AuthorizeOrigin::Post(&body)).await
+async fn authorize_post(
+    State(state): State<AppState>,
+    actx: AuditCtx,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    body: Bytes,
+) -> Response {
+    let ip = client_ip(&state, &headers, peer);
+    authorize_core(&state, &actx, &body, AuthorizeOrigin::Post(&body), ip).await
+}
+
+fn client_ip(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Option<IpAddr> {
+    let peer = peer.map(|Extension(ConnectInfo(addr))| addr.ip());
+    crate::client_ip::client_ip(headers, &state.cfg.proxy, peer)
 }
 
 /// Resolve a CIMD client from the request's parameters, then send the request
@@ -118,9 +126,10 @@ async fn authorize_core(
     actx: &AuditCtx,
     form: &[u8],
     origin: AuthorizeOrigin<'_>,
+    ip: Option<IpAddr>,
 ) -> Response {
     let params: Vec<(String, String)> = url::form_urlencoded::parse(form).into_owned().collect();
-    if let Err(resp) = cimd::resolve(state, actx, &params).await {
+    if let Err(resp) = cimd::resolve(state, actx, &params, ip).await {
         return resp;
     }
     match origin {

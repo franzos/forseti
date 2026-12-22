@@ -632,7 +632,7 @@ Steps:
 3. End the Hydra login sessions this browser signed in to, best-effort (`op_sessions::end_op_sessions_for_browser`, `src/oauth/op_sessions.rs`). `/oauth/login` records each accepted Hydra `sid` against the subject and the Kratos session in `hydra_login_sessions`, because Hydra only sends back-channel logout when a login session is revoked by `sid` and has no API to list a subject's sessions. Each recorded `sid` is revoked at Hydra, or at the built-in OAuth server, which notifies every client with a `backchannel_logout_uri`; the subject's sessions in other browsers and its consent grants stay, so offline refresh tokens survive a plain logout (Back-Channel Logout 1.0 §2.7). Logout then sweeps the subject's `sid`s whose recorded Kratos session is no longer active, such as one the browser rotated away from (`op_sessions::sweep_dead_browser_sessions`); a failed Kratos lookup skips the sweep. The account switcher (both the switcher and the consent-screen "not you?") ends one Kratos session's `sid`s the same way.
 
    A security event ends `sid`s and also revokes their grants (RFC 9700 §4.14.2): single-session revoke and revoke-others on the Sessions page, the admin single-session revoke, and a password change (which spares the current browser). `/oauth/consent` records each accepted consent request against its `sid` in `hydra_consent_grants`, and ending a `sid` this way revokes each recorded grant at Hydra by `consent_request_id`, falling back to Hydra's consent listing by login session when none is recorded. Admin disable, identity delete and account self-deletion end every recorded `sid` of the subject, then revoke the subject's login and consent sessions as a backstop for sessions recorded before the table existed; those subject-wide revokes kill the grants but send no back-channel logout.
-4. 302 the browser to that URL. Kratos clears the `ory_kratos_session` cookie and 303s to `selfservice.flows.logout.after.default_browser_return_url` (= `/login`, `infra/kratos/kratos.yml:110-112`).
+4. 302 the browser to that URL. Kratos clears its session cookie (`ory_kratos_session`, or `__Host-ory_kratos_session` where the Kratos config sets it) and 303s to `selfservice.flows.logout.after.default_browser_return_url` (= `/login`, `infra/kratos/kratos.yml:110-112`).
 
 If Kratos is unreachable the handler still redirects to `/login` so the user sees *something* — their session cookie stays intact, they can retry.
 
@@ -1172,8 +1172,9 @@ Key invariants (`TODO.md` §1):
   `Set-Cookie: ory_kratos_session=; Path=/; HttpOnly; SameSite=Lax[;
   Secure]; Expires=Thu, 01 Jan 1970 00:00:00 GMT` header on the
   `/login?msg=account_deleted` redirect (`Secure` flag conditional on
-  `self_.is_https()`). The past `Expires` mirrors `clear_flash_cookie`
-  — fixed RFC 1123 string in the epoch, no `time` crate dep. Works in
+  `self_.is_https()`). On https a second header clears
+  `__Host-ory_kratos_session` the same way. The past `Expires` mirrors
+  `clear_flash_cookie` — fixed RFC 1123 string in the epoch, no `time` crate dep. Works in
   the path-prefixed single-host topology (recommended); in split-origin
   deployments the browser scopes Kratos's cookie to Kratos's origin and
   the header is a no-op (the stale cookie sticks until the next request
@@ -1284,9 +1285,9 @@ Hydra's admin API. The Hydra wrappers live in `src/ory/hydra.rs`.
 
 With `--features oauth-native`, `OAuthImpl` is `NativeOAuth` (`src/oauth_native/mod.rs:65`) and the same `/oauth/login`, `/oauth/register`, `/oauth/consent`, `/oauth/logout` and `/oauth/device` handlers run unchanged against its `OAuthBackend` impl (`src/oauth_native/backend.rs:11`). The challenges are Forseti's own: requests live in `oauth_authorize_requests`, and every state change is a conditional `UPDATE ... WHERE state = <expected>`, so of two concurrent accepts or resumes exactly one wins.
 
-- **Authorize** (`authorize_get`, `src/oauth_native/routes.rs:189`; GET at `/oauth2/authorize` and `/oauth2/auth`, a POST is answered with a 303 to the same request as a GET, `authorize_post`, `:226`): a URL-shaped `client_id` first goes through `resolve_cimd` (`:210`), which admits it under the CIMD per-IP limit (`CimdIpLimit`, `:46`) and calls `oauth::cimd::resolve` (see [CIMD authorization shim](#cimd-authorization-shim-get-oauth2authorize)); a request with a repeated parameter skips it. Then `authorize_request` (`:233`): `validate` (`src/oauth_native/authorize.rs:294`) checks the client and redirect URI first (a failure there goes to `/error`), then everything else answers at the redirect URI with `iss`. `checked_redirect_uri` (`:796`) takes the client's only registered URI for a request without `redirect_uri` and without `openid`, and the request and code rows store `redirect_uri_sent = 0`. An `id_token_hint` must pass `NativeOAuth::verify_hint`, have the requesting `client_id` as its single audience (`logout::hint_audience`) and carry a `sub`, else `invalid_request` at the redirect URI. `login_step` (`:949`) reads the `forseti_op` cookie's login session and decides skip, show login, `/oauth/register` (`prompt=create`) or `login_required`. Before that, `prompt=create` while `IdentityBackend::registration_enabled` is `false` is `invalid_request` at the redirect URI, and the discovery route passes the same flag to `discovery::document`, which then leaves `create` out of `prompt_values_supported`; `NativeOAuth::fetch_discovery` always lists it. `challenge::create` (`src/oauth_native/challenge.rs:305`) stores the request, and the browser gets a 303 to `/oauth/login?login_challenge=...` (or `/oauth/register`) plus a `forseti_flow` cookie with `Path=/oauth2/auth/resume/{flow_id}` binding that one request to it (`challenge::bind`, `:258`): its payload is the SHA-256 of the browser's signed `forseti_browser` value (`__Host-` prefixed on https, `Path=/`, 30 days), which `sessions::browser_value` mints when the browser has no valid one.
+- **Authorize** (`authorize_get`, `src/oauth_native/routes.rs:160`; GET at `/oauth2/authorize` and `/oauth2/auth`, a POST is answered with a 303 to the same request as a GET, `authorize_post`, `:194`): a URL-shaped `client_id` first goes through `resolve_cimd` (`:180`), which calls `oauth::cimd::resolve` with the client IP; `resolve` charges the CIMD per-IP limit (`AppLimits::cimd_ip`) only for a `client_id` without a metadata row (see [CIMD authorization shim](#cimd-authorization-shim-get-oauth2authorize)); a request with a repeated parameter skips it. Then `authorize_request` (`:201`): `validate` (`src/oauth_native/authorize.rs:294`) checks the client and redirect URI first (a failure there goes to `/error`), then everything else answers at the redirect URI with `iss`. `checked_redirect_uri` (`:796`) takes the client's only registered URI for a request without `redirect_uri` and without `openid`, and the request and code rows store `redirect_uri_sent = 0`. An `id_token_hint` must pass `NativeOAuth::verify_hint`, have the requesting `client_id` as its single audience (`logout::hint_audience`) and carry a `sub`, else `invalid_request` at the redirect URI. `login_step` (`:949`) reads the login session of the `forseti_op` cookie (`__Host-forseti_op` with `Path=/` on https, `Path=/oauth2` on http, `sessions::read_op_cookie`; logout reads it the same way) and decides skip, show login, `/oauth/register` (`prompt=create`) or `login_required`. Before that, `prompt=create` while `IdentityBackend::registration_enabled` is `false` is `invalid_request` at the redirect URI, and the discovery route passes the same flag to `discovery::document`, which then leaves `create` out of `prompt_values_supported`; `NativeOAuth::fetch_discovery` always lists it. `challenge::create` (`src/oauth_native/challenge.rs:305`) stores the request, and the browser gets a 303 to `/oauth/login?login_challenge=...` (or `/oauth/register`) plus a `forseti_flow` cookie with `Path=/oauth2/auth/resume/{flow_id}` binding that one request to it (`challenge::bind`, `:258`): its payload is the SHA-256 of the browser's signed `forseti_browser` value (`__Host-` prefixed on https, `Path=/`, 30 days), which `sessions::browser_value` mints when the browser has no valid one.
 - **Login accept** (`accept_login`, `src/oauth_native/challenge.rs:526`): takes a `LoginAccept` whose `auth_time` the login handler reads off the identity session (`reauth::session_auth_time`, now when absent). A fresh login stores that time, capped at now, as the login result's and the new login session's `auth_time`; a skipped login keeps the stored session's. When the stored request carries an `id_token_hint` that no longer verifies, was issued to another client or names another `sub` (`matches_hint`, `:641`), the request is rejected with `login_required` instead, skipped or not. Otherwise it moves the request to `login_accepted`, writes the login session for a fresh login, and returns `/oauth2/auth/resume/{flow_id}?verifier=...` as `redirect_to`. The Hydra impl drops `auth_time`; Hydra stamps its own.
-- **Resume** (`resume`, `src/oauth_native/routes.rs:349`; `challenge::resume`, `src/oauth_native/challenge.rs:848`): a path id that isn't the verifier's request is refused, and only a browser holding a valid binding cookie for that path whose payload matches its own `forseti_browser` value (`challenge::is_bound`, `:272`) may consume the verifier; a refused resume consumes nothing. From `login_accepted`, `to_consent` (`:896`) computes the consent skip (`grants::consent_skip`, `src/oauth_native/grants.rs:112`, which ignores `auto_granted` grants and needs every requested `claims` name covered by the grant's scope or its `granted_claims`, `ClaimsRequest::covered_by` in `src/oauth_native/claims.rs`), sets `forseti_op` for a fresh remembered login and redirects to `/oauth/consent?consent_challenge=...`. From `consent_accepted`, `issue_code` (`:954`) stores the code against the grant `accept_consent` (`:769`) wrote, and `response::success` (`src/oauth_native/response.rs:36`) delivers `code`, `state` and `iss` by query redirect or `form_post`. For a skipped login `issue_code` reads the request's `oauth_login_sessions` row after the consume, in the same transaction, so no code is issued under a `sid` a back-channel logout can no longer reach; a missing row answers `access_denied` with "The sign-in session ended.", and a missing grant `access_denied` with "The consent was revoked.", both at the redirect URI with `state` and `iss`. A rejected request goes back through `deliver_rejection` (`:1001`). The code and error responses clear the binding cookie.
+- **Resume** (`resume`, `src/oauth_native/routes.rs:349`; `challenge::resume`, `src/oauth_native/challenge.rs:848`): a path id that isn't the verifier's request is refused, and only a browser holding a valid binding cookie for that path whose payload matches its own `forseti_browser` value (`challenge::is_bound`, `:272`) may consume the verifier; a refused resume consumes nothing. A rejected request from `/oauth2/authorize` is the exception: its verifier is consumed by any browser, which gets the stored error at the redirect URI, never a code or `forseti_op`. From `login_accepted`, `to_consent` (`:896`) computes the consent skip (`grants::consent_skip`, `src/oauth_native/grants.rs:112`, which ignores `auto_granted` grants and needs every requested `claims` name covered by the grant's scope or its `granted_claims`, `ClaimsRequest::covered_by` in `src/oauth_native/claims.rs`), sets `forseti_op` for a fresh remembered login and redirects to `/oauth/consent?consent_challenge=...`. From `consent_accepted`, `issue_code` (`:954`) stores the code against the grant `accept_consent` (`:769`) wrote, and `response::success` (`src/oauth_native/response.rs:36`) delivers `code`, `state` and `iss` by query redirect or `form_post`. For a skipped login `issue_code` reads the request's `oauth_login_sessions` row after the consume, in the same transaction, so no code is issued under a `sid` a back-channel logout can no longer reach; a missing row answers `access_denied` with "The sign-in session ended.", and a missing grant `access_denied` with "The consent was revoked.", both at the redirect URI with `state` and `iss`. A rejected request goes back through `deliver_rejection` (`:1001`). The code, error and device responses clear the binding cookie.
 - **Login and consent reads** (`get_login_request`, `get_consent_request`, `src/oauth_native/challenge.rs:510`, `:707`): a live request already past the challenge's step answers `ChallengeGone` with the stored authorize request URL as `redirect_to` (`pending_or`, `gone`, `:488`, `:503`), so a reload restarts the request on the live OP session. Accept and reject of such a challenge answer `ChallengeError::Used`; an expired or unknown one is `ChallengeError::Unknown`.
 - **Consent accept** (`accept_consent_request`, `src/oauth_native/backend.rs:41`, into `accept_consent`): `finalize_consent` passes the handler's `GrantPath` through the trait; a grant reached on the no-screen path (`GrantPath::Auto`) without an earlier grant is stored with `auto_granted = 1` and never backs a later consent skip.
 - **Token** (`token`, `src/oauth_native/token_endpoint.rs:345`): `authenticate_client` (`:256`) authenticates the client by its registered method (Basic with an empty secret counts as a bare `client_id`, so it authenticates only a `none` client, as in fosite), `Lifetimes::for_client` (`src/oauth_native/lifetimes.rs`) picks the token lifetimes for the client and grant, then the code is redeemed (`redeem_code`, `src/oauth_native/tokens.rs:404`; `redirect_uri` byte for byte, or absent when the code row has `redirect_uri_sent = 0`), the refresh token rotated (`refresh`, `:610`) or the device code redeemed (`redeem_device_code`, `:427`; both redemptions share `consume`, `:450`), then `mint` (`src/oauth_native/token_endpoint.rs:525`) signs the `at+jwt` access token and, with `openid`, the ID token. A replayed code or refresh token deletes the refresh tokens of its family; a replayed authorization code or refresh token also sets the grant's `tokens_revoked_at`. A refresh token expires at the latest at the grant's `handled_at` plus `[oauth].refresh_token_max_age_secs`, and a refresh past that is `invalid_grant`.
@@ -1320,7 +1321,7 @@ sequenceDiagram
     F->>RP: access_token (at+jwt), id_token, refresh_token
 ```
 
-**Device flow** (`src/oauth_native/device.rs`). `POST /oauth2/device/auth` (`device::authorize`, `:363`) authenticates the client, checks the device grant and scope, and stores an `oauth_device_codes` row (device code hashed, user code `XXXX-XXXX`, 600 s, interval 5 s, at most 1000 undecided rows per client); the POSIX module calls the same code in process (`device::start`, `poll_token`). On `/oauth/device` confirm, `accept_user_code_request` normalises the typed code (`device::accept_user_code`, `:152`) and `challenge::accept_user_code` (`src/oauth_native/challenge.rs:367`) moves the row to `accepted` and stores a flow row with `response_mode = device` and no redirect URI in one transaction, returning the login URL. Login and consent run unforked, but consent skip is never consulted and `accept_consent` refuses an automatic accept. Resume needs no binding cookie for a device flow, sets no `forseti_op`, and `approve_device` (`:1044`) stores a code row keyed by the device code hash and moves the device row to `approved` (or `denied` on rejection), then answers `/oauth/device/done`. The poll at the token endpoint redeems it once through `redeem_device_code`; RFC 8628 errors, with `slow_down` raising the interval by 5 s. `/oauth/device` itself only approves a POSIX `device_sessions` row whose device code owns that user code (`posix::db::device_session_by_user_code`, the `oauth-native` variant, `src/posix/db.rs:1329`).
+**Device flow** (`src/oauth_native/device.rs`). `POST /oauth2/device/auth` (`device::authorize`, `:378`) authenticates the client, checks the device grant and scope, and stores an `oauth_device_codes` row (device code hashed, user code `XXXX-XXXX`, 600 s, interval 5 s, at most 1000 `pending` rows per client); the POSIX module calls the same code in process (`device::start`, `poll_token`). A device row is `pending` until one of its requests settles it as `approved` or `denied`. On `/oauth/device` confirm, `NativeOAuth::accept_user_code_in_browser` normalises the typed code (`device::accept_user_code`) and `challenge::accept_user_code` (`src/oauth_native/challenge.rs:405`) stores a flow row with `response_mode = device` for the pending, unexpired row and leaves the row as it is; the flow's `redirect_uri` holds the device code hash (`FlowRow::device_code_hash`), and the flow expires with the device code. It returns the flow id and the login URL; the 303 to it carries a `forseti_flow` binding for that flow (plus `forseti_browser` when the browser has none), as the authorization endpoint sets one. A refused code sets no cookie. Each confirmation of a pending code, in any browser, starts a flow of its own, so a code confirmed and abandoned (closed tab, lost cookie, another account) can be confirmed again. Their number is bounded by the per-IP limit on `/oauth/device`, the signed-in session it needs and the device code's 600 s. Login and consent run unforked, but consent skip is never consulted and `accept_consent` refuses an automatic accept. Every resume of a device flow, a rejected one included, needs the binding like a code flow's (the login URL of a confirmed code doesn't complete in another browser, so the RFC 8628 section 3.3.1 confirmation can't be skipped) and sets no `forseti_op`; a flow whose code is no longer `pending` ends at `to_consent` (`:978`) on `/oauth/device/done?error=1` instead of a consent screen. `approve_device` (`:1155`) moves the device row from `pending` to `approved` with a conditional `UPDATE` naming the flow in `flow_id`, then stores a code row keyed by the device code hash, in one transaction. `deny_device` (`:1232`) moves it to `denied` the same way only for a denial at the consent screen (`access_denied`); any other rejected flow, a login rejection or a server-side failure, ends on the error page and leaves the row `pending` for the code's other flows. The first approval or denial of any of a code's flows wins: a later one finds no `pending` row, stores nothing, drops the consent grant its flow wrote and ends on `/oauth/device/done?error=1`, as does an expired row. A denial at the consent screen that settled the row answers `/oauth/device/done?cancelled=1`, an approval `/oauth/device/done`; each clears the binding. Anyone signed in who holds the code can deny it, as the PAM cancel path lets a non-target deny a PAM session. The poll at the token endpoint answers `authorization_pending` while the row is `pending` and redeems an approved one once through `redeem_device_code`; RFC 8628 errors, with `slow_down` raising the interval by 5 s. `/oauth/device` approves a PAM code only for the account its POSIX `device_sessions` row names, and any other client's code through the backend (see [Browser verification leg](#browser-verification-leg)).
 
 **Logout** (`src/oauth_native/logout.rs`). `GET|POST /oauth2/sessions/logout` (`get`, `post`, `:102`, `:115`) parses the parameters (`Params::parse`, `:68`: 16 KiB cap, `state` up to 2048 bytes, no repeats) and `open` (`:161`) stores an `oauth_logout_requests` row: with an `id_token_hint` (`NativeOAuth::verify_hint`, signature, issuer and `typ`, `exp` ignored) the hint's `aud`, `sid` and `sub`, a matching `client_id`, a registered http(s) `post_logout_redirect_uri`, and as `browser_sid` the `forseti_op` session when it is another session of the hint's `sub`; without one the `forseti_op` session and no redirect URI. Every refusal is a 303 to `/error`, success a 303 to `/oauth/logout?logout_challenge=...`. The shared `/oauth/logout` POST calls `accept_logout_request` (`:343`), which ends the session, then `browser_sid` if it still belongs to the request's subject, consumes the row once, and returns the redirect URI with `state` if still registered, else `/signed-out`, with the front-channel logout URLs of both session ends joined, exact duplicates removed. A stale hint (see [OAuth Client Logout](#oauth-client-logout-rp-initiated)) calls `reject_logout_request` (`:314`) instead, which consumes the row and ends no session. `continue_nav::continue_after_logout` (`src/oauth/continue_nav.rs:76`) renders the continue page with one hidden iframe per http(s) URL and a 3 s refresh delay when there is at least one; the Hydra adapter returns no URLs, since Hydra renders its own.
 
@@ -1378,9 +1379,21 @@ Behaviour:
    Accepting would make Hydra restart with `prompt=login`, a second sign-in,
    so the handler revokes that `sid` and redirects to the original authorize
    URL. It revokes only a `sid` whose recorded Kratos session is gone, or one
-   without a recorded session (`stale_sid_is_abandoned`); a live recorded
-   session means the challenge was replayed from another browser, which
-   rejects with `login_required` and revokes nothing. A missing session is
+   without a recorded session (`stale_sid_is_abandoned`). A live recorded
+   session belongs to someone else: the handler revokes nothing and
+   redirects to the authorize URL with `prompt=login` added
+   (`restart_or_reject`, `with_prompt_login`; OIDC Core 3.1.2.3), where the
+   OP no longer skips the login, so the browser's own user signs in again.
+   It rejects with `login_required` instead when `prompt` holds `none`, when
+   the request carries an `id_token_hint` (on the built-in server only one
+   whose `sub`, read through `NativeOAuth::hint_subject`, is the remembered
+   subject or can't be read; any other hint restarts, and `matches_hint`
+   rejects a sign-in by anyone but the hinted user; Hydra answers a hint for
+   another user before this step), or when `request_url` carries
+   `request` or `request_uri`, whose `prompt` would override the query's
+   (only on Hydra: the built-in server stores the object's values in
+   `request_url` without either parameter), or when `request_url` has no
+   `client_id` (a form-POST request on Hydra). A missing session is
    re-checked with `whoami` first, and a failed lookup rejects with
    `temporarily_unavailable` instead of ending the user's app sessions.
 4. No session → 302 to `/login?return_to=/oauth/login?login_challenge=...`
@@ -1590,7 +1603,7 @@ cannot add a name. The auto-grant path grants every extra name.
 
 **CIMD client identity**: when the metadata row has `source = 'cimd'`,
 the client_id URL's host renders as the primary identity line
-(`cimd::cimd_host`, `src/oauth/cimd.rs:99`) with the document's
+(`cimd::cimd_host`, `src/oauth/cimd.rs:199`) with the document's
 self-asserted `client_name` demoted to a secondary line. An unverified
 row gets the caution banner; a verified one (`is_reviewed_cimd`) gets the
 "Reviewed by your administrator" checkmark instead, and stays manual:
@@ -1602,10 +1615,13 @@ Submission decisions: the handler fetches the consent request once and
 checks the session subject owns it before acting on any decision, deny
 included, so a deny posted from another account's browser hits the subject
 gate (`/error`, request untouched) and is never recorded as the owner's
-decision. `switch_account` (`src/oauth/consent.rs:781`, both entry points)
+decision. `switch_account` (`src/oauth/consent.rs:946`, both entry points)
 runs the same gate before the session teardown, the audit event and the
 restart redirect, since the restart URL carries the owner's authorize
-parameters. A failed fetch answers `/error` and rejects nothing.
+parameters. On a device flow or for the PAM client (`may_switch_account`)
+the restart would land on an already used user code, so the page offers no
+switch and a switch POST answers `/error` with the request untouched. A
+failed fetch answers `/error` and rejects nothing.
 
 - `decision = deny` → `OAuthBackend::reject_consent_request` with
   `access_denied`. RP gets an OAuth2 error redirect.
@@ -1821,24 +1837,32 @@ Edge cases worth knowing:
 ### CIMD authorization shim (`GET /oauth2/authorize`)
 
 On the Hydra build, `GET /oauth2/authorize` — handler `authorize`
-(`src/oauth/cimd_shim.rs:94`), mounted with dual-window per-IP rate limits
-(`oauth::cimd_shim::router`, `src/oauth/cimd_shim.rs:25`). Both it and the
-POST handler go through `authorize_core` (`:116`), which calls
-`oauth::cimd::resolve` (`src/oauth/cimd.rs:98`) and then redirects to
-Hydra. The client resolution itself is backend-neutral and lives in
-`resolve`; the built-in OAuth build calls it from its own authorize handler
-(see [Built-in OAuth build](#built-in-oauth-build)). The global windows are
-checked in `resolve` and charged only for a `client_id` with no metadata row
-yet, before the document fetch (`AppLimits::cimd_global`). The limits apply
-only to URL-shaped (CIMD) `client_id`s; any other authorize request is
-redirected to Hydra unlimited. `POST /oauth2/authorize` (OIDC Core 3.1.2.1) becomes a
+(`src/oauth/cimd_shim.rs:81`, mounted by `oauth::cimd_shim::router`,
+`:26`). Both it and the POST handler take the client IP with
+`client_ip::client_ip` over `[proxy]` and go through `authorize_core`
+(`:122`), which calls `oauth::cimd::resolve` (`src/oauth/cimd.rs:211`) and
+then redirects to Hydra. The client resolution itself is backend-neutral
+and lives in `resolve`; the built-in OAuth build calls it from its own
+authorize handler (see [Built-in OAuth build](#built-in-oauth-build)).
+Both limits are checked in `resolve` and charged for a `client_id` with
+no metadata row yet: the per-IP windows (`AppLimits::cimd_ip`,
+`CimdIpLimit` in `src/limits.rs:65`) right after the metadata lookup, the
+global windows (`AppLimits::cimd_global`) after the host policy and before
+the document fetch. A known client (a row of any source) is charged
+against the per-IP windows only when its request ends in `reject`, at that
+point; a spent bucket answers the 429 instead of the 400 and its audit
+row. Its successful authorize requests are never charged, and on this
+build nothing else in Forseti limits them, so haproxy is the bound. The
+502/503 answers for a failed metadata lookup or Hydra admin call are not
+charged. The limits apply only to URL-shaped (CIMD) `client_id`s; any
+other authorize request is redirected to Hydra unlimited. `POST /oauth2/authorize` (OIDC Core 3.1.2.1) becomes a
 303 to Hydra's `/oauth2/auth` with the form as the query
-(`redirect_post_to_hydra`, `src/oauth/cimd_shim.rs:180`, RFC 9110 §15.4.4). Hydra resumes every flow with
+(`redirect_post_to_hydra`, `src/oauth/cimd_shim.rs:188`, RFC 9110 §15.4.4). Hydra resumes every flow with
 a GET to the request URL it stored, so a POST re-sent with a 307 would lose
 its parameters after login or consent; what the client posted therefore ends
 up in a URL, as with a GET. Hydra v26 has no pushed authorization requests
 (RFC 9126), the way to keep them out. A CIMD-shaped POST goes through the
-same rate limits and client resolution as a GET (`authorize_core`) before
+same client resolution, limits included, as a GET (`authorize_core`) before
 its 303. `prompt=create` is rewritten to Hydra's `prompt=registration` on
 the way through. Document fetching and
 caching live in `src/oauth/cimd_fetch.rs`; the discovery augmentation and
@@ -1866,23 +1890,26 @@ sequenceDiagram
     Note over P: hydra_front::well_known_router (src/hydra_front.rs:45) via the shared DiscoveryCache;<br/>augment_discovery_doc (src/hydra_front.rs:183): +cimd flag, authorization_endpoint → shim, −registration_endpoint
     P-->>CD: augmented doc (CORS *)
     CD-->>U: open {origin}/oauth2/authorize?client_id=https://…&redirect_uri=…&resource=…&code_challenge=…
-    U->>P: GET /oauth2/authorize (src/oauth/cimd_shim.rs:94)
+    U->>P: GET /oauth2/authorize (src/oauth/cimd_shim.rs:81)
     alt client_id is not an https:// URL
         P-->>U: 302 → /hydra/oauth2/auth?… (query byte-identical — pre-registered clients pass through)
-    else CIMD path: cimd::resolve (src/oauth/cimd.rs:100)
+    else CIMD path: cimd::resolve (src/oauth/cimd.rs:211)
         P->>DB: oauth_client_metadata::get(client_id)
         Note over P: source != 'cimd' → 400 (never mutate an admin client)
-        P->>P: host policy (allowed_client_hosts, src/oauth/cimd.rs:373)
+        Note over P: no row → per-IP limit (AppLimits::cimd_ip), then after the host policy the global limit (AppLimits::cimd_global); 429 when spent<br/>known row → per-IP limit charged only by a rejection; 429 instead of the 400 when spent
+        P->>P: host policy (allowed_client_hosts, src/oauth/cimd.rs:560)
         P->>Doc: GET client_id URL (cimd_fetch::fetch_document, src/oauth/cimd_fetch.rs:109)
         Note over P,Doc: SSRF guard + cache keyed by the request's client_id: single-flight, TTL from Cache-Control clamped [60s,24h],<br/>64 KiB cap, 5s timeout, no redirects, stale copy up to 1h on transport and status errors only
-        P->>P: validate_doc (src/oauth/cimd.rs:388), before caching: client_id byte-equal to the request's, auth method none,<br/>response_types include code, at most 20 https/loopback redirect URIs of at most 512 bytes;<br/>client_name cut to 128 characters at parse (parse_document)
-        P->>P: match_redirect_uri (src/oauth/cimd.rs:476): exact, or loopback any-port
-        P->>P: discover_scopes (src/oauth/cimd.rs:591): global allowlist, then registry rows named by resource=,<br/>then one throttled RFC 9728 re-fetch of a named row
+        P->>P: validate_doc (src/oauth/cimd.rs:575), before caching: client_id byte-equal to the request's, auth method none,<br/>response_types include code, at most 20 https/loopback redirect URIs of at most 512 bytes;<br/>client_name cut to 128 characters at parse (parse_document)
+        P->>P: match_redirect_uri (src/oauth/cimd.rs:687): exact, or loopback any-port;<br/>on Ory a localhost match that storable_literal refuses is a mismatch
+        P->>P: discover_scopes (src/oauth/cimd.rs:802): global allowlist, then registry rows named by resource=,<br/>then one throttled RFC 9728 re-fetch of a named row
         P->>H: GET /admin/clients/{id} (get_client_opt, src/ory/hydra.rs:732)
         alt warm path: doc hash unchanged && redirect_uri on row (IP loopback any-port) && allowed scopes on row
-            Note over P: skip every write (src/oauth/cimd.rs:249)
+            Note over P: skip every write (src/oauth/cimd.rs:377); refresh the literal's age
         else cold path
-            P->>H: create/update client (upsert_client, src/oauth/cimd.rs:815)<br/>scope union capped 256, document URIs + ≤5 localhost literals, audience preserved
+            P->>P: on Ory: per-client_id lock (UPSERT_LOCKS), GET /admin/clients/{id} again
+            P->>P: row_redirect_uris: document URIs + localhost literals (5 / 8 per IP / 32);<br/>evicting another IP's live one is charged per IP, 429 when spent
+            P->>H: create/update client (upsert_client, src/oauth/cimd.rs:1137)<br/>scope union capped 256, audience preserved
             P->>DB: insert_or_get_cimd + set_cimd_doc_hash (src/oauth_client_metadata.rs:162)
         end
         P->>DB: audit oauth.client.cimd_seen
@@ -1900,36 +1927,70 @@ Details that matter:
   path-less issuer (front-proxy-less deployment) falls back to the
   absolute `public_url`.
 - **Rejections render a plain 400** naming the reason
-  (`reject`, `src/oauth/cimd.rs:360`) — never a redirect, because the
+  (`reject`, `src/oauth/cimd.rs:537`) — never a redirect, because the
   redirect_uri is not yet trusted. Each emits an
-  `oauth.client.cimd_rejected` audit row (WARNING).
+  `oauth.client.cimd_rejected` audit row (WARNING), except a known
+  client's rejection past its per-IP limit, which is the 429 alone.
 - **The `localhost` gap.** Hydra port-matches loopback redirect URIs
   only for IP literals (`127.0.0.1`, `[::1]`), so those requests store
   nothing and the warm path port-matches them against the row
-  (`redirect_registered`, `src/oauth/cimd.rs:468`).
+  (`redirect_registered`, `src/oauth/cimd.rs:679`).
   `http://localhost:{port}/callback` (what Claude Code builds) does not
   match a registered port-less `http://localhost/callback`. When such a
   request matched only via the any-port rule, the literal is upserted
-  onto the Hydra row. `merged_redirect_uris` (`src/oauth/cimd.rs:799`)
+  onto the Hydra row. `merged_redirect_uris` (`src/oauth/cimd.rs:1025`)
   writes the document's URIs, then carries over only the `localhost`
-  literals not in the document, capped at 5 with oldest-first eviction;
-  any other entry the document no longer lists is dropped. The built-in
+  literals not in the document, in row order; any other entry the
+  document no longer lists is dropped. Only a `storable_literal` is kept:
+  no fragment or userinfo, at most 512 bytes, and a port variant
+  (`loopback_variant`) of a document entry with the same raw query, none
+  when the entry has none; a request whose `localhost` URI isn't one is
+  rejected as a redirect mismatch. A literal is live when
+  `AppLimits::cimd_loopback` (`LoopbackAges`) holds an entry for it
+  younger than `LOGIN_LIFETIME` (30 minutes, Hydra's default
+  `ttl.login_consent_request`, which Forseti doesn't read): a pending
+  login on it would otherwise fail when it resumes, since Hydra checks
+  the redirect URI again. Each entry holds when the literal was last
+  requested and its owner, the `client_ip::limiter_key` of the first
+  requester while it's live (`"unknown"` without an IP), so a repeat
+  request can't move a literal into another requester's quota. The
+  request's own literal is never evicted; the rest goes in this order:
+  past 5 (`MAX_LOOPBACK_LITERALS`), the first one on the row that isn't
+  live; past 8 live ones of the requester
+  (`MAX_LIVE_LITERALS_PER_REQUESTER`), its own least recently requested
+  one; past 32 (`MAX_LIVE_LOOPBACK_LITERALS`), the least recently
+  requested one of the other requester owning the most, the oldest
+  winning a tie (`heaviest_owners_oldest`). Only the last is charged:
+  `row_redirect_uris` admits the request to `CimdIpLimit` before the
+  Hydra update, so a spent bucket is a 429 with the row, the metadata
+  and the ages unchanged; a 502 from the update keeps the charge. After
+  a successful update `LoopbackAges::commit` forgets every literal the
+  row dropped and records the request's; the warm path records it too.
+  The store holds at most 32 entries per client, sized for
+  `[oauth.cimd].max_clients` (500 when the ceiling is lifted), with a
+  30-minute TTL; an unknown literal (restart, another replica) counts
+  as old. On Ory the cold path takes a per-`client_id` `tokio` mutex
+  (`UPSERT_LOCKS`, moka, 1024 entries) and holds it across a second
+  Hydra GET, the merge and charge, the Hydra create or update and the
+  age update, so two concurrent requests in one process don't lose each
+  other's literal; replicas still can. The warm path and the native
+  build take no lock. The built-in
   OAuth build ignores loopback ports at match time, so it stores no
   literal and keeps exactly the document's redirect URIs; its warm path
   port-matches every loopback host.
 - **Native store rules.** On the built-in OAuth build a document
   `client_uri` or `logo_uri` the client store refuses is dropped
-  (`store_accepts_web_uri`, `src/oauth/cimd.rs:788`); a document redirect
+  (`store_accepts_web_uri`, `src/oauth/cimd.rs:1013`); a document redirect
   URI the store refuses fails the upsert, a 502.
 - **Scope union never shrinks** the existing row's scope
-  (`scope_union`, `src/oauth/cimd.rs:728`): existing entries first, then
+  (`scope_union`, `src/oauth/cimd.rs:970`): existing entries first, then
   base `openid offline offline_access`, `client_scope_extra`, the
   document's scope, the request's allowlisted scopes; capped at 256 with a
   warn-log on truncation, so request scopes never evict operator or
   document entries.
 - **Request scopes are allowlisted** in three stages (`discover_scopes`,
-  `src/oauth/cimd.rs:574`). Stage 1 is the global set (`ScopeAllowlist`,
-  `src/oauth/cimd.rs:481`): base scopes, `consent::SUPPORTED_SCOPES`, keys
+  `src/oauth/cimd.rs:802`). Stage 1 is the global set (`ScopeAllowlist`,
+  `src/oauth/cimd.rs:714`): base scopes, `consent::SUPPORTED_SCOPES`, keys
   of `[oauth].scope_descriptions`, whitespace-split `client_scope_extra`
   and the document's scope. Stage 2 runs only when stage 1 dropped
   something and the request carries `resource=`: it adds the stored
@@ -1950,17 +2011,18 @@ Details that matter:
   a newly allowed scope reaches the row on the next request naming it.
 - **Updates start from the existing Hydra record** so the `audience`
   array written by the consent-time heal survives Hydra's PUT-override
-  (`upsert_client`, `src/oauth/cimd.rs:780`).
+  (`upsert_client`, `src/oauth/cimd.rs:1137`).
 - **`http://` client_ids** count as CIMD only under the
   `[oauth.cimd].allow_private_targets` test/dev hatch (loopback fixture
   servers); in production they pass through to Hydra like any other
   non-CIMD client_id.
 - **On the built-in OAuth build** the native authorize handler resolves a
-  URL-shaped `client_id` before request validation, behind its own per-IP
-  `CimdIpLimit` (`src/oauth_native/routes.rs:46`, the
+  URL-shaped `client_id` before request validation, inside the
+  authorization endpoint's own per-IP limit, through the same `resolve`
+  and its `CimdIpLimit` (`src/limits.rs:65`, the
   `[oauth.cimd].ip_rate_per_*` values, a `KeyedQuota` pair capped at
-  `rate_limit::MAX_KEYS`, 100,000 keys; no client IP is a 429); failures are the same plain-text
-  responses.
+  `rate_limit::MAX_KEYS`, 100,000 keys; no client IP is a 429 while the
+  limit is on); failures are the same plain-text responses.
 
 The front proxy (`hydra_front::passthrough`, `src/hydra_front.rs:60`,
 gated on `[hydra].front_proxy`) forwards
@@ -2024,7 +2086,7 @@ POST path:
      its own cookie when the logout completes), and an RP-initiated one
      only when the Kratos session recorded against the request's `sid` is
      already gone - the same rule `/oauth/login` applies to a stale
-     remembered sid (`stale_sid_is_abandoned`, `src/oauth/login.rs:701`).
+     remembered sid (`stale_sid_is_abandoned`, `src/oauth/login.rs:745`).
      No `sid` → refused.
 
    A refusal, a failed lookup, or an error in the check → 303 to `/error`,
@@ -2193,7 +2255,8 @@ the only entry point (SP-initiated only — no IdP-initiated flow in v1).
      `admin_create_recovery_link` (`src/ory/kratos.rs:749`, 1-minute
      TTL) mints a Kratos recovery (magic) link — OSS Kratos has no admin
      session-creation API, so the browser redeems the link and receives
-     an `ory_kratos_session` cookie. `location` is the link, and
+     the Kratos session cookie (`ory_kratos_session`, or
+     `__Host-ory_kratos_session` where the Kratos config sets it). `location` is the link, and
      `set_cookies` carries the `forseti_sso_arrival` breadcrumb (60 s,
      `Path=/settings`). **Requires `selfservice.methods.link.enabled:
      true` in the Kratos config.**
@@ -3315,31 +3378,66 @@ the session is denied. Codes and tokens are never logged.
 
 ### Browser verification leg
 
-`src/oauth/device_verify.rs`. Hydra redirects the human to `/oauth/device`
-(`verification_uri`) with `?device_challenge=…&user_code=…`.
+`src/oauth/device_verify.rs`. The human reaches `/oauth/device` with
+`?user_code=…`; on the Hydra build Hydra's `verification_uri` redirects there
+and adds `device_challenge=…`. The page serves every device client, not only
+the PAM one.
 
-- **`device_verify`** GET (`device_verify.rs:66`) — correlates by `user_code`
+- **`device_verify`** GET (`device_verify.rs:94`) — correlates by `user_code`
   against Forseti's *own* `device_sessions` row (the device-authz request
-  carries no Hydra context, and there's no get-device-request admin API). It
-  renders `templates/oauth/device_verify.html` with the primary, unmissable
-  question: "did **you** start this login as `<username>` on `<hostname>`?" —
-  host-bound consent is the RFC 8628 §5.4 phishing mitigation. A `user_code`
-  with no backing session shows a plain code-entry form (can't bind what we
-  can't find).
-- **`device_verify_submit`** POST (`device_verify.rs:98`) — CSRF-checked,
-  re-loads by `user_code` (a tampered POST can't accept a code with no backing
-  session), then calls Hydra's `accept_user_code_request`, which drives the
-  login + consent leg. Consent **never auto-skips** for the PAM client (guard
-  in `consent.rs`) so the binding panel is always shown.
+  carries no Hydra context, and there's no get-device-request admin API). For
+  a PAM code it renders `templates/oauth/device_verify.html` with the primary,
+  unmissable question: "did **you** start this login as `<username>` on
+  `<hostname>`?" — host-bound consent is the RFC 8628 §5.4 phishing
+  mitigation. A signed-in non-target gets the cancel form instead. Any other
+  non-empty `user_code` gets a confirm form that POSTs `_csrf`,
+  `device_challenge` and the code; no code gets the code-entry form, which
+  GETs back here. Both are titled "Connect a device" and name the device,
+  not a terminal. The GET changes nothing, and a code over 32 bytes ends on
+  the device error page.
+- **`device_verify_submit`** POST (`device_verify.rs:150`) — CSRF-checked and
+  session-gated. It refuses an empty or over-long code and, on the Hydra
+  build, an empty `device_challenge` without calling Hydra. A code
+  `load_target` finds must be approved by its named target
+  (`approver_is_target`). A code it doesn't find goes to the backend only when
+  no `device_sessions` row holds it in any status
+  (`posix::db::user_code_has_device_session`, `src/posix/db.rs:1353`; byte for
+  byte on the Hydra build, which matches user codes byte for byte, and
+  normalised on the built-in build); a lookup error refuses. On the built-in
+  build that keeps a settled PAM session and a case variant of a PAM code off
+  the generic path. On the Hydra build `load_target` finds a PAM session in
+  any status, and Hydra refuses a case variant.
+  Then the backend accepts the code (`accept_user_code_request`; on the
+  built-in build `accept_user_code_in_browser`, which also binds the flow to
+  this browser) and the login + consent leg follows. Consent
+  **never auto-skips** for a device flow (guard in `consent.rs`), offers no
+  account switch, and for a client other than the PAM one says a device is
+  being authorized. Wrong and
+  expired codes, and codes already settled, all end on the same
+  `DeviceDoneTemplate::error` page. GET, POST and `/oauth/device/cancel`
+  share the per-IP limit on `/oauth/device` (`device_router`,
+  `src/oauth/mod.rs`).
+- **`device_done`** GET (`device_verify.rs:281`) — renders only:
+  `?error=1` is the error form, `?cancelled=1` the cancelled form, neither
+  the approved one. The built-in build sends a denial at the device consent
+  screen to the cancelled form. On the Hydra build the denial goes back to
+  Hydra's `/oauth2/device/verify`, which answers with its own error and
+  leaves the device code pending (the device keeps getting
+  `authorization_pending` until the code expires), so no Forseti page sees
+  it.
 
 On the built-in OAuth build the same handlers run against `NativeOAuth`:
 `device_init` and `device_poll` call the device functions in process,
-`accept_user_code_request` starts the flow described under
+`accept_user_code_in_browser` starts the flow described under
 [Built-in OAuth build](#built-in-oauth-build), and the lookup by user code
-(`posix::db::device_session_by_user_code`, `src/posix/db.rs:1329`)
+(`posix::db::device_session_by_user_code`, `src/posix/db.rs:1383`)
 normalises the typed code and matches only a pending, unexpired session
-whose device code owns that user code. A device code of any other client
-has no `device_sessions` row, so `/oauth/device` can't approve it.
+whose device code owns that user code. A code stays confirmable until its
+device row is approved or denied, so the named target can confirm a PAM code
+again after abandoning a confirmation; `device_poll` still answers from the
+POSIX row once that row is settled. A bare visit to `/oauth/device`
+completes there; on the Hydra build Hydra refuses a code without the
+`device_challenge` its `verification_uri` hands out.
 
 ### Hydra confidential-client bridge
 

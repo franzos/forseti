@@ -1031,6 +1031,37 @@ mod request_object {
         delete_client_metadata(&client_id);
         user.cleanup().await;
     }
+
+    /// A foreign remembered login is not restarted when the request carries an object: the
+    /// object's `prompt` would override a `prompt=login` added to the query.
+    #[tokio::test]
+    async fn foreign_remembered_login_with_a_request_object_is_login_required() {
+        assert!(portal_reachable().await);
+
+        let a = register_test_user("object-stale-live-a").await;
+        let b = register_test_user("object-stale-live-b").await;
+        let (key, jwk) = rsa_key();
+        let (client_id, redirect_uri) = create_client(&jwk).await;
+        mark_client_verified(&client_id);
+        let object = signed_object(&key, &client_id, &serde_json::json!({}));
+        let url = oauth_auth_url(
+            &client_id,
+            &redirect_uri,
+            "openid",
+            &format!("&request={object}"),
+        );
+        let (b_manual, _) = crate::sso_spec::plant_foreign_remembered_login(&a, &b, &url).await;
+
+        crate::sso_spec::assert_rp_error(
+            authorize_chase_callback(&b_manual, &url).await,
+            "login_required",
+        );
+
+        oauth_delete_client(&client_id).await;
+        delete_client_metadata(&client_id);
+        a.cleanup().await;
+        b.cleanup().await;
+    }
 }
 
 // --- OP logout ends the Hydra sessions (C5) -------------------------------

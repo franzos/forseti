@@ -209,7 +209,7 @@ support_email = "support@example.com"
 # loopback/private-IP document URLs) so local fixture servers work in
 # development and CI. With `oauth-native` it does the same for back-channel
 # logout delivery. On both builds it also lets a client saved through
-# Forseti register an http redirect URI on a host other than localhost,
+# Forseti register an http redirect or post-logout URI on a host other than localhost,
 # 127.0.0.1 or [::1]. Never enable it in production: Forseti refuses to boot
 # with it on when `[self].url` is https on a host other than localhost or a
 # loopback/private address.
@@ -233,12 +233,15 @@ support_email = "support@example.com"
 # default) accepts any HTTPS client_id host, consent-gated, per the MCP
 # open-client model. This is a client-vendor list, not a per-resource list.
 #
-# `ip_rate_per_minute` / `ip_rate_per_hour` cap `GET /oauth2/authorize`
-# requests from a single IP (defaults 10/min and 100/hour);
-# `global_rate_per_minute` / `global_rate_per_hour` bound first sightings of a
-# client_id (no metadata row yet, so a document fetch) across ALL callers in
-# one shared bucket (defaults 40/min and 400/hour); known clients are limited
-# per IP only.
+# `ip_rate_per_minute` / `ip_rate_per_hour` cap authorization requests from a
+# single IP that name a client_id with no metadata row yet (defaults 10/min
+# and 100/hour); a known client's request counts against the same per-IP
+# limit only when it is rejected, or on the Hydra build when its new
+# `localhost` port would evict one that another IP's sign-in may still be
+# using (the client's row holds 32 live ports). Its other sign-ins are not
+# limited here.
+# `global_rate_per_minute` / `global_rate_per_hour` bound the first sightings
+# across ALL callers in one shared bucket (defaults 40/min and 400/hour).
 # Same clamping and `0`-disables semantics as the other rate keys above.
 #
 # `max_clients` / `max_clients_per_host` cap how many CIMD clients may exist

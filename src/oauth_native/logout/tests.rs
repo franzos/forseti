@@ -949,7 +949,7 @@ async fn the_endpoint_answers_the_confirmation_page_or_the_error_page() {
     }
 
     let with_cookie = |sid: &str| {
-        let cookie = sessions::set_op_cookie(&o.cookie_secret, sid, 3600, false);
+        let cookie = sessions::set_op_cookie(&o.cookie_secret, sid, 3600, true);
         Request::get(LOGOUT_PATH)
             .header(header::COOKIE, cookie.split(';').next().unwrap())
             .body(axum::body::Body::empty())
@@ -989,7 +989,7 @@ async fn no_hint_and_no_session_redirects_to_signed_out() {
     let get = |query: &str, cookie: Option<&str>| {
         let mut req = Request::get(format!("{LOGOUT_PATH}?{query}"));
         if let Some(sid) = cookie {
-            let cookie = sessions::set_op_cookie(&o.cookie_secret, sid, 3600, false);
+            let cookie = sessions::set_op_cookie(&o.cookie_secret, sid, 3600, true);
             req = req.header(
                 header::COOKIE,
                 cookie.split(';').next().unwrap().to_string(),

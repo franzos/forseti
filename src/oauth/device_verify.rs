@@ -1,22 +1,21 @@
 //! `/oauth/device` — the browser-facing device-verification screen (RFC 8628).
 //!
 //! The human lands here (`verification_uri`) with `?user_code=…`, plus
-//! `device_challenge=…` when Hydra redirects. Correlation is by `user_code`
-//! against Forseti's own `device_sessions` row, not backend context: Hydra's
-//! device-authz request carries none and there's no get-device-request admin
-//! API. The host-bound "did YOU start this login as `<username>` on
-//! `<hostname>`?" prompt is the RFC 8628 §5.4 phishing mitigation.
+//! `device_challenge=…` when Hydra redirects. A code with a POSIX
+//! `device_sessions` row gets the host-bound "did YOU start this login as
+//! `<username>` on `<hostname>`?" panel (the RFC 8628 §5.4 phishing
+//! mitigation) and only its named target may approve it. Any other code gets
+//! a confirm form, and the OAuth backend's device row decides on POST.
 //!
-//! On confirm we call `accept_user_code_request`, which drives the login +
-//! consent leg (consent never auto-skips for the PAM client; see
-//! `consent.rs`).
+//! On confirm the OAuth backend accepts the code, which drives the login +
+//! consent leg (consent never auto-skips for a device flow; see `consent.rs`).
+//! The native backend binds that leg to the browser that confirmed the code.
 
 use askama::Template;
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
-use crate::backend::OAuthBackend;
 use crate::csrf::CsrfForm;
 use crate::extractors::RequireSession;
 use crate::page_chrome::{Chrome, PageChrome, ReqLocale};
@@ -41,8 +40,8 @@ struct DeviceVerifyTemplate {
     device_challenge: String,
     user_code: String,
     /// Target + host from the device session. `None` when no session matches
-    /// the `user_code`; the template then shows a plain code-entry prompt
-    /// without the host-bound consent panel.
+    /// the `user_code`; the template then shows the confirm form, or the
+    /// code-entry prompt when there's no code.
     target: Option<VerifyTarget>,
     /// A pending session matched the `user_code` but names someone else. The
     /// template swaps the consent panel for a cancel prompt, so the person
@@ -100,6 +99,9 @@ pub(crate) async fn device_verify(
 ) -> Response {
     let user_code = query.user_code.unwrap_or_default();
     let device_challenge = query.device_challenge.unwrap_or_default();
+    if user_code.len() > MAX_USER_CODE_LEN {
+        return render(&DeviceDoneTemplate::error(chrome));
+    }
 
     let mut foreign = false;
     let target = if user_code.is_empty() {
@@ -133,44 +135,85 @@ pub(crate) async fn device_verify(
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct DeviceVerifyForm {
+    #[cfg(feature = "oauth-ory")]
+    #[serde(default)]
     device_challenge: String,
     user_code: String,
 }
 
+/// Room for an issued user code typed with spaces or dashes.
+const MAX_USER_CODE_LEN: usize = 32;
+
 /// `POST /oauth/device` — accept the user code with the OAuth backend, which
-/// then drives login + consent. On success we follow its `redirect_to`.
+/// then drives login + consent. On success we follow its `redirect_to`. A code
+/// with a POSIX device session is approvable only by its named target; any
+/// other code is the backend's to accept or refuse.
 pub(crate) async fn device_verify_submit(
     State(state): State<AppState>,
     session: RequireSession,
     ReqLocale(locale): ReqLocale,
+    #[cfg(feature = "oauth-native")] headers: axum::http::HeaderMap,
     CsrfForm(form): CsrfForm<DeviceVerifyForm>,
 ) -> Response {
-    // Re-load by user_code so a tampered POST can't accept a code with no
-    // backing session.
-    let Some(target) = load_target(&state, &form.user_code).await else {
-        return render(&DeviceDoneTemplate::error(anon_chrome(&state, locale)));
+    let refuse = || {
+        render(&DeviceDoneTemplate::error(anon_chrome(
+            &state,
+            locale.clone(),
+        )))
     };
-
-    if !approver_is_target(&state, &session.identity_id, &target).await {
-        tracing::warn!(
-            identity_id = %session.identity_id,
-            "device_verify: refusing approval by an identity that is not the named target"
-        );
-        return render(&DeviceDoneTemplate::error(anon_chrome(&state, locale)));
+    if form.user_code.is_empty() || form.user_code.len() > MAX_USER_CODE_LEN {
+        return refuse();
+    }
+    // Hydra refuses a user code without the challenge it issued.
+    #[cfg(feature = "oauth-ory")]
+    if form.device_challenge.is_empty() {
+        return refuse();
     }
 
-    match state
+    match load_target(&state, &form.user_code).await {
+        Some(target) => {
+            if !approver_is_target(&state, &session.identity_id, &target).await {
+                tracing::warn!(
+                    identity_id = %session.identity_id,
+                    "device_verify: refusing approval by an identity that is not the named target"
+                );
+                return refuse();
+            }
+        }
+        // A POSIX session in any status keeps its code off the generic path.
+        None => match db::user_code_has_device_session(&state.db, &form.user_code).await {
+            Ok(false) => {}
+            Ok(true) => return refuse(),
+            Err(e) => {
+                tracing::error!(error = ?e, "device_verify: session lookup failed");
+                return refuse();
+            }
+        },
+    }
+
+    #[cfg(feature = "oauth-ory")]
+    let accepted = state
         .oauth
         .accept_user_code_request(&form.device_challenge, &form.user_code)
         .await
-    {
-        Ok(redirect) if !redirect.redirect_to.is_empty() => {
-            Redirect::to(&redirect.redirect_to).into_response()
+        .map(|redirect| (redirect, Vec::new()));
+    #[cfg(feature = "oauth-native")]
+    let accepted = state
+        .oauth
+        .accept_user_code_in_browser(&form.user_code, &headers, state.cfg.self_.is_https())
+        .await;
+    match accepted {
+        Ok((redirect, cookies)) if !redirect.redirect_to.is_empty() => {
+            let mut resp = Redirect::to(&redirect.redirect_to).into_response();
+            for cookie in cookies {
+                crate::web::append_set_cookie(&mut resp, Some(cookie));
+            }
+            resp
         }
         Ok(_) => Redirect::to("/oauth/device/done").into_response(),
         Err(e) => {
             tracing::warn!(error = %e, "device_verify: accept_user_code_request failed");
-            render(&DeviceDoneTemplate::error(anon_chrome(&state, locale)))
+            refuse()
         }
     }
 }
@@ -224,22 +267,26 @@ pub(crate) async fn device_cancel(
     }
 }
 
-/// `GET /oauth/device/done` — terminal "approved, return to your terminal"
-/// page. `?error=1` renders the expired/failed variant.
+/// `GET /oauth/device/done` — the "approved, return to your device"
+/// page. `?error=1` renders the expired/failed variant, `?cancelled=1` the
+/// one for a sign-in the user denied. It only renders; nothing is settled here.
 #[derive(Debug, Deserialize)]
 pub(crate) struct DeviceDoneQuery {
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    cancelled: Option<String>,
 }
 
 pub(crate) async fn device_done(
     Query(query): Query<DeviceDoneQuery>,
     Chrome(chrome): Chrome,
 ) -> Response {
+    let error = query.error.is_some();
     render(&DeviceDoneTemplate {
         chrome,
-        error: query.error.is_some(),
-        cancelled: false,
+        error,
+        cancelled: !error && query.cancelled.is_some(),
     })
 }
 
@@ -301,7 +348,213 @@ fn approver_matches(account_username: Option<&str>, requested_username: &str) ->
 
 #[cfg(test)]
 mod tests {
-    use super::approver_matches;
+    use super::{DeviceDoneTemplate, DeviceVerifyTemplate, VerifyTarget, approver_matches};
+
+    fn chrome() -> crate::page_chrome::PageChrome {
+        crate::page_chrome::PageChrome::from_brand_with_admin(
+            crate::config::AppConfig::test_fixture().brand,
+            String::new(),
+            "csrf".to_string(),
+            false,
+            crate::locale::default_locale(),
+        )
+    }
+
+    fn verify_html(user_code: &str, target: Option<VerifyTarget>, foreign: bool) -> String {
+        askama::Template::render(&DeviceVerifyTemplate {
+            chrome: chrome(),
+            device_challenge: "dc".to_string(),
+            user_code: user_code.to_string(),
+            target,
+            foreign,
+        })
+        .unwrap()
+    }
+
+    fn assert_no_linux_wording(page: &str) {
+        for s in ["Linux", "terminal", "login"] {
+            assert!(!page.contains(s), "{s}: {page}");
+        }
+    }
+
+    #[test]
+    fn the_code_entry_form_reads_right_for_any_device() {
+        let page = verify_html("", None, false);
+        assert!(page.contains("<title>Connect a device"), "{page}");
+        assert!(page.contains("Enter the code shown on your device to continue."));
+        assert!(!page.contains("matches the one shown"));
+        assert_no_linux_wording(&page);
+    }
+
+    #[test]
+    fn the_confirm_form_asks_to_match_the_code_on_the_device() {
+        let page = verify_html("BCDF-GHJK", None, false);
+        assert!(page.contains("<title>Connect a device"), "{page}");
+        assert!(page.contains("Check that this code matches the one shown on your device."));
+        assert!(!page.contains("Enter the code shown"));
+        assert_no_linux_wording(&page);
+    }
+
+    #[test]
+    fn the_pam_panels_keep_the_linux_wording() {
+        let target = VerifyTarget {
+            username: "alice".to_string(),
+            hostname: "box".to_string(),
+            host_id: "h1".to_string(),
+        };
+        let page = verify_html("BCDF-GHJK", Some(target), false);
+        assert!(page.contains("<title>Approve Linux login"), "{page}");
+        assert!(page.contains("Approve a Linux login"));
+        assert!(page.contains("Linux login as alice on host box (host h1)."));
+        assert!(!page.contains("Connect a device"));
+
+        let page = verify_html("BCDF-GHJK", None, true);
+        assert!(page.contains("<title>Approve Linux login"), "{page}");
+        assert!(
+            page.contains("This login isn&#39;t for your account."),
+            "{page}"
+        );
+        assert!(!page.contains("Connect a device"));
+    }
+
+    #[test]
+    fn the_done_pages_name_the_device_not_a_terminal() {
+        let render = |error, cancelled| {
+            askama::Template::render(&DeviceDoneTemplate {
+                chrome: chrome(),
+                error,
+                cancelled,
+            })
+            .unwrap()
+        };
+        let ok = render(false, false);
+        assert!(ok.contains("Sign-in approved"), "{ok}");
+        assert!(ok.contains("You can return to your device, the sign-in will continue there."));
+        let error = render(true, false);
+        assert!(error.contains("Sign-in not approved"), "{error}");
+        assert!(error.contains("Start the sign-in again on your device to get a fresh code."));
+        let cancelled = render(false, true);
+        assert!(cancelled.contains("Sign-in cancelled"), "{cancelled}");
+        assert!(
+            cancelled
+                .contains("The device that started this sign-in has been told it was refused.")
+        );
+        for page in [ok, error, cancelled] {
+            assert_no_linux_wording(&page);
+        }
+    }
+
+    /// A test state on whichever OAuth backend is built; on the Hydra build its admin API accepts
+    /// every device challenge.
+    async fn state() -> crate::state::AppState {
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.self_.url = "https://id.example.com/".to_string();
+        #[cfg(feature = "identity-ory")]
+        {
+            cfg.kratos.public_url = "http://127.0.0.1:1".to_string();
+        }
+        #[cfg(feature = "oauth-ory")]
+        {
+            let hydra = axum::Router::new().fallback(|| async {
+                axum::Json(serde_json::json!({ "redirect_to": "https://hydra.test/login" }))
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            cfg.hydra.admin_url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, hydra).await.unwrap() });
+        }
+        let db = crate::db::test_pool().await;
+        let secret = crate::secrets::Secrets::single(&[0x42; 32]);
+        let identity = crate::backend::build_identity(&cfg, &db, &secret);
+        crate::state::AppState::for_test(cfg, db, identity, &[0x42; 32])
+    }
+
+    fn alice() -> crate::extractors::RequireSession {
+        crate::extractors::RequireSession {
+            session: crate::backend::identity::Session::default(),
+            identity_id: "alice".to_string(),
+            email: "alice@example.com".to_string(),
+        }
+    }
+
+    async fn body(resp: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// `code` padded with spaces, which the native server ignores, to `len` bytes.
+    fn padded(code: &str, len: usize) -> String {
+        format!("{code:<len$}")
+    }
+
+    #[tokio::test]
+    async fn the_verification_page_refuses_a_code_over_32_bytes() {
+        use axum::extract::{Query, State};
+        let state = state().await;
+        let get = |user_code: String| {
+            super::device_verify(
+                State(state.clone()),
+                alice(),
+                Query(super::DeviceVerifyQuery {
+                    device_challenge: None,
+                    user_code: Some(user_code),
+                }),
+                crate::page_chrome::Chrome(chrome()),
+            )
+        };
+        let page = body(get(padded("BCDF-GHJK", 32)).await).await;
+        assert!(page.contains("<title>Connect a device"), "{page}");
+        let page = body(get(padded("BCDF-GHJK", 33)).await).await;
+        assert!(page.contains("Sign-in not approved"), "{page}");
+        assert!(!page.contains("method=\"POST\""), "{page}");
+    }
+
+    #[tokio::test]
+    async fn the_confirmation_refuses_a_code_over_32_bytes_before_the_backend_sees_it() {
+        use axum::extract::State;
+        use axum::http::StatusCode;
+        let state = state().await;
+        #[cfg(feature = "oauth-native")]
+        let user_code = {
+            use crate::backend::OAuthBackend;
+            let pam = crate::oauth::device::pam_client_model("pam", Some("pam-secret"));
+            state.oauth.create_client(pam).await.unwrap();
+            state
+                .oauth
+                .device_authorization("pam", "pam-secret", "openid")
+                .await
+                .unwrap()
+                .user_code
+        };
+        #[cfg(feature = "oauth-ory")]
+        let user_code = "BCDF-GHJK".to_string();
+        let post = |user_code: String| {
+            let form = serde_json::from_value(serde_json::json!({
+                "device_challenge": "dc",
+                "user_code": user_code,
+            }))
+            .unwrap();
+            super::device_verify_submit(
+                State(state.clone()),
+                alice(),
+                crate::page_chrome::ReqLocale(crate::locale::default_locale()),
+                #[cfg(feature = "oauth-native")]
+                axum::http::HeaderMap::new(),
+                crate::csrf::CsrfForm(form),
+            )
+        };
+        let resp = post(padded(&user_code, 33)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(axum::http::header::SET_COOKIE).is_none());
+        assert!(body(resp).await.contains("Sign-in not approved"));
+        let resp = post(padded(&user_code, 32)).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::SEE_OTHER,
+            "the backend accepts it"
+        );
+    }
 
     #[test]
     fn named_target_approves_own_flow() {

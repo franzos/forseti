@@ -124,7 +124,8 @@ pub(super) async fn post(
 /// error page; never a redirect to the client.
 async fn respond(state: &AppState, raw: &[u8], headers: &HeaderMap) -> Response {
     let oauth = &state.oauth;
-    let cookie_sid = sessions::read_op_cookie(&oauth.cookie_secret, headers);
+    let cookie_sid =
+        sessions::read_op_cookie(&oauth.cookie_secret, headers, state.cfg.self_.is_https());
     let opened = match Params::parse(raw) {
         Ok(params) => open(oauth, &params, cookie_sid.as_deref()).await,
         Err(refused) => Ok(Err(refused)),

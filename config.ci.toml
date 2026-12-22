@@ -31,6 +31,9 @@ support_email = "support@example.com"
 [oauth]
 # Resource the RFC 8707 bridge test binds into the access-token audience.
 allowed_resource_audiences = ["https://mcp.test"]
+# The device tests drive /oauth/device from one loopback IP.
+device_verify_ip_rate_per_minute = 1000
+device_verify_ip_rate_per_hour   = 10000
 
 # Integration fixtures serve CIMD documents from loopback http, so the SSRF
 # guard stands down in CI. Never enable in production. Rate buckets relaxed

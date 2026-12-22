@@ -1,7 +1,7 @@
 //! CIMD authorization shim (`GET /oauth2/authorize`) integration tests:
 //! document validation rejections, non-CIMD passthrough, the admin-client
 //! collision guard, Hydra's loopback port matching and the `localhost`
-//! port-literal upsert + eviction, the warm-path
+//! port-literal upsert that keeps a pending login's port, the warm-path
 //! skip of the Hydra admin write, the golden-path flow (PKCE + RFC 8707
 //! `resource=` + refresh-leg audience assertions), the ports of the retired
 //! DCR suite's audience invariants (client-record-is-never-policy, the
@@ -628,8 +628,9 @@ async fn cimd_ip_loopback_port_is_not_stored_and_hydra_accepts_it() {
 }
 
 /// Hydra doesn't port-match `localhost`, so on Ory each fresh port's literal is
-/// stored, capped at 5 with the oldest evicted; native stores none. A repeat
-/// flow on a stored port is warm: no admin write.
+/// stored; native stores none. One requester keeps at most 8 live literals, so
+/// its ninth port evicts its own oldest. A repeat flow on a stored port is
+/// warm: no admin write. A query the document entry doesn't carry is refused.
 #[tokio::test]
 async fn cimd_localhost_port_literal_is_stored_and_capped() {
     assert!(portal_reachable().await);
@@ -637,7 +638,7 @@ async fn cimd_localhost_port_literal_is_stored_and_capped() {
     let url = serve_cimd_doc(|_| {}).await;
     let doc_uris = ["http://127.0.0.1/callback", "http://localhost/callback"];
     let literal = |port: u16| format!("http://localhost:{port}/callback");
-    let ports: Vec<u16> = (43301..=43306).collect();
+    let ports: Vec<u16> = (43301..=43309).collect();
     for port in &ports {
         assert_authorize_reaches_login(&url, &literal(*port)).await;
     }
@@ -647,10 +648,19 @@ async fn cimd_localhost_port_literal_is_stored_and_capped() {
     if !is_native_oauth() {
         expected.extend(ports[1..].iter().map(|p| literal(*p)));
     }
-    assert_eq!(uris, expected, "document URIs, then the 5 newest literals");
+    assert_eq!(
+        uris, expected,
+        "document URIs, then the requester's 8 newest"
+    );
+
+    if !is_native_oauth() {
+        let (status, _, body) = shim_authorize(&url, "http://localhost:43310/callback?x=1").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("redirect_uri does not match"), "{body}");
+    }
 
     set_warm_canary(&url).await;
-    assert_authorize_reaches_login(&url, &literal(ports[5])).await;
+    assert_authorize_reaches_login(&url, &literal(ports[8])).await;
     let client = oauth_get_client_json(&url).await;
     assert_eq!(
         client["client_name"].as_str(),
@@ -662,6 +672,71 @@ async fn cimd_localhost_port_literal_is_stored_and_capped() {
     cleanup_cimd_client(&url).await;
 }
 
+/// A login paused on one `localhost` port survives another address requesting
+/// 40 new ports: that address only churns its own 8 literals, and the paused
+/// flow completes with a code.
+#[tokio::test]
+async fn cimd_paused_localhost_login_survives_port_churn() {
+    assert!(portal_reachable().await);
+
+    let url = serve_cimd_doc(|_| {}).await;
+    let literal = |port: u16| format!("http://localhost:{port}/callback");
+    let paused = literal(43351);
+    let user = register_test_user("cimd-churn").await;
+
+    let auth_url = shim_auth_url(&url, &paused, "cimd-churn");
+    let mut resp = user
+        .manual_client
+        .get(&auth_url)
+        .send()
+        .await
+        .expect("authorize");
+    let login_url = loop {
+        let next = next_hop(resp).await.expect("authorize chain continues");
+        if next.as_str().contains("login_challenge=") {
+            break next;
+        }
+        resp = user.manual_client.get(next).send().await.expect("hop");
+    };
+
+    // Another source address on the loopback interface, so another requester.
+    let other = reqwest::Client::builder()
+        .local_address("127.0.0.2".parse::<std::net::IpAddr>().unwrap())
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client on 127.0.0.2");
+    for port in 43352..43392 {
+        let res = other
+            .get(shim_auth_url(&url, &literal(port), "cimd-churn-other"))
+            .send()
+            .await
+            .expect("authorize from 127.0.0.2");
+        assert_eq!(res.status(), proceeds_status(), "port {port}");
+        if !is_native_oauth() {
+            let uris = client_redirect_uris(&oauth_get_client_json(&url).await);
+            assert!(uris.contains(&paused), "paused port evicted: {uris:?}");
+            let churned = (43352..43392)
+                .filter(|p| uris.contains(&literal(*p)))
+                .count();
+            assert!(churned <= 8, "127.0.0.2 holds {churned} literals");
+        }
+    }
+
+    let (consent_challenge, csrf, _body) = drive_to_consent(&user.client, login_url.as_str()).await;
+    let code = consent_accept_chase_code(
+        &user.manual_client,
+        &csrf,
+        &consent_challenge,
+        &["openid", "offline"],
+        false,
+    )
+    .await;
+    assert!(code.is_some(), "the paused flow must end with a code");
+
+    cleanup_cimd_client(&url).await;
+    user.cleanup().await;
+}
+
 /// Design B hard requirement: a remembered consent must never skip the
 /// consent screen for a `source='cimd'` client, reviewed or not, and the
 /// rendered page shows the client_id URL's host as the primary identity with
@@ -671,7 +746,14 @@ async fn cimd_localhost_port_literal_is_stored_and_capped() {
 async fn cimd_consent_always_rendered_and_shows_host() {
     assert!(portal_reachable().await);
 
-    let url = serve_cimd_doc(|_| {}).await;
+    let https_redirect = "https://app.example:8443/callback";
+    let url = serve_cimd_doc(|d| {
+        d["redirect_uris"]
+            .as_array_mut()
+            .expect("redirect_uris")
+            .push(https_redirect.into());
+    })
+    .await;
     let redirect = "http://127.0.0.1:43377/callback";
     let user = register_test_user("cimd-consent-render").await;
 
@@ -712,6 +794,10 @@ async fn cimd_consent_always_rendered_and_shows_host() {
         "an unreviewed cimd client must not wear the badge"
     );
     assert!(body.contains(UNREVIEWED_BANNER), "unreviewed cimd banner");
+    assert!(
+        body.contains(RETURN_TO_DEVICE),
+        "a loopback redirect names this device"
+    );
 
     // Third flow: an operator's review adds the badge and drops the banner,
     // but consent stays manual and the host stays the primary label.
@@ -738,6 +824,22 @@ async fn cimd_consent_always_rendered_and_shows_host() {
         "remember is never offered to a cimd client"
     );
 
+    // An https redirect names its origin under the host.
+    let (_challenge4, _csrf4, body) = drive_to_consent(
+        &user.client,
+        &shim_auth_url(&url, https_redirect, "cimd-consent-4"),
+    )
+    .await;
+    assert!(
+        body.contains("Authorize 127.0.0.1"),
+        "the client_id host stays the lead"
+    );
+    assert!(
+        body.contains("be sent back to https://app.example:8443."),
+        "the redirect origin renders under the name"
+    );
+    assert!(!body.contains(RETURN_TO_DEVICE));
+
     cleanup_cimd_client(&url).await;
     user.cleanup().await;
 }
@@ -763,6 +865,10 @@ async fn operator_verify_and_revoke_of_a_cimd_client_drive_admin_and_consent() {
 
     let body = consent_body("cimd-admin-verify-1").await;
     assert!(body.contains(UNREVIEWED_BANNER), "unreviewed cimd banner");
+    assert!(
+        body.contains(RETURN_TO_DEVICE),
+        "a loopback redirect names this device"
+    );
 
     let show_url = format!("{PORTAL}/admin/clients/{}", form_urlencode(&url));
     let show = || async {
@@ -828,6 +934,7 @@ async fn operator_verify_and_revoke_of_a_cimd_client_drive_admin_and_consent() {
 }
 
 const UNREVIEWED_BANNER: &str = "This application has not been reviewed by an administrator.";
+const RETURN_TO_DEVICE: &str = "be sent back to an app on this device.";
 
 /// A CIMD client_id is a URL, so the authorized-apps revoke form has to carry
 /// it as one encoded path segment; posting the action as rendered revokes.

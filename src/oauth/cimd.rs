@@ -1,7 +1,11 @@
 //! Client resolution for URL-shaped client_ids per
-//! draft-ietf-oauth-client-id-metadata-document, with a global limit on first
-//! sightings of a client_id and the matching client upserted. Fetching and
+//! draft-ietf-oauth-client-id-metadata-document, with per-IP and global limits
+//! on client_ids not seen before and the matching client upserted. Fetching and
 //! caching live in [`cimd_fetch`].
+
+use std::net::IpAddr;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -13,6 +17,7 @@ use crate::audit_metadata;
 use crate::backend::OAuthBackend;
 use crate::backend::oauth::OAuthClient;
 use crate::config::{CimdConfig, OAuthConfig};
+use crate::limits::CimdIpLimit;
 use crate::oauth_client_metadata::{self, source};
 use crate::protected_resource;
 use crate::rate_limit;
@@ -24,15 +29,24 @@ const MAX_DROPPED_LOGGED: usize = 5;
 const MAX_DROPPED_NAME_CHARS: usize = 64;
 /// Cap on scope entries kept on the Hydra row (existing entries survive first).
 const MAX_SCOPE_ENTRIES: usize = 256;
-/// Cap on non-document `localhost` redirect literals kept on the Hydra row (oldest evicted).
+/// Cap on non-document `localhost` redirect literals kept on the Hydra row; past it the first
+/// one not requested within [`LOGIN_LIFETIME`] is evicted.
 const MAX_LOOPBACK_LITERALS: usize = 5;
+/// Cap that literals requested within [`LOGIN_LIFETIME`] may grow the list to.
+const MAX_LIVE_LOOPBACK_LITERALS: usize = 32;
+/// Live literals one requester may own on a client's row; its next port evicts its own.
+const MAX_LIVE_LITERALS_PER_REQUESTER: usize = 8;
+/// How long a pending login can resume: Hydra's default `ttl.login_consent_request`.
+const LOGIN_LIFETIME: Duration = Duration::from_secs(30 * 60);
+const UPSERT_LOCK_ENTRIES: u64 = 1024;
 /// Document field caps; the redirect caps match the native backend's request-URI limits.
 const MAX_DOC_REDIRECT_URIS: usize = 20;
 const MAX_DOC_REDIRECT_URI_BYTES: usize = 512;
 pub(super) const MAX_CLIENT_NAME_CHARS: usize = 128;
 
 /// Rate-limit defaults for `GET /oauth2/authorize`, mirroring the DCR proxy's:
-/// per-IP 10/min + 100/hour, global 40/min + 400/hour (first sightings only).
+/// per-IP 10/min + 100/hour, global 40/min + 400/hour, both for client_ids
+/// without a metadata row only.
 pub(crate) const DEFAULT_CIMD_IP_RATE_PER_MINUTE: u32 = 10;
 pub(crate) const DEFAULT_CIMD_IP_RATE_PER_HOUR: u32 = 100;
 const DEFAULT_CIMD_GLOBAL_RATE_PER_MINUTE: u32 = 40;
@@ -86,6 +100,92 @@ impl CimdGlobalLimit {
     }
 }
 
+/// A `localhost` literal requested within [`LOGIN_LIFETIME`]: when last, and who first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LiteralAge {
+    at: Instant,
+    owner: Arc<str>,
+}
+
+/// [`LiteralAge`] per `(client_id, literal)` on a Hydra row, in this process.
+pub(crate) struct LoopbackAges(moka::sync::Cache<(String, String), LiteralAge>);
+
+impl LoopbackAges {
+    /// Room for [`MAX_LIVE_LOOPBACK_LITERALS`] per client the ceiling admits, or per default
+    /// ceiling when it's lifted.
+    pub(crate) fn from_config(cimd: &CimdConfig) -> Self {
+        let clients = match cimd.max_clients.unwrap_or(DEFAULT_CIMD_MAX_CLIENTS) {
+            0 => DEFAULT_CIMD_MAX_CLIENTS,
+            n => n,
+        };
+        Self::new(u64::from(clients) * MAX_LIVE_LOOPBACK_LITERALS as u64)
+    }
+
+    fn new(capacity: u64) -> Self {
+        Self(
+            moka::sync::Cache::builder()
+                .max_capacity(capacity)
+                .time_to_live(LOGIN_LIFETIME)
+                .build(),
+        )
+    }
+
+    /// `None` when unknown or old: after a restart or on another replica eviction is by row order.
+    fn live(&self, client_id: &str, literal: &str, now: Instant) -> Option<LiteralAge> {
+        self.0
+            .get(&(client_id.to_string(), literal.to_string()))
+            .filter(|a| now.saturating_duration_since(a.at) < LOGIN_LIFETIME)
+    }
+
+    /// The first owner keeps a live literal, so a repeat request can't move it into another's quota.
+    fn record(&self, client_id: &str, literal: &str, requester: &str, now: Instant) {
+        let owner = self
+            .live(client_id, literal, now)
+            .map_or_else(|| Arc::from(requester), |a| a.owner);
+        self.0.insert(
+            (client_id.to_string(), literal.to_string()),
+            LiteralAge { at: now, owner },
+        );
+    }
+
+    /// After a row write: forget the literals `before` held and `after` doesn't, record `literal`.
+    fn commit(
+        &self,
+        client_id: &str,
+        before: &[String],
+        after: &[String],
+        literal: Option<&str>,
+        requester: &str,
+        now: Instant,
+    ) {
+        for u in before {
+            if is_localhost_http(u) && !after.contains(u) {
+                self.0.invalidate(&(client_id.to_string(), u.clone()));
+            }
+        }
+        if let Some(literal) = literal {
+            self.record(client_id, literal, requester, now);
+        }
+    }
+}
+
+/// The limiter key of the client IP, one shared owner without one.
+fn requester_key(ip: Option<IpAddr>) -> String {
+    ip.map_or_else(
+        || "unknown".to_string(),
+        |ip| crate::client_ip::limiter_key(ip).to_string(),
+    )
+}
+
+/// Serialises the read-modify-write of one client's Hydra row within this process.
+static UPSERT_LOCKS: LazyLock<moka::sync::Cache<String, Arc<tokio::sync::Mutex<()>>>> =
+    LazyLock::new(|| {
+        moka::sync::Cache::builder()
+            .max_capacity(UPSERT_LOCK_ENTRIES)
+            .time_to_idle(Duration::from_secs(60))
+            .build()
+    });
+
 /// Whether `client_id` is URL-shaped, so it names a CIMD document. `http://`
 /// counts only under `[oauth.cimd].allow_private_targets` (loopback fixture
 /// servers).
@@ -106,10 +206,13 @@ pub(crate) fn cimd_host(client_id: &str) -> Option<String> {
 /// Resolve a CIMD client from the request's parameters: fetch and validate its
 /// document, then register or refresh the client. `Ok` without any work when
 /// `client_id` is not URL-shaped; `Err` carries the response to send instead.
+/// `ip` is charged per IP for a `client_id` without a metadata row, and for a known one when
+/// rejected or when it would evict another requester's live `localhost` literal.
 pub(crate) async fn resolve(
     state: &AppState,
     actx: &AuditCtx,
     params: &[(String, String)],
+    ip: Option<IpAddr>,
 ) -> Result<(), Response> {
     let param = |k: &str| {
         params
@@ -137,6 +240,8 @@ pub(crate) async fn resolve(
                 actx,
                 &client_id,
                 "client_id collides with an existing non-CIMD client",
+                ip,
+                true,
             )
             .await);
         }
@@ -151,13 +256,27 @@ pub(crate) async fn resolve(
         }
     };
 
+    // A known client pays only on rejection, so many users behind one NAT can sign in to it.
+    let known = meta_row.is_some();
+    if !known {
+        state.limits.cimd_ip.admit(ip)?;
+    }
+
     let Ok(doc_url) = url::Url::parse(&client_id) else {
-        return Err(reject(state, actx, &client_id, "client_id is not a valid URL").await);
+        return Err(reject(
+            state,
+            actx,
+            &client_id,
+            "client_id is not a valid URL",
+            ip,
+            known,
+        )
+        .await);
     };
     if let Some(reason) =
         host_policy_violation(&doc_url, &state.cfg.oauth.cimd.allowed_client_hosts)
     {
-        return Err(reject(state, actx, &client_id, &reason).await);
+        return Err(reject(state, actx, &client_id, &reason, ip, known).await);
     }
     if meta_row.is_none()
         && let Err(wait) = state.limits.cimd_global.try_admit()
@@ -169,9 +288,15 @@ pub(crate) async fn resolve(
     }
     let doc = match cimd_fetch::fetch_document(state, &client_id, &doc_url).await {
         Ok(d) => d,
-        Err(e) => return Err(reject(state, actx, &client_id, &e.to_string()).await),
+        Err(e) => return Err(reject(state, actx, &client_id, &e.to_string(), ip, known).await),
     };
-    let matched = match match_redirect_uri(&request_redirect_uri, &doc.redirect_uris) {
+    // On Ory a `localhost` port variant is stored for Hydra's exact match, so it must be storable.
+    let matched = match match_redirect_uri(&request_redirect_uri, &doc.redirect_uris).filter(|m| {
+        !cfg!(feature = "oauth-ory")
+            || *m != RedirectMatch::LoopbackPort
+            || !is_localhost_http(&request_redirect_uri)
+            || storable_literal(&request_redirect_uri, &doc.redirect_uris)
+    }) {
         Some(m) => m,
         None => {
             return Err(reject(
@@ -179,6 +304,8 @@ pub(crate) async fn resolve(
                 actx,
                 &client_id,
                 "redirect_uri does not match the client metadata document",
+                ip,
+                known,
             )
             .await);
         }
@@ -202,20 +329,10 @@ pub(crate) async fn resolve(
         );
     }
 
-    // One Hydra read per authorize, shared by the warm-path check and the
-    // upsert. Trade-off: the warm path could avoid it by also persisting the
+    // One Hydra read per warm authorize; the Ory write path reads again under
+    // its lock. Trade-off: the warm path could avoid it by also persisting the
     // known redirect set Forseti-side, but a second copy would drift.
-    let existing = match state.oauth.get_client_opt(&client_id).await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!(client_id, error = %e, "cimd: hydra client lookup failed");
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                "cimd: client registration unavailable",
-            )
-                .into_response());
-        }
-    };
+    let mut existing = hydra_client(state, &client_id).await?;
 
     // Known to Hydra but untracked by Forseti: refuse. The guard above catches
     // a client with a non-CIMD metadata row, but a client with NO row at all
@@ -229,6 +346,8 @@ pub(crate) async fn resolve(
             actx,
             &client_id,
             "client_id is already registered in Hydra but not tracked as a CIMD client",
+            ip,
+            known,
         )
         .await);
     }
@@ -269,22 +388,48 @@ pub(crate) async fn resolve(
     if meta_row.is_none()
         && let Some(reason) = over_client_ceiling(state, &doc_url).await
     {
-        return Err(reject(state, actx, &client_id, &reason).await);
+        return Err(reject(state, actx, &client_id, &reason, ip, known).await);
     }
 
+    // Native matches loopback ports at authorize, Hydra only on IP literals.
+    let loopback_literal = (cfg!(feature = "oauth-ory")
+        && matched == RedirectMatch::LoopbackPort
+        && is_localhost_http(&request_redirect_uri))
+    .then_some(request_redirect_uri.as_str());
+    let now = Instant::now();
+    let requester = requester_key(ip);
+    let ages = &state.limits.cimd_loopback;
     if !warm {
-        // Native matches loopback ports at authorize, Hydra only on IP literals.
-        let loopback_literal = (cfg!(feature = "oauth-ory")
-            && matched == RedirectMatch::LoopbackPort
-            && is_localhost_http(&request_redirect_uri))
-        .then_some(request_redirect_uri.as_str());
+        // Native stores no literal, so only the Hydra row's read-modify-write is serialised.
+        let guard = if cfg!(feature = "oauth-ory") {
+            let lock = UPSERT_LOCKS.get_with(client_id.clone(), Arc::default);
+            let guard = lock.lock_owned().await;
+            existing = hydra_client(state, &client_id).await?;
+            Some(guard)
+        } else {
+            None
+        };
+        let before = existing
+            .as_ref()
+            .and_then(|c| c.redirect_uris.clone())
+            .unwrap_or_default();
+        let redirect_uris = row_redirect_uris(
+            &state.limits.cimd_ip,
+            ip,
+            &doc.redirect_uris,
+            &before,
+            loopback_literal,
+            |u| ages.live(&client_id, u, now),
+            now,
+        )?;
+        let after = redirect_uris.clone();
         if let Err(reason) = upsert_client(
             state,
             &client_id,
             &doc,
             existing,
             &scopes.kept,
-            loopback_literal,
+            redirect_uris,
         )
         .await
         {
@@ -295,6 +440,15 @@ pub(crate) async fn resolve(
             )
                 .into_response());
         }
+        ages.commit(
+            &client_id,
+            &before,
+            &after,
+            loopback_literal,
+            &requester,
+            now,
+        );
+        drop(guard);
 
         if let Err(e) =
             oauth_client_metadata::insert_or_get_cimd(&state.db, &client_id, chrono::Utc::now())
@@ -313,6 +467,8 @@ pub(crate) async fn resolve(
             // Non-fatal: the flow is complete; the next visit just takes the cold path.
             tracing::warn!(error = ?e, client_id, "cimd: doc hash store failed");
         }
+    } else if let Some(literal) = loopback_literal {
+        ages.record(&client_id, literal, &requester, now);
     }
 
     let ev = AuditEvent::new(action::OAUTH_CIMD_CLIENT_SEEN)
@@ -322,6 +478,18 @@ pub(crate) async fn resolve(
     let _ = audit::log(&state.db, ev).await;
 
     Ok(())
+}
+
+/// The Hydra client, or `None` when absent; `Err` is the 502.
+async fn hydra_client(state: &AppState, client_id: &str) -> Result<Option<OAuthClient>, Response> {
+    state.oauth.get_client_opt(client_id).await.map_err(|e| {
+        tracing::error!(client_id, error = %e, "cimd: hydra client lookup failed");
+        (
+            StatusCode::BAD_GATEWAY,
+            "cimd: client registration unavailable",
+        )
+            .into_response()
+    })
 }
 
 /// The reason a new CIMD client can't be registered right now, or `None` when
@@ -365,8 +533,18 @@ async fn over_client_ceiling(state: &AppState, doc_url: &url::Url) -> Option<Str
     None
 }
 
-/// Plain 400; never a redirect — the redirect_uri is not yet trusted here.
-async fn reject(state: &AppState, actx: &AuditCtx, client_id: &str, reason: &str) -> Response {
+/// Plain 400, never a redirect (the redirect_uri is untrusted); with `charge`, a spent `ip` gets the 429.
+async fn reject(
+    state: &AppState,
+    actx: &AuditCtx,
+    client_id: &str,
+    reason: &str,
+    ip: Option<IpAddr>,
+    charge: bool,
+) -> Response {
+    if charge && let Err(limited) = state.limits.cimd_ip.admit(ip) {
+        return limited;
+    }
     tracing::warn!(client_id, reason, "cimd: authorization rejected");
     let ev = AuditEvent::new(action::OAUTH_CIMD_CLIENT_REJECTED)
         .with_ctx(actx)
@@ -448,6 +626,30 @@ fn is_localhost_http(uri: &str) -> bool {
     url::Url::parse(uri).is_ok_and(|u| u.scheme() == "http" && u.host_str() == Some("localhost"))
 }
 
+/// A `localhost` literal kept on the Hydra row: at most 512 bytes, no fragment or userinfo, and
+/// a port variant of a document entry with the same query, byte for byte (none if it has none).
+fn storable_literal(uri: &str, doc: &[String]) -> bool {
+    uri.len() <= MAX_DOC_REDIRECT_URI_BYTES
+        && url::Url::parse(uri).is_ok_and(|u| {
+            u.scheme() == "http"
+                && u.host_str() == Some("localhost")
+                && u.fragment().is_none()
+                && u.username().is_empty()
+                && u.password().is_none()
+                && doc.iter().any(|d| {
+                    url::Url::parse(d).is_ok_and(|d| loopback_variant(&d, &u))
+                        && raw_query(d) == raw_query(uri)
+                })
+        })
+}
+
+fn raw_query(uri: &str) -> Option<&str> {
+    uri.split_once('#')
+        .map_or(uri, |(u, _)| u)
+        .split_once('?')
+        .map(|(_, q)| q)
+}
+
 fn is_ip_loopback_http(uri: &str) -> bool {
     url::Url::parse(uri)
         .is_ok_and(|u| u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "[::1]")))
@@ -490,19 +692,19 @@ fn match_redirect_uri(request_uri: &str, doc_uris: &[String]) -> Option<Redirect
     if req.scheme() != "http" || !req.host_str().is_some_and(is_loopback_host) {
         return None;
     }
-    for d in doc_uris {
-        let Ok(doc) = url::Url::parse(d) else {
-            continue;
-        };
-        if doc.scheme() == "http"
-            && doc.host_str() == req.host_str()
-            && doc.path() == req.path()
-            && (doc.port().is_none() || doc.port() == req.port())
-        {
-            return Some(RedirectMatch::LoopbackPort);
-        }
-    }
-    None
+    doc_uris
+        .iter()
+        .any(|d| url::Url::parse(d).is_ok_and(|doc| loopback_variant(&doc, &req)))
+        .then_some(RedirectMatch::LoopbackPort)
+}
+
+/// `req` is `doc` on its port, query aside: `http`, same host and path, and any port when `doc`
+/// names none.
+fn loopback_variant(doc: &url::Url, req: &url::Url) -> bool {
+    doc.scheme() == "http"
+        && doc.host_str() == req.host_str()
+        && doc.path() == req.path()
+        && (doc.port().is_none() || doc.port() == req.port())
 }
 
 /// Scopes a CIMD request may union onto its client's Hydra row:
@@ -817,25 +1019,119 @@ fn store_accepts_web_uri(_: &str) -> bool {
     true
 }
 
-/// The document URIs, then on Ory the `localhost` literals carried over from `existing` plus
-/// `literal`, oldest first and capped at [`MAX_LOOPBACK_LITERALS`].
-fn merged_redirect_uris(doc: &[String], existing: &[String], literal: Option<&str>) -> Vec<String> {
+/// The document URIs, then on Ory the storable `localhost` literals carried over from `existing`
+/// plus `literal`, in row order; `literal` counts as requested by `requester` at `now`. The
+/// `true` means a live literal of another requester had to go.
+fn merged_redirect_uris(
+    doc: &[String],
+    existing: &[String],
+    literal: Option<&str>,
+    requester: &str,
+    age: impl Fn(&str) -> Option<LiteralAge>,
+    now: Instant,
+) -> (Vec<String>, bool) {
     let mut uris = doc.to_vec();
     if !cfg!(feature = "oauth-ory") {
-        return uris;
+        return (uris, false);
     }
-    let mut extras: Vec<&str> = Vec::new();
+    let current = |u: &str| Some(u) == literal;
+    let mut extras: Vec<(&str, Option<LiteralAge>)> = Vec::new();
     for u in existing.iter().map(String::as_str).chain(literal) {
-        if is_localhost_http(u)
+        if storable_literal(u, doc)
             && match_redirect_uri(u, doc) == Some(RedirectMatch::LoopbackPort)
-            && !extras.contains(&u)
+            && !extras.iter().any(|(e, _)| *e == u)
         {
-            extras.push(u);
+            let a = if current(u) {
+                let owner = age(u).map_or_else(|| Arc::from(requester), |a| a.owner);
+                Some(LiteralAge { at: now, owner })
+            } else {
+                age(u)
+            };
+            extras.push((u, a));
         }
     }
-    let skip = extras.len().saturating_sub(MAX_LOOPBACK_LITERALS);
-    uris.extend(extras[skip..].iter().map(|u| (*u).to_string()));
-    uris
+    while extras.len() > MAX_LOOPBACK_LITERALS {
+        let Some(i) = extras.iter().position(|(u, a)| a.is_none() && !current(u)) else {
+            break;
+        };
+        extras.remove(i);
+    }
+    let owned_by = |extras: &[(&str, Option<LiteralAge>)], owner: &str| {
+        extras
+            .iter()
+            .filter(|(_, a)| a.as_ref().is_some_and(|a| &*a.owner == owner))
+            .count()
+    };
+    while owned_by(&extras, requester) > MAX_LIVE_LITERALS_PER_REQUESTER {
+        let Some(i) = extras
+            .iter()
+            .enumerate()
+            .filter(|(_, (u, a))| !current(u) && a.as_ref().is_some_and(|a| &*a.owner == requester))
+            .min_by_key(|(_, (_, a))| a.as_ref().map(|a| a.at))
+            .map(|(i, _)| i)
+        else {
+            break;
+        };
+        extras.remove(i);
+    }
+    let mut evicts_foreign = false;
+    while extras.len() > MAX_LIVE_LOOPBACK_LITERALS {
+        let Some(i) = heaviest_owners_oldest(&extras, requester, literal) else {
+            break;
+        };
+        extras.remove(i);
+        evicts_foreign = true;
+    }
+    uris.extend(extras.iter().map(|(u, _)| (*u).to_string()));
+    (uris, evicts_foreign)
+}
+
+/// Index of the least recently requested literal of the other requester owning the most live
+/// ones; between equal owners, the one whose literal is older.
+fn heaviest_owners_oldest(
+    extras: &[(&str, Option<LiteralAge>)],
+    requester: &str,
+    literal: Option<&str>,
+) -> Option<usize> {
+    let mut owners: Vec<(&str, usize, usize, Instant)> = Vec::new();
+    for (i, (u, a)) in extras.iter().enumerate() {
+        let Some(a) = a else { continue };
+        if Some(*u) == literal || &*a.owner == requester {
+            continue;
+        }
+        match owners.iter_mut().find(|o| o.0 == &*a.owner) {
+            Some(o) => {
+                o.1 += 1;
+                if a.at < o.3 {
+                    (o.2, o.3) = (i, a.at);
+                }
+            }
+            None => owners.push((&a.owner, 1, i, a.at)),
+        }
+    }
+    owners
+        .into_iter()
+        .max_by(|x, y| x.1.cmp(&y.1).then(y.3.cmp(&x.3)))
+        .map(|o| o.2)
+}
+
+/// [`merged_redirect_uris`], charging `ip` when another requester's live literal goes; `Err` is
+/// the 429.
+fn row_redirect_uris(
+    limit: &CimdIpLimit,
+    ip: Option<IpAddr>,
+    doc: &[String],
+    existing: &[String],
+    literal: Option<&str>,
+    age: impl Fn(&str) -> Option<LiteralAge>,
+    now: Instant,
+) -> Result<Vec<String>, Response> {
+    let requester = requester_key(ip);
+    let (uris, evicts_foreign) = merged_redirect_uris(doc, existing, literal, &requester, age, now);
+    if evicts_foreign {
+        limit.admit(ip)?;
+    }
+    Ok(uris)
 }
 
 async fn upsert_client(
@@ -844,17 +1140,8 @@ async fn upsert_client(
     doc: &CimdDocument,
     existing: Option<OAuthClient>,
     requested_scope: &str,
-    loopback_literal: Option<&str>,
+    redirect_uris: Vec<String>,
 ) -> anyhow::Result<()> {
-    let redirect_uris = merged_redirect_uris(
-        &doc.redirect_uris,
-        existing
-            .as_ref()
-            .and_then(|c| c.redirect_uris.as_deref())
-            .unwrap_or_default(),
-        loopback_literal,
-    );
-
     let (scope, truncated) = scope_union(
         existing.as_ref().and_then(|c| c.scope.as_deref()),
         requested_scope,
@@ -945,6 +1232,73 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_known_client_id_is_charged_per_ip_only_when_rejected() {
+        use axum::http::{StatusCode, header};
+
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.oauth.cimd.allow_private_targets = true;
+        cfg.oauth.cimd.ip_rate_per_minute = Some(1);
+        let db = crate::db::test_pool().await;
+        let identity = crate::backend::build_identity(
+            &cfg,
+            &db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        );
+        let state = crate::state::AppState::for_test(cfg, db, identity, &[0x42; 32]);
+        // All refuse connections; the admin row is rejected as a non-CIMD collision.
+        let (known, unseen, admin) = (
+            "http://127.0.0.1:1/known",
+            "http://127.0.0.1:1/unseen",
+            "http://127.0.0.1:1/admin",
+        );
+        crate::oauth_client_metadata::insert_or_get_cimd(&state.db, known, chrono::Utc::now())
+            .await
+            .unwrap();
+        crate::oauth_client_metadata::backfill_legacy_admin(&state.db, admin)
+            .await
+            .unwrap();
+        let resolve = |client_id: &str, ip: &str| {
+            let params = vec![("client_id".to_string(), client_id.to_string())];
+            let ip = Some(ip.parse().unwrap());
+            let state = state.clone();
+            async move {
+                let actx = crate::audit::AuditCtx::default();
+                super::resolve(&state, &actx, &params, ip)
+                    .await
+                    .unwrap_err()
+            }
+        };
+        let rejections = || async {
+            let filter = crate::audit::AuditFilter {
+                action_exact: Some(crate::audit::action::OAUTH_CIMD_CLIENT_REJECTED.to_string()),
+                limit: 100,
+                ..Default::default()
+            };
+            crate::audit::query(&state.db, filter).await.unwrap().1
+        };
+
+        for (client_id, ip) in [
+            (known, "192.0.2.7"),
+            (unseen, "192.0.2.8"),
+            (admin, "192.0.2.9"),
+        ] {
+            assert_eq!(
+                resolve(client_id, ip).await.status(),
+                StatusCode::BAD_REQUEST,
+                "{client_id}"
+            );
+            let limited = resolve(client_id, ip).await;
+            assert_eq!(
+                limited.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "{client_id}"
+            );
+            assert!(limited.headers().contains_key(header::RETRY_AFTER));
+        }
+        assert_eq!(rejections().await, 3, "a 429 writes no audit row");
+    }
+
     #[test]
     fn client_id_is_cimd_needs_a_url() {
         use super::client_id_is_cimd;
@@ -956,12 +1310,15 @@ mod tests {
     }
 
     use super::{
-        CimdDocument, MAX_DROPPED_LOGGED, MAX_DROPPED_NAME_CHARS, MAX_LOOPBACK_LITERALS,
-        MAX_SCOPE_ENTRIES, RedirectMatch, ScopeAllowlist, host_policy_violation,
-        is_acceptable_redirect_entry, match_redirect_uri, merged_redirect_uris,
-        redirect_registered, scope_ceiling_full, scope_union, scopes_already_on_row,
-        supported_grant_types, validate_doc,
+        CimdDocument, LOGIN_LIFETIME, LiteralAge, LoopbackAges, MAX_DROPPED_LOGGED,
+        MAX_DROPPED_NAME_CHARS, MAX_LIVE_LOOPBACK_LITERALS, MAX_SCOPE_ENTRIES, RedirectMatch,
+        ScopeAllowlist, host_policy_violation, is_acceptable_redirect_entry, match_redirect_uri,
+        merged_redirect_uris, redirect_registered, row_redirect_uris, scope_ceiling_full,
+        scope_union, scopes_already_on_row, storable_literal, supported_grant_types, validate_doc,
     };
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     const DOC_URL: &str = "https://claude.ai/oauth/claude-code-client-metadata";
 
@@ -1143,8 +1500,18 @@ mod tests {
             "http://localhost:5/old",
             "http://127.0.0.1:43301/callback",
             "http://localhost:43302/callback",
+            "http://localhost:43304/callback?x=1",
+            "http://u@localhost:43305/callback",
         ]);
-        let merged = merged_redirect_uris(&doc, &existing, Some("http://localhost:43303/callback"));
+        let (merged, evicts) = merged_redirect_uris(
+            &doc,
+            &existing,
+            Some("http://localhost:43303/callback"),
+            "r",
+            |_| None,
+            later(),
+        );
+        assert!(!evicts);
         let mut expected = doc.clone();
         if cfg!(feature = "oauth-ory") {
             expected.extend(strings(&[
@@ -1157,25 +1524,319 @@ mod tests {
 
     #[test]
     fn merged_redirect_uris_caps_localhost_literals_oldest_first() {
-        let doc = strings(&["http://localhost/callback"]);
-        let existing: Vec<String> = (1..=MAX_LOOPBACK_LITERALS)
-            .map(|p| format!("http://localhost:{p}/callback"))
-            .collect();
-        let merged = merged_redirect_uris(&doc, &existing, Some("http://localhost:99/callback"));
-        let mut expected = doc.clone();
-        if cfg!(feature = "oauth-ory") {
-            expected.extend(existing[1..].iter().cloned());
-            expected.push("http://localhost:99/callback".to_string());
-        }
-        assert_eq!(merged, expected);
+        let doc = doc();
+        let existing = literals(1..=5);
+        // An empty age store is a restart: every stored literal is of unknown age.
+        let store = LoopbackAges::new(64);
+        let now = later();
+        let live = |u: &str| store.live(CLIENT, u, now);
+        let (merged, evicts) =
+            merged_redirect_uris(&doc, &existing, Some(&port(99)), "r", live, now);
+        assert!(!evicts);
+        assert_eq!(merged, on_ory(literals((2..=5).chain([99]))));
 
         // A literal already on the row is not duplicated and evicts nothing.
-        let again = merged_redirect_uris(&doc, &existing, Some("http://localhost:1/callback"));
-        let mut expected = doc;
+        let (again, _) = merged_redirect_uris(&doc, &existing, Some(&port(1)), "r", live, now);
+        assert_eq!(again, on_ory(existing));
+    }
+
+    const CLIENT: &str = "https://app.example/client.json";
+
+    /// A test clock far enough from boot to subtract ages from.
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
+    }
+
+    fn port(p: u16) -> String {
+        format!("http://localhost:{p}/callback")
+    }
+
+    fn literals(ports: impl IntoIterator<Item = u16>) -> Vec<String> {
+        ports.into_iter().map(port).collect()
+    }
+
+    fn doc() -> Vec<String> {
+        strings(&["http://localhost/callback"])
+    }
+
+    /// The document URI, then `literals` on Ory only.
+    fn on_ory(literals: Vec<String>) -> Vec<String> {
+        let mut uris = doc();
         if cfg!(feature = "oauth-ory") {
-            expected.extend(existing);
+            uris.extend(literals);
         }
-        assert_eq!(again, expected);
+        uris
+    }
+
+    /// Live ages from `(port, owner, seconds before now)`; any other literal is old.
+    fn aged(
+        now: Instant,
+        entries: &[(u16, String, u64)],
+    ) -> impl Fn(&str) -> Option<LiteralAge> + use<> {
+        let map: HashMap<String, LiteralAge> = entries
+            .iter()
+            .map(|(p, owner, ago)| {
+                let at = now - Duration::from_secs(*ago);
+                (
+                    port(*p),
+                    LiteralAge {
+                        at,
+                        owner: Arc::from(owner.as_str()),
+                    },
+                )
+            })
+            .collect();
+        move |u| map.get(u).cloned()
+    }
+
+    /// One owner per port, all requested `ago` seconds before now.
+    fn singles(ports: impl IntoIterator<Item = u16>, ago: u64) -> Vec<(u16, String, u64)> {
+        ports
+            .into_iter()
+            .map(|p| (p, format!("s{p}"), ago))
+            .collect()
+    }
+
+    #[test]
+    fn a_literal_is_live_for_the_login_lifetime_and_keeps_its_first_owner() {
+        let store = LoopbackAges::new(64);
+        let t0 = Instant::now();
+        let lit = port(4000);
+        assert!(
+            store.live(CLIENT, &lit, t0).is_none(),
+            "unknown counts as old"
+        );
+        store.record(CLIENT, &lit, "a", t0);
+        let t1 = t0 + Duration::from_secs(600);
+        store.record(CLIENT, &lit, "b", t1);
+        let age = store
+            .live(CLIENT, &lit, t1 + LOGIN_LIFETIME - Duration::from_secs(1))
+            .expect("a repeat request refreshes it");
+        assert_eq!((&*age.owner, age.at), ("a", t1), "the first owner keeps it");
+        assert!(store.live(CLIENT, &lit, t1 + LOGIN_LIFETIME).is_none());
+        assert!(
+            store
+                .live("https://other.example/c.json", &lit, t1)
+                .is_none()
+        );
+
+        let t2 = t1 + LOGIN_LIFETIME;
+        store.record(CLIENT, &lit, "b", t2);
+        assert_eq!(&*store.live(CLIENT, &lit, t2).unwrap().owner, "b");
+    }
+
+    #[test]
+    fn a_row_write_forgets_the_literals_it_dropped() {
+        let store = LoopbackAges::new(64);
+        let now = Instant::now();
+        for p in 1..=3 {
+            store.record(CLIENT, &port(p), "a", now);
+        }
+        let mut before = doc();
+        before.extend(literals(1..=3));
+        let mut after = doc();
+        after.extend(literals([2, 3, 4]));
+        store.commit(CLIENT, &before, &after, Some(&port(4)), "r", now);
+        assert!(store.live(CLIENT, &port(1), now).is_none());
+        assert!(store.live(CLIENT, &port(2), now).is_some());
+        assert_eq!(&*store.live(CLIENT, &port(4), now).unwrap().owner, "r");
+    }
+
+    #[test]
+    fn live_literals_are_kept_past_the_soft_cap() {
+        let now = later();
+        let age = aged(now, &singles(1..=5, 60));
+        let (merged, evicts) =
+            merged_redirect_uris(&doc(), &literals(1..=5), Some(&port(6)), "r", age, now);
+        assert!(!evicts);
+        assert_eq!(merged, on_ory(literals(1..=6)));
+    }
+
+    #[test]
+    fn old_literals_make_room_before_live_ones() {
+        let now = later();
+        let age = aged(now, &singles([1, 3, 4, 6, 7], 60));
+        let (merged, evicts) =
+            merged_redirect_uris(&doc(), &literals(1..=7), Some(&port(8)), "r", age, now);
+        assert!(!evicts);
+        assert_eq!(merged, on_ory(literals([1, 3, 4, 6, 7, 8])));
+    }
+
+    #[test]
+    fn the_requests_own_literal_is_never_evicted() {
+        let now = later();
+        let (merged, _) =
+            merged_redirect_uris(&doc(), &literals(1..=6), Some(&port(1)), "r", |_| None, now);
+        assert_eq!(merged, on_ory(literals([1, 3, 4, 5, 6])));
+    }
+
+    #[test]
+    fn a_requesters_ninth_port_evicts_its_own_least_recent() {
+        let now = later();
+        let mut entries: Vec<(u16, String, u64)> = (1..=8)
+            .map(|p| {
+                (
+                    p,
+                    "r".to_string(),
+                    if p == 3 { 900 } else { 100 + u64::from(p) },
+                )
+            })
+            .collect();
+        entries.extend([(20, "v".to_string(), 1000), (21, "v".to_string(), 1000)]);
+        let row = literals((1..=8).chain([20, 21]));
+        let (merged, evicts) =
+            merged_redirect_uris(&doc(), &row, Some(&port(9)), "r", aged(now, &entries), now);
+        assert!(!evicts, "the requester's own quota is never charged");
+        assert_eq!(merged, on_ory(literals([1, 2, 4, 5, 6, 7, 8, 20, 21, 9])));
+    }
+
+    #[test]
+    fn at_the_hard_cap_the_heaviest_other_requester_loses_its_least_recent() {
+        let now = later();
+        let mut entries = vec![(1, "v".to_string(), 1500)];
+        entries.extend((2..=9).map(|p| (p, "h".to_string(), 1010 - u64::from(p))));
+        entries.extend(singles(10..=32, 100));
+        let (merged, evicts) = merged_redirect_uris(
+            &doc(),
+            &literals(1..=32),
+            Some(&port(99)),
+            "r",
+            aged(now, &entries),
+            now,
+        );
+        assert_eq!(
+            merged,
+            on_ory(literals([1].into_iter().chain(3..=32).chain([99])))
+        );
+        assert_eq!(evicts, cfg!(feature = "oauth-ory"));
+    }
+
+    #[test]
+    fn the_hard_cap_holds_whatever_the_ages() {
+        let now = later();
+        let max = u16::try_from(MAX_LIVE_LOOPBACK_LITERALS).unwrap();
+        let row = literals(1..=max + 8);
+        let next = port(999);
+        let age = aged(now, &singles(1..=max + 8, 100));
+        let (merged, evicts) = merged_redirect_uris(&doc(), &row, Some(&next), "r", age, now);
+        assert_eq!(merged.len(), on_ory(literals(1..=max)).len());
+        assert_eq!(merged.last(), on_ory(vec![next.clone()]).last());
+        assert_eq!(evicts, cfg!(feature = "oauth-ory"));
+
+        let (merged, evicts) = merged_redirect_uris(&doc(), &row, Some(&next), "r", |_| None, now);
+        assert!(!evicts);
+        assert_eq!(
+            merged,
+            on_ory(
+                literals(max + 5..=max + 8)
+                    .into_iter()
+                    .chain([next])
+                    .collect()
+            )
+        );
+    }
+
+    #[test]
+    fn only_evicting_another_requesters_live_literal_is_charged() {
+        if !cfg!(feature = "oauth-ory") {
+            return;
+        }
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.oauth.cimd.ip_rate_per_minute = Some(1);
+        let limits = crate::limits::AppLimits::new(&cfg);
+        let ip: Option<std::net::IpAddr> = Some("192.0.2.7".parse().unwrap());
+        let store = LoopbackAges::new(1024);
+        let t0 = Instant::now();
+        for p in 1..=32 {
+            store.record(
+                CLIENT,
+                &port(p),
+                &format!("s{p}"),
+                t0 + Duration::from_secs(p.into()),
+            );
+        }
+        let now = t0 + Duration::from_secs(60);
+        let full = literals(1..=32);
+        let plan = |row: &[String], next: u16, ip| {
+            row_redirect_uris(
+                &limits.cimd_ip,
+                ip,
+                &doc(),
+                row,
+                Some(&port(next)),
+                |u| store.live(CLIENT, u, now),
+                now,
+            )
+        };
+        let snapshot = || {
+            (1..=99)
+                .map(|p| store.live(CLIENT, &port(p), now))
+                .collect::<Vec<_>>()
+        };
+
+        let first = plan(&full, 99, ip).expect("the bucket has room");
+        assert_eq!(first, on_ory(literals((2..=32).chain([99]))));
+        let before = snapshot();
+        let refused = plan(&full, 99, ip).unwrap_err();
+        assert_eq!(refused.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            refused
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER)
+        );
+        assert_eq!(snapshot(), before, "a 429 leaves the ages untouched");
+        assert_eq!(
+            plan(&full, 99, None).unwrap_err().status(),
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "no client IP is refused"
+        );
+
+        // With the bucket spent, an old literal at the hard cap still makes room uncharged.
+        store.0.invalidate(&(CLIENT.to_string(), port(5)));
+        let mixed = plan(&full, 99, ip).expect("an old literal goes first");
+        assert_eq!(mixed, on_ory(literals((1..=4).chain(6..=32).chain([99]))));
+
+        // And the requester's own quota is never charged.
+        for p in 40..=47 {
+            store.record(CLIENT, &port(p), "192.0.2.7", t0);
+        }
+        let own = plan(&literals(40..=47), 48, ip).expect("own quota is uncharged");
+        assert_eq!(own, on_ory(literals(41..=48)));
+    }
+
+    #[test]
+    fn a_stored_literal_carries_only_its_document_entrys_query_and_fits_512_bytes() {
+        let long = format!("http://localhost/{}", "a".repeat(490));
+        let doc = strings(&["http://localhost/callback", "http://localhost/q?a=1", &long]);
+        let ok = |u: &str| storable_literal(u, &doc);
+        assert!(ok("http://localhost:4000/callback"));
+        assert!(!ok("http://localhost:4000/callback?x=1"));
+        assert!(!ok("http://localhost:4000/callback?"));
+        assert!(ok("http://localhost:4000/q?a=1"));
+        assert!(!ok("http://localhost:4000/q?a=2"));
+        assert!(!ok("http://localhost:4000/q"));
+        assert!(!ok("http://localhost:4000/callback#f"));
+        assert!(!ok("http://u@localhost:4000/callback"));
+        assert!(!ok("http://127.0.0.1:4000/callback"));
+        assert!(ok(&long.replace("localhost", "localhost:4000")));
+        assert!(
+            !ok(&long.replace("localhost", "localhost:40000")),
+            "513 bytes"
+        );
+
+        let (merged, _) = merged_redirect_uris(
+            &doc,
+            &[],
+            Some("http://localhost:4000/q?a=1"),
+            "r",
+            |_| None,
+            later(),
+        );
+        let mut expected = doc.clone();
+        if cfg!(feature = "oauth-ory") {
+            expected.push("http://localhost:4000/q?a=1".to_string());
+        }
+        assert_eq!(merged, expected);
     }
 
     // --- host policy --------------------------------------------------------

@@ -48,8 +48,8 @@ impl IdentityBackend for NativeBackend {
         crate::cookies::read_cookie(headers, session::cookie_name(self.https)).is_some()
     }
 
-    fn clear_session_cookie(&self, secure: bool) -> String {
-        session::clear_cookie(secure)
+    fn clear_session_cookie(&self, secure: bool) -> Vec<String> {
+        vec![session::clear_cookie(secure)]
     }
 
     async fn tear_down_session(&self, cookie: &str) {

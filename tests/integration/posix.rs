@@ -1405,35 +1405,7 @@ async fn browser_approve(
                 .is_ok_and(|r| r.status().is_success());
         }
         if after.contains("/oauth/consent") {
-            let challenge = extract_input_value(&body, "consent_challenge").unwrap_or_default();
-            let csrf = extract_input_value(&body, "_csrf").unwrap_or_default();
-            let res = approver
-                .client
-                .post(format!("{PORTAL}/oauth/consent"))
-                .form(&[
-                    ("_csrf", csrf.as_str()),
-                    ("consent_challenge", challenge.as_str()),
-                    ("decision", "accept"),
-                    ("grant_scope", "openid"),
-                ])
-                .send()
-                .await
-                .expect("POST /oauth/consent");
-            let ok = res.status().is_success();
-            let base = res.url().clone();
-            let body = res.text().await.unwrap_or_default();
-            // The grant hands back to Hydra with a document, not a 303, so the
-            // redirect-following client stops here; follow it or Hydra never
-            // sees the approval and the device stays pending.
-            return match continue_target(&body, &base) {
-                Some(target) => approver
-                    .client
-                    .get(target)
-                    .send()
-                    .await
-                    .is_ok_and(|r| r.status().is_success()),
-                None => ok,
-            };
+            return allow_consent(&approver.client, &body).await;
         }
         // No consent leg surfaced (already granted) — treat the confirm as
         // done, unless the confirm itself rendered the refusal page. Both are
@@ -1443,7 +1415,37 @@ async fn browser_approve(
     false
 }
 
-/// Whether a rendered page is the "we couldn't approve that login" card. The
+/// Allow the `openid` grant on a rendered consent screen. The grant hands back
+/// with a document, not a 303, so the redirect-following client stops there;
+/// follow it or the authorization server never sees the approval.
+async fn allow_consent(client: &reqwest::Client, html: &str) -> bool {
+    let challenge = extract_input_value(html, "consent_challenge").unwrap_or_default();
+    let csrf = extract_input_value(html, "_csrf").unwrap_or_default();
+    let res = client
+        .post(format!("{PORTAL}/oauth/consent"))
+        .form(&[
+            ("_csrf", csrf.as_str()),
+            ("consent_challenge", challenge.as_str()),
+            ("decision", "accept"),
+            ("grant_scope", "openid"),
+        ])
+        .send()
+        .await
+        .expect("POST /oauth/consent");
+    let ok = res.status().is_success();
+    let base = res.url().clone();
+    let body = res.text().await.unwrap_or_default();
+    match continue_target(&body, &base) {
+        Some(target) => client
+            .get(target)
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success()),
+        None => ok,
+    }
+}
+
+/// Whether a rendered page is the "we couldn't approve that sign-in" card. The
 /// refusal is a 200 with an error body, so [`browser_approve`] can't read the
 /// outcome off the status code. Keyed on the form the approval screen posts:
 /// the refusal page has no form at all.
@@ -1797,6 +1799,530 @@ async fn device_auth_wrong_user_denied() {
         device_session_status_by_user_code(&user_code).as_deref(),
         Some("pending"),
         "no token was issued, so nothing bound and nothing was denied"
+    );
+
+    delete_device_sessions_for_host(&host_id);
+    delete_host_enrollment(&host_id);
+    delete_org_membership(&org_id, &alice.identity_id);
+    alice.cleanup().await;
+    bob.cleanup().await;
+}
+
+/// Open `entry` (Hydra's `verification_uri` or Forseti's `/oauth/device`) and
+/// POST `user_code` with the challenge and CSRF token the page carries. Returns
+/// where the redirect-following client lands and the page it got.
+async fn submit_device_code(
+    client: &reqwest::Client,
+    entry: &str,
+    user_code: &str,
+) -> (reqwest::Url, String) {
+    let get = |url: reqwest::Url| async move {
+        client
+            .get(url)
+            .send()
+            .await
+            .expect("GET the verification page")
+            .text()
+            .await
+            .unwrap_or_default()
+    };
+    let page = get(reqwest::Url::parse(entry).expect("entry URL")).await;
+    let challenge = extract_input_value(&page, "device_challenge").unwrap_or_default();
+    // The code-entry form GETs back with the code; the page it lands on carries the token.
+    let csrf = match extract_form_csrf(&page) {
+        Some(csrf) => csrf,
+        None => {
+            let mut url = reqwest::Url::parse(&format!("{PORTAL}/oauth/device")).unwrap();
+            if !challenge.is_empty() {
+                url.query_pairs_mut()
+                    .append_pair("device_challenge", &challenge);
+            }
+            url.query_pairs_mut().append_pair("user_code", user_code);
+            extract_form_csrf(&get(url).await).expect("csrf token on the verification page")
+        }
+    };
+    let res = client
+        .post(format!("{PORTAL}/oauth/device"))
+        .form(&[
+            ("_csrf", csrf.as_str()),
+            ("device_challenge", challenge.as_str()),
+            ("user_code", user_code),
+        ])
+        .send()
+        .await
+        .expect("POST /oauth/device");
+    let landed = res.url().clone();
+    (landed, res.text().await.unwrap_or_default())
+}
+
+/// The device error page: wrong, expired and used codes all end here.
+fn is_device_error_page(html: &str) -> bool {
+    html.contains("already been used")
+}
+
+/// RFC 8628 3.3 for a client other than the PAM one: the prefilled link shows a
+/// confirm form and changes nothing, the POST drives sign-in and a consent
+/// screen that says a device is being authorized, and the poll gets tokens.
+#[tokio::test]
+async fn device_generic_client_completes() {
+    if !portal_reachable().await {
+        eprintln!("portal not reachable; skipping");
+        return;
+    }
+    let user = register_test_user("dev-gen").await;
+    let client_id = oauth_create_device_client("openid").await;
+    let a = oauth_device_authorization(&client_id, "openid").await;
+    let user_code = a["user_code"].as_str().expect("user_code");
+    let device_code = a["device_code"].as_str().expect("device_code");
+    let complete = a["verification_uri_complete"]
+        .as_str()
+        .expect("verification_uri_complete");
+
+    let res = user
+        .client
+        .get(complete)
+        .send()
+        .await
+        .expect("GET verification_uri_complete");
+    assert_eq!(res.url().path(), "/oauth/device", "landed on {}", res.url());
+    let html = res.text().await.unwrap_or_default();
+    assert!(
+        html.contains("method=\"POST\"") && html.contains(&format!("value=\"{user_code}\"")),
+        "the prefilled link must render the confirm form"
+    );
+    let (status, body) = oauth_device_token(&client_id, device_code).await;
+    assert_eq!(
+        body["error"], "authorization_pending",
+        "a GET must not accept the code: {status} {body}"
+    );
+
+    let (landed, html) = submit_device_code(&user.client, complete, user_code).await;
+    assert_eq!(landed.path(), "/oauth/consent", "landed on {landed}");
+    assert!(
+        html.contains("authorizing a device to sign in as you"),
+        "the consent screen must say a device is being authorized"
+    );
+    assert!(allow_consent(&user.client, &html).await, "consent Allow");
+
+    let (status, body) = oauth_device_token(&client_id, device_code).await;
+    assert_eq!(status, StatusCode::OK, "device token: {body}");
+    assert!(body["access_token"].is_string(), "{body}");
+    assert!(body["id_token"].is_string(), "{body}");
+
+    let (_, html) = submit_device_code(&user.client, complete, user_code).await;
+    assert!(
+        is_device_error_page(&html),
+        "a used code ends on the error page"
+    );
+
+    oauth_delete_client(&client_id).await;
+    user.cleanup().await;
+}
+
+/// POST `user_code` on `/oauth/device` as `user` without following the answer:
+/// the login URL it redirects to.
+async fn confirm_without_following(user: &RegisteredUser, user_code: &str) -> String {
+    let page = user
+        .client
+        .get(format!("{PORTAL}/oauth/device?user_code={user_code}"))
+        .send()
+        .await
+        .expect("GET /oauth/device")
+        .text()
+        .await
+        .unwrap_or_default();
+    let csrf = extract_form_csrf(&page).expect("csrf token on the verification page");
+    let res = user
+        .manual_client
+        .post(format!("{PORTAL}/oauth/device"))
+        .form(&[("_csrf", csrf.as_str()), ("user_code", user_code)])
+        .send()
+        .await
+        .expect("POST /oauth/device");
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let to = res.headers()[reqwest::header::LOCATION]
+        .to_str()
+        .expect("Location")
+        .to_string();
+    assert!(to.contains("/oauth/login?login_challenge="), "{to}");
+    to
+}
+
+/// On the built-in build the login URL of a confirmed code completes only in
+/// the browser that confirmed it, so the RFC 8628 3.3.1 confirmation can't be skipped. In another browser it ends
+/// on the error page and the device keeps waiting.
+#[tokio::test]
+async fn device_generic_login_url_is_bound_to_the_browser() {
+    if !portal_reachable().await {
+        eprintln!("portal not reachable; skipping");
+        return;
+    }
+    if !is_native_oauth() {
+        eprintln!("Hydra binds the device flow with its own cookie; skipping");
+        return;
+    }
+    let owner = register_test_user("dev-bind-a").await;
+    let other = register_test_user("dev-bind-b").await;
+    let client_id = oauth_create_device_client("openid").await;
+
+    let a = oauth_device_authorization(&client_id, "openid").await;
+    let user_code = a["user_code"].as_str().expect("user_code");
+    let device_code = a["device_code"].as_str().expect("device_code");
+    let login = confirm_without_following(&owner, user_code).await;
+    let res = other
+        .client
+        .get(&login)
+        .send()
+        .await
+        .expect("GET the login URL in another browser");
+    assert_eq!(res.url().path(), "/error", "landed on {}", res.url());
+    let (status, body) = oauth_device_token(&client_id, device_code).await;
+    assert_eq!(body["error"], "authorization_pending", "{status} {body}");
+    // The other browser's sign-in leaves the confirming one nothing to continue with.
+    let res = owner
+        .client
+        .get(&login)
+        .send()
+        .await
+        .expect("GET the login URL again in the confirming browser");
+    assert_eq!(res.url().path(), "/oauth/device", "landed on {}", res.url());
+
+    let a = oauth_device_authorization(&client_id, "openid").await;
+    let user_code = a["user_code"].as_str().expect("user_code");
+    let device_code = a["device_code"].as_str().expect("device_code");
+    let login = confirm_without_following(&owner, user_code).await;
+    let res = owner
+        .client
+        .get(&login)
+        .send()
+        .await
+        .expect("GET the login URL in the confirming browser");
+    assert_eq!(
+        res.url().path(),
+        "/oauth/consent",
+        "landed on {}",
+        res.url()
+    );
+    let html = res.text().await.unwrap_or_default();
+    assert!(allow_consent(&owner.client, &html).await, "consent Allow");
+    let (status, body) = oauth_device_token(&client_id, device_code).await;
+    assert_eq!(status, StatusCode::OK, "device token: {body}");
+
+    oauth_delete_client(&client_id).await;
+    owner.cleanup().await;
+    other.cleanup().await;
+}
+
+/// A wrong code ends on the device error page and the device keeps waiting. On
+/// the Ory build Hydra needs the challenge its verification URI hands out, so a
+/// bare POST without one ends there too, without asking Hydra.
+#[tokio::test]
+async fn device_generic_wrong_code_ends_on_the_error_page() {
+    if !portal_reachable().await {
+        eprintln!("portal not reachable; skipping");
+        return;
+    }
+    let user = register_test_user("dev-wrong").await;
+    let client_id = oauth_create_device_client("openid").await;
+    let a = oauth_device_authorization(&client_id, "openid").await;
+    let user_code = a["user_code"].as_str().expect("user_code");
+    let device_code = a["device_code"].as_str().expect("device_code");
+    let entry = a["verification_uri"].as_str().expect("verification_uri");
+
+    let (_, html) = submit_device_code(&user.client, entry, "BCDFBCDF").await;
+    assert!(
+        is_device_error_page(&html),
+        "a wrong code ends on the error page"
+    );
+
+    if !is_native_oauth() {
+        let bare = format!("{PORTAL}/oauth/device");
+        let (_, html) = submit_device_code(&user.client, &bare, user_code).await;
+        assert!(
+            is_device_error_page(&html),
+            "a POST without a device_challenge ends on the error page"
+        );
+    }
+
+    let (status, body) = oauth_device_token(&client_id, device_code).await;
+    assert_eq!(body["error"], "authorization_pending", "{status} {body}");
+
+    oauth_delete_client(&client_id).await;
+    user.cleanup().await;
+}
+
+/// Deny on a rendered consent screen, following the hand-off document: the URL
+/// the browser ends on and that page.
+async fn deny_consent(client: &reqwest::Client, html: &str) -> (reqwest::Url, String) {
+    let challenge = extract_input_value(html, "consent_challenge").unwrap_or_default();
+    let csrf = extract_input_value(html, "_csrf").unwrap_or_default();
+    let res = client
+        .post(format!("{PORTAL}/oauth/consent"))
+        .form(&[
+            ("_csrf", csrf.as_str()),
+            ("consent_challenge", challenge.as_str()),
+            ("decision", "deny"),
+        ])
+        .send()
+        .await
+        .expect("POST /oauth/consent deny");
+    let base = res.url().clone();
+    let body = res.text().await.unwrap_or_default();
+    match continue_target(&body, &base) {
+        Some(target) => {
+            let res = client.get(target).send().await.expect("follow the deny");
+            let landed = res.url().clone();
+            (landed, res.text().await.unwrap_or_default())
+        }
+        None => (base, body),
+    }
+}
+
+/// RFC 8628 leaves a code usable until the user approves or denies: one user
+/// confirms the code and walks away at the consent screen, the next confirms
+/// the same code and allows, and the device gets that user's tokens.
+#[tokio::test]
+async fn device_generic_abandoned_code_completes_for_the_next_user() {
+    if !portal_reachable().await {
+        eprintln!("portal not reachable; skipping");
+        return;
+    }
+    let first = register_test_user("dev-aband-x").await;
+    let second = register_test_user("dev-aband-y").await;
+    let client_id = oauth_create_device_client("openid").await;
+    let a = oauth_device_authorization(&client_id, "openid").await;
+    let user_code = a["user_code"].as_str().expect("user_code");
+    let device_code = a["device_code"].as_str().expect("device_code");
+    let complete = a["verification_uri_complete"]
+        .as_str()
+        .expect("verification_uri_complete");
+
+    let (landed, _) = submit_device_code(&first.client, complete, user_code).await;
+    assert_eq!(landed.path(), "/oauth/consent", "landed on {landed}");
+    let (landed, html) = submit_device_code(&second.client, complete, user_code).await;
+    assert_eq!(landed.path(), "/oauth/consent", "landed on {landed}");
+    assert!(allow_consent(&second.client, &html).await, "consent Allow");
+
+    let (status, body) = oauth_device_token(&client_id, device_code).await;
+    assert_eq!(status, StatusCode::OK, "device token: {body}");
+    let id_token = body["id_token"].as_str().expect("id_token");
+    assert_eq!(
+        decode_jwt_claims(id_token)["sub"],
+        second.identity_id.as_str()
+    );
+
+    oauth_delete_client(&client_id).await;
+    first.cleanup().await;
+    second.cleanup().await;
+}
+
+/// Deny on a device consent lands on the cancelled page, and the device's poll
+/// answers `access_denied`. Hydra answers a denied device consent at its own
+/// verification endpoint and leaves the device code pending, so the Ory build
+/// never reaches a Forseti page.
+#[tokio::test]
+async fn device_generic_deny_lands_on_the_cancelled_page() {
+    if !portal_reachable().await {
+        eprintln!("portal not reachable; skipping");
+        return;
+    }
+    let user = register_test_user("dev-deny").await;
+    let client_id = oauth_create_device_client("openid").await;
+    let a = oauth_device_authorization(&client_id, "openid").await;
+    let user_code = a["user_code"].as_str().expect("user_code");
+    let device_code = a["device_code"].as_str().expect("device_code");
+    let complete = a["verification_uri_complete"]
+        .as_str()
+        .expect("verification_uri_complete");
+
+    let (landed, html) = submit_device_code(&user.client, complete, user_code).await;
+    assert_eq!(landed.path(), "/oauth/consent", "landed on {landed}");
+    let (landed, html) = deny_consent(&user.client, &html).await;
+    let (status, body) = oauth_device_token(&client_id, device_code).await;
+    if is_native_oauth() {
+        assert_eq!(landed.path(), "/oauth/device/done", "landed on {landed}");
+        assert!(html.contains("Sign-in cancelled"), "{html}");
+        assert_eq!(body["error"], "access_denied", "{status} {body}");
+    } else {
+        assert!(landed.path().ends_with("/oauth2/device/verify"), "{landed}");
+        assert!(!html.contains("Sign-in cancelled"), "{html}");
+        assert_eq!(body["error"], "authorization_pending", "{status} {body}");
+    }
+
+    oauth_delete_client(&client_id).await;
+    user.cleanup().await;
+}
+
+/// The named target may confirm a PAM code twice: the first confirmation is
+/// abandoned, the second completes, and the POSIX row settles as approved.
+#[tokio::test]
+async fn device_auth_target_confirms_twice_and_approves() {
+    if !device_stack_ready().await {
+        return;
+    }
+    let approver = register_test_user("dev-twice").await;
+    let seed = chrono::Utc::now().timestamp_millis() % 50_000;
+    let username = format!("devtwice{seed}");
+    let org_id = format!("dev-org-twice-{seed}");
+    seed_posix_account(
+        &approver.identity_id,
+        &username,
+        83_000 + seed,
+        83_000 + seed,
+    );
+    seed_org_membership(&org_id, &approver.identity_id, "member");
+    let host_id = format!("dev-host-twice-{seed}");
+    let secret = "s3cret-twice";
+    seed_host_enrollment(&host_id, "twice.example", secret, &org_id);
+
+    let (status, body) = device_init(&host_id, secret, &username).await;
+    assert_eq!(status, StatusCode::OK, "device/init: {status} {body}");
+    let user_code = body["user_code"].as_str().unwrap().to_string();
+    let device_code = body["device_code"].as_str().unwrap().to_string();
+    let verification_uri = body["verification_uri"].as_str().unwrap().to_string();
+
+    let (landed, _) = submit_device_code(&approver.client, &verification_uri, &user_code).await;
+    assert_eq!(landed.path(), "/oauth/consent", "landed on {landed}");
+    assert!(
+        browser_approve(&approver, &verification_uri, &user_code).await,
+        "the second confirmation completes"
+    );
+    let outcome = poll_until_terminal(&host_id, secret, &device_code, 10).await;
+    assert_eq!(outcome, "approved");
+
+    delete_device_sessions_for_host(&host_id);
+    delete_host_enrollment(&host_id);
+    delete_org_membership(&org_id, &approver.identity_id);
+    approver.cleanup().await;
+}
+
+/// The daemon's poll answers from the POSIX row once it is settled, before the
+/// OAuth backend is asked: a row denied after the target approved stays denied,
+/// and the backend's device code is left unredeemed.
+#[tokio::test]
+async fn device_poll_settles_on_the_posix_row_before_the_backend() {
+    if !device_stack_ready().await {
+        return;
+    }
+    let approver = register_test_user("dev-row").await;
+    let seed = chrono::Utc::now().timestamp_millis() % 50_000;
+    let username = format!("devrow{seed}");
+    let org_id = format!("dev-org-row-{seed}");
+    seed_posix_account(
+        &approver.identity_id,
+        &username,
+        84_000 + seed,
+        84_000 + seed,
+    );
+    seed_org_membership(&org_id, &approver.identity_id, "member");
+    let host_id = format!("dev-host-row-{seed}");
+    let secret = "s3cret-row";
+    seed_host_enrollment(&host_id, "row.example", secret, &org_id);
+
+    let (status, body) = device_init(&host_id, secret, &username).await;
+    assert_eq!(status, StatusCode::OK, "device/init: {status} {body}");
+    let user_code = body["user_code"].as_str().unwrap().to_string();
+    let device_code = body["device_code"].as_str().unwrap().to_string();
+    let verification_uri = body["verification_uri"].as_str().unwrap().to_string();
+
+    assert!(browser_approve(&approver, &verification_uri, &user_code).await);
+    deny_device_session_by_user_code(&user_code);
+    let v = device_poll(&host_id, secret, &device_code).await;
+    assert_eq!(v["status"], "denied", "{v}");
+    assert_eq!(
+        device_session_status_by_user_code(&user_code).as_deref(),
+        Some("denied")
+    );
+    let backend_code = device_code_for_user_code(&user_code).expect("backend device code");
+    let res = reqwest::Client::new()
+        .post(format!("{}/oauth2/token", oauth_public()))
+        .basic_auth("forseti-linux-pam", Some("dev-posix-pam-secret-change-me"))
+        .form(&[
+            ("grant_type", DEVICE_CODE_GRANT),
+            ("device_code", &backend_code),
+        ])
+        .send()
+        .await
+        .expect("POST /oauth2/token");
+    let status = res.status();
+    let body: Value = res.json().await.unwrap_or(Value::Null);
+    assert_eq!(status, StatusCode::OK, "the poll never redeemed it: {body}");
+
+    delete_device_sessions_for_host(&host_id);
+    delete_host_enrollment(&host_id);
+    delete_org_membership(&org_id, &approver.identity_id);
+    approver.cleanup().await;
+}
+
+/// A PAM code never takes the generic path: a non-target is refused for the
+/// code as issued and as typed in another case, while the session is pending
+/// and after it is denied. The daemon's poll settles on the POSIX row even
+/// once the target pushes the denied code through the verification screen.
+#[tokio::test]
+async fn device_generic_path_refuses_a_pam_code() {
+    if !device_stack_ready().await {
+        return;
+    }
+    let alice = register_test_user("dev-g-alice").await;
+    let bob = register_test_user("dev-g-bob").await;
+    let seed = chrono::Utc::now().timestamp_millis() % 50_000;
+    let alice_name = format!("devgalice{seed}");
+    let bob_name = format!("devgbob{seed}");
+    let org_id = format!("dev-org-generic-{seed}");
+    seed_posix_account(
+        &alice.identity_id,
+        &alice_name,
+        81_000 + seed,
+        81_000 + seed,
+    );
+    seed_posix_account(&bob.identity_id, &bob_name, 82_000 + seed, 82_000 + seed);
+    seed_org_membership(&org_id, &alice.identity_id, "member");
+    let host_id = format!("dev-host-generic-{seed}");
+    let secret = "s3cret-generic";
+    seed_host_enrollment(&host_id, "generic.example", secret, &org_id);
+
+    let (status, body) = device_init(&host_id, secret, &alice_name).await;
+    assert_eq!(status, StatusCode::OK, "device/init: {status} {body}");
+    let user_code = body["user_code"].as_str().unwrap().to_string();
+    let device_code = body["device_code"].as_str().unwrap().to_string();
+    let verification_uri = body["verification_uri"].as_str().unwrap().to_string();
+    let variants = [user_code.clone(), user_code.to_lowercase()];
+
+    for v in &variants {
+        let (_, html) = submit_device_code(&bob.client, &verification_uri, v).await;
+        assert!(is_device_error_page(&html), "pending, as {v}");
+    }
+
+    let page = bob
+        .client
+        .get(format!("{PORTAL}/oauth/device?user_code={user_code}"))
+        .send()
+        .await
+        .expect("GET /oauth/device as a non-target")
+        .text()
+        .await
+        .unwrap_or_default();
+    let csrf = extract_form_csrf(&page).expect("csrf token on the cancel form");
+    let res = bob
+        .client
+        .post(format!("{PORTAL}/oauth/device/cancel"))
+        .form(&[("_csrf", csrf.as_str()), ("user_code", user_code.as_str())])
+        .send()
+        .await
+        .expect("POST /oauth/device/cancel");
+    assert!(res.status().is_success(), "cancel: {}", res.status());
+
+    for v in &variants {
+        let (_, html) = submit_device_code(&bob.client, &verification_uri, v).await;
+        assert!(is_device_error_page(&html), "denied, as {v}");
+    }
+
+    browser_approve(&alice, &verification_uri, &user_code).await;
+    let outcome = poll_until_terminal(&host_id, secret, &device_code, 3).await;
+    assert_eq!(outcome, "denied", "the poll settles on the POSIX row");
+    assert_eq!(
+        device_session_status_by_user_code(&user_code).as_deref(),
+        Some("denied")
     );
 
     delete_device_sessions_for_host(&host_id);

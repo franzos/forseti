@@ -29,7 +29,7 @@ urls:
   # itself is enabled per-client by granting the
   # `urn:ietf:params:oauth:grant-type:device_code` grant type — there is no
   # global on/off toggle. `forseti-linux-pam` (the Linux-auth confidential
-  # client) is the only client that gets it; see `src/oauth/device.rs`.
+  # client, see `src/oauth/device.rs`) gets it from `posix-init-client`.
   #
   #   verification → Forseti's device_verify page (Part B). The user opens
   #     this, types the user_code, and Forseti accepts the device challenge.

@@ -117,7 +117,7 @@ Placement can't happen on the Hydra consent Allow (Hydra remembers consent, so A
 
 Private orgs, and external orgs with public login disabled, are never eligible for the interstitial — `is_signup_eligible()` (`src/orgs/join.rs`, shared with `/o/{slug}`) is the single source of truth for that check, so the pin and the public landing page can't drift on what counts as "joinable".
 
-Both `/join/confirm` and `/oauth/consent` carry a strict `frame-ancestors 'none'` CSP plus `X-Frame-Options: DENY`, applied by a dedicated middleware layer (`strict_frame_for_sensitive`, `src/app.rs`) that runs outermost and overrides the operator's global `[security].frame_ancestors`/`x_frame_options` setting. Both are CSRF-protected state-changing POSTs, so they must never be framable regardless of what the operator allows elsewhere.
+`/join/confirm`, `/oauth/consent`, `/oauth/device` and `/oauth/device/cancel` carry a strict `frame-ancestors 'none'` CSP plus `X-Frame-Options: DENY`, applied by a dedicated middleware layer (`strict_frame_for_sensitive`, `src/app.rs`) that runs outermost and overrides the operator's global `[security].frame_ancestors`/`x_frame_options` setting. All take CSRF-protected state-changing POSTs, so they must never be framable regardless of what the operator allows elsewhere.
 
 ### Claim resolution is point-in-time
 

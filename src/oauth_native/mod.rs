@@ -210,6 +210,15 @@ impl NativeOAuth {
             .await
     }
 
+    /// The non-empty `sub` of a hint that passes [`Self::verify_hint`].
+    pub(crate) async fn hint_subject(&self, token: &str) -> Option<String> {
+        let claims = self.verify_hint(token).await.ok()?;
+        claims["sub"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
     async fn verify_reloading(
         &self,
         token: &str,

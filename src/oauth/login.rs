@@ -104,10 +104,31 @@ pub(crate) async fn oauth_login(
             .await;
         };
         // Only a `sid` whose own Kratos session is gone is ours to end; a live
-        // one means this challenge was replayed from another browser.
+        // one belongs to someone else, so this browser signs in afresh.
         match stale_sid_is_abandoned(&state, sid, &req.subject).await {
             Ok(true) => {}
             Ok(false) => {
+                let hint = req
+                    .oidc_context
+                    .as_ref()
+                    .and_then(|c| c.id_token_hint.as_deref());
+                #[cfg(feature = "oauth-native")]
+                let hinted_subject = match hint {
+                    Some(h) => state.oauth.hint_subject(h).await,
+                    None => None,
+                };
+                // Hydra answers a hint for another user itself; one that gets here names `req.subject`.
+                #[cfg(not(feature = "oauth-native"))]
+                let hinted_subject: Option<String> = None;
+                if let Some(url) = restart_or_reject(
+                    &req.request_url,
+                    prompts,
+                    hint,
+                    hinted_subject.as_deref(),
+                    &req.subject,
+                ) {
+                    return Redirect::to(&url).into_response();
+                }
                 return reject(
                     &state,
                     &challenge,
@@ -711,6 +732,30 @@ pub(crate) fn request_url_param(request_url: &str, key: &str) -> Option<String> 
         .map(|(_, v)| v.into_owned())
 }
 
+/// The authorize request restarted with `prompt=login`, or `None` when the flow must end in
+/// `login_required`: `prompt=none` shows no page, an `id_token_hint` naming the remembered user
+/// (or one whose verified `hinted_subject` is unknown) keeps the error, and a request object's
+/// `prompt` overrides the query (OIDC Core 3.1.2.1, 6.1).
+fn restart_or_reject(
+    request_url: &str,
+    prompts: &[String],
+    id_token_hint: Option<&str>,
+    hinted_subject: Option<&str>,
+    remembered_subject: &str,
+) -> Option<String> {
+    if prompts.iter().any(|p| p == "none")
+        || (id_token_hint.is_some() && hinted_subject.is_none_or(|s| s == remembered_subject))
+        || request_url_param(request_url, "request").is_some()
+        || request_url_param(request_url, "request_uri").is_some()
+        // A form-POST request's parameters are not in Hydra's request URL.
+        || request_url_param(request_url, "client_id").is_none()
+    {
+        return None;
+    }
+    let login_hint = request_url_param(request_url, "login_hint");
+    super::consent::with_prompt_login(request_url, login_hint.as_deref())
+}
+
 /// Whether a remembered `sid` has lost the Kratos session it was recorded
 /// against. A `sid` without one (no row, or a row without a session) counts as
 /// abandoned, as before the table existed.
@@ -768,7 +813,8 @@ fn acr_values_need_aal2_step_up(requested: &[String], session_is_aal2: bool) -> 
 mod tests {
     use super::{
         acr_values_need_aal2_step_up, anonymous_login_redirect_url, parse_idp_hint_param,
-        parse_organization_id_param, request_url_param, wants_email, wants_profile,
+        parse_organization_id_param, request_url_param, restart_or_reject, wants_email,
+        wants_profile,
     };
 
     #[test]
@@ -817,6 +863,79 @@ mod tests {
     fn invalid_url_returns_none() {
         assert_eq!(parse_organization_id_param("not a url"), None);
         assert_eq!(parse_organization_id_param(""), None);
+    }
+
+    #[test]
+    fn a_foreign_remembered_login_restarts_with_prompt_login() {
+        let url = "https://h.example/oauth2/auth?client_id=x&prompt=consent";
+        let restarted =
+            restart_or_reject(url, &["consent".into()], None, None, "a").expect("restart");
+        let prompt = request_url_param(&restarted, "prompt").unwrap_or_default();
+        let mut prompts: Vec<&str> = prompt.split(' ').collect();
+        prompts.sort_unstable();
+        assert_eq!(prompts, ["consent", "login"]);
+        assert_eq!(
+            request_url_param(&restarted, "client_id").as_deref(),
+            Some("x")
+        );
+        assert!(restarted.starts_with("https://h.example/oauth2/auth?"));
+        assert_eq!(restart_or_reject("", &[], None, None, "a"), None);
+
+        let hinted = format!("{url}&login_hint=b%40example.com");
+        let restarted = restart_or_reject(&hinted, &[], None, None, "a").expect("restart");
+        assert_eq!(
+            request_url_param(&restarted, "login_hint").as_deref(),
+            Some("b@example.com")
+        );
+    }
+
+    #[test]
+    fn a_foreign_remembered_login_is_rejected_when_a_restart_cannot_help() {
+        let url = "https://h.example/oauth2/auth?client_id=x";
+        assert_eq!(
+            restart_or_reject(url, &["none".into()], None, None, "a"),
+            None
+        );
+        assert_eq!(restart_or_reject(url, &[], Some("hint"), None, "a"), None);
+        assert_eq!(
+            restart_or_reject(url, &[], Some("hint"), Some("a"), "a"),
+            None
+        );
+        assert_eq!(
+            restart_or_reject(url, &["none".into()], Some("hint"), Some("b"), "a"),
+            None
+        );
+        assert_eq!(
+            restart_or_reject(
+                "https://h.example/oauth2/auth?prompt=consent",
+                &[],
+                None,
+                None,
+                "a"
+            ),
+            None
+        );
+        for object in ["&request=eyJ", "&request_uri=urn%3Ax"] {
+            assert_eq!(
+                restart_or_reject(&format!("{url}{object}"), &[], None, None, "a"),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn a_hint_for_another_user_than_the_remembered_one_restarts() {
+        let url = "https://h.example/oauth2/auth?client_id=x&id_token_hint=eyJ.e30.sig";
+        let restarted =
+            restart_or_reject(url, &[], Some("eyJ.e30.sig"), Some("b"), "a").expect("restart");
+        assert_eq!(
+            request_url_param(&restarted, "prompt").as_deref(),
+            Some("login")
+        );
+        assert_eq!(
+            request_url_param(&restarted, "id_token_hint").as_deref(),
+            Some("eyJ.e30.sig")
+        );
     }
 
     #[test]

@@ -367,13 +367,13 @@ fn check_uris(c: &OAuthClient, method: &str, allow_private: bool) -> Result<(), 
         ));
     }
     let uris = c.redirect_uris.iter().chain(&c.post_logout_redirect_uris);
-    if !uris.flatten().all(|uri| acceptable_uri(uri)) {
+    if !uris.clone().flatten().all(|uri| acceptable_uri(uri)) {
         return Err(ClientError::Invalid(
             "redirect URIs must be absolute, without whitespace, fragment or userinfo, and not \
              use the javascript, data, vbscript, file or blob scheme",
         ));
     }
-    let mut redirects = c.redirect_uris.iter().flatten();
+    let mut redirects = uris.flatten();
     if !redirects.all(|uri| crate::oauth::redirect_scheme_allowed(uri, allow_private)) {
         return Err(ClientError::Invalid(crate::oauth::HTTP_REDIRECT_RULE));
     }
@@ -1037,6 +1037,15 @@ mod tests {
 
         let mut logout = client("logout", AUTH_NONE);
         logout.post_logout_redirect_uris = strings(&["http://app.example/bye"]);
+        assert!(!store_accepts(&db, logout.clone()).await);
+        assert!(store_accepts_with(&db, logout, true).await);
+
+        let mut logout = client("logout", AUTH_NONE);
+        logout.post_logout_redirect_uris = strings(&[
+            "http://127.0.0.1:5555/bye",
+            "http://[::1]:9999/bye",
+            "com.example.app:/bye",
+        ]);
         assert!(store_accepts(&db, logout).await);
     }
 

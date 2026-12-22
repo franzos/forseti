@@ -245,6 +245,29 @@ pub async fn oauth_get_client_json(client_id: &str) -> Value {
     res.json().await.expect("hydra client json")
 }
 
+/// A public (`none`) client with only the RFC 8628 device grant. Returns its client_id.
+pub async fn oauth_create_device_client(scope: &str) -> String {
+    let body = serde_json::json!({
+        "client_name": "integration-test-device",
+        "grant_types": [crate::common::DEVICE_CODE_GRANT],
+        "scope": scope,
+        "token_endpoint_auth_method": "none",
+    });
+    let res = browser_client()
+        .post(format!("{HYDRA_ADMIN}/admin/clients"))
+        .json(&body)
+        .send()
+        .await
+        .expect("hydra create device client transport");
+    assert!(
+        res.status().is_success(),
+        "hydra create device client: {}",
+        res.status()
+    );
+    let v: Value = res.json().await.expect("hydra create device client body");
+    v["client_id"].as_str().expect("client_id").to_string()
+}
+
 /// Flip a Hydra client's `skip_consent` via the admin API, for tests that need
 /// to prove the auto-grant gate actually gates.
 pub async fn oauth_set_client_skip_consent(client_id: &str, skip: bool) {

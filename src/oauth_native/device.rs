@@ -47,7 +47,6 @@ const USER_CODE_ALPHABET: &[u8; 20] = b"BCDFGHJKLMNPQRSTVWXZ";
 const USER_CODE_ATTEMPTS: usize = 3;
 
 pub(super) const PENDING: &str = "pending";
-pub(super) const ACCEPTED: &str = "accepted";
 pub(super) const APPROVED: &str = "approved";
 pub(super) const DENIED: &str = "denied";
 
@@ -150,15 +149,31 @@ pub(crate) fn normalize_user_code(raw: &str) -> Option<String> {
     Some(code)
 }
 
-/// Accepts the pending device authorization of `user_code` as typed: its authorization request
-/// goes to the login handler. A code that is not pending and unexpired is refused.
+/// Starts a request for the pending device authorization of `user_code` as typed: its request id,
+/// and the login handler's URL for the request. A code that is not pending and unexpired is refused.
 pub(super) async fn accept_user_code(
     oauth: &NativeOAuth,
     user_code: &str,
-) -> Result<crate::backend::oauth::RedirectTo> {
+) -> Result<(String, crate::backend::oauth::RedirectTo)> {
     let user_code =
         normalize_user_code(user_code).ok_or(super::challenge::ChallengeError::Unknown)?;
     super::challenge::accept_user_code(oauth, &user_code).await
+}
+
+impl NativeOAuth {
+    /// [`accept_user_code`], with the request bound to the browser that sent `headers`: the login
+    /// handler's URL and the `Set-Cookie` values that bind it.
+    pub(crate) async fn accept_user_code_in_browser(
+        &self,
+        user_code: &str,
+        headers: &HeaderMap,
+        secure: bool,
+    ) -> Result<(crate::backend::oauth::RedirectTo, Vec<String>)> {
+        let (flow_id, redirect) = accept_user_code(self, user_code).await?;
+        let (browser, mint) = super::sessions::browser_value(&self.cookie_secret, headers, secure);
+        let binding = super::challenge::bind(&self.cookie_secret, &flow_id, &browser, secure);
+        Ok((redirect, mint.into_iter().chain([binding]).collect()))
+    }
 }
 
 /// Stores `row` unless the client already has [`MAX_UNDECIDED_PER_CLIENT`] undecided
@@ -168,7 +183,7 @@ async fn insert(db: &DbPool, row: NewDevice, now: &str) -> Result<Result<bool, D
     Ok(serialized_txn!(db, bool, DieselError, |c| {
         let undecided: i64 = oauth_device_codes::table
             .filter(oauth_device_codes::client_id.eq(&row.client_id))
-            .filter(oauth_device_codes::status.eq_any([PENDING, ACCEPTED]))
+            .filter(oauth_device_codes::status.eq(PENDING))
             .filter(oauth_device_codes::expires_at.gt(&now))
             .count()
             .get_result(c)?;
@@ -312,7 +327,7 @@ pub(super) async fn poll(
             .await?;
             Ok(redeemed.map(|issued| Polled::Issued(Box::new(issued))))
         }
-        PENDING | ACCEPTED => throttle(db, hash, row, now).await.map(Ok),
+        PENDING => throttle(db, hash, row, now).await.map(Ok),
         _ => Ok(Err(Invalid::Grant)),
     }
 }

@@ -104,7 +104,7 @@ Audit trail: `saml.login.succeeded` / `saml.login.failed` / `saml.login.blocked_
 
 ## Session semantics
 
-SSO logins get an ordinary session from the identity backend, with no parallel session machinery. On the Kratos build the browser redeems a short-lived (1-minute) Kratos recovery link and ends up with an `ory_kratos_session` cookie; on the native build Forseti issues its own session cookie directly, with no recovery link. Two consequences:
+SSO logins get an ordinary session from the identity backend, with no parallel session machinery. On the Kratos build the browser redeems a short-lived (1-minute) Kratos recovery link and ends up with a Kratos session cookie (`ory_kratos_session`, or `__Host-ory_kratos_session` where the Kratos config sets it); on the native build Forseti issues its own session cookie directly, with no recovery link. Two consequences:
 
 - **Sessions are AAL1.** MFA happens at the corporate IdP; Forseti doesn't see it and doesn't step the session up. AAL2-gated surfaces (the admin UI) still require a second factor enrolled in Forseti.
 - Users land on the dashboard. On the Kratos build that means skipping the password-change page Kratos shows after recovery: Forseti intercepts that landing and bounces them home.

@@ -84,13 +84,14 @@ pub(super) fn check_keys(
     }
 }
 
-/// The native store's `http` redirect URI rule, for Hydra builds.
+/// The native store's `http` redirect and post-logout URI rule, for Hydra builds.
 pub(super) fn check_redirect_uris(
     c: &OAuthClient,
     allow_private: bool,
 ) -> Result<(), &'static str> {
     if c.redirect_uris
         .iter()
+        .chain(&c.post_logout_redirect_uris)
         .flatten()
         .all(|uri| crate::oauth::redirect_scheme_allowed(uri, allow_private))
     {
@@ -897,23 +898,34 @@ mod tests {
 
     #[test]
     fn hydra_http_redirect_uris_need_a_loopback_host() {
-        let with = |uris: &[&str]| OAuthClient {
+        let with = |uris: &[&str], logout: &[&str]| OAuthClient {
             redirect_uris: Some(uris.iter().map(|u| (*u).to_string()).collect()),
-            post_logout_redirect_uris: Some(vec!["http://app.example/bye".to_string()]),
+            post_logout_redirect_uris: Some(logout.iter().map(|u| (*u).to_string()).collect()),
+            token_endpoint_auth_method: Some("none".to_string()),
             ..OAuthClient::default()
         };
-        let fine = with(&[
-            "https://app.example/cb",
-            "http://localhost:8080/cb",
-            "http://127.0.0.1/cb",
-            "http://[::1]:9999/cb",
-            "com.example.app:/oauth",
-        ]);
+        let fine = with(
+            &[
+                "https://app.example/cb",
+                "http://localhost:8080/cb",
+                "http://127.0.0.1/cb",
+                "http://[::1]:9999/cb",
+                "com.example.app:/oauth",
+            ],
+            &[
+                "https://app.example/bye",
+                "http://127.0.0.1:5555/bye",
+                "com.example.app:/bye",
+            ],
+        );
         assert_eq!(check_redirect_uris(&fine, false), Ok(()));
         assert_eq!(check_redirect_uris(&OAuthClient::default(), false), Ok(()));
-        let web = with(&["https://app.example/cb", "http://app.example/cb"]);
+        let web = with(&["https://app.example/cb", "http://app.example/cb"], &[]);
         assert!(check_redirect_uris(&web, false).is_err());
         assert_eq!(check_redirect_uris(&web, true), Ok(()));
+        let logout = with(&["https://app.example/cb"], &["http://app.example/bye"]);
+        assert!(check_redirect_uris(&logout, false).is_err());
+        assert_eq!(check_redirect_uris(&logout, true), Ok(()));
     }
 
     /// What the Hydra-build create and update handlers send, and what `check_keys` says of it.

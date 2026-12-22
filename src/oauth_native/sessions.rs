@@ -15,9 +15,10 @@ use crate::secrets::Secrets;
 use crate::signed_cookie::{SignedCookie, unix_seconds_now};
 
 const OP_COOKIE: &str = "forseti_op";
+const OP_COOKIE_SECURE: &str = "__Host-forseti_op";
 const OP_COOKIE_LABEL: &[u8] = b"forseti::oauth::op-session::v1";
-/// Scoped to the authorization and resume endpoints, the only readers.
-pub(super) const COOKIE_PATH: &str = "/oauth2";
+/// Covers the authorization, resume and logout endpoints.
+const OP_COOKIE_PATH: &str = "/oauth2";
 
 const BROWSER_COOKIE: &str = "forseti_browser";
 /// `__Host-` keeps a sibling subdomain from setting it.
@@ -130,19 +131,29 @@ pub(super) async fn revoke_for_subject(db: &DbPool, subject: &str) -> Result<()>
     Ok(())
 }
 
+/// `__Host-` requires `Path=/`.
 fn op_cookie(secure: bool) -> SignedCookie<'static> {
+    let (name, path) = if secure {
+        (OP_COOKIE_SECURE, "/")
+    } else {
+        (OP_COOKIE, OP_COOKIE_PATH)
+    };
     SignedCookie {
-        name: OP_COOKIE,
+        name,
         salt: OP_COOKIE_LABEL,
         ttl_secs: REMEMBER_CAP_SECS.unsigned_abs(),
         secure,
-        path: COOKIE_PATH,
+        path,
     }
 }
 
 /// The `sid` the `forseti_op` cookie names; a tampered or foreign value reads as absent.
-pub(super) fn read_op_cookie(secret: &Secrets, headers: &HeaderMap) -> Option<String> {
-    let payload = op_cookie(false).decode(secret, headers, unix_seconds_now())?;
+pub(super) fn read_op_cookie(
+    secret: &Secrets,
+    headers: &HeaderMap,
+    secure: bool,
+) -> Option<String> {
+    let payload = op_cookie(secure).decode(secret, headers, unix_seconds_now())?;
     String::from_utf8(payload).ok().filter(|s| !s.is_empty())
 }
 

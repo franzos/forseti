@@ -194,7 +194,7 @@ Needs a row with self-service set up against the playground `mock-oidc` issuer (
 - [ ] Self-delete → Kratos identity gone, `webhook_outbox` rows inserted in `PENDING`, worker drains to `CONFIRMED` with `attempts=1` + `delivered_at` set
 - [ ] Self-delete leaves no rows for the identity in `member_profiles`, `oidc_links`, `offline_secrets`, `device_sessions`, `posix_accounts`, `organization_members`, `org_team_members`, and no pending `organization_invites` to its email; `created_by`/`added_by`/`invited_by` columns that pointed at it are NULL
 - [ ] Audit row: `account.self_deleted` (critical) with `webhook_targets: N` matching the consent-grant count, `event_id`, `orphan_count`
-- [ ] Lands on `/login` with `ory_kratos_session` cleared (DevTools → Application → Cookies)
+- [ ] Lands on `/login` with the Kratos session cookie cleared (`ory_kratos_session`, or `__Host-ory_kratos_session` where the Kratos config sets it; DevTools → Application → Cookies)
 
 ## 5. OAuth2 / OIDC bridge
 
@@ -205,6 +205,7 @@ Needs a row with self-service set up against the playground `mock-oidc` issuer (
 - [ ] `/oauth/login` → Forseti shows the Kratos login form
 - [ ] After login, `/oauth/consent` renders with client name + scope chips + verified-badge (or caution banner if unverified)
 - [ ] Required scopes (`openid`) are checked-and-disabled with a hidden duplicate
+- [ ] The consent screen says where the user is sent back to: the origin of the `redirect_uri`, "an app on this device" for a loopback URI, the scheme for a private-use scheme
 - [ ] Allow → redirected to client `redirect_uri` with `code`
 - [ ] Token exchange returns valid `access_token` + `id_token`; decoded `id_token.sub` matches the Kratos identity UUID
 - [ ] Audit rows: `oauth.consent.granted`
@@ -224,6 +225,7 @@ Needs a row with self-service set up against the playground `mock-oidc` issuer (
 
 - [ ] RP-initiated logout flow from Hydra → Forseti confirm page → session cleared, redirected back to client
 - [ ] Audit row: `auth.logout`
+- [ ] Saving a client with an `http` post-logout redirect URI on a host other than `localhost`, `127.0.0.1` or `[::1]` is refused
 
 ### 5.4.5 Authorize/token negatives (high-impact)
 
@@ -242,14 +244,26 @@ These are the classic spec-violation bugs custom IdPs ship. Drive each via Chrom
 - [ ] Shim with a URL `client_id` (fixture doc, `allow_private_targets = true`) → Hydra client upserted, 302 into the flow; client lands in `oauth_client_metadata` as `source='cimd'`, `verification='unverified'`
 - [ ] Document `client_id` mismatch → 400 (plain page, no redirect)
 - [ ] Confidential doc (`token_endpoint_auth_method != "none"`) → 400
-- [ ] `redirect_uri` not matching the document → 400; loopback `localhost:{ephemeral}` matches a port-less doc entry and the literal is upserted (max 5, oldest evicted); `127.0.0.1:{ephemeral}` and `[::1]:{ephemeral}` match too, nothing is stored, and Hydra still sends the browser to login
+- [ ] `redirect_uri` not matching the document → 400; loopback `localhost:{ephemeral}` matches a port-less doc entry and the literal is upserted; a literal requested in the last 30 minutes isn't evicted by another client IP (past 5, only older ones go; one IP holds at most 8 live ports per client, its ninth evicts its own oldest; 32 in total); a `localhost` URI with a query the document entry doesn't carry, a fragment, userinfo or more than 512 bytes → 400; `127.0.0.1:{ephemeral}` and `[::1]:{ephemeral}` match too, nothing is stored, and Hydra still sends the browser to login
 - [ ] A redirect URI removed from the document is gone from the Hydra row after the next cold upsert
 - [ ] `client_id` colliding with an existing admin-created client → 400, Hydra row untouched
 - [ ] Warm path: second flow with unchanged doc + known redirect_uri (or another `127.0.0.1` port) makes no Hydra admin write
 - [ ] Consent for a CIMD client always renders (no remembered-consent skip, no "remember my decision") and shows the client_id host as the primary identity; unverified → caution banner, after an operator's Verify → "Reviewed by your administrator" checkmark and no banner, host still primary
 - [ ] CIMD client's self-written Hydra `audience` never grants (registry rows only)
-- [ ] Rate limit: 11th shim request in a minute from one IP → 429 with a clean error body
+- [ ] Rate limit: 11 requests naming distinct, unseen CIMD `client_id`s in a minute from one IP → 429 with a clean error body; repeated requests for a known client are not charged unless they're rejected (the 11th rejected one → 429, a clean sign-in still passes)
+- [ ] Hydra build: pause a `localhost` sign-in at the login step, send six requests with other ports from another client IP, then finish the paused sign-in → it completes
 - [ ] Audit rows: `oauth.client.cimd_seen` / `oauth.client.cimd_rejected`
+
+### 5.5.5 Device grant (`/oauth/device`)
+
+- [ ] A client with the device code grant (not the PAM one): device authorization, then the `verification_uri` (on the Hydra build Hydra's; a code typed at `/oauth/device` without its challenge → error page)
+- [ ] A prefilled link shows the "Connect a device" confirm form and changes nothing on GET; Continue → sign-in → consent
+- [ ] The consent screen shows the device notice, has no "Use a different account" control and no remember checkbox, and shows even for a `skip_consent` client or an earlier remembered consent
+- [ ] Allow → "Sign-in approved", the device's poll returns tokens
+- [ ] Deny → built-in server: "Sign-in cancelled", the poll answers `access_denied`; Hydra build: the code stays pending until it expires
+- [ ] A wrong, expired or used code, or one over 32 bytes → "Sign-in not approved"
+- [ ] Built-in server: the login link of a confirmed code opened in another browser → `/error`, the device keeps polling; the same code can be confirmed again until it is approved or denied
+- [ ] A PAM code keeps the host panel and can only be approved by the named account
 
 ### 5.6 Upstream provider hint (`idp_hint`)
 
@@ -318,7 +332,7 @@ The playground's `playground` provider signs in at the mock on `:8092` (any user
 
 - [ ] Without a `saml`-featured license: `/sso/<slug>` → neutral "SSO unavailable" page; `/admin/saml` → upsell
 - [ ] `/admin/saml/new` → create a connection for Default against mock-saml: fetch `http://127.0.0.1:4480/api/saml/metadata` and paste the XML (Forseti fetches the URL field itself and refuses plain-HTTP and private hosts unless `[oauth.cimd].allow_private_targets` is on) → row appears with SP values card (ACS URL + entity id) + `/sso/<slug>` URL
-- [ ] **Happy path:** logged-out browser → `/sso/default` → mock-saml login (any email + ACS pre-filled) → lands on the dashboard with a session cookie of its own (`ory_kratos_session` on the Ory build, `forseti_session` on the native build), NOT on `/settings/password`
+- [ ] **Happy path:** logged-out browser → `/sso/default` → mock-saml login (any email + ACS pre-filled) → lands on the dashboard with a session cookie of its own (`ory_kratos_session` or `__Host-ory_kratos_session` on the Ory build, `forseti_session` on the native build), NOT on `/settings/password`
 - [ ] JIT identity created in Kratos with the asserted email pre-verified; member row added to the org
 - [ ] Second login with the same email reuses the linked identity (no duplicate)
 - [ ] **Blocked unverified:** register an identity, leave it unverified, SSO with that email → blocked page, no session

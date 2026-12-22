@@ -106,6 +106,12 @@ struct ConsentTemplate {
     /// The CIMD document's self-asserted `client_name`, demoted to a
     /// secondary line. Empty when absent or outside the CIMD rendering.
     cimd_client_name: String,
+    /// A device flow outside the PAM client, whose verify page names the host.
+    is_device: bool,
+    /// Offer the account switch; see [`may_switch_account`].
+    can_switch_account: bool,
+    /// Where the response goes; `None` leaves the line out.
+    return_to: Option<RedirectTarget>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -208,17 +214,16 @@ pub(crate) async fn oauth_consent(
         }
     };
 
-    // Linux-PAM device-auth never auto-skips consent: the host+account
-    // binding must be shown, so a stray `skip_consent` or remembered grant
-    // must not bypass it. Guard sits above the skip tree.
     let is_pam_client =
         !client_id_lookup.is_empty() && client_id_lookup == state.cfg.posix.pam_client_id;
+    let request_url = req.request_url.as_deref().unwrap_or_default();
+    let is_device = request_is_device(request_url);
 
     let ConsentPolicy {
         can_remember,
         auto_grant,
     } = consent_policy(
-        is_pam_client,
+        is_pam_client || !request_may_skip(request_url),
         is_cimd,
         admin_vouched,
         org_vouched,
@@ -293,6 +298,16 @@ pub(crate) async fn oauth_consent(
         )
     } else {
         (cimd_host.clone(), self_asserted_name.unwrap_or_default())
+    };
+    let return_to = if is_device || is_pam_client {
+        None
+    } else {
+        let registered = req
+            .client
+            .as_ref()
+            .and_then(|c| c.redirect_uris.as_deref())
+            .unwrap_or_default();
+        consent_redirect_target(request_url, registered)
     };
 
     // Resolved before the scope list, so the page never shows a registry
@@ -444,6 +459,9 @@ pub(crate) async fn oauth_consent(
         cimd_host,
         cimd_client_name,
         can_remember,
+        is_device: is_device && !is_pam_client,
+        can_switch_account: may_switch_account(is_pam_client, request_url),
+        return_to,
     })
 }
 
@@ -575,7 +593,9 @@ pub(crate) async fn oauth_consent_submit(
         return rejected;
     }
 
-    let remember = form.remember.as_deref() == Some("true");
+    // A device flow is never remembered, so its grant can't skip a later consent.
+    let remember = form.remember.as_deref() == Some("true")
+        && request_may_skip(req.request_url.as_deref().unwrap_or_default());
 
     if form.decision == "deny" {
         let client_id = req
@@ -760,22 +780,92 @@ struct ConsentPolicy {
 /// consent; org-vouched ones only on a consent the user chose to remember.
 /// Unverified clients never skip, and neither do CIMD clients, whatever
 /// their verification: their identity is a fetched URL, so the host must be
-/// shown on every consent (spec invariant D.5). The PAM device client always
-/// shows its host+account binding.
+/// shown on every consent (spec invariant D.5). `never_skip` (a device flow,
+/// RFC 8628 sections 3.3 and 5.4, or the PAM client) always shows the screen.
 fn consent_policy(
-    is_pam: bool,
+    never_skip: bool,
     is_cimd: bool,
     verified: bool,
     org_vouched: bool,
     hydra_skip: bool,
     client_skip_consent: bool,
 ) -> ConsentPolicy {
-    let can_remember = !is_pam && !is_cimd && (verified || org_vouched);
+    let can_remember = !never_skip && !is_cimd && (verified || org_vouched);
     let auto_grant = can_remember
         && ((verified && (hydra_skip || client_skip_consent)) || (org_vouched && hydra_skip));
     ConsentPolicy {
         can_remember,
         auto_grant,
+    }
+}
+
+/// Whether `request_url` is a device flow's verification URL: `/oauth/device`
+/// on the built-in server, `/oauth2/device/verify` on Hydra.
+fn request_is_device(request_url: &str) -> bool {
+    url::Url::parse(request_url).is_ok_and(|u| is_device_path(u.path()))
+}
+
+/// Whether consent for `request_url` may be skipped or remembered at all. An
+/// unreadable URL may not: it can't be told apart from a device flow.
+fn request_may_skip(request_url: &str) -> bool {
+    url::Url::parse(request_url).is_ok_and(|u| !is_device_path(u.path()))
+}
+
+/// A device flow's restart lands on its already used user code, a dead end.
+fn may_switch_account(is_pam_client: bool, request_url: &str) -> bool {
+    !is_pam_client && !request_is_device(request_url)
+}
+
+fn is_device_path(path: &str) -> bool {
+    path.ends_with("/oauth/device") || path.ends_with("/oauth2/device/verify")
+}
+
+/// Where a redirect URI sends the user, as the consent screen names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RedirectTarget {
+    /// An app on the user's own device, over `localhost` or a loopback IP.
+    Loopback,
+    /// A private-use URI scheme (RFC 8252 section 7.1).
+    Scheme(String),
+    /// `scheme://host[:port]`, the host in its ASCII (punycode) form.
+    Origin(String),
+}
+
+fn redirect_target(raw: &str) -> Option<RedirectTarget> {
+    let url = url::Url::parse(raw).ok()?;
+    match url.scheme() {
+        "http" | "https" => {
+            if crate::oauth::cimd::is_loopback_host(url.host_str()?) {
+                Some(RedirectTarget::Loopback)
+            } else {
+                Some(RedirectTarget::Origin(url.origin().ascii_serialization()))
+            }
+        }
+        scheme => Some(RedirectTarget::Scheme(scheme.to_string())),
+    }
+}
+
+/// Where this request's response goes, `None` unless the request URL alone settles it.
+fn consent_redirect_target(request_url: &str, registered: &[String]) -> Option<RedirectTarget> {
+    let url = url::Url::parse(request_url).ok()?;
+    let mut sent = Vec::new();
+    let mut has_client_id = false;
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "redirect_uri" => sent.push(value),
+            "client_id" => has_client_id = true,
+            // Hydra lets a request object override `redirect_uri`; a form-POST's isn't in the URL.
+            "request" | "request_uri" => return None,
+            _ => {}
+        }
+    }
+    if !has_client_id {
+        return None;
+    }
+    match (sent.as_slice(), registered) {
+        ([only], _) => redirect_target(only),
+        ([], [only]) => redirect_target(only),
+        _ => None,
     }
 }
 
@@ -851,7 +941,8 @@ fn ticked_claim_names(
 /// Tear down the Kratos session and restart the OAuth flow with
 /// `prompt=login` so the user lands on `/login` to authenticate as someone
 /// else. Only the challenge's subject may switch: the restart URL carries the
-/// owner's authorize parameters. Teardown is best-effort.
+/// owner's authorize parameters. A device flow is refused with `/error` and
+/// keeps its challenge. Teardown is best-effort.
 async fn switch_account(
     state: &AppState,
     headers: &axum::http::HeaderMap,
@@ -877,6 +968,11 @@ async fn switch_account(
         .and_then(|c| c.client_id.clone())
         .unwrap_or_default();
     let request_url = req.request_url.clone().unwrap_or_default();
+    let is_pam_client = !client_id.is_empty() && client_id == state.cfg.posix.pam_client_id;
+    if !may_switch_account(is_pam_client, &request_url) {
+        tracing::warn!(client_id = %client_id, "consent: refusing an account switch on a device flow");
+        return Redirect::to("/error").into_response();
+    }
 
     let cookie = crate::cookies::cookie_header(headers);
     let kratos_session_id = match state.identity.whoami(Some(&cookie)).await {
@@ -1134,7 +1230,7 @@ async fn read_client_audience(state: &AppState, client_id: &str) -> ClientAudien
 /// any existing space-delimited `prompt`, deduped) so the restarted flow
 /// re-authenticates, optionally adding `login_hint`. `None` if `request_url` is
 /// empty or unparseable.
-fn with_prompt_login(request_url: &str, login_hint: Option<&str>) -> Option<String> {
+pub(super) fn with_prompt_login(request_url: &str, login_hint: Option<&str>) -> Option<String> {
     if request_url.is_empty() {
         return None;
     }
@@ -2009,14 +2105,29 @@ mod tests {
 
     /// The consent page for `openid email` plus `extra` rows.
     fn consent_html(extra: &crate::oauth::claims_request::ClaimNames) -> String {
-        consent_html_for(extra, "")
+        consent_html_for(extra, "", false, origin("https://app.example.com"))
+    }
+
+    fn origin(o: &str) -> Option<super::RedirectTarget> {
+        Some(super::RedirectTarget::Origin(o.to_string()))
     }
 
     /// [`consent_html`] for a verified client, CIMD-rendered when `cimd_host` is set.
     fn consent_html_for(
         extra: &crate::oauth::claims_request::ClaimNames,
         cimd_host: &str,
+        is_device: bool,
+        return_to: Option<super::RedirectTarget>,
     ) -> String {
+        askama::Template::render(&consent_page(extra, cimd_host, is_device, return_to)).unwrap()
+    }
+
+    fn consent_page(
+        extra: &crate::oauth::claims_request::ClaimNames,
+        cimd_host: &str,
+        is_device: bool,
+        return_to: Option<super::RedirectTarget>,
+    ) -> super::ConsentTemplate {
         let chrome = crate::page_chrome::PageChrome::from_brand_with_admin(
             crate::config::AppConfig::test_fixture().brand,
             String::new(),
@@ -2043,7 +2154,7 @@ mod tests {
                 claims,
             }
         }));
-        let page = super::ConsentTemplate {
+        super::ConsentTemplate {
             chrome,
             consent_intro: "intro".to_string(),
             client_name: "App".to_string(),
@@ -2059,13 +2170,15 @@ mod tests {
             cimd_host: cimd_host.to_string(),
             can_remember: true,
             cimd_client_name: String::new(),
-        };
-        askama::Template::render(&page).unwrap()
+            is_device,
+            can_switch_account: !is_device,
+            return_to,
+        }
     }
 
     #[test]
     fn a_reviewed_cimd_client_wears_the_badge_without_the_warning() {
-        let page = consent_html_for(&Default::default(), "app.example.com");
+        let page = consent_html_for(&Default::default(), "app.example.com", false, None);
         assert!(page.contains("Reviewed by your administrator"), "{page}");
         assert!(
             !page.contains("This application has not been reviewed by an administrator."),
@@ -2116,6 +2229,14 @@ mod tests {
         .join("\n");
         assert!(plain.contains(&list), "{plain}");
         assert!(!plain.contains("grant_claim_scope"));
+        let return_to = [
+            r#"    <p class="font-body-sm text-body-sm text-on-surface-variant">You&#39;ll be sent back to https://app.example.com.</p>"#,
+            "  ",
+            "",
+            r#"  <div class="flex flex-col gap-stack-sm">"#,
+        ]
+        .join("\n");
+        assert!(plain.contains(&return_to), "{plain}");
 
         let extra = crate::oauth::claims_request::ClaimNames {
             id_token: vec!["name".to_string()],
@@ -2441,7 +2562,7 @@ mod tests {
     #[test]
     fn remember_and_auto_grant_follow_who_vouched() {
         use super::consent_policy;
-        // (pam, cimd, verified, org_vouched, hydra_skip, skip_consent) -> (remember, auto)
+        // (never_skip, cimd, verified, org_vouched, hydra_skip, skip_consent) -> (remember, auto)
         let p = |a, b, c, d, e, f| {
             let r = consent_policy(a, b, c, d, e, f);
             (r.can_remember, r.auto_grant)
@@ -2453,6 +2574,205 @@ mod tests {
         assert_eq!(p(false, false, false, false, true, true), (false, false));
         assert_eq!(p(false, true, true, false, true, true), (false, false));
         assert_eq!(p(true, false, true, false, true, true), (false, false));
+    }
+
+    #[test]
+    fn a_device_flow_never_skips_or_remembers_for_a_vouched_skip_client() {
+        use super::{consent_policy, request_is_device};
+        let hydra =
+            "http://host.containers.internal:3000/hydra/oauth2/device/verify?client_id=2f4d650a";
+        let r = consent_policy(request_is_device(hydra), false, true, true, true, true);
+        assert_eq!((r.can_remember, r.auto_grant), (false, false));
+    }
+
+    #[test]
+    fn request_is_device_reads_the_path_only() {
+        use super::request_is_device;
+        assert!(request_is_device(
+            "http://host.containers.internal:3000/hydra/oauth2/device/verify?client_id=2f4d650a"
+        ));
+        assert!(request_is_device("https://id.example.com/oauth/device"));
+        assert!(!request_is_device(
+            "https://id.example.com/oauth2/auth?client_id=a&redirect_uri=https%3A%2F%2Fa.example%2Fcb"
+        ));
+        assert!(!request_is_device(
+            "https://id.example.com/oauth2/authorize?client_id=a&response_type=code"
+        ));
+        assert!(!request_is_device(
+            "https://id.example.com/oauth2/auth?redirect_uri=https%3A%2F%2Fa.example%2Foauth2%2Fdevice%2Fverify&state=/oauth/device"
+        ));
+        assert!(!request_is_device(
+            "https://id.example.com/oauth/device/done"
+        ));
+        assert!(!request_is_device(""));
+        assert!(!request_is_device("/oauth/device"));
+    }
+
+    #[test]
+    fn only_a_readable_non_device_request_may_skip_consent() {
+        use super::request_may_skip;
+        assert!(request_may_skip(
+            "https://id.example.com/oauth2/auth?client_id=a&state=/oauth/device"
+        ));
+        assert!(!request_may_skip("https://id.example.com/oauth/device"));
+        assert!(!request_may_skip(
+            "http://host.containers.internal:3000/hydra/oauth2/device/verify?client_id=a"
+        ));
+        assert!(!request_may_skip(""));
+        assert!(!request_may_skip("/oauth2/auth?client_id=a"));
+    }
+
+    #[test]
+    fn redirect_target_names_origin_device_or_scheme() {
+        use super::{RedirectTarget, redirect_target};
+        let scheme = |s: &str| Some(RedirectTarget::Scheme(s.to_string()));
+        for (raw, want) in [
+            (
+                "https://u:p@App.Example:8443/cb?x=1",
+                origin("https://app.example:8443"),
+            ),
+            ("https://app.example:443/cb", origin("https://app.example")),
+            ("http://app.example:80/cb", origin("http://app.example")),
+            (
+                "https://bücher.example/cb",
+                origin("https://xn--bcher-kva.example"),
+            ),
+            ("http://192.0.2.7:8080/cb", origin("http://192.0.2.7:8080")),
+            (
+                "http://localhost:3000/callback",
+                Some(RedirectTarget::Loopback),
+            ),
+            ("https://localhost/cb", Some(RedirectTarget::Loopback)),
+            ("http://127.0.0.1:5555/cb", Some(RedirectTarget::Loopback)),
+            ("http://[::1]:1/cb", Some(RedirectTarget::Loopback)),
+            ("com.example.app:/cb", scheme("com.example.app")),
+            ("com.example.app://cb", scheme("com.example.app")),
+            ("not a url", None),
+            ("", None),
+            ("https://", None),
+        ] {
+            assert_eq!(redirect_target(raw), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn consent_redirect_target_reads_only_an_unambiguous_request() {
+        use super::consent_redirect_target;
+        let one = vec!["https://one.example/cb".to_string()];
+        let two = vec![
+            "https://one.example/cb".to_string(),
+            "https://two.example/cb".to_string(),
+        ];
+        let base = "https://h.example/oauth2/auth?client_id=c";
+        let sent = format!("{base}&redirect_uri=https%3A%2F%2Ftwo.example%2Fcb");
+        assert_eq!(
+            consent_redirect_target(&sent, &two),
+            origin("https://two.example")
+        );
+        assert_eq!(
+            consent_redirect_target(base, &one),
+            origin("https://one.example")
+        );
+        assert_eq!(consent_redirect_target(base, &two), None);
+        assert_eq!(consent_redirect_target(base, &[]), None);
+        for extra in [
+            "&redirect_uri=https%3A%2F%2Fone.example%2Fcb",
+            "&request=eyJ",
+            "&request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Ax",
+        ] {
+            assert_eq!(
+                consent_redirect_target(&format!("{sent}{extra}"), &two),
+                None
+            );
+        }
+        let form_post = "https://h.example/oauth2/auth";
+        assert_eq!(consent_redirect_target(form_post, &one), None);
+        assert_eq!(consent_redirect_target("", &one), None);
+    }
+
+    #[test]
+    fn the_consent_page_names_where_the_user_is_sent_back_to() {
+        use super::RedirectTarget;
+        let line = |target| consent_html_for(&Default::default(), "", false, target);
+        let page = line(origin("https://app.example:8443"));
+        assert!(
+            page.contains("be sent back to https://app.example:8443."),
+            "{page}"
+        );
+        let page = line(Some(RedirectTarget::Loopback));
+        assert!(
+            page.contains("be sent back to an app on this device."),
+            "{page}"
+        );
+        let page = line(Some(RedirectTarget::Scheme("com.example.app".to_string())));
+        assert!(
+            page.contains("be sent back to the app that opens com.example.app links."),
+            "{page}"
+        );
+        let page = line(origin("https://a.example/<b>"));
+        assert!(page.contains("https://a.example/&#60;b&#62;"), "{page}");
+        let page = line(None);
+        assert!(!page.contains("be sent back to"), "{page}");
+    }
+
+    #[test]
+    fn a_device_flow_shows_the_device_notice() {
+        let notice = "authorizing a device to sign in as you";
+        let page = consent_html_for(&Default::default(), "", true, None);
+        assert!(page.contains(notice), "{page}");
+        let page = consent_html_for(&Default::default(), "", false, None);
+        assert!(!page.contains(notice), "{page}");
+    }
+
+    #[test]
+    fn only_a_non_device_consent_offers_the_account_switch() {
+        let html = |is_device, is_pam_client, request_url| {
+            let mut page = consent_page(&Default::default(), "", is_device, None);
+            page.can_switch_account = super::may_switch_account(is_pam_client, request_url);
+            page.known_accounts = vec![super::ConsentAccountView {
+                id: "id-2".to_string(),
+                label: "b@example.com".to_string(),
+            }];
+            askama::Template::render(&page).unwrap()
+        };
+        let offers_switch = |page: &str| {
+            let switch = page.contains("Not you? Use a different account")
+                && page.contains(r#"value="switch_account""#);
+            let chooser = page.contains("/oauth/consent/switch") && page.contains("b@example.com");
+            assert_eq!(switch, chooser, "{page}");
+            switch
+        };
+        let auth = "https://id.example.com/oauth2/auth?client_id=c";
+        let device = "https://id.example.com/oauth/device";
+        assert!(offers_switch(&html(false, false, auth)));
+        let page = html(true, false, device);
+        assert!(!offers_switch(&page));
+        assert!(page.contains("Signed in as"), "{page}");
+        assert!(page.contains("authorizing a device to sign in as you"));
+        let page = html(false, true, device);
+        assert!(!offers_switch(&page));
+        assert!(!page.contains("authorizing a device to sign in as you"));
+    }
+
+    #[test]
+    fn a_device_flow_or_the_pam_client_may_not_switch_account() {
+        use super::may_switch_account;
+        assert!(may_switch_account(
+            false,
+            "https://id.example.com/oauth2/auth?client_id=c"
+        ));
+        assert!(!may_switch_account(
+            false,
+            "https://id.example.com/oauth/device?user_code=BCDF-GHJK"
+        ));
+        assert!(!may_switch_account(
+            false,
+            "https://hydra.example.com/oauth2/device/verify?device_challenge=x"
+        ));
+        assert!(!may_switch_account(
+            true,
+            "https://id.example.com/oauth2/auth?client_id=c"
+        ));
     }
 
     #[test]
@@ -3482,5 +3802,111 @@ mod tests {
             serde_json::json!({"email": "x@example.com", "email_verified": true})
         );
         assert!(super::claims_for_scope(m, ["openid"]).is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "oauth-ory"))]
+mod switch_account_tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::State;
+    use axum::http::{HeaderMap, Uri, header};
+    use axum::response::{IntoResponse, Response};
+
+    use super::{OAuthConsentForm, oauth_consent_submit};
+    use crate::csrf::CsrfForm;
+    use crate::extractors::OptionalSession;
+    use crate::page_chrome::ReqLocale;
+    use crate::state::AppState;
+
+    /// State whose Hydra admin serves one consent request for `alice` and records every call.
+    async fn state(client_id: &str, request_url: &str) -> (AppState, Arc<Mutex<Vec<String>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let consent = serde_json::json!({
+            "subject": "alice",
+            "request_url": request_url,
+            "client": { "client_id": client_id },
+        });
+        let seen = calls.clone();
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let seen = seen.clone();
+            let consent = consent.clone();
+            async move {
+                seen.lock()
+                    .unwrap()
+                    .push(format!("{} {}", req.method(), req.uri().path()));
+                axum::Json(consent).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.hydra.admin_url = base;
+        // Refused at once, so the session teardown does not wait on DNS.
+        #[cfg(feature = "identity-ory")]
+        {
+            cfg.kratos.public_url = "http://127.0.0.1:1".to_string();
+            cfg.kratos.admin_url = "http://127.0.0.1:1".to_string();
+        }
+        let db = crate::db::test_pool().await;
+        let identity = crate::backend::build_identity(
+            &cfg,
+            &db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        );
+        (AppState::for_test(cfg, db, identity, &[0x42; 32]), calls)
+    }
+
+    async fn switch(state: AppState) -> Response {
+        oauth_consent_submit(
+            State(state),
+            Uri::from_static("/oauth/consent"),
+            HeaderMap::new(),
+            OptionalSession::Ok {
+                session: Box::default(),
+                identity_id: "alice".to_string(),
+                email: "alice@example.com".to_string(),
+            },
+            crate::audit::AuditCtx::default(),
+            ReqLocale(crate::locale::default_locale()),
+            CsrfForm(OAuthConsentForm {
+                consent_challenge: "ch".to_string(),
+                decision: "switch_account".to_string(),
+                grant_scope: Vec::new(),
+                grant_claim_scope: Vec::new(),
+                remember: None,
+                remember_account: None,
+            }),
+        )
+        .await
+    }
+
+    fn location(resp: &Response) -> &str {
+        resp.headers()[header::LOCATION].to_str().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_device_consent_refuses_the_account_switch_and_keeps_its_challenge() {
+        let device = "https://hydra.example.com/oauth2/device/verify?device_challenge=x";
+        let auth = "https://hydra.example.com/oauth2/auth?client_id=c&response_type=code";
+        for (client_id, request_url) in [("c", device), ("forseti-linux-pam", auth)] {
+            let (state, calls) = state(client_id, request_url).await;
+            let resp = switch(state).await;
+            assert_eq!(location(&resp), "/error", "{client_id}");
+            assert_eq!(
+                *calls.lock().unwrap(),
+                ["GET /admin/oauth2/auth/requests/consent"],
+                "{client_id}"
+            );
+        }
+
+        let (state, _) = state("c", auth).await;
+        let resp = switch(state).await;
+        let to = location(&resp);
+        assert!(
+            to.starts_with("https://hydra.example.com/oauth2/auth?") && to.contains("prompt=login"),
+            "{to}"
+        );
     }
 }

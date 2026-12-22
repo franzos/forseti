@@ -229,8 +229,23 @@ fn a_typed_user_code_is_brought_to_its_stored_form() {
 }
 
 async fn get(app: &axum::Router, uri: &str) -> Response {
-    let req = Request::get(uri).body(Body::empty()).unwrap();
+    get_with(app, uri, "").await
+}
+
+/// [`get`] with the `Cookie` header `cookies`.
+async fn get_with(app: &axum::Router, uri: &str, cookies: &str) -> Response {
+    let mut req = Request::get(uri);
+    if !cookies.is_empty() {
+        req = req.header(header::COOKIE, cookies);
+    }
+    let req = req.body(Body::empty()).unwrap();
     app.clone().oneshot(with_peer(req)).await.unwrap()
+}
+
+/// Whether the only cookie `resp` sets is the cleared binding.
+fn clears_only_the_binding(resp: &Response) -> bool {
+    let set: Vec<_> = resp.headers().get_all(header::SET_COOKIE).iter().collect();
+    matches!(set[..], [c] if c.to_str().unwrap().starts_with("forseti_flow=;"))
 }
 
 fn location(resp: &Response) -> String {
@@ -255,10 +270,13 @@ fn local(url: &str) -> String {
     format!("{}?{}", u.path(), u.query().unwrap_or_default())
 }
 
-/// A device authorization of [`DEV`] accepted as typed and its login accepted for `alice`, with a
-/// browser that holds no cookie resumed to the consent handler: the device code, the `sid` and
-/// the consent challenge.
-async fn to_device_consent(app: &axum::Router, o: &NativeOAuth) -> (String, String, String) {
+/// A device authorization of [`DEV`] accepted as typed in a new browser and its login accepted for
+/// `alice`, resumed in that browser to the consent handler: the device code, the `sid`, the
+/// consent challenge and the browser's `Cookie` header.
+async fn to_device_consent(
+    app: &axum::Router,
+    o: &NativeOAuth,
+) -> (String, String, String, String) {
     let body = authorize_dev(app, "openid offline_access").await;
     let device_code = body["device_code"].as_str().unwrap().to_string();
     let typed = body["user_code"]
@@ -266,7 +284,27 @@ async fn to_device_consent(app: &axum::Router, o: &NativeOAuth) -> (String, Stri
         .unwrap()
         .replace('-', " ")
         .to_lowercase();
-    let login = o.accept_user_code_request("", &typed).await.unwrap();
+    let (sid, consent, cookies) = confirm_to_consent(app, o, &typed, "alice").await;
+    (device_code, sid, consent, cookies)
+}
+
+/// `typed` confirmed in a new browser and its login accepted for `subject`, resumed in that
+/// browser to the consent handler: the `sid`, the consent challenge and the `Cookie` header.
+async fn confirm_to_consent(
+    app: &axum::Router,
+    o: &NativeOAuth,
+    typed: &str,
+    subject: &str,
+) -> (String, String, String) {
+    let (login, set) = o
+        .accept_user_code_in_browser(typed, &axum::http::HeaderMap::new(), true)
+        .await
+        .unwrap();
+    let cookies = set
+        .iter()
+        .map(|c| c.split(';').next().unwrap())
+        .collect::<Vec<_>>()
+        .join("; ");
     assert!(
         login
             .redirect_to
@@ -279,15 +317,16 @@ async fn to_device_consent(app: &axum::Router, o: &NativeOAuth) -> (String, Stri
     assert!(!req.skip);
     let sid = req.session_id.unwrap();
     let resume = o
-        .accept_login_request(&challenge, login_accept("alice", true))
+        .accept_login_request(&challenge, login_accept(subject, true))
         .await
         .unwrap()
         .redirect_to;
-    let resp = get(app, &local(&resume)).await;
+    assert_eq!(location(&get(app, &local(&resume)).await), "/error");
+    let resp = get_with(app, &local(&resume), &cookies).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert!(
         resp.headers().get(header::SET_COOKIE).is_none(),
-        "no forseti_op, no binding"
+        "no forseti_op"
     );
     let to = location(&resp);
     assert!(
@@ -302,14 +341,139 @@ async fn to_device_consent(app: &axum::Router, o: &NativeOAuth) -> (String, Stri
         req.requested_scope,
         Some(strings(&["openid", "offline_access"]))
     );
-    (device_code, sid, consent)
+    (sid, consent, cookies)
+}
+
+/// Accepts the device consent `consent` for `openid` and resumes it with `cookies`: the page the
+/// browser is sent to.
+async fn allow_device(app: &axum::Router, o: &NativeOAuth, consent: &str, cookies: &str) -> String {
+    let resume = o
+        .accept_consent_request(
+            consent,
+            strings(&["openid"]),
+            vec![],
+            crate::backend::oauth::GrantPath::Interactive { remember: false },
+            json!({}),
+            serde_json::Map::new(),
+            crate::oauth::claims_request::GrantedClaims::default(),
+        )
+        .await
+        .unwrap()
+        .redirect_to;
+    location(&get_with(app, &local(&resume), cookies).await)
+}
+
+/// The resume URL of the device consent `consent` accepted for `openid`.
+async fn accepted_resume(o: &NativeOAuth, consent: &str) -> String {
+    o.accept_consent_request(
+        consent,
+        strings(&["openid"]),
+        vec![],
+        crate::backend::oauth::GrantPath::Interactive { remember: false },
+        json!({}),
+        serde_json::Map::new(),
+        crate::oauth::claims_request::GrantedClaims::default(),
+    )
+    .await
+    .unwrap()
+    .redirect_to
+}
+
+#[tokio::test]
+async fn an_approval_racing_a_denial_of_one_code_settles_it_once() {
+    let (app, state) = app().await;
+    let o = &state.oauth;
+    let body = authorize_dev(&app, "openid offline_access").await;
+    let device_code = body["device_code"].as_str().unwrap();
+    let user_code = body["user_code"].as_str().unwrap();
+    let (_, consent_a, alice) = confirm_to_consent(&app, o, user_code, "alice").await;
+    let (_, consent_m, mallory) = confirm_to_consent(&app, o, user_code, "mallory").await;
+    let approve = accepted_resume(o, &consent_a).await;
+    let deny = o
+        .reject_consent_request(&consent_m, "access_denied", "x")
+        .await
+        .unwrap()
+        .redirect_to;
+    let (approve, deny) = (local(&approve), local(&deny));
+    let (ra, rd) = tokio::join!(
+        get_with(&app, &approve, &alice),
+        get_with(&app, &deny, &mallory)
+    );
+    let (la, ld) = (location(&ra), location(&rd));
+    let done = format!("{ISSUER}/oauth/device/done");
+    let a = poll_dev(&app, device_code).await;
+    if la == done {
+        assert_eq!(ld, format!("{done}?error=1"));
+        assert_eq!(stored(&o.db, device_code).await.unwrap().3, APPROVED);
+        assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    } else {
+        assert_eq!(
+            (la, ld),
+            (format!("{done}?error=1"), format!("{done}?cancelled=1"))
+        );
+        assert_eq!(stored(&o.db, device_code).await.unwrap().3, DENIED);
+        assert_error(&a, StatusCode::BAD_REQUEST, "access_denied");
+    }
+}
+
+#[tokio::test]
+async fn a_verification_resumes_only_with_its_own_browser_cookies() {
+    let (app, state) = app().await;
+    let o = &state.oauth;
+    let body = authorize_dev(&app, "openid offline_access").await;
+    let device_code = body["device_code"].as_str().unwrap();
+    let user_code = body["user_code"].as_str().unwrap();
+    let (_, _, x) = confirm_to_consent(&app, o, user_code, "alice").await;
+    let (_, consent_y, y) = confirm_to_consent(&app, o, user_code, "bob").await;
+    let resume = accepted_resume(o, &consent_y).await;
+    assert_eq!(
+        location(&get_with(&app, &local(&resume), &x).await),
+        "/error"
+    );
+    assert_eq!(stored(&o.db, device_code).await.unwrap().3, PENDING);
+    assert_eq!(
+        location(&get_with(&app, &local(&resume), &y).await),
+        format!("{ISSUER}/oauth/device/done")
+    );
+}
+
+#[tokio::test]
+async fn a_code_confirmed_and_abandoned_is_completed_by_the_next_confirmation() {
+    let (app, state) = app().await;
+    let o = &state.oauth;
+    let body = authorize_dev(&app, "openid offline_access").await;
+    let device_code = body["device_code"].as_str().unwrap();
+    let user_code = body["user_code"].as_str().unwrap();
+    let (_, abandoned, alice) = confirm_to_consent(&app, o, user_code, "alice").await;
+    let (_, consent, bob) = confirm_to_consent(&app, o, user_code, "bob").await;
+    assert_eq!(stored(&o.db, device_code).await.unwrap().3, PENDING);
+
+    let done = allow_device(&app, o, &consent, &bob).await;
+    assert_eq!(done, format!("{ISSUER}/oauth/device/done"));
+    let a = poll_dev(&app, device_code).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    let id = o
+        .verify_jwt(
+            a.body["id_token"].as_str().unwrap(),
+            Typ::IdToken,
+            Some(DEV),
+        )
+        .await
+        .unwrap();
+    assert_eq!(id["sub"], "bob");
+
+    // The abandoned verification ends on the error page and mints nothing.
+    let done = allow_device(&app, o, &abandoned, &alice).await;
+    assert_eq!(done, format!("{ISSUER}/oauth/device/done?error=1"));
+    let a = poll_dev(&app, device_code).await;
+    assert_error(&a, StatusCode::BAD_REQUEST, "invalid_grant");
 }
 
 #[tokio::test]
 async fn a_device_authorization_approved_in_the_browser_redeems_at_the_token_endpoint() {
     let (app, state) = app().await;
     let o = &state.oauth;
-    let (device_code, sid, consent) = to_device_consent(&app, o).await;
+    let (device_code, sid, consent, cookies) = to_device_consent(&app, o).await;
     let a = poll_dev(&app, &device_code).await;
     assert_error(&a, StatusCode::BAD_REQUEST, "authorization_pending");
 
@@ -326,11 +490,11 @@ async fn a_device_authorization_approved_in_the_browser_redeems_at_the_token_end
         .await
         .unwrap()
         .redirect_to;
-    let resp = get(&app, &local(&resume)).await;
+    let resp = get_with(&app, &local(&resume), &cookies).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(location(&resp), format!("{ISSUER}/oauth/device/done"));
-    assert!(resp.headers().get(header::SET_COOKIE).is_none());
+    assert!(clears_only_the_binding(&resp));
     assert_eq!(location(&get(&app, &local(&resume)).await), "/error");
 
     // The poll interval counts from the pending poll above.
@@ -370,7 +534,7 @@ async fn a_device_authorization_approved_in_the_browser_redeems_at_the_token_end
 async fn a_device_authorization_denied_in_the_browser_polls_access_denied() {
     let (app, state) = app().await;
     let o = &state.oauth;
-    let (device_code, _, consent) = to_device_consent(&app, o).await;
+    let (device_code, _, consent, cookies) = to_device_consent(&app, o).await;
     let resume = o
         .reject_consent_request(
             &consent,
@@ -380,16 +544,66 @@ async fn a_device_authorization_denied_in_the_browser_polls_access_denied() {
         .await
         .unwrap()
         .redirect_to;
-    let resp = get(&app, &local(&resume)).await;
+    assert_eq!(location(&get(&app, &local(&resume)).await), "/error");
+    assert_eq!(stored(&o.db, &device_code).await.unwrap().3, PENDING);
+    let resp = get_with(&app, &local(&resume), &cookies).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         location(&resp),
-        format!("{ISSUER}/oauth/device/done?error=1")
+        format!("{ISSUER}/oauth/device/done?cancelled=1")
     );
-    assert!(resp.headers().get(header::SET_COOKIE).is_none());
+    assert!(clears_only_the_binding(&resp));
     assert_eq!(stored(&o.db, &device_code).await.unwrap().3, DENIED);
     let a = poll_dev(&app, &device_code).await;
     assert_error(&a, StatusCode::BAD_REQUEST, "access_denied");
+}
+
+#[tokio::test]
+async fn a_device_consent_refuses_the_account_switch_and_keeps_its_challenge() {
+    use axum::extract::FromRequest as _;
+
+    let (app, state) = app().await;
+    let o = &state.oauth;
+    let (device_code, _, consent, cookies) = to_device_consent(&app, o).await;
+    let req = Request::post("/oauth/consent")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(format!(
+            "consent_challenge={consent}&decision=switch_account"
+        )))
+        .unwrap();
+    let axum::Form(form) = axum::Form::from_request(req, &()).await.unwrap();
+    let resp = crate::oauth::consent::oauth_consent_submit(
+        State(state.clone()),
+        axum::http::Uri::from_static("/oauth/consent"),
+        HeaderMap::new(),
+        crate::extractors::OptionalSession::Ok {
+            session: Box::default(),
+            identity_id: "alice".to_string(),
+            email: "alice@example.com".to_string(),
+        },
+        crate::audit::AuditCtx::default(),
+        crate::page_chrome::ReqLocale(crate::locale::default_locale()),
+        crate::csrf::CsrfForm(form),
+    )
+    .await;
+    assert_eq!(location(&resp), "/error");
+    assert_eq!(stored(&o.db, &device_code).await.unwrap().3, PENDING);
+
+    let resume = o
+        .accept_consent_request(
+            &consent,
+            strings(&["openid", "offline_access"]),
+            vec![],
+            crate::backend::oauth::GrantPath::Interactive { remember: false },
+            json!({"email": "alice@example.com"}),
+            serde_json::Map::new(),
+            crate::oauth::claims_request::GrantedClaims::default(),
+        )
+        .await
+        .unwrap()
+        .redirect_to;
+    let resp = get_with(&app, &local(&resume), &cookies).await;
+    assert_eq!(location(&resp), format!("{ISSUER}/oauth/device/done"));
 }
 
 #[tokio::test]
@@ -566,7 +780,6 @@ async fn each_client_has_at_most_1000_undecided_authorizations() {
             status: match i {
                 0 => APPROVED,
                 1 => DENIED,
-                2 => ACCEPTED,
                 _ => PENDING,
             }
             .to_string(),
@@ -585,7 +798,7 @@ async fn each_client_has_at_most_1000_undecided_authorizations() {
     }
     .await;
     assert_eq!(r.unwrap(), seeded);
-    // 1000 undecided (one accepted, 999 pending) beside an approved and a denied row.
+    // 1000 pending beside an approved and a denied row.
     let refused = create(&o.db, ISSUER, &registered(o, DEV).await, &[], now).await;
     assert_eq!(refusal(refused), Refused::TooManyPending);
 
@@ -680,16 +893,6 @@ async fn polling_faster_than_the_interval_is_slow_down_and_raises_it_for_good() 
         Polled::Pending
     ));
     assert_eq!(stored(&o.db, code).await.unwrap().4, 15);
-    // An accepted request is still undecided.
-    set_status(&o.db, code, ACCEPTED).await;
-    assert!(matches!(
-        poll_at(o, DEV, code, t0 + secs(41)).await,
-        Polled::SlowDown
-    ));
-    assert!(matches!(
-        poll_at(o, DEV, code, t0 + secs(61)).await,
-        Polled::Pending
-    ));
 }
 
 #[tokio::test]
@@ -734,7 +937,7 @@ async fn an_expired_device_code_answers_expired_token_whatever_its_status() {
     let (app, state) = app().await;
     let o = &state.oauth;
     let then = Utc::now() - chrono::Duration::seconds(601);
-    for status in [PENDING, ACCEPTED, APPROVED, DENIED] {
+    for status in [PENDING, APPROVED, DENIED] {
         let a = create_at(o, DEV, then).await;
         if status == APPROVED {
             approve_device(o, &a.device_code, "alice", &["openid"]).await;
@@ -977,7 +1180,7 @@ async fn the_trait_methods_run_the_same_rules_in_process() {
         DeviceTokenOutcome::Denied
     ));
     // Only a pending user code can be accepted.
-    assert!(o.accept_user_code_request("c", &a.user_code).await.is_err());
+    assert!(accept_code(o, &a.user_code).await.is_err());
 }
 
 #[tokio::test]

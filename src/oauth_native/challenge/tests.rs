@@ -255,6 +255,51 @@ async fn a_verifier_is_consumed_once_and_only_by_the_bound_browser() {
     assert_eq!(refusal(&e), Some(ChallengeError::Unknown));
 }
 
+async fn unbound(o: &NativeOAuth, s: &Started, r: &RedirectTo) -> anyhow::Result<Resumed> {
+    challenge::resume(&o.db, &s.id, &verifier_of(r), |_| false).await
+}
+
+#[tokio::test]
+async fn an_unbound_browser_gets_only_a_stored_rejection() {
+    let o = backend().await;
+    register(&o, "app").await;
+
+    let s = start(&o, "app", "").await;
+    let r = o
+        .reject_login_request(&s.challenge, "login_required", "x")
+        .await
+        .unwrap();
+    match unbound(&o, &s, &r).await.unwrap() {
+        Resumed::Error {
+            error, delivery, ..
+        } => {
+            assert_eq!(error, "login_required");
+            assert_eq!(delivery.state.as_deref(), Some("xyz"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(flow_state(&o.db, &s.id).await.0, "done");
+    let e = resume(&o, &s, &r).await.unwrap_err();
+    assert_eq!(refusal(&e), Some(ChallengeError::Unknown));
+    assert_eq!(code_count(&o.db).await, 0);
+
+    let s = start(&o, "app", "").await;
+    let r = accept_login(&o, &s, "alice", true).await.unwrap();
+    let e = unbound(&o, &s, &r).await.unwrap_err();
+    assert_eq!(refusal(&e), Some(ChallengeError::Unbound));
+    assert_eq!(flow_state(&o.db, &s.id).await.0, "login_accepted");
+
+    let s = start(&o, "app", "").await;
+    let consent = to_consent(&o, &s, "alice", true).await;
+    let r = accept_consent(&o, &consent, &["openid"], &[], true)
+        .await
+        .unwrap();
+    let e = unbound(&o, &s, &r).await.unwrap_err();
+    assert_eq!(refusal(&e), Some(ChallengeError::Unbound));
+    assert_eq!(flow_state(&o.db, &s.id).await.0, "consent_accepted");
+    assert_eq!(code_count(&o.db).await, 0);
+}
+
 #[tokio::test]
 async fn resuming_twice_after_consent_issues_one_code() {
     let o = backend().await;
@@ -367,6 +412,23 @@ async fn subject_not_matching_the_hint_gets_login_required() {
         Resumed::Error { error, .. } if error == "login_required"
     ));
     assert_eq!(grant_count(&o.db, "alice").await, 0);
+}
+
+#[tokio::test]
+async fn hint_subject_is_the_sub_of_a_verified_hint() {
+    let o = backend().await;
+    o.init().await.unwrap();
+    register(&o, "app").await;
+    let bobs = id_token(&o, "app", "bob", "sid-b", 3600);
+    assert_eq!(o.hint_subject(&bobs).await.as_deref(), Some("bob"));
+    let expired = id_token(&o, "app", "bob", "sid-b", -3600);
+    assert_eq!(o.hint_subject(&expired).await.as_deref(), Some("bob"));
+    let mut forged = bobs.clone();
+    forged.pop();
+    let nobody = id_token(&o, "app", "", "sid-n", 3600);
+    for junk in ["junk", "eyJ.e30.sig", forged.as_str(), nobody.as_str()] {
+        assert_eq!(o.hint_subject(junk).await, None, "{junk}");
+    }
 }
 
 #[tokio::test]
@@ -1206,7 +1268,7 @@ async fn device_consent_for(o: &NativeOAuth, scope: &[&str]) -> (String, Started
     let a = start_device(o, DEV, scope).await;
     let s = accept_device(o, &a.user_code).await.unwrap();
     let r = accept_login(o, &s, "alice", true).await.unwrap();
-    let consent = match device_resume(o, &s, &r).await.unwrap() {
+    let consent = match resume(o, &s, &r).await.unwrap() {
         Resumed::Consent {
             challenge,
             remembered,
@@ -1223,16 +1285,8 @@ async fn device_consent(o: &NativeOAuth) -> (String, Started, String) {
     device_consent_for(o, &["openid", "offline_access"]).await
 }
 
-/// Resumes a device request with a binding predicate that must not be asked.
-async fn device_resume(o: &NativeOAuth, s: &Started, r: &RedirectTo) -> anyhow::Result<Resumed> {
-    challenge::resume(&o.db, &s.id, &verifier_of(r), |_| {
-        panic!("a device request has no binding to check")
-    })
-    .await
-}
-
 #[tokio::test]
-async fn a_device_request_goes_from_pending_to_accepted_to_approved() {
+async fn a_device_request_goes_from_pending_to_approved() {
     let o = device_backend().await;
     let a = start_device(&o, DEV, &["openid", "offline_access"]).await;
     assert_eq!(device_row(&o.db, &a.device_code).await.0, "pending");
@@ -1242,18 +1296,18 @@ async fn a_device_request_goes_from_pending_to_accepted_to_approved() {
     );
 
     let s = accept_device(&o, &typed).await.unwrap();
-    let (status, flow_id, _) = device_row(&o.db, &a.device_code).await;
     assert_eq!(
-        (status.as_str(), flow_id.as_deref()),
-        ("accepted", Some(s.id.as_str()))
+        device_row(&o.db, &a.device_code).await.0,
+        "pending",
+        "confirming a code settles nothing"
     );
     let row = find(&o.db, Lookup::Login(token_hash(&s.challenge)))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        (row.response_mode.as_str(), row.redirect_uri.as_str()),
-        (DEVICE, "")
+        (row.response_mode.as_str(), row.device_code_hash()),
+        (DEVICE, token_hash(&a.device_code).as_str())
     );
     assert_eq!((row.code_challenge, row.nonce), (None, None));
     assert_eq!(row.client_id, DEV);
@@ -1272,7 +1326,7 @@ async fn a_device_request_goes_from_pending_to_accepted_to_approved() {
     let sid = login.session_id.unwrap();
 
     let r = accept_login(&o, &s, "alice", true).await.unwrap();
-    let consent = match device_resume(&o, &s, &r).await.unwrap() {
+    let consent = match resume(&o, &s, &r).await.unwrap() {
         Resumed::Consent {
             challenge,
             remembered,
@@ -1285,13 +1339,17 @@ async fn a_device_request_goes_from_pending_to_accepted_to_approved() {
     let r = accept_consent(&o, &consent, &["openid"], &[], false)
         .await
         .unwrap();
-    assert_eq!(device_row(&o.db, &a.device_code).await.0, "accepted");
+    assert_eq!(device_row(&o.db, &a.device_code).await.0, "pending");
     assert!(device_code_row(&o.db, &a.device_code).await.is_none());
     assert!(matches!(
-        device_resume(&o, &s, &r).await.unwrap(),
-        Resumed::Device { approved: true }
+        resume(&o, &s, &r).await.unwrap(),
+        Resumed::Device(DeviceEnd::Approved)
     ));
-    assert_eq!(device_row(&o.db, &a.device_code).await.0, "approved");
+    let (status, flow_id, _) = device_row(&o.db, &a.device_code).await;
+    assert_eq!(
+        (status.as_str(), flow_id.as_deref()),
+        ("approved", Some(s.id.as_str()))
+    );
     assert_eq!(flow_state(&o.db, &s.id).await.0, "done");
 
     let code = device_code_row(&o.db, &a.device_code).await.unwrap();
@@ -1315,59 +1373,81 @@ async fn a_device_request_goes_from_pending_to_accepted_to_approved() {
 }
 
 #[tokio::test]
-async fn a_rejected_device_request_denies_the_device_code() {
+async fn only_a_denial_at_consent_settles_a_device_code() {
     let o = device_backend().await;
     let (device_code, s, consent) = device_consent(&o).await;
     let r = o
         .reject_consent_request(&consent, "access_denied", "x")
         .await
         .unwrap();
-    assert_eq!(device_row(&o.db, &device_code).await.0, "accepted");
+    assert_eq!(device_row(&o.db, &device_code).await.0, "pending");
     assert!(matches!(
-        device_resume(&o, &s, &r).await.unwrap(),
-        Resumed::Device { approved: false }
+        resume(&o, &s, &r).await.unwrap(),
+        Resumed::Device(DeviceEnd::Cancelled)
     ));
     assert_eq!(device_row(&o.db, &device_code).await.0, "denied");
     assert!(device_code_row(&o.db, &device_code).await.is_none());
 
-    // A rejected login denies too.
+    // A rejected login, or a consent rejected for a failure, ends that request only.
     let a = start_device(&o, DEV, &["openid"]).await;
     let s = accept_device(&o, &a.user_code).await.unwrap();
     let r = o
-        .reject_login_request(&s.challenge, "login_required", "x")
+        .reject_login_request(&s.challenge, "server_error", "x")
         .await
         .unwrap();
     assert!(matches!(
-        device_resume(&o, &s, &r).await.unwrap(),
-        Resumed::Device { approved: false }
+        resume(&o, &s, &r).await.unwrap(),
+        Resumed::Device(DeviceEnd::Failed)
     ));
-    assert_eq!(device_row(&o.db, &a.device_code).await.0, "denied");
+    assert_eq!(flow_state(&o.db, &s.id).await.0, "done");
+    assert_eq!(device_row(&o.db, &a.device_code).await.0, "pending");
+    let s = accept_device(&o, &a.user_code).await.unwrap();
+    let consent = to_consent(&o, &s, "alice", false).await;
+    let r = o
+        .reject_consent_request(&consent, "server_error", "x")
+        .await
+        .unwrap();
+    assert!(matches!(
+        resume(&o, &s, &r).await.unwrap(),
+        Resumed::Device(DeviceEnd::Failed)
+    ));
+    assert_eq!(device_row(&o.db, &a.device_code).await.0, "pending");
+    let (s, r) = consented_device(&o, &a.user_code, "alice").await;
+    assert!(matches!(
+        resume(&o, &s, &r).await.unwrap(),
+        Resumed::Device(DeviceEnd::Approved)
+    ));
 }
 
 #[tokio::test]
-async fn a_user_code_is_accepted_once() {
+async fn a_user_code_is_accepted_until_its_device_row_is_settled() {
     let o = device_backend().await;
     let a = start_device(&o, DEV, &["openid"]).await;
     let first = accept_device(&o, &a.user_code).await.unwrap();
     let after = device_row(&o.db, &a.device_code).await;
     for again in [a.user_code.clone(), a.user_code.to_lowercase()] {
-        let e = o.accept_user_code_request("", &again).await.unwrap_err();
-        assert_eq!(refusal(&e), Some(ChallengeError::Unknown));
+        accept_device(&o, &again).await.unwrap();
     }
     assert_eq!(device_row(&o.db, &a.device_code).await, after);
-    assert_eq!(flow_count(&o.db, DEV).await, 1);
+    assert_eq!(flow_count(&o.db, DEV).await, 3);
     assert!(o.get_login_request(&first.challenge).await.is_ok());
 
     for unknown in ["BCDF-GHJK", "not a code", ""] {
-        let e = o.accept_user_code_request("", unknown).await.unwrap_err();
+        let e = accept_code(&o, unknown).await.unwrap_err();
         assert_eq!(refusal(&e), Some(ChallengeError::Unknown), "{unknown:?}");
     }
-    // Denied and approved codes stay refused.
+    // Approved and denied codes are refused.
+    let (s, r) = consented_device(&o, &a.user_code, "alice").await;
+    resume(&o, &s, &r).await.unwrap();
+    let e = accept_code(&o, &a.user_code).await.unwrap_err();
+    assert_eq!(refusal(&e), Some(ChallengeError::Unknown));
     let (device_code, s, consent) = device_consent(&o).await;
-    let r = accept_consent(&o, &consent, &["openid"], &[], false)
+    let r = o
+        .reject_consent_request(&consent, "access_denied", "x")
         .await
         .unwrap();
-    device_resume(&o, &s, &r).await.unwrap();
+    resume(&o, &s, &r).await.unwrap();
+    assert_eq!(device_row(&o.db, &device_code).await.0, "denied");
     let user_code: String = {
         let hash = token_hash(&device_code);
         let r: anyhow::Result<String> = async {
@@ -1381,7 +1461,141 @@ async fn a_user_code_is_accepted_once() {
         .await;
         r.unwrap()
     };
-    assert!(o.accept_user_code_request("", &user_code).await.is_err());
+    let e = accept_code(&o, &user_code).await.unwrap_err();
+    assert_eq!(refusal(&e), Some(ChallengeError::Unknown));
+}
+
+/// A device request of [`DEV`]'s user code `user_code`, login accepted for `subject` and consent
+/// accepted for `openid`: the request and the resume of the consent.
+async fn consented_device(
+    o: &NativeOAuth,
+    user_code: &str,
+    subject: &str,
+) -> (Started, RedirectTo) {
+    let s = accept_device(o, user_code).await.unwrap();
+    let consent = to_consent(o, &s, subject, false).await;
+    let r = accept_consent(o, &consent, &["openid"], &[], false)
+        .await
+        .unwrap();
+    (s, r)
+}
+
+#[tokio::test]
+async fn an_abandoned_user_code_can_be_confirmed_again_and_completed() {
+    let o = device_backend().await;
+    let a = start_device(&o, DEV, &["openid"]).await;
+    let abandoned = accept_device(&o, &a.user_code).await.unwrap();
+    assert_eq!(device_row(&o.db, &a.device_code).await.0, "pending");
+
+    let (s, r) = consented_device(&o, &a.user_code.to_lowercase(), "bob").await;
+    assert_ne!(s.id, abandoned.id);
+    assert_eq!(flow_count(&o.db, DEV).await, 2);
+    assert!(matches!(
+        resume(&o, &s, &r).await.unwrap(),
+        Resumed::Device(DeviceEnd::Approved)
+    ));
+    let (status, flow_id, _) = device_row(&o.db, &a.device_code).await;
+    assert_eq!(
+        (status.as_str(), flow_id.as_deref()),
+        ("approved", Some(s.id.as_str()))
+    );
+    assert_eq!(
+        device_code_row(&o.db, &a.device_code)
+            .await
+            .unwrap()
+            .subject,
+        "bob"
+    );
+
+    // Settled: the code is refused, and the abandoned request ends without a second code.
+    let e = accept_code(&o, &a.user_code).await.unwrap_err();
+    assert_eq!(refusal(&e), Some(ChallengeError::Unknown));
+    let r = accept_login(&o, &abandoned, "alice", false).await.unwrap();
+    assert!(matches!(
+        resume(&o, &abandoned, &r).await.unwrap(),
+        Resumed::Device(DeviceEnd::Failed)
+    ));
+    assert_eq!(code_count(&o.db).await, 1);
+    assert_eq!(grant_count(&o.db, "alice").await, 0);
+    let code = device_code_row(&o.db, &a.device_code).await.unwrap();
+    assert_eq!((code.subject.as_str(), code.grant_id), ("bob", s.id));
+}
+
+#[tokio::test]
+async fn of_two_verifications_of_one_code_the_first_approval_wins() {
+    let o = device_backend().await;
+    let a = start_device(&o, DEV, &["openid"]).await;
+    let (x, rx) = consented_device(&o, &a.user_code, "alice").await;
+    let (y, ry) = consented_device(&o, &a.user_code, "bob").await;
+    let (ex, ey) = tokio::join!(resume(&o, &x, &rx), resume(&o, &y, &ry));
+    let approved =
+        [ex.unwrap(), ey.unwrap()].map(|r| matches!(r, Resumed::Device(DeviceEnd::Approved)));
+    assert_eq!(approved.iter().filter(|a| **a).count(), 1, "{approved:?}");
+    let (winner, subject) = if approved[0] {
+        (&x, "alice")
+    } else {
+        (&y, "bob")
+    };
+    assert_eq!(code_count(&o.db).await, 1);
+    let code = device_code_row(&o.db, &a.device_code).await.unwrap();
+    assert_eq!(
+        (code.subject.as_str(), &code.grant_id),
+        (subject, &winner.id)
+    );
+    assert_eq!(
+        device_row(&o.db, &a.device_code).await.1.as_deref(),
+        Some(winner.id.as_str())
+    );
+    for s in [&x, &y] {
+        assert_eq!(flow_state(&o.db, &s.id).await.0, "done");
+    }
+    let (alice, bob) = (
+        grant_count(&o.db, "alice").await,
+        grant_count(&o.db, "bob").await,
+    );
+    assert_eq!((alice, bob), if approved[0] { (1, 0) } else { (0, 1) });
+}
+
+#[tokio::test]
+async fn a_request_of_a_settled_code_ends_before_the_consent_screen() {
+    let o = device_backend().await;
+    let a = start_device(&o, DEV, &["openid"]).await;
+    let late = accept_device(&o, &a.user_code).await.unwrap();
+    let (s, r) = consented_device(&o, &a.user_code, "alice").await;
+    resume(&o, &s, &r).await.unwrap();
+    let r = accept_login(&o, &late, "bob", false).await.unwrap();
+    assert!(matches!(
+        resume(&o, &late, &r).await.unwrap(),
+        Resumed::Device(DeviceEnd::Failed)
+    ));
+    let (state, _, consent) = flow_state(&o.db, &late.id).await;
+    assert_eq!((state.as_str(), consent), ("done", None));
+}
+
+#[tokio::test]
+async fn a_denial_settles_the_code_and_ends_the_other_verification() {
+    let o = device_backend().await;
+    let a = start_device(&o, DEV, &["openid"]).await;
+    let x = accept_device(&o, &a.user_code).await.unwrap();
+    let consent = to_consent(&o, &x, "mallory", false).await;
+    let (y, ry) = consented_device(&o, &a.user_code, "alice").await;
+    let rx = o
+        .reject_consent_request(&consent, "access_denied", "x")
+        .await
+        .unwrap();
+    assert!(matches!(
+        resume(&o, &x, &rx).await.unwrap(),
+        Resumed::Device(DeviceEnd::Cancelled)
+    ));
+    assert_eq!(device_row(&o.db, &a.device_code).await.0, "denied");
+    assert!(matches!(
+        resume(&o, &y, &ry).await.unwrap(),
+        Resumed::Device(DeviceEnd::Failed)
+    ));
+    assert_eq!(device_row(&o.db, &a.device_code).await.0, "denied");
+    assert!(device_code_row(&o.db, &a.device_code).await.is_none());
+    let e = accept_code(&o, &a.user_code).await.unwrap_err();
+    assert_eq!(refusal(&e), Some(ChallengeError::Unknown));
 }
 
 #[tokio::test]
@@ -1396,11 +1610,11 @@ async fn every_device_transition_refuses_a_replay() {
         refusal(&accept_login(&o, &s, "alice", true).await.unwrap_err()),
         used
     );
-    let consent = match device_resume(&o, &s, &login).await.unwrap() {
+    let consent = match resume(&o, &s, &login).await.unwrap() {
         Resumed::Consent { challenge, .. } => challenge,
         other => panic!("{other:?}"),
     };
-    let e = device_resume(&o, &s, &login).await.unwrap_err();
+    let e = resume(&o, &s, &login).await.unwrap_err();
     assert_eq!(refusal(&e), Some(ChallengeError::Unknown));
 
     let accepted = accept_consent(&o, &consent, &["openid"], &[], false)
@@ -1417,10 +1631,10 @@ async fn every_device_transition_refuses_a_replay() {
     assert_eq!(refusal(&e), used);
 
     assert!(matches!(
-        device_resume(&o, &s, &accepted).await.unwrap(),
-        Resumed::Device { approved: true }
+        resume(&o, &s, &accepted).await.unwrap(),
+        Resumed::Device(DeviceEnd::Approved)
     ));
-    let e = device_resume(&o, &s, &accepted).await.unwrap_err();
+    let e = resume(&o, &s, &accepted).await.unwrap_err();
     assert_eq!(refusal(&e), Some(ChallengeError::Unknown));
     assert_eq!(device_row(&o.db, &a.device_code).await.0, "approved");
     assert_eq!(code_count(&o.db).await, 1);
@@ -1431,8 +1645,8 @@ async fn every_device_transition_refuses_a_replay() {
         .reject_consent_request(&consent, "access_denied", "x")
         .await
         .unwrap();
-    device_resume(&o, &s, &rejected).await.unwrap();
-    let e = device_resume(&o, &s, &rejected).await.unwrap_err();
+    resume(&o, &s, &rejected).await.unwrap();
+    let e = resume(&o, &s, &rejected).await.unwrap_err();
     assert_eq!(refusal(&e), Some(ChallengeError::Unknown));
     let e = accept_consent(&o, &consent, &["openid"], &[], false)
         .await
@@ -1443,13 +1657,46 @@ async fn every_device_transition_refuses_a_replay() {
 }
 
 #[tokio::test]
-async fn resume_without_a_binding_works_only_for_a_device_request() {
+async fn a_device_request_resumes_only_with_its_binding() {
     let o = device_backend().await;
     register(&o, "app").await;
 
-    // A device request resumes without asking the predicate (`device_resume` panics if asked).
-    let (_, s, _) = device_consent(&o).await;
-    assert_eq!(flow_state(&o.db, &s.id).await.0, "consent");
+    // Every hop of a device request is refused without the binding and consumes nothing.
+    let a = start_device(&o, DEV, &["openid"]).await;
+    let s = accept_device(&o, &a.user_code).await.unwrap();
+    let login = accept_login(&o, &s, "alice", true).await.unwrap();
+    let e = unbound(&o, &s, &login).await.unwrap_err();
+    assert_eq!(refusal(&e), Some(ChallengeError::Unbound));
+    assert_eq!(flow_state(&o.db, &s.id).await.0, "login_accepted");
+    let consent = match resume(&o, &s, &login).await.unwrap() {
+        Resumed::Consent { challenge, .. } => challenge,
+        other => panic!("{other:?}"),
+    };
+    let accepted = accept_consent(&o, &consent, &["openid"], &[], false)
+        .await
+        .unwrap();
+    let e = unbound(&o, &s, &accepted).await.unwrap_err();
+    assert_eq!(refusal(&e), Some(ChallengeError::Unbound));
+    assert_eq!(device_row(&o.db, &a.device_code).await.0, "pending");
+    assert!(matches!(
+        resume(&o, &s, &accepted).await.unwrap(),
+        Resumed::Device(DeviceEnd::Approved)
+    ));
+
+    // A rejection settles the device row, so it too waits for the bound browser.
+    let (device_code, s, consent) = device_consent(&o).await;
+    let rejected = o
+        .reject_consent_request(&consent, "access_denied", "x")
+        .await
+        .unwrap();
+    let e = unbound(&o, &s, &rejected).await.unwrap_err();
+    assert_eq!(refusal(&e), Some(ChallengeError::Unbound));
+    assert_eq!(flow_state(&o.db, &s.id).await.0, "rejected");
+    assert_eq!(device_row(&o.db, &device_code).await.0, "pending");
+    assert!(matches!(
+        resume(&o, &s, &rejected).await.unwrap(),
+        Resumed::Device(DeviceEnd::Cancelled)
+    ));
 
     // The path must still name the verifier's request.
     let a = start_device(&o, DEV, &["openid"]).await;
@@ -1465,9 +1712,7 @@ async fn resume_without_a_binding_works_only_for_a_device_request() {
     // A code request is refused without its binding, and a remembered login sets forseti_op.
     let s = start(&o, "app", "").await;
     let r = accept_login(&o, &s, "alice", true).await.unwrap();
-    let e = challenge::resume(&o.db, &s.id, &verifier_of(&r), |_| false)
-        .await
-        .unwrap_err();
+    let e = unbound(&o, &s, &r).await.unwrap_err();
     assert_eq!(refusal(&e), Some(ChallengeError::Unbound));
     match resume(&o, &s, &r).await.unwrap() {
         Resumed::Consent { remembered, .. } => assert!(remembered.is_some()),
@@ -1513,13 +1758,14 @@ async fn a_device_request_always_shows_the_consent_screen() {
         .unwrap_err();
     assert_eq!(refusal(&auto), Some(ChallengeError::ConsentRequired));
     assert_eq!(flow_state(&o.db, &s.id).await, before);
-    assert_eq!(device_row(&o.db, &device_code).await.0, "accepted");
+    assert_eq!(device_row(&o.db, &device_code).await.0, "pending");
 
-    // A remembered device grant lets no later device request skip either.
+    // A device grant is never stored as remembered, and no later device request skips.
     let r = accept_consent(&o, &consent, &["openid"], &[], true)
         .await
         .unwrap();
-    device_resume(&o, &s, &r).await.unwrap();
+    resume(&o, &s, &r).await.unwrap();
+    assert_eq!(grant_flags(&o.db, &s.id).await, (0, 0, 0));
     let (_, _, consent) = device_consent_for(&o, &["openid"]).await;
     assert_eq!(
         o.get_consent_request(&consent).await.unwrap().skip,
@@ -1532,25 +1778,22 @@ async fn an_expired_device_code_can_be_neither_accepted_nor_approved() {
     let o = device_backend().await;
     let a = start_device(&o, DEV, &["openid"]).await;
     expire_device(&o.db, &a.device_code).await;
-    let e = o
-        .accept_user_code_request("", &a.user_code)
-        .await
-        .unwrap_err();
+    let e = accept_code(&o, &a.user_code).await.unwrap_err();
     assert_eq!(refusal(&e), Some(ChallengeError::Unknown));
     assert_eq!(device_row(&o.db, &a.device_code).await.0, "pending");
     assert_eq!(flow_count(&o.db, DEV).await, 0);
 
-    // Expired after consent: the request ends, nothing is stored, the row is left accepted.
+    // Expired after consent: the request ends, nothing is stored, the row is left pending.
     let (device_code, s, consent) = device_consent(&o).await;
     let r = accept_consent(&o, &consent, &["openid"], &[], false)
         .await
         .unwrap();
     expire_device(&o.db, &device_code).await;
     assert!(matches!(
-        device_resume(&o, &s, &r).await.unwrap(),
-        Resumed::Device { approved: false }
+        resume(&o, &s, &r).await.unwrap(),
+        Resumed::Device(DeviceEnd::Failed)
     ));
-    assert_eq!(device_row(&o.db, &device_code).await.0, "accepted");
+    assert_eq!(device_row(&o.db, &device_code).await.0, "pending");
     assert!(device_code_row(&o.db, &device_code).await.is_none());
 
     // Expired before a rejection is delivered: not denied either.
@@ -1560,8 +1803,8 @@ async fn an_expired_device_code_can_be_neither_accepted_nor_approved() {
         .await
         .unwrap();
     expire_device(&o.db, &device_code).await;
-    device_resume(&o, &s, &r).await.unwrap();
-    assert_eq!(device_row(&o.db, &device_code).await.0, "accepted");
+    resume(&o, &s, &r).await.unwrap();
+    assert_eq!(device_row(&o.db, &device_code).await.0, "pending");
 }
 
 #[tokio::test]
@@ -1575,8 +1818,8 @@ async fn a_revoked_grant_denies_the_device_code() {
         .await
         .unwrap();
     assert!(matches!(
-        device_resume(&o, &s, &r).await.unwrap(),
-        Resumed::Device { approved: false }
+        resume(&o, &s, &r).await.unwrap(),
+        Resumed::Device(DeviceEnd::Failed)
     ));
     assert_eq!(device_row(&o.db, &device_code).await.0, "denied");
     assert!(device_code_row(&o.db, &device_code).await.is_none());
@@ -1584,11 +1827,11 @@ async fn a_revoked_grant_denies_the_device_code() {
 
 #[tokio::test]
 #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
-async fn concurrent_accepts_of_one_user_code_win_once_on_postgres() {
+async fn concurrent_approvals_of_one_user_code_win_once_on_postgres() {
     const ROUNDS: usize = 10;
     let setup = crate::db::test_postgres_pool().await;
     let o = backend_on(&setup).await;
-    let client_id = format!("device-accept-{}", uuid::Uuid::new_v4().simple());
+    let client_id = format!("device-approve-{}", uuid::Uuid::new_v4().simple());
     o.create_client(device_client(&client_id, clients::AUTH_NONE))
         .await
         .unwrap();
@@ -1596,27 +1839,51 @@ async fn concurrent_accepts_of_one_user_code_win_once_on_postgres() {
     let b = backend_on(&crate::db::test_postgres_pool().await).await;
 
     let mut wins = Vec::new();
-    let mut flows = Vec::new();
+    let mut subjects = Vec::new();
+    let mut grants = Vec::new();
     for _ in 0..ROUNDS {
         let issued = start_device(&o, &client_id, &["openid"]).await;
-        let (ra, rb) = tokio::join!(
-            a.accept_user_code_request("", &issued.user_code),
-            b.accept_user_code_request("", &issued.user_code)
+        let grants_before = grant_count(&setup, "alice").await + grant_count(&setup, "bob").await;
+        let mut pending = Vec::new();
+        for subject in ["alice", "bob"] {
+            let s = accept_device(&o, &issued.user_code).await.unwrap();
+            let consent = to_consent(&o, &s, subject, false).await;
+            let r = accept_consent(&o, &consent, &["openid"], &[], false)
+                .await
+                .unwrap();
+            pending.push((s, r));
+        }
+        let [(sa, ra), (sb, rb)] = &pending[..] else {
+            unreachable!()
+        };
+        let (ea, eb) = tokio::join!(resume(&a, sa, ra), resume(&b, sb, rb));
+        grants.push(
+            grant_count(&setup, "alice").await + grant_count(&setup, "bob").await - grants_before,
         );
-        wins.push([ra, rb].iter().filter(|r| r.is_ok()).count());
-        flows.push(device_row(&setup, &issued.device_code).await);
+        let ends = [ea.unwrap(), eb.unwrap()];
+        wins.push(
+            ends.iter()
+                .filter(|e| matches!(e, Resumed::Device(DeviceEnd::Approved)))
+                .count(),
+        );
+        let winner = if matches!(ends[0], Resumed::Device(DeviceEnd::Approved)) {
+            "alice"
+        } else {
+            "bob"
+        };
+        let code = device_code_row(&setup, &issued.device_code).await;
+        subjects.push((winner, code.map(|c| c.subject)));
     }
-    let stored = flow_count(&setup, &client_id).await;
 
     o.delete_client(&client_id).await.unwrap();
     assert!(wins.iter().all(|w| *w == 1), "{wins:?}");
+    assert!(grants.iter().all(|g| *g == 1), "{grants:?}");
     assert!(
-        flows
+        subjects
             .iter()
-            .all(|(status, flow_id, _)| status == "accepted" && flow_id.is_some()),
-        "{flows:?}"
+            .all(|(winner, subject)| subject.as_deref() == Some(*winner)),
+        "{subjects:?}"
     );
-    assert_eq!(stored, i64::try_from(ROUNDS).unwrap());
 }
 
 #[test]

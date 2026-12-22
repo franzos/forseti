@@ -105,7 +105,7 @@ pub fn build_backends(
 pub trait IdentityBackend: Send + Sync + 'static {
     async fn whoami(&self, cookie: Option<&str>) -> Result<WhoamiOutcome>;
     fn has_session_cookie(&self, headers: &HeaderMap) -> bool;
-    fn clear_session_cookie(&self, secure: bool) -> String;
+    fn clear_session_cookie(&self, secure: bool) -> Vec<String>;
     async fn tear_down_session(&self, cookie: &str);
     async fn fetch_logout_url(&self, cookie: &str) -> Result<Option<String>>;
 
@@ -256,11 +256,6 @@ pub trait OAuthBackend: Send + Sync + 'static {
         client_secret: &str,
         device_code: &str,
     ) -> Result<DeviceTokenOutcome>;
-    async fn accept_user_code_request(
-        &self,
-        device_challenge: &str,
-        user_code: &str,
-    ) -> Result<RedirectTo>;
     async fn verify_id_token(
         &self,
         id_token: &str,

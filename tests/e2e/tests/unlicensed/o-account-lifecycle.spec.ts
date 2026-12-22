@@ -19,7 +19,7 @@ import { test, expect } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { adminCredsFromEnv, signInAdminAal2 } from '../../helpers/admin';
 import { registerUser, logout } from '../../helpers/register';
-import { identityIdByEmail, requireIdentityId, SESSION_COOKIE } from '../../helpers/identity';
+import { identityIdByEmail, isSessionCookie, requireIdentityId } from '../../helpers/identity';
 
 const TOP_LEVEL_KEYS = [
   'format',
@@ -87,7 +87,7 @@ test('export downloads a parseable envelope, confirm page shows both cards, dele
   ]);
   await expect(page.locator('input[name="identifier"]')).toBeVisible();
   const cookies = await page.context().cookies();
-  expect(cookies.map((c) => c.name)).not.toContain(SESSION_COOKIE);
+  expect(cookies.map((c) => c.name).filter(isSessionCookie)).toEqual([]);
 
   expect(await identityIdByEmail(page.request, user.email)).toBeUndefined();
 });

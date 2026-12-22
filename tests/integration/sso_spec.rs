@@ -505,7 +505,7 @@ async fn logout_keeps_offline_grants() {
 // --- `prompt=none` and errors back to the RP (goals 2, 4) -------------------
 
 /// Assert `callback` is the client's redirect carrying `error` and our `state`.
-fn assert_rp_error(callback: Option<String>, error: &str) {
+pub(crate) fn assert_rp_error(callback: Option<String>, error: &str) {
     let loc = callback.unwrap_or_else(|| panic!("expected a redirect to the client with {error}"));
     assert_eq!(
         extract_query_param(&loc, "error").as_deref(),
@@ -750,28 +750,24 @@ async fn stale_hydra_login_for_other_subject_signs_in_once() {
     b.cleanup().await;
 }
 
-/// A remembered login replayed into a browser signed in as someone else, while
-/// its own Kratos session is still live, is refused and revokes nothing.
-#[tokio::test]
-async fn stale_hydra_login_with_live_session_rejects_login_required() {
-    assert!(portal_reachable().await);
-    let sink = BackchannelSink::start().await;
-    let a = register_test_user("stale-live-a").await;
-    let b = register_test_user("stale-live-b").await;
+/// B's browser, carrying A's remembered OP login while A's Kratos session
+/// stays live; returns B's redirect-less client and A's authorization code.
+pub(crate) async fn plant_foreign_remembered_login(
+    a: &RegisteredUser,
+    b: &RegisteredUser,
+    auth_url: &str,
+) -> (reqwest::Client, String) {
     mark_identity_verified(&a.identity_id).await;
     mark_identity_verified(&b.identity_id).await;
-    let (id, _secret, redirect) = oauth_create_backchannel_client(&["openid"], &sink.url).await;
 
     // A authorizes in a browser whose cookie jar we can read.
     let (a_client, a_manual, a_jar) = paired_clients();
     password_login_aal1(&a_client, &a.email, &a.password).await;
-    let auth_url = oauth_auth_url(&id, &redirect, "openid", "");
-    let (challenge, csrf, _) = drive_to_consent(&a_client, &auth_url).await;
-    consent_accept_chase_code(&a_manual, &csrf, &challenge, &["openid"], false)
+    let (challenge, csrf, _) = drive_to_consent(&a_client, auth_url).await;
+    let code = consent_accept_chase_code(&a_manual, &csrf, &challenge, &["openid"], false)
         .await
         .expect("code for A");
 
-    // B's browser carries A's Hydra cookies; A's Kratos session stays live.
     let (b_client, b_manual, b_jar) = paired_clients();
     password_login_aal1(&b_client, &b.email, &b.password).await;
     // The native OP cookies are `Path=/oauth2` on the portal host, next to B's own session.
@@ -792,14 +788,259 @@ async fn stale_hydra_login_with_live_session_rejects_login_required() {
         }
         b_jar.add_cookie_str(&format!("{c}; Path={op_path}"), &hydra);
     }
+    (b_manual, code)
+}
 
-    let callback = authorize_chase_callback(&b_manual, &auth_url).await;
-    assert_rp_error(callback, "login_required");
+/// A remembered login of someone else whose session is still live restarts
+/// the request with `prompt=login` (OIDC Core 3.1.2.3): B re-authenticates
+/// instead of the client getting an error, and nothing is revoked.
+#[tokio::test]
+async fn foreign_remembered_login_with_live_session_restarts_with_prompt_login() {
+    assert!(portal_reachable().await);
+    let sink = BackchannelSink::start().await;
+    let a = register_test_user("stale-live-a").await;
+    let b = register_test_user("stale-live-b").await;
+    let (id, _secret, redirect) = oauth_create_backchannel_client(&["openid"], &sink.url).await;
+    let auth_url = oauth_auth_url(&id, &redirect, "openid", "");
+    let (b_manual, _) = plant_foreign_remembered_login(&a, &b, &auth_url).await;
+
+    let mut resp = b_manual.get(&auth_url).send().await.expect("authorize");
+    let mut challenges = Vec::new();
+    let mut restarted_with_prompt_login = false;
+    let landed = loop {
+        let next = next_hop(resp).await.expect("chain continues");
+        assert!(
+            !next.path().contains("/callback"),
+            "no answer to the client: {next}"
+        );
+        if (next.path().ends_with("/oauth2/auth") || next.path().ends_with("/oauth2/authorize"))
+            && extract_query_param(next.as_str(), "prompt").is_some_and(|p| p.contains("login"))
+        {
+            restarted_with_prompt_login = true;
+        }
+        if let Some(c) = extract_query_param(next.as_str(), "login_challenge") {
+            challenges.push(c);
+        }
+        if next.path() == "/login" {
+            break next;
+        }
+        assert!(challenges.len() <= 2, "more than one restart");
+        resp = b_manual.get(next).send().await.expect("hop");
+    };
+    assert!(restarted_with_prompt_login, "restart carries prompt=login");
+    assert_eq!(challenges.len(), 2, "one restart: {challenges:?}");
+    assert_eq!(
+        extract_query_param(landed.as_str(), "refresh").as_deref(),
+        Some("true"),
+        "B re-authenticates: {landed}"
+    );
     assert!(sink.sids_after(1, 3).await.is_empty(), "nothing is revoked");
 
     oauth_delete_client(&id).await;
     a.cleanup().await;
     b.cleanup().await;
+}
+
+/// `prompt=none` may show no page, so the same state ends in `login_required`.
+#[tokio::test]
+async fn foreign_remembered_login_under_prompt_none_is_login_required() {
+    assert!(portal_reachable().await);
+    let sink = BackchannelSink::start().await;
+    let a = register_test_user("stale-live-none-a").await;
+    let b = register_test_user("stale-live-none-b").await;
+    let (id, _secret, redirect) = oauth_create_backchannel_client(&["openid"], &sink.url).await;
+    let auth_url = oauth_auth_url(&id, &redirect, "openid", "");
+    let (b_manual, _) = plant_foreign_remembered_login(&a, &b, &auth_url).await;
+
+    let silent = oauth_auth_url(&id, &redirect, "openid", "&prompt=none");
+    assert_rp_error(
+        authorize_chase_callback(&b_manual, &silent).await,
+        "login_required",
+    );
+    assert!(sink.sids_after(1, 3).await.is_empty(), "nothing is revoked");
+
+    oauth_delete_client(&id).await;
+    a.cleanup().await;
+    b.cleanup().await;
+}
+
+/// An `id_token_hint` naming the remembered user, who isn't the one signed
+/// in, ends in `login_required` (OIDC Core 3.1.2.1).
+#[tokio::test]
+async fn foreign_remembered_login_with_id_token_hint_is_login_required() {
+    assert!(portal_reachable().await);
+    let sink = BackchannelSink::start().await;
+    let a = register_test_user("stale-live-hint-a").await;
+    let b = register_test_user("stale-live-hint-b").await;
+    let (id, secret, redirect) = oauth_create_backchannel_client(&["openid"], &sink.url).await;
+    let auth_url = oauth_auth_url(&id, &redirect, "openid", "");
+    let (b_manual, code) = plant_foreign_remembered_login(&a, &b, &auth_url).await;
+    let tokens = exchange_code_for_tokens(&id, &secret, &redirect, &code).await;
+    let hint = tokens["id_token"].as_str().expect("A's id_token");
+
+    let hinted = oauth_auth_url(&id, &redirect, "openid", &format!("&id_token_hint={hint}"));
+    assert_rp_error(
+        authorize_chase_callback(&b_manual, &hinted).await,
+        "login_required",
+    );
+    assert!(sink.sids_after(1, 3).await.is_empty(), "nothing is revoked");
+
+    oauth_delete_client(&id).await;
+    a.cleanup().await;
+    b.cleanup().await;
+}
+
+/// `user`'s ID token for the client, from a normal flow.
+#[cfg(feature = "oauth-native")]
+async fn id_token_of(user: &RegisteredUser, id: &str, secret: &str, redirect: &str) -> String {
+    let code = first_authorize(user, id, redirect, "openid").await;
+    let tokens = exchange_code_for_tokens(id, secret, redirect, &code).await;
+    tokens["id_token"].as_str().expect("id_token").to_string()
+}
+
+/// Follows a hinted authorize request on `manual` to the re-authentication page, asserting one
+/// restart with `prompt=login` that keeps the hint.
+#[cfg(feature = "oauth-native")]
+async fn hinted_restart_to_reauth(manual: &reqwest::Client, url: &str, hint: &str) -> reqwest::Url {
+    let mut resp = manual.get(url).send().await.expect("authorize");
+    let mut challenges = Vec::new();
+    let mut restarts = 0;
+    let landed = loop {
+        let next = next_hop(resp).await.expect("chain continues");
+        assert!(
+            !next.path().contains("/callback"),
+            "no answer to the client: {next}"
+        );
+        if next.path().ends_with("/oauth2/authorize")
+            && extract_query_param(next.as_str(), "prompt").is_some_and(|p| p.contains("login"))
+        {
+            restarts += 1;
+            assert_eq!(
+                extract_query_param(next.as_str(), "id_token_hint").as_deref(),
+                Some(hint),
+                "the restart keeps the hint"
+            );
+        }
+        if let Some(c) = extract_query_param(next.as_str(), "login_challenge") {
+            challenges.push(c);
+        }
+        if next.path() == "/login" {
+            break next;
+        }
+        assert!(challenges.len() <= 2, "more than one restart");
+        resp = manual.get(next).send().await.expect("hop");
+    };
+    assert_eq!(restarts, 1, "one restart with prompt=login");
+    assert_eq!(challenges.len(), 2, "one restart: {challenges:?}");
+    assert_eq!(
+        extract_query_param(landed.as_str(), "refresh").as_deref(),
+        Some("true"),
+        "re-authentication: {landed}"
+    );
+    landed
+}
+
+/// An `id_token_hint` naming the signed-in user restarts the request with
+/// `prompt=login`, so the hinted user signs in as a result of it (OIDC Core
+/// 3.1.2.1). Hydra answers such a hint itself, before Forseti's login handler.
+#[cfg(feature = "oauth-native")]
+#[tokio::test]
+async fn foreign_remembered_login_with_own_id_token_hint_restarts() {
+    assert!(portal_reachable().await);
+    let sink = BackchannelSink::start().await;
+    let a = register_test_user("stale-live-own-hint-a").await;
+    let b = register_test_user("stale-live-own-hint-b").await;
+    let (id, secret, redirect) = oauth_create_backchannel_client(&["openid"], &sink.url).await;
+    let auth_url = oauth_auth_url(&id, &redirect, "openid", "");
+    let (b_manual, a_code) = plant_foreign_remembered_login(&a, &b, &auth_url).await;
+    let a_claims = decode_jwt_claims(
+        exchange_code_for_tokens(&id, &secret, &redirect, &a_code).await["id_token"]
+            .as_str()
+            .expect("A's id_token"),
+    );
+    assert_eq!(a_claims["sub"], serde_json::json!(a.identity_id));
+    let hint = id_token_of(&b, &id, &secret, &redirect).await;
+
+    let hinted = oauth_auth_url(&id, &redirect, "openid", &format!("&id_token_hint={hint}"));
+    let landed = hinted_restart_to_reauth(&b_manual, &hinted, &hint).await;
+
+    #[cfg(feature = "identity-native")]
+    {
+        let resp = password_reauth(&b_manual, landed.as_str(), &b.email, &b.password).await;
+        let consent = chase_to_path(&b_manual, resp, "/oauth/consent")
+            .await
+            .expect("consent for B");
+        let body = b_manual
+            .get(consent)
+            .send()
+            .await
+            .expect("consent")
+            .text()
+            .await
+            .unwrap();
+        let challenge = extract_input_value(&body, "consent_challenge").expect("consent_challenge");
+        let csrf = extract_input_value(&body, "_csrf").expect("_csrf");
+        let code = consent_accept_chase_code(&b_manual, &csrf, &challenge, &["openid"], false)
+            .await
+            .expect("code for B");
+        let tokens = exchange_code_for_tokens(&id, &secret, &redirect, &code).await;
+        let claims = decode_jwt_claims(tokens["id_token"].as_str().unwrap());
+        assert_eq!(claims["sub"], serde_json::json!(b.identity_id));
+        assert_ne!(claims["sid"], a_claims["sid"], "A's sid is not reused");
+    }
+    #[cfg(not(feature = "identity-native"))]
+    let _ = landed;
+    assert!(sink.sids_after(1, 3).await.is_empty(), "nothing is revoked");
+
+    oauth_delete_client(&id).await;
+    a.cleanup().await;
+    b.cleanup().await;
+}
+
+/// An `id_token_hint` naming a third user restarts the request too, and the
+/// signed-in user's sign-in then ends in `login_required` (OIDC Core 3.1.2.1).
+#[cfg(feature = "oauth-native")]
+#[tokio::test]
+async fn foreign_remembered_login_with_third_users_id_token_hint_is_login_required() {
+    assert!(portal_reachable().await);
+    let sink = BackchannelSink::start().await;
+    let a = register_test_user("stale-live-third-hint-a").await;
+    let b = register_test_user("stale-live-third-hint-b").await;
+    let c = register_test_user("stale-live-third-hint-c").await;
+    mark_identity_verified(&c.identity_id).await;
+    let (id, secret, redirect) = oauth_create_backchannel_client(&["openid"], &sink.url).await;
+    let auth_url = oauth_auth_url(&id, &redirect, "openid", "");
+    let (b_manual, _) = plant_foreign_remembered_login(&a, &b, &auth_url).await;
+    let hint = id_token_of(&c, &id, &secret, &redirect).await;
+
+    let hinted = oauth_auth_url(&id, &redirect, "openid", &format!("&id_token_hint={hint}"));
+    let landed = hinted_restart_to_reauth(&b_manual, &hinted, &hint).await;
+
+    #[cfg(feature = "identity-native")]
+    {
+        let mut resp = password_reauth(&b_manual, landed.as_str(), &b.email, &b.password).await;
+        let callback = loop {
+            let next = next_hop(resp).await.expect("chain continues");
+            assert!(
+                !next.path().ends_with("/oauth2/authorize"),
+                "no second restart: {next}"
+            );
+            if next.path().contains("/callback") {
+                break next;
+            }
+            resp = b_manual.get(next).send().await.expect("hop");
+        };
+        assert_eq!(extract_query_param(callback.as_str(), "code"), None);
+        assert_rp_error(Some(callback.to_string()), "login_required");
+    }
+    #[cfg(not(feature = "identity-native"))]
+    let _ = landed;
+    assert!(sink.sids_after(1, 3).await.is_empty(), "nothing is revoked");
+
+    oauth_delete_client(&id).await;
+    a.cleanup().await;
+    b.cleanup().await;
+    c.cleanup().await;
 }
 
 /// Logout also ends the `sid`s of a Kratos session the browser rotated away

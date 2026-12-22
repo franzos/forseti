@@ -44,7 +44,7 @@ const DONE: &str = "done";
 
 const QUERY: &str = "query";
 const FORM_POST: &str = "form_post";
-/// The request of an accepted device user code; its result goes to the device row, not a client.
+/// The request of a confirmed device user code; its result goes to the device row, not a client.
 const DEVICE: &str = "device";
 
 /// Where a finished device request sends the browser.
@@ -158,6 +158,11 @@ impl FlowRow {
         self.response_mode == DEVICE
     }
 
+    /// A device request has no redirect URI; its `redirect_uri` holds its device code's hash.
+    fn device_code_hash(&self) -> &str {
+        &self.redirect_uri
+    }
+
     fn delivery(&self) -> Delivery {
         Delivery {
             redirect_uri: self.redirect_uri.clone(),
@@ -243,15 +248,25 @@ pub(super) enum Resumed {
         nav: Navigation,
     },
     /// A device request ended; the browser goes to [`device_done_url`].
-    Device { approved: bool },
+    Device(DeviceEnd),
+}
+
+/// How a device request ended for the browser that finished it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeviceEnd {
+    Approved,
+    /// The user denied it at the consent screen and the device row is `denied`.
+    Cancelled,
+    /// Nothing was settled by this request, or it was rejected for another reason.
+    Failed,
 }
 
 /// The page a finished device request shows, on `issuer`.
-pub(super) fn device_done_url(issuer: &str, approved: bool) -> String {
-    if approved {
-        format!("{issuer}{DEVICE_DONE_PATH}")
-    } else {
-        format!("{issuer}{DEVICE_DONE_PATH}?error=1")
+pub(super) fn device_done_url(issuer: &str, end: DeviceEnd) -> String {
+    match end {
+        DeviceEnd::Approved => format!("{issuer}{DEVICE_DONE_PATH}"),
+        DeviceEnd::Cancelled => format!("{issuer}{DEVICE_DONE_PATH}?cancelled=1"),
+        DeviceEnd::Failed => format!("{issuer}{DEVICE_DONE_PATH}?error=1"),
     }
 }
 
@@ -383,11 +398,15 @@ pub(super) async fn create(
     Ok((id, challenge))
 }
 
-/// Moves the pending, unexpired device authorization with the stored-form `user_code` to
-/// `accepted` and stores its authorization request, in one transaction: the flow expires with the
-/// device code, has no redirect URI and never skips the login. Returns the login handler's URL.
-pub(super) async fn accept_user_code(oauth: &NativeOAuth, user_code: &str) -> Result<RedirectTo> {
-    use super::device::{ACCEPTED, PENDING};
+/// Stores an authorization request for the pending, unexpired device authorization with the
+/// stored-form `user_code`, which stays pending: each confirmation starts its own request, and the
+/// first to be approved or denied settles the device row. The request expires with the device
+/// code and never skips the login. Returns the request id and the login handler's URL.
+pub(super) async fn accept_user_code(
+    oauth: &NativeOAuth,
+    user_code: &str,
+) -> Result<(String, RedirectTo)> {
+    use super::device::PENDING;
     let now = Utc::now();
     let challenge = random_token();
     let template = FlowRow {
@@ -426,7 +445,7 @@ pub(super) async fn accept_user_code(oauth: &NativeOAuth, user_code: &str) -> Re
         expires_at: rfc3339(now + chrono::Duration::seconds(FLOW_TTL_SECS)),
         redirect_uri_sent: 1,
     };
-    let (user_code, now) = (user_code.to_string(), rfc3339(now));
+    let (flow_id, user_code, now) = (template.id.clone(), user_code.to_string(), rfc3339(now));
     settle(serialized_txn!(oauth.db, (), Abort, |c| {
         let device: Option<(String, String, String, String)> = oauth_device_codes::table
             .filter(oauth_device_codes::user_code.eq(&user_code))
@@ -443,26 +462,13 @@ pub(super) async fn accept_user_code(oauth: &NativeOAuth, user_code: &str) -> Re
         let Some((hash, client_id, scope, device_expires_at)) = device else {
             return Err(Abort::Refused(ChallengeError::Unknown));
         };
-        let moved = diesel::update(
-            oauth_device_codes::table
-                .filter(oauth_device_codes::device_code_hash.eq(&hash))
-                .filter(oauth_device_codes::status.eq(PENDING))
-                .filter(oauth_device_codes::expires_at.gt(&now)),
-        )
-        .set((
-            oauth_device_codes::status.eq(ACCEPTED),
-            oauth_device_codes::flow_id.eq(Some(&template.id)),
-        ))
-        .execute(c)?;
-        if moved == 0 {
-            return Err(Abort::Refused(ChallengeError::Used));
-        }
         diesel::delete(
             oauth_authorize_requests::table.filter(oauth_authorize_requests::expires_at.le(&now)),
         )
         .execute(c)?;
         let row = FlowRow {
             client_id,
+            redirect_uri: hash,
             requested_scope: scope,
             expires_at: std::cmp::min(template.expires_at.clone(), device_expires_at),
             ..template.clone()
@@ -472,13 +478,12 @@ pub(super) async fn accept_user_code(oauth: &NativeOAuth, user_code: &str) -> Re
             .execute(c)?;
         Ok(())
     }))?;
-    Ok(RedirectTo {
-        redirect_to: format!(
-            "{}/oauth/login?login_challenge={}",
-            oauth.issuer,
-            crate::web::urlencode(&challenge)
-        ),
-    })
+    let redirect_to = format!(
+        "{}/oauth/login?login_challenge={}",
+        oauth.issuer,
+        crate::web::urlencode(&challenge)
+    );
+    Ok((flow_id, RedirectTo { redirect_to }))
 }
 
 enum Lookup {
@@ -831,7 +836,7 @@ pub(super) async fn accept_consent(
     let requested: Vec<String> = from_json(&row.requested_scope)?;
     let (scope, audience) = checked_grant(&requested, grant_scope, grant_audience)?;
     checked_claims(&row.oidc_context()?.claims, &claims)?;
-    let remember = path.remember();
+    let remember = path.remember() && !row.is_device();
     let skipped = row.skip_consent.unwrap_or(0);
     // An automatic accept of a request reported as skipped builds on an earlier grant.
     let auto_granted = skipped == 0 && path == GrantPath::Auto;
@@ -904,7 +909,8 @@ pub(super) async fn reject_consent(
 
 /// Consumes `verifier` once, for the request `flow_id` (the resume path's) when `is_bound`
 /// accepts its id. A refusal consumes nothing: an unbound verifier stays usable by the browser
-/// that holds the binding. A stored device request is not asked about: it has no binding.
+/// that holds the binding. A stored rejection of a code request is delivered to any browser, as
+/// it carries no code; a device request's settles the device row and needs the binding.
 pub(super) async fn resume(
     db: &DbPool,
     flow_id: &str,
@@ -916,18 +922,20 @@ pub(super) async fn resume(
         .await?
         .ok_or(ChallengeError::Unknown)?;
     // The browser sent the binding of the path's flow, which proves nothing for another one.
-    if row.id != flow_id || (!row.is_device() && !is_bound(&row.id)) {
+    if row.id != flow_id {
         return Err(ChallengeError::Unbound.into());
     }
+    let bound = is_bound(&row.id);
     let now = Utc::now();
     if !is_live(&row, now) {
         return Err(ChallengeError::Unknown.into());
     }
     match (row.state.as_str(), row.is_device()) {
+        (REJECTED, false) => deliver_rejection(db, row, verifier_hash).await,
+        _ if !bound => Err(ChallengeError::Unbound.into()),
         (LOGIN_ACCEPTED, _) => to_consent(db, row, verifier_hash).await,
         (CONSENT_ACCEPTED, false) => issue_code(db, row, verifier_hash, now).await,
         (CONSENT_ACCEPTED, true) => approve_device(db, row, verifier_hash, now).await,
-        (REJECTED, false) => deliver_rejection(db, row, verifier_hash).await,
         (REJECTED, true) => deny_device(db, row, verifier_hash).await,
         _ => Err(ChallengeError::Used.into()),
     }
@@ -953,7 +961,30 @@ macro_rules! consume {
     };
 }
 
+/// Whether the device row of the device request `row` is still pending and unexpired.
+async fn device_pending(db: &DbPool, row: &FlowRow) -> Result<bool> {
+    let (hash, now) = (row.device_code_hash().to_string(), crate::db::now_rfc3339());
+    let n: i64 = db_interact!(db, |c| {
+        oauth_device_codes::table
+            .find(hash)
+            .filter(oauth_device_codes::status.eq(super::device::PENDING))
+            .filter(oauth_device_codes::expires_at.gt(now))
+            .count()
+            .get_result(c)
+    })?;
+    Ok(n == 1)
+}
+
 async fn to_consent(db: &DbPool, row: FlowRow, verifier_hash: String) -> Result<Resumed> {
+    if row.is_device() && !device_pending(db, &row).await? {
+        let moved = db_interact!(db, |c| {
+            consume!(c, row, verifier_hash, LOGIN_ACCEPTED, DONE)
+        })?;
+        if moved == 0 {
+            return Err(ChallengeError::Used.into());
+        }
+        return Ok(Resumed::Device(DeviceEnd::Failed));
+    }
     let client = clients::get(db, &row.client_id)
         .await?
         .ok_or(ChallengeError::Unknown)?;
@@ -1098,52 +1129,57 @@ async fn deliver_rejection(db: &DbPool, row: FlowRow, verifier_hash: String) -> 
     })
 }
 
-/// Moves the unexpired device row of request `flow_id` from `accepted` to `denied`.
-macro_rules! deny_device_row {
-    ($c:ident, $flow_id:expr, $now:expr) => {
+/// Settles the pending, unexpired device row of the device request `row` as `status`; the row
+/// count is 0 once another request settled it.
+macro_rules! settle_device_row {
+    ($c:ident, $row:expr, $status:expr, $now:expr) => {
         diesel::update(
             oauth_device_codes::table
-                .filter(oauth_device_codes::flow_id.eq(Some($flow_id)))
-                .filter(oauth_device_codes::status.eq(super::device::ACCEPTED))
+                .filter(oauth_device_codes::device_code_hash.eq($row.device_code_hash()))
+                .filter(oauth_device_codes::status.eq(super::device::PENDING))
                 .filter(oauth_device_codes::expires_at.gt($now)),
         )
-        .set(oauth_device_codes::status.eq(super::device::DENIED))
+        .set((
+            oauth_device_codes::status.eq($status),
+            oauth_device_codes::flow_id.eq(Some(&$row.id)),
+        ))
         .execute($c)
     };
 }
 
-/// Ends a consented device request: its code is stored under the device code's hash and the device
-/// row moves from `accepted` to `approved`, with the verifier consumed, in one transaction. A
-/// revoked grant, or a grant that does not match the device row, denies it instead; an expired
-/// device row is left as it is.
+/// Ends a consented device request: the device row moves from `pending` to `approved` and the code
+/// is stored under the device code's hash, with the verifier consumed, in one transaction. A
+/// revoked grant, or a grant that does not match the device row, denies it instead. A device row
+/// another request settled, or an expired one, is left as it is. A request that settles nothing
+/// keeps no consent grant.
 async fn approve_device(
     db: &DbPool,
     row: FlowRow,
     verifier_hash: String,
     now: DateTime<Utc>,
 ) -> Result<Resumed> {
-    use super::device::{ACCEPTED, APPROVED};
+    use super::device::{APPROVED, DENIED, PENDING};
     let login: LoginResult = from_json(row.login_result.as_deref().unwrap_or("null"))?;
     let amr = to_json(&login.amr)?;
     let now_s = rfc3339(now);
-    let approved = settle(serialized_txn!(db, bool, Abort, |c| {
+    let end = settle(serialized_txn!(db, DeviceEnd, Abort, |c| {
         if consume!(c, row, verifier_hash, CONSENT_ACCEPTED, DONE)? == 0 {
             return Err(Abort::Refused(ChallengeError::Used));
         }
-        let device: Option<(String, String, String, String)> = oauth_device_codes::table
-            .filter(oauth_device_codes::flow_id.eq(Some(&row.id)))
-            .filter(oauth_device_codes::status.eq(ACCEPTED))
+        let device: Option<(String, String, String)> = oauth_device_codes::table
+            .find(row.device_code_hash())
+            .filter(oauth_device_codes::status.eq(PENDING))
             .filter(oauth_device_codes::expires_at.gt(&now_s))
             .select((
-                oauth_device_codes::device_code_hash,
                 oauth_device_codes::client_id,
                 oauth_device_codes::scope,
                 oauth_device_codes::expires_at,
             ))
             .first(c)
             .optional()?;
-        let Some((hash, client_id, device_scope, device_expires_at)) = device else {
-            return Ok(false);
+        let Some((client_id, device_scope, device_expires_at)) = device else {
+            diesel::delete(oauth_consent_grants::table.find(&row.id)).execute(c)?;
+            return Ok(DeviceEnd::Failed);
         };
         let grant = oauth_consent_grants::table
             .find(&row.id)
@@ -1157,9 +1193,15 @@ async fn approve_device(
                 .is_some_and(|(granted, allowed)| granted.iter().all(|s| allowed.contains(s)))
         };
         let Some(grant) = grant.filter(|g| g.client_id == client_id && within(&g.scope)) else {
-            deny_device_row!(c, &row.id, &now_s)?;
-            return Ok(false);
+            settle_device_row!(c, row, DENIED, &now_s)?;
+            diesel::delete(oauth_consent_grants::table.find(&row.id)).execute(c)?;
+            return Ok(DeviceEnd::Failed);
         };
+        // The conditional update decides between concurrent approvals before any code exists.
+        if settle_device_row!(c, row, APPROVED, &now_s)? == 0 {
+            diesel::delete(oauth_consent_grants::table.find(&row.id)).execute(c)?;
+            return Ok(DeviceEnd::Failed);
+        }
         let (_, mut code) = grants::new_code(
             &CodeFor {
                 grant: &grant,
@@ -1173,39 +1215,38 @@ async fn approve_device(
             },
             now,
         );
-        code.code_hash = hash.clone();
+        code.code_hash = row.device_code_hash().to_string();
         code.expires_at = std::cmp::min(code.expires_at, device_expires_at);
         diesel::insert_into(oauth_authorization_codes::table)
             .values(&code)
             .execute(c)?;
-        let moved = diesel::update(
-            oauth_device_codes::table
-                .filter(oauth_device_codes::device_code_hash.eq(&hash))
-                .filter(oauth_device_codes::status.eq(ACCEPTED))
-                .filter(oauth_device_codes::expires_at.gt(&now_s)),
-        )
-        .set(oauth_device_codes::status.eq(APPROVED))
-        .execute(c)?;
-        if moved == 0 {
-            return Err(Abort::Refused(ChallengeError::Used));
-        }
-        Ok(true)
+        Ok(DeviceEnd::Approved)
     }))?;
-    Ok(Resumed::Device { approved })
+    Ok(Resumed::Device(end))
 }
 
-/// Ends a rejected device request: the device row moves from `accepted` to `denied`, with the
-/// verifier consumed, in one transaction.
+/// Ends a rejected device request, with the verifier consumed. The user's denial at the consent
+/// screen moves the device row from `pending` to `denied` in the same transaction and is
+/// [`DeviceEnd::Cancelled`] when it settled the row; any other rejection leaves the row pending,
+/// still confirmable by another request.
 async fn deny_device(db: &DbPool, row: FlowRow, verifier_hash: String) -> Result<Resumed> {
     let now = crate::db::now_rfc3339();
-    settle(serialized_txn!(db, (), Abort, |c| {
+    let stored: FlowError = from_json(row.error.as_deref().unwrap_or("null"))?;
+    let denied_at_consent = row.consent_challenge_hash.is_some() && stored.error == "access_denied";
+    let moved = settle(serialized_txn!(db, usize, Abort, |c| {
         if consume!(c, row, verifier_hash, REJECTED, DONE)? == 0 {
             return Err(Abort::Refused(ChallengeError::Used));
         }
-        deny_device_row!(c, &row.id, &now)?;
-        Ok(())
+        if !denied_at_consent {
+            return Ok(0);
+        }
+        Ok(settle_device_row!(c, row, super::device::DENIED, &now)?)
     }))?;
-    Ok(Resumed::Device { approved: false })
+    Ok(Resumed::Device(if moved == 1 {
+        DeviceEnd::Cancelled
+    } else {
+        DeviceEnd::Failed
+    }))
 }
 
 #[cfg(test)]

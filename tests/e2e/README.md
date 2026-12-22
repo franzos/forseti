@@ -93,7 +93,8 @@ mounts the directory holding `forseti.db` at `/forseti`
 that variable: identity lookups read the sqlite file, `markEmailVerified`
 writes `identities.email_verified_at` (the only write), and session probes ask
 Forseti (`GET /settings` bouncing to `/login`) instead of Kratos whoami. The
-session cookie is `forseti_session`, not `ory_kratos_session`.
+session cookie is `forseti_session`, not the Kratos `ory_kratos_session` or
+`__Host-ory_kratos_session`.
 
 The native backend accepts one TOTP code per identity per 30 s step. So
 `global-setup.ts` signs the admin in once and `signInAdminAal2` hands that

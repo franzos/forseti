@@ -1348,6 +1348,34 @@ pub async fn device_session_by_user_code(
     Ok(row)
 }
 
+/// Whether a session in any status holds `user_code`. Exact, as Hydra matches user codes.
+#[cfg(feature = "oauth-ory")]
+pub async fn user_code_has_device_session(db: &DbPool, user_code: &str) -> anyhow::Result<bool> {
+    let uc = user_code.to_string();
+    let n: i64 = db_interact!(db, |conn| {
+        device_sessions::table
+            .filter(device_sessions::user_code.eq(&uc))
+            .count()
+            .get_result(conn)
+    })?;
+    Ok(n > 0)
+}
+
+/// Whether a session in any status holds `user_code`, normalised as the native server matches it.
+#[cfg(feature = "oauth-native")]
+pub async fn user_code_has_device_session(db: &DbPool, user_code: &str) -> anyhow::Result<bool> {
+    let Some(uc) = crate::oauth_native::normalize_user_code(user_code) else {
+        return Ok(false);
+    };
+    let n: i64 = db_interact!(db, |conn| {
+        device_sessions::table
+            .filter(device_sessions::user_code.eq(&uc))
+            .count()
+            .get_result(conn)
+    })?;
+    Ok(n > 0)
+}
+
 /// The pending, unexpired session whose user code is `user_code` in the native server's stored
 /// form (case, spaces and dashes do not matter), only while the native device authorization with
 /// that user code is the session's own: the server reissues a user code once its row is pruned.
@@ -1775,6 +1803,21 @@ mod tests {
                 "{stale}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_user_code_has_a_device_session_in_any_status() {
+        let db = temp_pool().await;
+        let code = "BCDF-GHJK";
+        assert!(!user_code_has_device_session(&db, code).await.unwrap());
+        pending_session(&db, code, "h", "alice").await;
+        assert!(deny_device_session(&db, code).await.unwrap());
+        assert!(user_code_has_device_session(&db, code).await.unwrap());
+        // The native server accepts a code as typed; Hydra only byte-exact.
+        let typed = user_code_has_device_session(&db, "bcdf ghjk")
+            .await
+            .unwrap();
+        assert_eq!(typed, cfg!(feature = "oauth-native"));
     }
 
     #[tokio::test]

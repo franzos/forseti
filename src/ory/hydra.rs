@@ -420,6 +420,25 @@ pub struct HydraBackend {
 }
 
 impl HydraBackend {
+    /// Accept a device user-code verification challenge (Part B entry point).
+    /// `PUT /admin/oauth2/auth/requests/device/accept`. Forseti calls this
+    /// from the `device_verify` page after the user types a valid `user_code`; Hydra then drives login + consent.
+    pub(crate) async fn accept_user_code_request(
+        &self,
+        device_challenge: &str,
+        user_code: &str,
+    ) -> Result<RedirectTo> {
+        let req = self
+            .clients
+            .hydra_admin
+            .request(Method::PUT, "/admin/oauth2/auth/requests/device/accept")
+            .query(&[("device_challenge", device_challenge)])
+            .json(&AcceptUserCodeBody { user_code });
+        send_json(req)
+            .await
+            .map_err(|e| anyhow::anyhow!("hydra accept_user_code_request failed: {e}"))
+    }
+
     pub(crate) fn from_config(cfg: &AppConfig) -> Arc<HydraBackend> {
         Arc::new(HydraBackend {
             clients: OryClients::from_config(cfg),
@@ -761,25 +780,6 @@ impl OAuthBackend for HydraBackend {
         let parsed: TokenError = serde_json::from_str(&body)
             .map_err(|_| anyhow::anyhow!("hydra poll_device_token returned {status}"))?;
         Ok(map_device_token_error(&parsed.error))
-    }
-
-    /// Accept a device user-code verification challenge (Part B entry point).
-    /// `PUT /admin/oauth2/auth/requests/device/accept`. Forseti calls this
-    /// from the `device_verify` page after the user types a valid `user_code`; Hydra then drives login + consent.
-    async fn accept_user_code_request(
-        &self,
-        device_challenge: &str,
-        user_code: &str,
-    ) -> Result<RedirectTo> {
-        let req = self
-            .clients
-            .hydra_admin
-            .request(Method::PUT, "/admin/oauth2/auth/requests/device/accept")
-            .query(&[("device_challenge", device_challenge)])
-            .json(&AcceptUserCodeBody { user_code });
-        send_json(req)
-            .await
-            .map_err(|e| anyhow::anyhow!("hydra accept_user_code_request failed: {e}"))
     }
 
     /// Verify a device id_token against Hydra's JWKS and the configured

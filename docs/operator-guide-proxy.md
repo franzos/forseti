@@ -111,10 +111,10 @@ Forseti's `/.well-known/webhook-jwks.json` does **not** collide with Hydra's `/.
 **Cookies & CSRF.** Everything is same-origin. Three cookies coexist:
 
 - Forseti session/CSRF (`Path=/`, host-only, `SameSite=Lax`, `Secure`, `HttpOnly`)
-- Hydra `ory_hydra_session`, `ory_hydra_login_csrf_<hash>`, `ory_hydra_consent_csrf_<hash>` (host-only, `Lax`, `Secure`)
-- Kratos `ory_kratos_session`, `csrf_token_<hash>` (host-only, `Lax`, `Secure`)
+- Hydra `ory_hydra_session` (`__Host-ory_hydra_session` where `serve.cookies.names.session` sets it), `ory_hydra_login_csrf_<hash>`, `ory_hydra_consent_csrf_<hash>` (host-only, `Lax`, `Secure`)
+- Kratos `ory_kratos_session` (`__Host-ory_kratos_session` where `session.cookie.name` sets it), `csrf_token_<hash>` (host-only, `Lax`, `Secure`)
 
-**Do not set `cookies.domain`** on either Hydra or Kratos in this shape. Host-only is tighter and there's no cross-subdomain traffic to enable.
+**Do not set `cookies.domain`** on either Hydra or Kratos in this shape. Host-only is tighter and there's no cross-subdomain traffic to enable, and browsers drop a `__Host-` cookie that carries a `Domain`. The [operator guide](operator-guide.md) covers the `__Host-` session cookie names.
 
 Per the Hydra CSRF debug doc, path rewrites in proxies can interfere with cookie handling. Mitigation: haproxy doesn't strip `Cookie`, and the path rewrite happens before the upstream sees the request, so cookie path matching works on both sides — browsers see `Path=/` cookies (Hydra default) sent for any URL on the host.
 
@@ -135,7 +135,7 @@ Per the Hydra CSRF debug doc, path rewrites in proxies can interfere with cookie
 **Cookies & CSRF.** Three eTLD+1 siblings sharing `accounts.example.com` as parent. To make Forseti's session cookie reachable when Hydra's consent endpoint redirects back, two options:
 
 1. **Host-only cookies, redirect-based flows.** Each service sets its own host-only cookie. Cross-subdomain hops are top-level navigations, so `SameSite=Lax` allows the cookies on the GET that lands at each upstream. **Right answer.**
-2. **`cookies.domain=accounts.example.com` on Hydra and Kratos.** Per the Kratos multi-domain doc: *"Subdomains can set HTTP Cookies for parent domains."* Don't do this unless you have a concrete reason — widens scope unnecessarily and collides if Forseti cookie names overlap.
+2. **`cookies.domain=accounts.example.com` on Hydra and Kratos.** Per the Kratos multi-domain doc: *"Subdomains can set HTTP Cookies for parent domains."* Don't do this unless you have a concrete reason — widens scope unnecessarily and collides if Forseti cookie names overlap. It also rules out the `__Host-` session cookie names: a browser drops a `__Host-` cookie that carries a `Domain`.
 
 The Kratos multi-domain doc also notes:
 
@@ -376,7 +376,7 @@ On the built-in OAuth build (see [Built-in OAuth server](./operator-guide-native
 
 - **The OAuth endpoints are Forseti's.** `/oauth2/authorize`, `/oauth2/auth`, `/oauth2/auth/resume/{flow_id}`, `/oauth2/token`, `/oauth2/device/auth`, `/oauth2/revoke`, `/oauth2/sessions/logout`, `/userinfo`, `/.well-known/openid-configuration`, `/.well-known/oauth-authorization-server` and `/.well-known/jwks.json` are served by Forseti at the root of its host, and the issuer is `[self].url`. Drop the `/hydra/*` ACL, rewrite and backend in Shape (1), and the Hydra subdomain in Shape (2). Do not strip or rewrite `/oauth2/` in front of Forseti.
 - **Introspection stays internal.** `POST /oauth2/introspect` is served on the internal listener only. Don't route any public path to it; resource servers that introspect need their own route into the internal network.
-- **Cookies on `/oauth2`.** `forseti_op` (the remembered sign-in, `Path=/oauth2`) and `forseti_flow` (binds one pending request to the browser that started it, one cookie per request with `Path=/oauth2/auth/resume/{flow_id}`, 30 minutes) are host-only, `HttpOnly`, `SameSite=Lax`, `Secure` when `[self].url` is https. `forseti_flow` is only accepted together with `forseti_browser`, or `__Host-forseti_browser` when `[self].url` is https (`Path=/`, 30 days), which the authorization endpoint sets. Pass all three through unchanged, and keep the resume path as the browser sees it: a cookie path that doesn't match the request path is never sent.
+- **Cookies on `/oauth2`.** `forseti_op` (the remembered sign-in; `__Host-forseti_op` with `Path=/` when `[self].url` is https, `forseti_op` with `Path=/oauth2` on http) and `forseti_flow` (binds one pending request to the browser that started it, one cookie per request with `Path=/oauth2/auth/resume/{flow_id}`, 30 minutes) are host-only, `HttpOnly`, `SameSite=Lax`, `Secure` when `[self].url` is https. `forseti_flow` is only accepted together with `forseti_browser`, or `__Host-forseti_browser` when `[self].url` is https (`Path=/`, 30 days), which the authorization endpoint sets. Pass all three through unchanged, and keep the resume path as the browser sees it: a cookie path that doesn't match the request path is never sent.
 - **Rate limits are built in** for the authorization, logout, token, device authorization, revocation, userinfo and JWKS endpoints, per client IP; they need `[proxy].trust_forwarded_for` and `trusted_hops` set to tell clients apart behind the proxy. Introspection's limit keys on `[internal].trust_forwarded_for`.
 - **No admin port.** There is nothing like Hydra's `:4445` to keep off the public frontends.
 

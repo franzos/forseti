@@ -247,6 +247,22 @@ pub async fn oauth_get_client_json(client_id: &str) -> Value {
     client_json(client_id).unwrap_or_else(|| panic!("no OAuth client {client_id}"))
 }
 
+/// A public (`none`) client with only the RFC 8628 device grant. Returns its client_id.
+pub async fn oauth_create_device_client(scope: &str) -> String {
+    insert_client(
+        &conn(),
+        &NewClient {
+            name: "integration-test-device",
+            auth_method: "none",
+            grant_types: &[crate::common::DEVICE_CODE_GRANT],
+            scope,
+            extra: json!({}),
+            ..NewClient::default()
+        },
+    )
+    .0
+}
+
 /// Set a client's `skip_consent`, for tests that need to prove the auto-grant gate gates.
 pub async fn oauth_set_client_skip_consent(client_id: &str, skip: bool) {
     let changed = conn()

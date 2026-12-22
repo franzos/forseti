@@ -642,20 +642,21 @@ pub struct CimdConfig {
     /// host, consent-gated per the MCP open-client model.
     #[serde(default)]
     pub allowed_client_hosts: Vec<String>,
-    /// Per-IP rate limit on `GET /oauth2/authorize`, max requests per minute.
-    /// `None` falls back to the code-side default (10). Set to `0` to disable
+    /// Per-IP rate limit on authorization requests naming a CIMD `client_id`
+    /// without a metadata row, or rejected ones naming a known one, max per
+    /// minute. `None` falls back to the code-side default (10). Set to `0` to disable
     /// the per-minute bucket.
     #[serde(default)]
     pub ip_rate_per_minute: Option<u32>,
-    /// Per-IP rate limit on `GET /oauth2/authorize`, max requests per hour, in
-    /// parallel with the per-minute bucket. `None` falls back to 100. Set to
+    /// The same per-IP limit, max requests per hour, in parallel with the
+    /// per-minute bucket. `None` falls back to 100. Set to
     /// `0` to disable the per-hour bucket.
     #[serde(default)]
     pub ip_rate_per_hour: Option<u32>,
     /// Global (all-callers-share-one-bucket) limit on first sightings of a
     /// `client_id` at `/oauth2/authorize`, max per minute: requests for a
     /// client_id with no metadata row yet, which trigger a document fetch.
-    /// Known clients are limited per IP only. `None` falls back to 40. Set to
+    /// Known clients don't count here. `None` falls back to 40. Set to
     /// `0` to disable.
     #[serde(default)]
     pub global_rate_per_minute: Option<u32>,

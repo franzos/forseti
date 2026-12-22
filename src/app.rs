@@ -387,11 +387,7 @@ fn public_router(state: &AppState) -> anyhow::Result<Router> {
     let public_app = public_app
         .merge(crate::hydra_front::well_known_router(&state.cfg.hydra))
         .merge(crate::hydra_front::router(&state.cfg.hydra))
-        .merge(oauth::cimd_shim::router(
-            &state.cfg.oauth,
-            &state.cfg.proxy,
-            &state.cfg.hydra,
-        ));
+        .merge(oauth::cimd_shim::router(&state.cfg.oauth, &state.cfg.hydra));
     #[cfg(feature = "oauth-native")]
     let public_app = public_app.merge(crate::oauth_native::routes::router(&state.cfg));
     // SSO routes mount only when [saml] is configured; outside CSRF (Jackson's callback is a cross-site GET).
@@ -1002,7 +998,10 @@ pub(crate) async fn strict_frame_for_sensitive(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let sensitive = matches!(req.uri().path(), "/join/confirm" | "/oauth/consent");
+    let sensitive = matches!(
+        req.uri().path(),
+        "/join/confirm" | "/oauth/consent" | "/oauth/device" | "/oauth/device/cancel"
+    );
     let mut resp = next.run(req).await;
     let extra = resp.extensions().get::<ExtraFormAction>().cloned();
 

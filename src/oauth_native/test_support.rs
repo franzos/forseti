@@ -672,9 +672,14 @@ pub(super) async fn start_device(
     .unwrap()
 }
 
-/// Accepts `user_code` as typed: the request it started, by the device row's `flow_id`.
+/// Accepts `user_code` as typed, as the verification page does: the login handler's URL.
+pub(super) async fn accept_code(o: &NativeOAuth, user_code: &str) -> anyhow::Result<RedirectTo> {
+    Ok(super::device::accept_user_code(o, user_code).await?.1)
+}
+
+/// Accepts `user_code` as typed: the request it started.
 pub(super) async fn accept_device(o: &NativeOAuth, user_code: &str) -> anyhow::Result<Started> {
-    let r = o.accept_user_code_request("", user_code).await?;
+    let (id, r) = super::device::accept_user_code(o, user_code).await?;
     let prefix = format!("{}/oauth/login?login_challenge=", o.issuer);
     let challenge = url::Url::parse(&r.redirect_to)
         .unwrap()
@@ -683,20 +688,7 @@ pub(super) async fn accept_device(o: &NativeOAuth, user_code: &str) -> anyhow::R
         .map(|(_, v)| v.into_owned())
         .unwrap();
     assert!(r.redirect_to.starts_with(&prefix), "{}", r.redirect_to);
-    let normalized = super::device::normalize_user_code(user_code).unwrap();
-    let r: anyhow::Result<Option<String>> = async {
-        Ok(db_interact!(o.db, |c| {
-            crate::schema::oauth_device_codes::table
-                .filter(crate::schema::oauth_device_codes::user_code.eq(normalized))
-                .select(crate::schema::oauth_device_codes::flow_id)
-                .first(c)
-        })?)
-    }
-    .await;
-    Ok(Started {
-        id: r.unwrap().unwrap(),
-        challenge,
-    })
+    Ok(Started { id, challenge })
 }
 
 /// `(status, flow_id, expires_at)` of the device row of `device_code`.

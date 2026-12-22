@@ -193,12 +193,12 @@ async fn run_delete_saga(
             // observed the 401.
             let mut response = Redirect::to("/login?msg=account_deleted").into_response();
             let secure = state.cfg.self_.is_https();
-            if let Ok(hv) =
-                axum::http::HeaderValue::from_str(&state.identity.clear_session_cookie(secure))
-            {
-                response
-                    .headers_mut()
-                    .append(axum::http::header::SET_COOKIE, hv);
+            for cookie in state.identity.clear_session_cookie(secure) {
+                if let Ok(hv) = axum::http::HeaderValue::from_str(&cookie) {
+                    response
+                        .headers_mut()
+                        .append(axum::http::header::SET_COOKIE, hv);
+                }
             }
             if let Ok(hv) = axum::http::HeaderValue::from_str(&csrf::delete_csrf_cookie(secure)) {
                 response

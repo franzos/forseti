@@ -28,7 +28,9 @@ Changing your password asks for your current one first, except right after you r
 
 ## Connected apps and consent
 
-When an app asks to use your account, you'll see a consent screen listing what it wants access to. You can approve or decline. Sites that support it let you review and revoke previously connected apps from your account settings.
+When an app asks to use your account, you'll see a consent screen listing what it wants access to. It also says where you'll be sent back to: the app's web address, or an app on your own device. You can approve or decline.
+
+Some devices (a TV, a command-line tool) show you a short code instead of opening a browser. Open the address the device shows, check that the code on the "Connect a device" page matches the one on the device, and sign in. You're always asked to approve a device, even for an app you've approved before; continue only if you started that sign-in yourself. Sites that support it let you review and revoke previously connected apps from your account settings.
 
 ## Signing out
 

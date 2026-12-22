@@ -3073,6 +3073,38 @@ pub async fn device_stack_ready() -> bool {
     true
 }
 
+pub const DEVICE_CODE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+
+/// RFC 8628 3.1 device authorization request for a public client; the 3.2 response.
+pub async fn oauth_device_authorization(client_id: &str, scope: &str) -> Value {
+    let res = browser_client()
+        .post(format!("{}/oauth2/device/auth", oauth_public()))
+        .form(&[("client_id", client_id), ("scope", scope)])
+        .send()
+        .await
+        .expect("POST /oauth2/device/auth");
+    let status = res.status();
+    let body: Value = res.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "device authorization: {status} {body}");
+    body
+}
+
+/// One RFC 8628 3.4 token request for a public client: `(status, body)`.
+pub async fn oauth_device_token(client_id: &str, device_code: &str) -> (StatusCode, Value) {
+    let res = browser_client()
+        .post(format!("{}/oauth2/token", oauth_public()))
+        .form(&[
+            ("grant_type", DEVICE_CODE_GRANT),
+            ("device_code", device_code),
+            ("client_id", client_id),
+        ])
+        .send()
+        .await
+        .expect("POST /oauth2/token");
+    let status = res.status();
+    (status, res.json().await.unwrap_or(Value::Null))
+}
+
 /// Whether the `forseti-linux-pam` OAuth client `forseti posix-init-client`
 /// creates is present in Hydra. `make stack-up` / `seed-admin` don't provision
 /// it; prefer [`device_stack_ready`] over calling this directly.
