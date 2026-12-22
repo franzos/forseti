@@ -24,8 +24,12 @@ const MAX_DROPPED_LOGGED: usize = 5;
 const MAX_DROPPED_NAME_CHARS: usize = 64;
 /// Cap on scope entries kept on the Hydra row (existing entries survive first).
 const MAX_SCOPE_ENTRIES: usize = 256;
-/// Cap on non-document loopback redirect literals kept on the Hydra row (oldest evicted).
+/// Cap on non-document `localhost` redirect literals kept on the Hydra row (oldest evicted).
 const MAX_LOOPBACK_LITERALS: usize = 5;
+/// Document field caps; the redirect caps match the native backend's request-URI limits.
+const MAX_DOC_REDIRECT_URIS: usize = 20;
+const MAX_DOC_REDIRECT_URI_BYTES: usize = 512;
+pub(super) const MAX_CLIENT_NAME_CHARS: usize = 128;
 
 /// Rate-limit defaults for `GET /oauth2/authorize`, mirroring the DCR proxy's:
 /// per-IP 10/min + 100/hour, global 40/min + 400/hour (first sightings only).
@@ -88,6 +92,15 @@ impl CimdGlobalLimit {
 pub(crate) fn client_id_is_cimd(client_id: Option<&str>, allow_private: bool) -> bool {
     client_id
         .is_some_and(|c| c.starts_with("https://") || (allow_private && c.starts_with("http://")))
+}
+
+/// The host of a CIMD client_id URL: what its operator provably controls, so
+/// it labels the client ahead of the document's self-asserted `client_name`.
+pub(crate) fn cimd_host(client_id: &str) -> Option<String> {
+    url::Url::parse(client_id)
+        .ok()?
+        .host_str()
+        .map(str::to_string)
 }
 
 /// Resolve a CIMD client from the request's parameters: fetch and validate its
@@ -260,10 +273,11 @@ pub(crate) async fn resolve(
     }
 
     if !warm {
-        // Native matches loopback ports at authorize, so it stores no literal.
+        // Native matches loopback ports at authorize, Hydra only on IP literals.
         let loopback_literal = (cfg!(feature = "oauth-ory")
-            && matched == RedirectMatch::LoopbackPort)
-            .then_some(request_redirect_uri.as_str());
+            && matched == RedirectMatch::LoopbackPort
+            && is_localhost_http(&request_redirect_uri))
+        .then_some(request_redirect_uri.as_str());
         if let Err(reason) = upsert_client(
             state,
             &client_id,
@@ -398,7 +412,17 @@ pub(super) fn validate_doc(doc: &CimdDocument, client_id: &str) -> Result<(), St
     if doc.redirect_uris.is_empty() {
         return Err("redirect_uris must be a non-empty array of strings".to_string());
     }
+    if doc.redirect_uris.len() > MAX_DOC_REDIRECT_URIS {
+        return Err(format!(
+            "redirect_uris must list at most {MAX_DOC_REDIRECT_URIS} entries"
+        ));
+    }
     for u in &doc.redirect_uris {
+        if u.len() > MAX_DOC_REDIRECT_URI_BYTES {
+            return Err(format!(
+                "redirect_uri entry longer than {MAX_DOC_REDIRECT_URI_BYTES} bytes"
+            ));
+        }
         if !is_acceptable_redirect_entry(u) {
             return Err(format!(
                 "redirect_uri entry not https or loopback http: {u}"
@@ -420,6 +444,15 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")
 }
 
+fn is_localhost_http(uri: &str) -> bool {
+    url::Url::parse(uri).is_ok_and(|u| u.scheme() == "http" && u.host_str() == Some("localhost"))
+}
+
+fn is_ip_loopback_http(uri: &str) -> bool {
+    url::Url::parse(uri)
+        .is_ok_and(|u| u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "[::1]")))
+}
+
 fn is_acceptable_redirect_entry(uri: &str) -> bool {
     let Ok(u) = url::Url::parse(uri) else {
         return false;
@@ -434,15 +467,15 @@ fn is_acceptable_redirect_entry(uri: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RedirectMatch {
     Exact,
-    /// Matched a loopback document entry ignoring the port (RFC 8252 §7.3);
-    /// the literal must be upserted onto the Hydra row (Hydra only port-matches IP literals).
+    /// Matched a loopback document entry ignoring the port (RFC 8252 §7.3). On Ory a
+    /// `localhost` literal is upserted onto the Hydra row; Hydra port-matches only IP literals.
     LoopbackPort,
 }
 
-/// Whether the client row already lists `request_uri`. Native rows hold no loopback literals, so
-/// there a loopback port matches its row entry as it matches the document.
+/// Whether the client row already accepts `request_uri`: a loopback port matches its row entry
+/// on native, and an IP-literal one on Ory, where only `localhost` needs a stored literal.
 fn redirect_registered(request_uri: &str, row_uris: &[String]) -> bool {
-    if cfg!(feature = "oauth-native") {
+    if cfg!(feature = "oauth-native") || is_ip_loopback_http(request_uri) {
         match_redirect_uri(request_uri, row_uris).is_some()
     } else {
         row_uris.iter().any(|u| u == request_uri)
@@ -633,6 +666,15 @@ async fn discover_scopes<'r>(
     let Some(diff) = diff else {
         return filter;
     };
+    let undescribed = resource_registry::undescribed_scopes(&oauth.scope_descriptions, &diff.added);
+    if !undescribed.is_empty() {
+        tracing::warn!(
+            resource = %row.resource,
+            count = undescribed.len(),
+            names = ?scopes_for_log(&undescribed),
+            "cimd: registry scopes without a description; the consent screen shows their raw names"
+        );
+    }
     let _ = audit::log(
         &state.db,
         AuditEvent::new(action::RESOURCE_SCOPES_CHANGED)
@@ -678,16 +720,21 @@ struct ScopeFilter<'r> {
 impl<'r> ScopeFilter<'r> {
     /// The dropped names bounded for a log line; the input is unauthenticated.
     fn dropped_for_log(&self) -> Vec<&'r str> {
-        self.dropped
-            .iter()
-            .take(MAX_DROPPED_LOGGED)
-            .map(|s| {
-                s.char_indices()
-                    .nth(MAX_DROPPED_NAME_CHARS)
-                    .map_or(*s, |(i, _)| &s[..i])
-            })
-            .collect()
+        scopes_for_log(&self.dropped)
     }
+}
+
+/// Untrusted scope names bounded in count and length for a log line.
+pub(crate) fn scopes_for_log<'s>(names: &[&'s str]) -> Vec<&'s str> {
+    names
+        .iter()
+        .take(MAX_DROPPED_LOGGED)
+        .map(|s| {
+            s.char_indices()
+                .nth(MAX_DROPPED_NAME_CHARS)
+                .map_or(*s, |(i, _)| &s[..i])
+        })
+        .collect()
 }
 
 /// Whether every scope the request asks for is already on the Hydra row.
@@ -770,6 +817,27 @@ fn store_accepts_web_uri(_: &str) -> bool {
     true
 }
 
+/// The document URIs, then on Ory the `localhost` literals carried over from `existing` plus
+/// `literal`, oldest first and capped at [`MAX_LOOPBACK_LITERALS`].
+fn merged_redirect_uris(doc: &[String], existing: &[String], literal: Option<&str>) -> Vec<String> {
+    let mut uris = doc.to_vec();
+    if !cfg!(feature = "oauth-ory") {
+        return uris;
+    }
+    let mut extras: Vec<&str> = Vec::new();
+    for u in existing.iter().map(String::as_str).chain(literal) {
+        if is_localhost_http(u)
+            && match_redirect_uri(u, doc) == Some(RedirectMatch::LoopbackPort)
+            && !extras.contains(&u)
+        {
+            extras.push(u);
+        }
+    }
+    let skip = extras.len().saturating_sub(MAX_LOOPBACK_LITERALS);
+    uris.extend(extras[skip..].iter().map(|u| (*u).to_string()));
+    uris
+}
+
 async fn upsert_client(
     state: &AppState,
     client_id: &str,
@@ -778,26 +846,14 @@ async fn upsert_client(
     requested_scope: &str,
     loopback_literal: Option<&str>,
 ) -> anyhow::Result<()> {
-    let doc_uris = &doc.redirect_uris;
-
-    // Doc URIs first, then surviving non-doc loopback literals (oldest-first order preserved).
-    let mut extras: Vec<String> = existing
-        .as_ref()
-        .and_then(|c| c.redirect_uris.clone())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|u| cfg!(feature = "oauth-ory") && !doc_uris.contains(u))
-        .collect();
-    if let Some(lit) = loopback_literal
-        && !extras.iter().any(|e| e == lit)
-    {
-        extras.push(lit.to_string());
-    }
-    while extras.len() > MAX_LOOPBACK_LITERALS {
-        extras.remove(0);
-    }
-    let mut redirect_uris = doc_uris.clone();
-    redirect_uris.extend(extras);
+    let redirect_uris = merged_redirect_uris(
+        &doc.redirect_uris,
+        existing
+            .as_ref()
+            .and_then(|c| c.redirect_uris.as_deref())
+            .unwrap_or_default(),
+        loopback_literal,
+    );
 
     let (scope, truncated) = scope_union(
         existing.as_ref().and_then(|c| c.scope.as_deref()),
@@ -900,8 +956,9 @@ mod tests {
     }
 
     use super::{
-        CimdDocument, MAX_DROPPED_LOGGED, MAX_DROPPED_NAME_CHARS, MAX_SCOPE_ENTRIES, RedirectMatch,
-        ScopeAllowlist, host_policy_violation, is_acceptable_redirect_entry, match_redirect_uri,
+        CimdDocument, MAX_DROPPED_LOGGED, MAX_DROPPED_NAME_CHARS, MAX_LOOPBACK_LITERALS,
+        MAX_SCOPE_ENTRIES, RedirectMatch, ScopeAllowlist, host_policy_violation,
+        is_acceptable_redirect_entry, match_redirect_uri, merged_redirect_uris,
         redirect_registered, scope_ceiling_full, scope_union, scopes_already_on_row,
         supported_grant_types, validate_doc,
     };
@@ -994,6 +1051,20 @@ mod tests {
             match_redirect_uri("http://localhost/callback", &doc_uris),
             Some(RedirectMatch::Exact)
         );
+        let v6 = vec!["http://[::1]/callback".to_string()];
+        assert_eq!(
+            match_redirect_uri("http://[::1]:54321/callback", &v6),
+            Some(RedirectMatch::LoopbackPort)
+        );
+        assert_eq!(
+            match_redirect_uri("http://[::1]/callback", &v6),
+            Some(RedirectMatch::Exact)
+        );
+        assert_eq!(match_redirect_uri("http://[::1]:1/other", &v6), None);
+        assert_eq!(
+            match_redirect_uri("http://127.0.0.1:54321/callback", &v6),
+            None
+        );
         // The port exception never applies off-loopback or across paths.
         assert_eq!(
             match_redirect_uri("http://localhost:1/other", &doc_uris),
@@ -1009,19 +1080,102 @@ mod tests {
     }
 
     #[test]
-    fn a_loopback_port_counts_as_registered_only_on_native() {
+    fn redirect_uris_capped_at_20() {
+        let mut d = base_doc();
+        d.redirect_uris = (0..20)
+            .map(|i| format!("https://app.example/cb{i}"))
+            .collect();
+        assert!(validate_doc(&d, DOC_URL).is_ok());
+        d.redirect_uris.push("https://app.example/cb20".to_string());
+        let err = validate_doc(&d, DOC_URL).unwrap_err();
+        assert!(err.contains("at most 20"), "{err}");
+    }
+
+    #[test]
+    fn redirect_uri_entry_capped_at_512_bytes() {
+        let prefix = "https://app.example/";
+        let mut d = base_doc();
+        d.redirect_uris = vec![format!("{prefix}{}", "a".repeat(512 - prefix.len()))];
+        assert!(validate_doc(&d, DOC_URL).is_ok());
+        d.redirect_uris = vec![format!("{prefix}{}", "a".repeat(513 - prefix.len()))];
+        let err = validate_doc(&d, DOC_URL).unwrap_err();
+        assert!(err.contains("512 bytes"), "{err}");
+    }
+
+    #[test]
+    fn an_ip_loopback_port_counts_as_registered_and_localhost_only_on_native() {
         let row = vec![
             "http://127.0.0.1/callback".to_string(),
+            "http://[::1]/callback".to_string(),
+            "http://localhost/callback".to_string(),
             "https://app.example/cb".to_string(),
         ];
         assert!(redirect_registered("http://127.0.0.1/callback", &row));
         assert!(redirect_registered("https://app.example/cb", &row));
+        assert!(redirect_registered("http://127.0.0.1:43210/callback", &row));
+        assert!(redirect_registered("http://[::1]:43210/callback", &row));
         assert_eq!(
-            redirect_registered("http://127.0.0.1:43210/callback", &row),
+            redirect_registered("http://localhost:43210/callback", &row),
             cfg!(feature = "oauth-native")
         );
         assert!(!redirect_registered("https://app.example:8443/cb", &row));
         assert!(!redirect_registered("http://127.0.0.1:43210/other", &row));
+
+        let with_literal = vec!["http://localhost:43210/callback".to_string()];
+        assert!(redirect_registered(
+            "http://localhost:43210/callback",
+            &with_literal
+        ));
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn merged_redirect_uris_drops_stale_entries_and_ip_literals() {
+        let doc = strings(&["http://127.0.0.1/callback", "http://localhost/callback"]);
+        let existing = strings(&[
+            "http://127.0.0.1/callback",
+            "http://localhost/callback",
+            "https://removed.example/cb",
+            "http://localhost/old",
+            "http://localhost:5/old",
+            "http://127.0.0.1:43301/callback",
+            "http://localhost:43302/callback",
+        ]);
+        let merged = merged_redirect_uris(&doc, &existing, Some("http://localhost:43303/callback"));
+        let mut expected = doc.clone();
+        if cfg!(feature = "oauth-ory") {
+            expected.extend(strings(&[
+                "http://localhost:43302/callback",
+                "http://localhost:43303/callback",
+            ]));
+        }
+        assert_eq!(merged, expected);
+    }
+
+    #[test]
+    fn merged_redirect_uris_caps_localhost_literals_oldest_first() {
+        let doc = strings(&["http://localhost/callback"]);
+        let existing: Vec<String> = (1..=MAX_LOOPBACK_LITERALS)
+            .map(|p| format!("http://localhost:{p}/callback"))
+            .collect();
+        let merged = merged_redirect_uris(&doc, &existing, Some("http://localhost:99/callback"));
+        let mut expected = doc.clone();
+        if cfg!(feature = "oauth-ory") {
+            expected.extend(existing[1..].iter().cloned());
+            expected.push("http://localhost:99/callback".to_string());
+        }
+        assert_eq!(merged, expected);
+
+        // A literal already on the row is not duplicated and evicts nothing.
+        let again = merged_redirect_uris(&doc, &existing, Some("http://localhost:1/callback"));
+        let mut expected = doc;
+        if cfg!(feature = "oauth-ory") {
+            expected.extend(existing);
+        }
+        assert_eq!(again, expected);
     }
 
     // --- host policy --------------------------------------------------------

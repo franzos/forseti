@@ -210,10 +210,6 @@ impl GrantPath {
             GrantPath::Interactive { remember } => remember,
         }
     }
-
-    pub(crate) fn user_approved(self) -> bool {
-        matches!(self, GrantPath::Interactive { .. })
-    }
 }
 
 /// Projected device-authz response (RFC 8628 §3.2). All fields are

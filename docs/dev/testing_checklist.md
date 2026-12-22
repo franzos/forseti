@@ -155,6 +155,7 @@ Run these first. If any of them fail, stop and triage before touching the browse
 - [ ] List shows every OAuth2 client the user has consented to
 - [ ] Each row: client name, optional logo, scopes as chips with descriptions, "granted Nd ago" + tooltip with absolute timestamp
 - [ ] Verified vs unverified badge renders correctly
+- [ ] CIMD grant: the client_id host is the title with "Calls itself “<client_name>”" under it; the badge shows once an operator verifies the client
 - [ ] Revoke per-client → consent grant gone from Hydra (`hydra list oauth2-consent ...`)
 - [ ] Audit row: `oauth.consent.revoked` (or equivalent — verify in `/admin/audit`)
 - [ ] Empty state when no grants
@@ -241,10 +242,11 @@ These are the classic spec-violation bugs custom IdPs ship. Drive each via Chrom
 - [ ] Shim with a URL `client_id` (fixture doc, `allow_private_targets = true`) → Hydra client upserted, 302 into the flow; client lands in `oauth_client_metadata` as `source='cimd'`, `verification='unverified'`
 - [ ] Document `client_id` mismatch → 400 (plain page, no redirect)
 - [ ] Confidential doc (`token_endpoint_auth_method != "none"`) → 400
-- [ ] `redirect_uri` not matching the document → 400; loopback `localhost:{ephemeral}` matches a port-less doc entry and the literal is upserted (max 5, oldest evicted)
+- [ ] `redirect_uri` not matching the document → 400; loopback `localhost:{ephemeral}` matches a port-less doc entry and the literal is upserted (max 5, oldest evicted); `127.0.0.1:{ephemeral}` and `[::1]:{ephemeral}` match too, nothing is stored, and Hydra still sends the browser to login
+- [ ] A redirect URI removed from the document is gone from the Hydra row after the next cold upsert
 - [ ] `client_id` colliding with an existing admin-created client → 400, Hydra row untouched
-- [ ] Warm path: second flow with unchanged doc + known redirect_uri makes no Hydra admin write
-- [ ] Consent for a CIMD client always renders (no remembered-consent skip) and shows the client_id host as the primary identity, no verified checkmark
+- [ ] Warm path: second flow with unchanged doc + known redirect_uri (or another `127.0.0.1` port) makes no Hydra admin write
+- [ ] Consent for a CIMD client always renders (no remembered-consent skip, no "remember my decision") and shows the client_id host as the primary identity; unverified → caution banner, after an operator's Verify → "Reviewed by your administrator" checkmark and no banner, host still primary
 - [ ] CIMD client's self-written Hydra `audience` never grants (registry rows only)
 - [ ] Rate limit: 11th shim request in a minute from one IP → 429 with a clean error body
 - [ ] Audit rows: `oauth.client.cimd_seen` / `oauth.client.cimd_rejected`
@@ -346,6 +348,7 @@ All admin pages require AAL2 + Forseti-admin allowlist or org ownership.
 - [ ] **Back-channel + front-channel logout URIs** can be set on create and edit; values persist; `hydra get client ...` reflects them
 - [ ] Rotate OAuth secret → secret revealed once → old secret rejected by Hydra
 - [ ] Verify / Unverify toggle → consent screen badge flips
+- [ ] Verify / Unverify of a CIMD client with `?org=default` → admin error page "Only a Forseti operator can verify or unverify a CIMD client", verification unchanged; without `?org` it goes through
 - [ ] Delete with confirm → row gone, `oauth_client_metadata` cascade clean
 - [ ] CSRF on all destructive POSTs
 - [ ] Audit rows: `oauth.client.created`, `.updated`, `.deleted`, `.secret_rotated`, `.verified`, `.unverified`

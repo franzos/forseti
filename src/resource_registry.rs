@@ -320,6 +320,21 @@ pub struct ScopeDiff {
     pub removed: Vec<String>,
 }
 
+/// `added` scopes with neither an `[oauth].scope_descriptions` entry nor a built-in description.
+pub fn undescribed_scopes<'a>(
+    scope_descriptions: &std::collections::HashMap<String, String>,
+    added: &'a [String],
+) -> Vec<&'a str> {
+    added
+        .iter()
+        .map(String::as_str)
+        .filter(|s| {
+            !scope_descriptions.contains_key(*s)
+                && crate::oauth::default_scope_description(s).is_none()
+        })
+        .collect()
+}
+
 fn resource_host(resource: &str) -> Option<String> {
     url::Url::parse(resource)
         .ok()?
@@ -710,6 +725,15 @@ pub async fn delete(db: &DbPool, id: i64) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undescribed_scopes_skips_operator_described_and_built_in() {
+        let descriptions =
+            std::collections::HashMap::from([("app:read".to_string(), "Read".to_string())]);
+        let added = ["app:read", "email", "app:write"].map(String::from);
+        assert_eq!(undescribed_scopes(&descriptions, &added), ["app:write"]);
+        assert!(undescribed_scopes(&descriptions, &[]).is_empty());
+    }
 
     fn new_resource(resource: &str) -> NewResource {
         NewResource {

@@ -36,6 +36,8 @@ pub(crate) struct AuthorizedAppView {
     pub(crate) granted_at: String,
     pub(crate) granted_at_pretty: String,
     pub(crate) verified: bool,
+    /// A CIMD client's self-asserted document name, shown under its host.
+    pub(crate) cimd_client_name: String,
 }
 
 #[derive(Template)]
@@ -85,22 +87,11 @@ pub(crate) async fn settings_authorized_apps(
     };
 
     let mut apps = collapse_sessions_to_apps(&state, &locale, sessions);
-    // Trust comes from Forseti's own metadata table, never from Hydra's
-    // `metadata`: RFC 7592's PUT lets the registration-access-token holder
-    // rewrite that, so a client could stamp itself verified. Only an operator
-    // (`source = admin`) counts.
     let client_ids: Vec<String> = apps.iter().map(|a| a.client_id.clone()).collect();
-    let vouched: std::collections::HashSet<String> =
-        crate::oauth_client_metadata::get_many(&state.db, &client_ids)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(crate::oauth_client_metadata::Row::is_admin_vouched)
-            .map(|row| row.client_id)
-            .collect();
-    for app in &mut apps {
-        app.verified = vouched.contains(&app.client_id);
-    }
+    let rows = crate::oauth_client_metadata::get_many(&state.db, &client_ids)
+        .await
+        .unwrap_or_default();
+    apply_metadata(&mut apps, &rows);
 
     let (flash_msg, clear_flash) = state.take_flash(&headers, "/settings/authorized-apps");
     let body = render(&SettingsAuthorizedAppsTemplate {
@@ -110,6 +101,30 @@ pub(crate) async fn settings_authorized_apps(
         referrer_banner: banner.0,
     });
     flash::attach_set_cookie(body, clear_flash)
+}
+
+/// Overlay Forseti's metadata rows: the badge, and for a CIMD client the
+/// client_id host as the title with the document's name demoted under it.
+/// Trust comes from this table, never Hydra's `metadata`, which an RFC 7592
+/// PUT can rewrite.
+fn apply_metadata(apps: &mut [AuthorizedAppView], rows: &[crate::oauth_client_metadata::Row]) {
+    for app in apps {
+        let Some(row) = rows.iter().find(|r| r.client_id == app.client_id) else {
+            continue;
+        };
+        app.verified = row.is_admin_vouched() || row.is_reviewed_cimd();
+        if row.source != crate::oauth_client_metadata::source::CIMD {
+            continue;
+        }
+        let Some(host) = crate::oauth::cimd::cimd_host(&app.client_id) else {
+            continue;
+        };
+        let name = std::mem::replace(&mut app.client_name, host);
+        // `client_name` falls back to the client_id when the document has none.
+        if name != app.client_id {
+            app.cimd_client_name = name;
+        }
+    }
 }
 
 /// Fold Hydra's per-session rows into one row per `client_id`, keeping the
@@ -152,9 +167,6 @@ fn collapse_sessions_to_apps(
             .as_deref()
             .and_then(|u| crate::web::safe_external_uri(u, allow_private))
             .unwrap_or_default();
-        // Placeholder; the caller replaces it from Forseti's metadata table,
-        // which is the only trustworthy source (see `authorized_apps_show`).
-        let verified = false;
 
         let granted_at = s.handled_at.clone().unwrap_or_default();
         let granted_scopes = s.grant_scope.clone().unwrap_or_default();
@@ -170,7 +182,8 @@ fn collapse_sessions_to_apps(
                 claims: Vec::new(),
                 granted_at: granted_at.clone(),
                 granted_at_pretty: humanise_timestamp(locale, &granted_at),
-                verified,
+                verified: false,
+                cimd_client_name: String::new(),
             });
         if !granted_at.is_empty() && granted_at.as_str() > entry.granted_at.as_str() {
             entry.granted_at_pretty = humanise_timestamp(locale, &granted_at);
@@ -252,6 +265,7 @@ pub(crate) async fn settings_authorized_apps_revoke(
 mod tests {
     use crate::backend::oauth::{ConsentRequest, ConsentSession, OAuthClient};
     use crate::oauth::claims_request::ClaimNames;
+    use crate::oauth_client_metadata::{Row, source, verification};
     use crate::state::AppState;
 
     const CHIP: &str = "font-label-sm text-label-sm bg-surface-container border border-outline-variant rounded-full px-2.5 py-0.5 text-on-surface-variant";
@@ -286,16 +300,20 @@ mod tests {
             crate::backend::build_identity(&cfg, &db, &crate::secrets::Secrets::single(&secret));
         let state = AppState::for_test(cfg, db, identity, &secret);
         let locale = crate::locale::default_locale();
+        render(super::collapse_sessions_to_apps(&state, &locale, sessions))
+    }
+
+    fn render(apps: Vec<super::AuthorizedAppView>) -> String {
         let chrome = crate::page_chrome::PageChrome::from_brand_with_admin(
-            state.cfg.brand.clone(),
+            crate::config::AppConfig::test_fixture().brand,
             String::new(),
             "csrf".to_string(),
             false,
-            locale.clone(),
+            crate::locale::default_locale(),
         );
         let page = super::SettingsAuthorizedAppsTemplate {
             chrome,
-            apps: super::collapse_sessions_to_apps(&state, &locale, sessions),
+            apps,
             flash: String::new(),
             referrer_banner: None,
         };
@@ -356,5 +374,126 @@ mod tests {
         }
         list.push("                    </ul>".to_string());
         assert!(with.contains(&list.join("\n")), "{with}");
+    }
+
+    fn app(client_id: &str, client_name: &str) -> super::AuthorizedAppView {
+        super::AuthorizedAppView {
+            client_id: client_id.to_string(),
+            client_name: client_name.to_string(),
+            client_uri: String::new(),
+            logo_uri: String::new(),
+            scopes: Vec::new(),
+            claims: Vec::new(),
+            granted_at: String::new(),
+            granted_at_pretty: String::new(),
+            verified: false,
+            cimd_client_name: String::new(),
+        }
+    }
+
+    fn row(client_id: &str, src: &str, verified: bool) -> Row {
+        Row {
+            client_id: client_id.to_string(),
+            verification: if verified {
+                verification::VERIFIED
+            } else {
+                verification::UNVERIFIED
+            }
+            .to_string(),
+            verified_by: None,
+            verified_at: None,
+            verification_revoked_by: None,
+            verification_revoked_at: None,
+            source: src.to_string(),
+            dcr_iat_id: None,
+            dcr_registered_at: None,
+            created_at: String::new(),
+            audience: None,
+            resource_url: None,
+            org_id: crate::orgs::DEFAULT_ORG_ID.to_string(),
+            template_slug: None,
+            cimd_doc_hash: None,
+        }
+    }
+
+    /// `(client_name, cimd_client_name, verified)` of each app after the overlay.
+    fn overlay(apps: Vec<super::AuthorizedAppView>, rows: &[Row]) -> Vec<(String, String, bool)> {
+        let mut apps = apps;
+        super::apply_metadata(&mut apps, rows);
+        apps.into_iter()
+            .map(|a| (a.client_name, a.cimd_client_name, a.verified))
+            .collect()
+    }
+
+    #[test]
+    fn a_cimd_row_is_titled_by_its_host_and_badged_only_when_reviewed() {
+        let cimd = "https://mcp.example.com/oauth/client.json";
+        let t = |name: &str, doc: &str, verified| (name.to_string(), doc.to_string(), verified);
+
+        assert_eq!(
+            overlay(
+                vec![app(cimd, "Doc Name")],
+                &[row(cimd, source::CIMD, false)]
+            ),
+            [t("mcp.example.com", "Doc Name", false)]
+        );
+        assert_eq!(
+            overlay(
+                vec![app(cimd, "Doc Name")],
+                &[row(cimd, source::CIMD, true)]
+            ),
+            [t("mcp.example.com", "Doc Name", true)]
+        );
+        // No document name: Hydra's client_name fell back to the client_id.
+        assert_eq!(
+            overlay(vec![app(cimd, cimd)], &[row(cimd, source::CIMD, false)]),
+            [t("mcp.example.com", "", false)]
+        );
+        // A client_id without a host keeps the regular rendering.
+        assert_eq!(
+            overlay(
+                vec![app("urn:x", "Doc Name")],
+                &[row("urn:x", source::CIMD, true)]
+            ),
+            [t("Doc Name", "", true)]
+        );
+    }
+
+    #[test]
+    fn non_cimd_and_rowless_apps_keep_their_name() {
+        let t = |verified| ("App".to_string(), String::new(), verified);
+        for (src, verified, want) in [
+            (source::ADMIN, true, true),
+            (source::ADMIN, false, false),
+            (source::ORG, true, false),
+            (source::DCR, true, false),
+        ] {
+            assert_eq!(
+                overlay(
+                    vec![app("https://a.example/c", "App")],
+                    &[row("https://a.example/c", src, verified)]
+                ),
+                [t(want)],
+                "{src} verified={verified}"
+            );
+        }
+        assert_eq!(
+            overlay(vec![app("https://a.example/c", "App")], &[]),
+            [t(false)]
+        );
+    }
+
+    #[test]
+    fn the_page_shows_a_cimd_document_name_under_the_host() {
+        let mut cimd = app("https://mcp.example.com/c.json", "mcp.example.com");
+        cimd.cimd_client_name = "Doc Name".to_string();
+        let html = render(vec![cimd, app("plain", "Plain App")]);
+        assert!(html.contains("<bdi>mcp.example.com</bdi>"), "{html}");
+        assert!(
+            html.contains("Calls itself “Doc Name”. The name is self-reported and not verified."),
+            "{html}"
+        );
+        assert!(!html.contains("consent-cimd-self-asserted-name"), "{html}");
+        assert_eq!(html.matches("Calls itself").count(), 1, "{html}");
     }
 }

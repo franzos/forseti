@@ -84,6 +84,12 @@
                     {% endif %}
                   </div>
 
+                  {% if !app.cimd_client_name.is_empty() %}
+                    <p class="font-body-sm text-body-sm text-on-surface-variant">
+                      {{ chrome.tv1("consent-cimd-self-asserted-name", "name", &app.cimd_client_name) }}
+                    </p>
+                  {% endif %}
+
                   {% if !app.client_uri.is_empty() %}
                     <a href="{{ app.client_uri }}"
                        target="_blank"

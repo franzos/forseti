@@ -76,8 +76,9 @@ struct ConsentTemplate {
     challenge: String,
     scopes: Vec<ConsentScopeView>,
     /// True only when a Forseti OPERATOR vouched for the client
-    /// (`source = admin`, verification on). Drives the "Reviewed by your
-    /// administrator" checkmark. A missing metadata row is not trusted.
+    /// (`source = admin`) or reviewed its CIMD row, verification on. Drives
+    /// the "Reviewed by your administrator" checkmark only, never the policy.
+    /// A missing metadata row is not trusted.
     verified: bool,
     /// The owning org vouched for it, but no operator did. Renders a distinct,
     /// weaker label instead of the admin checkmark, and never auto-grants.
@@ -98,7 +99,6 @@ struct ConsentTemplate {
     /// The client_id URL's host for a `source='cimd'` client — the primary
     /// identity (`client_name` then carries it too). Empty for non-CIMD
     /// clients or when the client_id fails URL parse; both render as before.
-    /// Also suppresses the verification badge, which never applies to CIMD.
     cimd_host: String,
     /// Show "remember my decision": only where a remembered consent is
     /// honoured (operator- or org-vouched, non-CIMD clients).
@@ -166,27 +166,29 @@ pub(crate) async fn oauth_consent(
     // unverified client shows the caution banner on every consent, so neither
     // Hydra `skip` nor client-side `skip_consent` may bypass it. Only an
     // operator's word (`source = admin`) counts as verified; an org owner's
-    // gets a weaker label, and a missing row is not trusted at all.
+    // gets a weaker label, and a missing row is not trusted at all. A
+    // reviewed CIMD row only changes what the page shows.
     let client_id_lookup = req
         .client
         .as_ref()
         .and_then(|c| c.client_id.as_deref())
         .unwrap_or_default();
-    let (verified, org_vouched, is_cimd) = if client_id_lookup.is_empty() {
-        (false, false, false)
+    let (admin_vouched, org_vouched, is_cimd, reviewed_cimd) = if client_id_lookup.is_empty() {
+        (false, false, false, false)
     } else {
         match oauth_client_metadata::get(&state.db, client_id_lookup).await {
             Ok(Some(row)) => (
                 row.is_admin_vouched(),
                 row.is_org_vouched(),
                 row.source == oauth_client_metadata::source::CIMD,
+                row.is_reviewed_cimd(),
             ),
             // A client Hydra knows but Forseti has no row for is NOT trusted.
             // Hydra's `/oauth2/register` is publicly routed in this
             // deployment, so "no row" includes "registered itself a minute
             // ago". Existing operator clients are stamped by the one-shot
             // `reconcile-client-metadata` verb before this ships.
-            Ok(None) => (false, false, false),
+            Ok(None) => (false, false, false, false),
             Err(e) => {
                 // Fail closed: a DB blip must not silently auto-grant a
                 // DCR-registered client that hasn't been admin-reviewed.
@@ -201,7 +203,7 @@ pub(crate) async fn oauth_consent(
                     .severity(severity::WARNING)
                     .failed(e.to_string());
                 let _ = audit::log(&state.db, ev).await;
-                (false, false, false)
+                (false, false, false, false)
             }
         }
     };
@@ -218,7 +220,7 @@ pub(crate) async fn oauth_consent(
     } = consent_policy(
         is_pam_client,
         is_cimd,
-        verified,
+        admin_vouched,
         org_vouched,
         hydra_skip,
         client_skip_consent,
@@ -276,15 +278,9 @@ pub(crate) async fn oauth_consent(
         .client
         .as_ref()
         .and_then(|c| c.client_name.clone().filter(|n| !n.is_empty()));
-    // CIMD identity: the client_id is a URL whose host is what its operator
-    // provably controls, so the host renders primary and the document's
-    // self-asserted client_name is demoted to a secondary line. A parse
-    // failure falls back to the regular rendering.
+    // A parse failure falls back to the regular rendering.
     let cimd_host = if is_cimd {
-        url::Url::parse(client_id_lookup)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
-            .unwrap_or_default()
+        crate::oauth::cimd::cimd_host(client_id_lookup).unwrap_or_default()
     } else {
         String::new()
     };
@@ -440,7 +436,7 @@ pub(crate) async fn oauth_consent(
         subject_email,
         challenge,
         scopes,
-        verified,
+        verified: admin_vouched || reviewed_cimd,
         org_vouched,
         client_id: client_id_lookup.to_string(),
         has_logo,
@@ -1048,44 +1044,6 @@ async fn resolve_consent_audience(
     )
 }
 
-/// Of the audiences this consent granted, the ones it is allowed to write
-/// back onto the client's Hydra record.
-///
-/// The write-back exists so a later refresh grant still carries the audience.
-/// But healing a value the client never registered turns an allow-list hit
-/// into a permanent property of the client — and for an operator-created
-/// client that record IS policy on the next consent
-/// ([`ClientAudience::policy`]), so a single `resource=` would quietly widen
-/// what the client may ask for forever.
-///
-/// So: only what the client already carries in its registered audience, or
-/// asked for through Hydra's own `audience=` carrier, is healed. A value that
-/// arrived solely as an RFC 8707 `resource=` and passed only on the registry
-/// is granted for this token and not written down.
-fn heal_eligible_audience(
-    granted: &[String],
-    requested_audience: &[String],
-    registered_policy: &[String],
-) -> Vec<String> {
-    // Verbatim first: an audience is an opaque identifier and need not be a
-    // URI. Canonical comparison is the fallback, so a resource still matches
-    // its own request across a trailing slash or fragment.
-    let matches = |candidates: &[String], value: &str| {
-        let value_canonical = crate::oauth::canonical_resource(value);
-        candidates.iter().any(|c| {
-            let c = c.trim();
-            c == value
-                || (value_canonical.is_some()
-                    && crate::oauth::canonical_resource(c) == value_canonical)
-        })
-    };
-    granted
-        .iter()
-        .filter(|g| matches(requested_audience, g) || matches(registered_policy, g))
-        .cloned()
-        .collect()
-}
-
 /// One read of the client's Hydra `audience`, split by what a caller may do
 /// with it. The two are not interchangeable: only `policy` may grant, only
 /// `on_record` may dedup.
@@ -1404,7 +1362,6 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
         claims,
         granted_claims,
     } = grant;
-    let user_approved = path.user_approved();
     let client_audience =
         client_audience_if_requested(state, client_id, &requested_audience, request_url).await;
     let grant_audience = resolve_consent_audience(
@@ -1416,33 +1373,12 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
     )
     .await;
     let grant_scope = downscope_for_audience(state, client_id, grant_scope, &grant_audience).await;
-    // On the interactive path the user was shown the resolved audience and
-    // approved it, so healing it is recording a decision a human made — and
-    // the refresh grant needs it on the record or it fails. On the auto-grant
-    // path nobody saw anything, so a `resource=` the client never registered
-    // is honoured for that token only and not written down.
-    let healable = if user_approved {
-        grant_audience.clone()
-    } else {
-        heal_eligible_audience(
-            &grant_audience,
-            &requested_audience,
-            &client_audience.policy,
-        )
-    };
-    if grant_audience.len() != healable.len() {
-        tracing::info!(
-            client_id,
-            granted = grant_audience.len(),
-            healed = healable.len(),
-            "consent: auto-granted a registry-allowed resource for this token only, not writing it onto the client",
-        );
-    }
+    // Hydra refuses a refresh whose granted audience is not on the client.
     if !client_id.is_empty()
-        && !healable.is_empty()
+        && !grant_audience.is_empty()
         && let Err(e) = state
             .oauth
-            .add_client_audiences(client_id, &client_audience.on_record, &healable)
+            .add_client_audiences(client_id, &client_audience.on_record, &grant_audience)
             .await
     {
         tracing::error!(
@@ -2016,14 +1952,12 @@ fn build_id_token_claims(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn grant_path_derives_remember_and_approval() {
+    fn grant_path_derives_remember() {
         use super::GrantPath;
         assert!(GrantPath::Auto.remember());
-        assert!(!GrantPath::Auto.user_approved());
         for remember in [true, false] {
             let path = GrantPath::Interactive { remember };
             assert_eq!(path.remember(), remember);
-            assert!(path.user_approved());
         }
     }
 
@@ -2075,6 +2009,14 @@ mod tests {
 
     /// The consent page for `openid email` plus `extra` rows.
     fn consent_html(extra: &crate::oauth::claims_request::ClaimNames) -> String {
+        consent_html_for(extra, "")
+    }
+
+    /// [`consent_html`] for a verified client, CIMD-rendered when `cimd_host` is set.
+    fn consent_html_for(
+        extra: &crate::oauth::claims_request::ClaimNames,
+        cimd_host: &str,
+    ) -> String {
         let chrome = crate::page_chrome::PageChrome::from_brand_with_admin(
             crate::config::AppConfig::test_fixture().brand,
             String::new(),
@@ -2114,11 +2056,21 @@ mod tests {
             client_id: "c".to_string(),
             has_logo: false,
             known_accounts: Vec::new(),
-            cimd_host: String::new(),
+            cimd_host: cimd_host.to_string(),
             can_remember: true,
             cimd_client_name: String::new(),
         };
         askama::Template::render(&page).unwrap()
+    }
+
+    #[test]
+    fn a_reviewed_cimd_client_wears_the_badge_without_the_warning() {
+        let page = consent_html_for(&Default::default(), "app.example.com");
+        assert!(page.contains("Reviewed by your administrator"), "{page}");
+        assert!(
+            !page.contains("This application has not been reviewed by an administrator."),
+            "{page}"
+        );
     }
 
     #[test]
@@ -3530,70 +3482,5 @@ mod tests {
             serde_json::json!({"email": "x@example.com", "email_verified": true})
         );
         assert!(super::claims_for_scope(m, ["openid"]).is_empty());
-    }
-}
-
-#[cfg(test)]
-mod audience_heal_tests {
-    use super::heal_eligible_audience;
-
-    fn v(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn a_registry_only_resource_is_granted_but_not_written_back() {
-        // The finding: an RFC 8707 `resource=` that passed only on the enabled
-        // registry used to be healed onto the client record, and for an
-        // operator-created client that record is policy on the next consent —
-        // so one request permanently widened what the client could ask for.
-        let granted = v(&["https://api.example.com"]);
-        assert!(
-            heal_eligible_audience(&granted, &[], &[]).is_empty(),
-            "a registry-only resource must not be written onto the client"
-        );
-    }
-
-    #[test]
-    fn an_audience_the_client_registered_is_still_healed() {
-        let granted = v(&["https://api.example.com"]);
-        let policy = v(&["https://api.example.com"]);
-        assert_eq!(
-            heal_eligible_audience(&granted, &[], &policy),
-            granted,
-            "a registered audience must still be healed, or refresh grants break"
-        );
-    }
-
-    #[test]
-    fn hydras_own_audience_carrier_is_still_healed() {
-        // `audience=` is Hydra's non-standard form parameter; healing those is
-        // the behaviour that makes the refresh grant work, and it is not the
-        // carrier the finding is about.
-        let granted = v(&["stackpit-web"]);
-        let requested = v(&["stackpit-web"]);
-        assert_eq!(heal_eligible_audience(&granted, &requested, &[]), granted);
-    }
-
-    #[test]
-    fn heal_matches_across_canonicalisation() {
-        // `resolve_granted_audience` may hand back the canonical form of what
-        // was requested; the heal filter must still recognise it.
-        let granted = v(&["https://api.example.com"]);
-        let requested = v(&["https://api.example.com/#frag"]);
-        assert_eq!(heal_eligible_audience(&granted, &requested, &[]), granted);
-    }
-
-    #[test]
-    fn a_mixed_request_heals_only_the_registered_half() {
-        let granted = v(&[
-            "https://registered.example.com",
-            "https://registry-only.example.com",
-        ]);
-        let policy = v(&["https://registered.example.com"]);
-        assert_eq!(
-            heal_eligible_audience(&granted, &[], &policy),
-            v(&["https://registered.example.com"])
-        );
     }
 }

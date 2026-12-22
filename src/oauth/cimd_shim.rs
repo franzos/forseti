@@ -181,7 +181,14 @@ fn redirect_post_to_hydra(hydra_cfg: &HydraConfig, body: &[u8]) -> Response {
     let Ok(form) = std::str::from_utf8(body) else {
         return (StatusCode::BAD_REQUEST, "authorize: malformed form body").into_response();
     };
-    redirect_with_query(hydra_cfg, form, StatusCode::SEE_OTHER)
+    redirect_with_query(hydra_cfg, &post_query(form), StatusCode::SEE_OTHER)
+}
+
+/// The POSTed form re-encoded as a query, so a raw `#` in a value stays in it.
+fn post_query(form: &str) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(url::form_urlencoded::parse(form.as_bytes()))
+        .finish()
 }
 
 fn redirect_with_query(hydra_cfg: &HydraConfig, raw_query: &str, status: StatusCode) -> Response {
@@ -235,6 +242,14 @@ mod tests {
                 ("prompt".to_string(), "registration".to_string()),
                 ("state".to_string(), "s t".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn post_query_reencodes_and_keeps_order_and_duplicates() {
+        assert_eq!(
+            super::post_query("state=a#b&state=c&scope=openid+email"),
+            "state=a%23b&state=c&scope=openid+email"
         );
     }
 }

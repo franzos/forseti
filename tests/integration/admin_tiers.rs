@@ -435,6 +435,73 @@ async fn verifying_a_rowless_client_from_an_org_scope_stamps_source_org() {
     delete_client_metadata(&client_id);
 }
 
+/// The consent badge credits a CIMD review to "your administrator", so an
+/// org scope (even the Default org's) may not verify or unverify a CIMD row.
+#[tokio::test]
+async fn verifying_a_cimd_client_from_an_org_scope_is_refused() {
+    assert!(portal_reachable().await);
+    let admin = try_admin_signed_in_client()
+        .await
+        .expect("FORSETI_ADMIN_TEST_* must be set");
+    let creds = admin_test_credentials().expect("admin creds");
+    let admin_id = identity_id_by_email(&creds.email)
+        .await
+        .expect("seeded admin identity");
+    set_org_member_role("default", &admin_id, "owner");
+
+    let (client_id, _secret, _redirect) = oauth_create_test_client(&["openid"]).await;
+    set_client_metadata_owner(&client_id, "cimd", "default");
+    let state = || {
+        read_client_metadata_row(&client_id).map(|(verification, source, _)| (verification, source))
+    };
+    let unverified = Some(("unverified".to_string(), "cimd".to_string()));
+
+    let post = |path: &str| {
+        let admin = admin.clone();
+        let client_id = client_id.clone();
+        let path = path.to_string();
+        async move {
+            let body = admin
+                .get(format!("{PORTAL}/admin/clients/{client_id}?org=default"))
+                .send()
+                .await
+                .expect("GET client show")
+                .text()
+                .await
+                .expect("show body");
+            let csrf = extract_form_csrf(&body).expect("_csrf on client show");
+            admin
+                .post(format!("{PORTAL}/admin/clients/{client_id}/{path}"))
+                .form(&[("_csrf", csrf.as_str()), ("confirm", "yes")])
+                .send()
+                .await
+                .expect("POST verification")
+                .text()
+                .await
+                .expect("verification body")
+        }
+    };
+
+    let body = post("verify?org=default").await;
+    assert!(body.contains("Only a Forseti operator"), "{body}");
+    assert_eq!(state(), unverified, "an org-scope verify must not land");
+
+    mark_cimd_client_verified(&client_id);
+    let body = post("unverify?org=default").await;
+    assert!(body.contains("Only a Forseti operator"), "{body}");
+    assert_eq!(
+        state(),
+        Some(("verified".to_string(), "cimd".to_string())),
+        "an org-scope unverify must not land"
+    );
+
+    post("unverify").await;
+    assert_eq!(state(), unverified, "the operator scope unverifies");
+
+    oauth_delete_client(&client_id).await;
+    delete_client_metadata(&client_id);
+}
+
 /// The Forseti operator keeps the capability the org owner just lost.
 #[tokio::test]
 async fn forseti_admin_client_may_still_skip_consent() {

@@ -89,6 +89,28 @@ async fn set_verification(
     verify_now: bool,
     scope: &AdminScope,
 ) -> Response {
+    // The consent badge credits the review to "your administrator", so only an operator may set it on a CIMD row.
+    if matches!(scope, AdminScope::Org { .. }) {
+        match oauth_client_metadata::get(&state.db, id).await {
+            Ok(Some(row)) if row.source == oauth_client_metadata::source::CIMD => {
+                return render_admin_error(
+                    state,
+                    "Verification unchanged",
+                    "Only a Forseti operator can verify or unverify a CIMD client. Open it from /admin/clients without an organization.",
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!(error = ?e, id, "admin: verify source lookup failed");
+                return render_admin_error(
+                    state,
+                    "Verification update failed",
+                    &format!("Could not update client verification: {e}"),
+                );
+            }
+        }
+    }
+
     // Best-effort client_name lookup for the audit row. Don't fail the
     // verification if Hydra is temporarily unreachable — the trust
     // state lives Forseti-side now, and the audit row's `target_id`

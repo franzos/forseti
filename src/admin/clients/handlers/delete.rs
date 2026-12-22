@@ -51,6 +51,9 @@ pub async fn delete(
                 tracing::warn!(error = ?e, id, "admin: client logo cleanup after delete failed");
             }
             state.logo_cache.remove(&crate::logo_cache::client_key(&id));
+            if let Err(e) = crate::oauth_client_metadata::delete(&state.db, &id).await {
+                tracing::warn!(error = ?e, id, "admin: client metadata cleanup after delete failed");
+            }
             let _ = audit::log(
                 &state.db,
                 ctx.audit_event(action::ADMIN_CLIENT_DELETED, &actx)

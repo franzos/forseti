@@ -562,4 +562,38 @@ mod tests {
         let c = client_with(vec!["not a url", "https://bank.app/oauth/callback"], None);
         assert!(client_origin_matches(&c, "https://bank.app/account"));
     }
+
+    #[tokio::test]
+    async fn a_reviewed_cimd_client_is_not_vouched_for_handoff() {
+        use crate::oauth_client_metadata as ocm;
+        let cfg = crate::config::AppConfig::test_fixture();
+        let secret = [0x42; 32];
+        let db = crate::db::test_pool().await;
+        let identity =
+            crate::backend::build_identity(&cfg, &db, &crate::secrets::Secrets::single(&secret));
+        let state = AppState::for_test(cfg, db, identity, &secret);
+        let cimd = "https://app.example.com/client.json";
+        ocm::insert_or_get_cimd(&state.db, cimd, chrono::Utc::now())
+            .await
+            .expect("insert cimd");
+        ocm::mark_verified(&state.db, cimd, "op@example.com", ocm::source::ADMIN)
+            .await
+            .expect("verify cimd");
+        ocm::insert_form_created(
+            &state.db,
+            "admin-app",
+            "op@example.com",
+            crate::orgs::DEFAULT_ORG_ID,
+            None,
+            ocm::source::ADMIN,
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("insert admin");
+
+        let row = ocm::get(&state.db, cimd).await.expect("get").expect("row");
+        assert!(row.is_reviewed_cimd());
+        assert!(!referrer_is_vouched(&state, cimd).await);
+        assert!(referrer_is_vouched(&state, "admin-app").await);
+    }
 }

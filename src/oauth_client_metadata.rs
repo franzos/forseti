@@ -107,6 +107,12 @@ impl Row {
     pub fn is_org_vouched(&self) -> bool {
         self.source == source::ORG && self.is_verified()
     }
+
+    /// True when an operator reviewed this self-registered CIMD client.
+    /// Display only: the consent badge, never auto-grant, remember or handoff.
+    pub fn is_reviewed_cimd(&self) -> bool {
+        self.source == source::CIMD && self.is_verified()
+    }
 }
 
 #[derive(Insertable)]
@@ -138,6 +144,17 @@ pub async fn get(db: &DbPool, client_id: &str) -> anyhow::Result<Option<Row>> {
             .optional()
     })?;
     Ok(row)
+}
+
+/// Delete the row for `client_id`. A missing row is Ok.
+pub async fn delete(db: &DbPool, client_id: &str) -> anyhow::Result<()> {
+    let id = client_id.to_string();
+    db_interact!(db, |conn| {
+        diesel::delete(ocm::table.filter(ocm::client_id.eq(&id)))
+            .execute(conn)
+            .map(|_| ())
+    })?;
+    Ok(())
 }
 
 /// Fetch rows for a batch of client ids (unordered). The admin list merges
@@ -449,4 +466,87 @@ pub async fn upsert_resource_url_if_missing(
         .map(|_| ())
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn delete_removes_the_row_and_frees_the_org() {
+        let db = crate::db::test_pool().await;
+        let org = crate::orgs::DEFAULT_ORG_ID;
+        insert_form_created(
+            &db,
+            "c1",
+            "a@example.com",
+            org,
+            None,
+            source::ADMIN,
+            Utc::now(),
+        )
+        .await
+        .expect("insert");
+        assert_eq!(count_for_org(&db, org).await.expect("count"), 1);
+
+        delete(&db, "c1").await.expect("delete");
+
+        assert!(get(&db, "c1").await.expect("get").is_none());
+        assert_eq!(count_for_org(&db, org).await.expect("count"), 0);
+        delete(&db, "c1")
+            .await
+            .expect("deleting a missing row is Ok");
+    }
+
+    fn row(src: &str, verified: bool) -> Row {
+        Row {
+            client_id: "c".to_string(),
+            verification: if verified {
+                verification::VERIFIED
+            } else {
+                verification::UNVERIFIED
+            }
+            .to_string(),
+            verified_by: None,
+            verified_at: None,
+            verification_revoked_by: None,
+            verification_revoked_at: None,
+            source: src.to_string(),
+            dcr_iat_id: None,
+            dcr_registered_at: None,
+            created_at: String::new(),
+            audience: None,
+            resource_url: None,
+            org_id: crate::orgs::DEFAULT_ORG_ID.to_string(),
+            template_slug: None,
+            cimd_doc_hash: None,
+        }
+    }
+
+    #[test]
+    fn each_predicate_holds_for_its_own_verified_source_only() {
+        // (source, verified) -> (admin_vouched, org_vouched, reviewed_cimd)
+        let cases = [
+            (source::ADMIN, true, (true, false, false)),
+            (source::ADMIN, false, (false, false, false)),
+            (source::ORG, true, (false, true, false)),
+            (source::ORG, false, (false, false, false)),
+            (source::DCR, true, (false, false, false)),
+            (source::DCR, false, (false, false, false)),
+            (source::CIMD, true, (false, false, true)),
+            (source::CIMD, false, (false, false, false)),
+        ];
+        for (src, verified, want) in cases {
+            let r = row(src, verified);
+            assert_eq!(
+                (
+                    r.is_admin_vouched(),
+                    r.is_org_vouched(),
+                    r.is_reviewed_cimd()
+                ),
+                want,
+                "{src} verified={verified}"
+            );
+        }
+    }
 }

@@ -911,8 +911,11 @@ granted from multiple browser sessions); `collapse_sessions_to_apps`
 the newest `handled_at` and the union of granted scopes. Each row shows the
 client name, logo (or a placeholder), client URI, scope chips (using the
 descriptions configured in `oauth.scope_descriptions`), the relative grant
-timestamp, and a "Verified" badge when the client's `metadata.verified`
-flag is set. On the built-in server, the claim names granted through the
+timestamp, and a "Verified" badge when Forseti's metadata row reads
+`is_admin_vouched() || is_reviewed_cimd()`. `apply_metadata` overlays the
+rows: for a `source = 'cimd'` row the client_id URL's host is the title and
+the document's `client_name` moves to a "Calls itself" line under it, as on
+the consent screen. On the built-in server, the claim names granted through the
 `claims` request parameter (`ConsentSession.granted_claims`, read from
 `oauth_consent_grants.granted_claims`) follow the scope chips as one raw-name
 chip each, unioned across both targets and the client's grants. Hydra
@@ -1541,9 +1544,11 @@ their word is not an operator review), and any client Forseti has **no
 metadata row for at all**: Hydra's `/oauth2/register` is publicly routed
 in some deployments, so "no row" includes "registered itself a minute ago".
 
-The same `is_admin_vouched` read drives the "Reviewed by your administrator"
-badge, `/settings/authorized-apps`, and the handoff "Return to <app>"
-banner. An `source = 'org'` client renders a distinct, weaker label instead.
+The same `is_admin_vouched` read drives the handoff "Return to <app>"
+banner. The "Reviewed by your administrator" badge, here and on
+`/settings/authorized-apps`, reads `is_admin_vouched() || is_reviewed_cimd()`,
+display only: the template's `verified` never reaches `consent_policy`. An `source = 'org'` client renders
+a distinct, weaker label instead.
 Operator clients that predate the metadata table are stamped by the one-shot
 `forseti reconcile-client-metadata` verb, which follows the client list's
 next-page cursor to the end and is a **deploy step**, not a
@@ -1585,12 +1590,13 @@ cannot add a name. The auto-grant path grants every extra name.
 
 **CIMD client identity**: when the metadata row has `source = 'cimd'`,
 the client_id URL's host renders as the primary identity line
-(`cimd_host`, `src/oauth/consent.rs:203`) with the document's
-self-asserted `client_name` demoted to a secondary line, and the
-"Reviewed by your administrator" checkmark is suppressed (the template
-guards it on `verified && cimd_host.is_empty()`). Names inside a CIMD
-document are self-asserted; the host is what its operator provably
-controls.
+(`cimd::cimd_host`, `src/oauth/cimd.rs:99`) with the document's
+self-asserted `client_name` demoted to a secondary line. An unverified
+row gets the caution banner; a verified one (`is_reviewed_cimd`) gets the
+"Reviewed by your administrator" checkmark instead, and stays manual:
+`consent_policy` gets `is_cimd` and `is_admin_vouched`, so no auto-grant
+and no remember. Names inside a CIMD document are self-asserted; the host
+is what its operator provably controls.
 
 Submission decisions: the handler fetches the consent request once and
 checks the session subject owns it before acting on any decision, deny
@@ -1646,10 +1652,14 @@ neither can miss it):
   only when `oauth_client_metadata.source = 'admin'`
   (`operator_written_audiences`, `src/oauth/consent.rs:766`) — CIMD/DCR
   rows and row-less clients never count.
-- Granted audiences are then healed onto the client record
-  (`OAuthBackend::add_client_audiences`, `src/ory/hydra.rs:784` on Hydra) because fosite
-  re-validates the granted audience against the client record on the
-  **refresh** grant, not the code exchange.
+- Granted audiences are then healed onto the client record on both paths
+  (`OAuthBackend::add_client_audiences`, `src/ory/hydra.rs:898` on Hydra,
+  deduplicated, capped at 20; a no-op on the built-in build, which stores
+  the audience with the grant) because fosite re-validates the granted
+  audience against the client record on the **refresh** grant, not the code
+  exchange. A healed value stays on the client after its registry row is
+  disabled, until it is removed from the client; on an `admin` client it is
+  then also on the `registered` arm.
 - Scopes are then downscoped to the granted audience
   (`downscope_for_audience` / `downscope_registry`,
   `src/oauth/consent.rs:1193`, RFC 8707 section 2.2): a scope listed only
@@ -1859,20 +1869,20 @@ sequenceDiagram
     U->>P: GET /oauth2/authorize (src/oauth/cimd_shim.rs:94)
     alt client_id is not an https:// URL
         P-->>U: 302 → /hydra/oauth2/auth?… (query byte-identical — pre-registered clients pass through)
-    else CIMD path: cimd::resolve (src/oauth/cimd.rs:98)
+    else CIMD path: cimd::resolve (src/oauth/cimd.rs:100)
         P->>DB: oauth_client_metadata::get(client_id)
         Note over P: source != 'cimd' → 400 (never mutate an admin client)
-        P->>P: host policy (allowed_client_hosts, src/oauth/cimd.rs:370)
+        P->>P: host policy (allowed_client_hosts, src/oauth/cimd.rs:373)
         P->>Doc: GET client_id URL (cimd_fetch::fetch_document, src/oauth/cimd_fetch.rs:109)
         Note over P,Doc: SSRF guard + cache keyed by the request's client_id: single-flight, TTL from Cache-Control clamped [60s,24h],<br/>64 KiB cap, 5s timeout, no redirects, stale copy up to 1h on transport and status errors only
-        P->>P: validate_doc (src/oauth/cimd.rs:385), before caching: client_id byte-equal to the request's, auth method none,<br/>response_types include code, https/loopback redirect URIs
-        P->>P: match_redirect_uri (src/oauth/cimd.rs:454): exact, or loopback any-port
-        P->>P: discover_scopes (src/oauth/cimd.rs:574): global allowlist, then registry rows named by resource=,<br/>then one throttled RFC 9728 re-fetch of a named row
+        P->>P: validate_doc (src/oauth/cimd.rs:388), before caching: client_id byte-equal to the request's, auth method none,<br/>response_types include code, at most 20 https/loopback redirect URIs of at most 512 bytes;<br/>client_name cut to 128 characters at parse (parse_document)
+        P->>P: match_redirect_uri (src/oauth/cimd.rs:476): exact, or loopback any-port
+        P->>P: discover_scopes (src/oauth/cimd.rs:591): global allowlist, then registry rows named by resource=,<br/>then one throttled RFC 9728 re-fetch of a named row
         P->>H: GET /admin/clients/{id} (get_client_opt, src/ory/hydra.rs:732)
-        alt warm path: doc hash unchanged && redirect_uri and allowed scopes already on row
-            Note over P: skip every write (src/oauth/cimd.rs:247)
+        alt warm path: doc hash unchanged && redirect_uri on row (IP loopback any-port) && allowed scopes on row
+            Note over P: skip every write (src/oauth/cimd.rs:249)
         else cold path
-            P->>H: create/update client (upsert_client, src/oauth/cimd.rs:780)<br/>scope union capped 256, ≤5 loopback literals, audience preserved
+            P->>H: create/update client (upsert_client, src/oauth/cimd.rs:815)<br/>scope union capped 256, document URIs + ≤5 localhost literals, audience preserved
             P->>DB: insert_or_get_cimd + set_cimd_doc_hash (src/oauth_client_metadata.rs:162)
         end
         P->>DB: audit oauth.client.cimd_seen
@@ -1890,22 +1900,26 @@ Details that matter:
   path-less issuer (front-proxy-less deployment) falls back to the
   absolute `public_url`.
 - **Rejections render a plain 400** naming the reason
-  (`reject`, `src/oauth/cimd.rs:357`) — never a redirect, because the
+  (`reject`, `src/oauth/cimd.rs:360`) — never a redirect, because the
   redirect_uri is not yet trusted. Each emits an
   `oauth.client.cimd_rejected` audit row (WARNING).
 - **The `localhost` gap.** Hydra port-matches loopback redirect URIs
-  only for IP literals; `http://localhost:{port}/callback` (what Claude
-  Code builds) does not match a registered port-less
-  `http://localhost/callback`. When the request matched only via the
-  any-port rule, the literal is upserted onto the Hydra row, capped at
-  5 non-document entries with oldest-first eviction
-  (`src/oauth/cimd.rs:803`). The built-in OAuth build ignores loopback
-  ports at match time, so it stores no literal and keeps exactly the
-  document's redirect URIs; its warm path port-matches the row
-  (`redirect_registered`, `src/oauth/cimd.rs:446`).
+  only for IP literals (`127.0.0.1`, `[::1]`), so those requests store
+  nothing and the warm path port-matches them against the row
+  (`redirect_registered`, `src/oauth/cimd.rs:468`).
+  `http://localhost:{port}/callback` (what Claude Code builds) does not
+  match a registered port-less `http://localhost/callback`. When such a
+  request matched only via the any-port rule, the literal is upserted
+  onto the Hydra row. `merged_redirect_uris` (`src/oauth/cimd.rs:799`)
+  writes the document's URIs, then carries over only the `localhost`
+  literals not in the document, capped at 5 with oldest-first eviction;
+  any other entry the document no longer lists is dropped. The built-in
+  OAuth build ignores loopback ports at match time, so it stores no
+  literal and keeps exactly the document's redirect URIs; its warm path
+  port-matches every loopback host.
 - **Native store rules.** On the built-in OAuth build a document
   `client_uri` or `logo_uri` the client store refuses is dropped
-  (`store_accepts_web_uri`, `src/oauth/cimd.rs:771`); a document redirect
+  (`store_accepts_web_uri`, `src/oauth/cimd.rs:788`); a document redirect
   URI the store refuses fails the upsert, a 502.
 - **Scope union never shrinks** the existing row's scope
   (`scope_union`, `src/oauth/cimd.rs:728`): existing entries first, then
@@ -1965,8 +1979,12 @@ Trust state: the shim inserts `oauth_client_metadata` rows with
 (`insert_or_get_cimd`, `src/oauth_client_metadata.rs:162`; `org_id`
 stamped to the Default org). Because the auto-grant guard requires
 `verified`, an unverified CIMD row always renders consent — with the
-client host as the primary identity (see [Consent](#consent)) and never
-the admin checkmark (the template keys it on `cimd_host` being empty).
+client host as the primary identity (see [Consent](#consent)) and the
+caution banner. An operator's Verify gives the row the admin checkmark
+on consent and "Verified" in the admin list, display only; an
+org-scoped admin's Verify or Unverify of a `cimd` row is refused
+(`set_verification`, `src/admin/clients/handlers/verify.rs`). The review is keyed on the
+client_id, so a document change keeps it.
 A `cimd` row never satisfies `operator_written_audiences`; the client
 record is not policy. The always-render guarantee is hard: the auto-grant
 guard (`src/oauth/consent.rs:169`) excludes `source = 'cimd'` outright, so

@@ -292,7 +292,9 @@ fn parse_document(raw: &[u8]) -> Result<CimdDocument, CimdFetchError> {
     Ok(CimdDocument {
         raw_hash: sha2::Sha256::digest(raw).into(),
         client_id: doc.client_id,
-        client_name: doc.client_name,
+        client_name: doc
+            .client_name
+            .map(|n| n.chars().take(super::cimd::MAX_CLIENT_NAME_CHARS).collect()),
         client_uri: doc.client_uri,
         logo_uri: doc.logo_uri,
         redirect_uris: doc.redirect_uris,
@@ -746,5 +748,12 @@ mod tests {
         assert_eq!(doc.raw_hash, <[u8; 32]>::from(sha2::Sha256::digest(&raw)));
         assert!(parse_document(b"[]").is_err());
         assert!(parse_document(b"{\"redirect_uris\":[]}").is_err());
+    }
+
+    #[test]
+    fn parse_document_cuts_client_name_by_chars() {
+        let raw = serde_json::json!({ "client_id": DOC_URL, "client_name": "ä".repeat(300) });
+        let doc = parse_document(raw.to_string().as_bytes()).unwrap();
+        assert_eq!(doc.client_name, Some("ä".repeat(128)));
     }
 }

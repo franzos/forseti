@@ -156,10 +156,14 @@ pub(crate) async fn continuing_app_name(
     let row = crate::oauth_client_metadata::get(&state.db, client.client_id.as_deref()?)
         .await
         .ok()??;
-    if !(row.is_admin_vouched() || row.is_org_vouched()) {
+    if !names_on_card(&row) {
         return None;
     }
     client.client_name.filter(|n| !n.trim().is_empty())
+}
+
+fn names_on_card(row: &crate::oauth_client_metadata::Row) -> bool {
+    row.is_admin_vouched() || row.is_org_vouched()
 }
 
 /// `login_challenge` of a same-origin `/oauth/login` return target.
@@ -177,7 +181,7 @@ fn login_challenge_in(cfg: &crate::config::AppConfig, return_to: &str) -> Option
 
 #[cfg(test)]
 mod continuing_app_tests {
-    use super::login_challenge_in;
+    use super::{login_challenge_in, names_on_card};
     use crate::config::AppConfig;
 
     fn cfg() -> AppConfig {
@@ -213,6 +217,22 @@ mod continuing_app_tests {
             None
         );
         assert_eq!(login_challenge_in(&cfg(), "/oauth/login"), None);
+    }
+
+    #[tokio::test]
+    async fn a_reviewed_cimd_client_is_not_named_on_the_card() {
+        use crate::oauth_client_metadata as ocm;
+        let db = crate::db::test_pool().await;
+        let cimd = "https://app.example.com/client.json";
+        ocm::insert_or_get_cimd(&db, cimd, chrono::Utc::now())
+            .await
+            .expect("insert cimd");
+        ocm::mark_verified(&db, cimd, "op@example.com", ocm::source::ADMIN)
+            .await
+            .expect("verify cimd");
+        let row = ocm::get(&db, cimd).await.expect("get").expect("row");
+        assert!(row.is_reviewed_cimd());
+        assert!(!names_on_card(&row));
     }
 }
 

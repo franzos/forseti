@@ -1183,27 +1183,22 @@ async fn an_org_vouched_client_does_not_auto_grant() {
 
 // --- RFC 8707 consent audience (finding 5) --------------------------------
 
-/// Finding 5 (round-2 review): a `resource=` that passed only on the enabled
-/// resource registry was healed onto the client's Hydra `audience` record.
-/// For an operator-created client that record IS policy on the next consent,
-/// so one silently auto-granted request permanently widened what the client
-/// could ask for.
-///
-/// The split is the user: on the interactive path they are shown the resolved
-/// audience and approve it, and the heal records that decision (the refresh
-/// grant needs it on the record). On the auto-grant path nobody sees anything,
-/// so the audience is honoured for that token only.
+/// An auto-granted registry resource is written onto the client like an
+/// approved one, so the refresh grant keeps it (Hydra refuses a refresh whose
+/// granted audience is not on the client).
 #[tokio::test]
-async fn an_auto_granted_registry_resource_is_not_healed_onto_the_client() {
+async fn an_auto_granted_registry_resource_is_written_onto_the_client() {
     assert!(portal_reachable().await);
 
     let resource = "https://registry-only.example.com/mcp";
     seed_registry_resource(resource);
     set_registry_resource_enabled(resource, true);
 
-    let user = register_test_user("consent-aud-heal").await;
-    let (client_id, _secret, redirect_uri) = oauth_create_test_client(&["openid", "offline"]).await;
+    let user = register_test_user("consent-aud-auto").await;
+    let (client_id, client_secret, redirect_uri) =
+        oauth_create_test_client(&["openid", "offline"]).await;
     mark_client_verified(&client_id);
+    oauth_set_client_skip_consent(&client_id, true).await;
     assert!(
         oauth_client_audience(&client_id).await.is_empty(),
         "fixture precondition: the client starts with no registered audience"
@@ -1215,24 +1210,30 @@ async fn an_auto_granted_registry_resource_is_not_healed_onto_the_client() {
         "openid offline",
         &format!("&resource={}", form_urlencode(resource)),
     );
+    let callback = authorize_chase_callback(&user.manual_client, &auth_url)
+        .await
+        .expect("fixture precondition: the client should auto-grant to its callback");
+    let code = extract_query_param(&callback, "code").expect("authorization code on callback URL");
 
-    // Interactive first: the user must be told what the token will address.
-    let (_challenge, _csrf, body) = drive_to_consent(&user.client, &auth_url).await;
-    assert!(
-        body.contains(resource),
-        "the consent page must name the audience being requested"
-    );
+    if !is_native_oauth() {
+        assert_eq!(
+            oauth_client_audience(&client_id).await,
+            vec![resource.to_string()],
+            "an auto-granted audience must be registered, or the refresh grant fails"
+        );
+    }
 
-    // Now the silent path: skip_consent means no human sees that page at all.
-    oauth_set_client_skip_consent(&client_id, true).await;
+    let tokens = exchange_code_for_tokens(&client_id, &client_secret, &redirect_uri, &code).await;
+    let refresh_token = tokens["refresh_token"].as_str().expect("refresh_token");
+    let refreshed = refresh_tokens(&client_id, &client_secret, refresh_token)
+        .await
+        .expect("the refresh grant must succeed for an auto-granted audience");
+    let access_token = refreshed["access_token"].as_str().expect("access_token");
+    let introspected = oauth_introspect(access_token).await;
+    let aud = introspected["aud"].as_array().cloned().unwrap_or_default();
     assert!(
-        !lands_on_the_consent_form(&user.client, &auth_url).await,
-        "fixture precondition: the client should now auto-grant"
-    );
-    assert!(
-        oauth_client_audience(&client_id).await.is_empty(),
-        "an auto-granted registry-only resource must not be written onto the client, \
-         where it would become policy for every later consent"
+        aud.iter().any(|a| a.as_str() == Some(resource)),
+        "the refreshed token must keep the auto-granted audience; got {introspected}"
     );
 
     oauth_delete_client(&client_id).await;
@@ -1241,10 +1242,8 @@ async fn an_auto_granted_registry_resource_is_not_healed_onto_the_client() {
     user.cleanup().await;
 }
 
-/// The other half: when the user actually approves the consent, the audience
-/// IS registered — a refresh grant fails without it. This is the behaviour
-/// `cimd::cimd_golden_path_end_to_end` depends on, pinned here too so the
-/// auto-grant restriction above can't be widened into it by accident.
+/// An approved registry resource is registered on the client, or a refresh
+/// grant fails; `cimd::cimd_golden_path_end_to_end` depends on the same.
 #[tokio::test]
 async fn an_approved_registry_resource_is_registered_for_the_refresh_grant() {
     assert!(portal_reachable().await);

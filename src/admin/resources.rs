@@ -896,6 +896,16 @@ async fn check_and_store(
                 )),
         )
         .await;
+        let undescribed =
+            resource_registry::undescribed_scopes(&state.cfg.oauth.scope_descriptions, &diff.added);
+        if !undescribed.is_empty() {
+            tracing::warn!(
+                resource,
+                count = undescribed.len(),
+                names = ?crate::oauth::cimd::scopes_for_log(&undescribed),
+                "admin/resources: registry scopes without a description; the consent screen shows their raw names"
+            );
+        }
         match resource_registry::load_registry_scopes(&state.db).await {
             Ok(reg) if reg.budget_cut => tracing::warn!(
                 resource,

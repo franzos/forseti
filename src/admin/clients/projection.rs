@@ -26,10 +26,7 @@ pub(super) struct ClientRow {
     /// may also carry a preset slug, but the provenance is the more
     /// important signal for operators.
     pub self_registered: bool,
-    /// True when the Forseti row's `verification == "verified"`, or when
-    /// no Forseti row exists for this client (legacy clients created
-    /// before `oauth_client_metadata` shipped are implicitly trusted —
-    /// they came in through the admin UI, which is the act of vouching).
+    /// True when an operator verified the client's admin or CIMD row.
     pub verified: bool,
     /// Admin email / sub recorded at the time of verification. Empty when
     /// the client is unverified (or was never explicitly verified).
@@ -67,9 +64,9 @@ pub(super) fn read_require_pkce(c: &OAuthClient) -> bool {
 }
 
 /// Project a Hydra client into a `ClientRow`, merging in the matching
-/// Forseti-side metadata row when present. "Verified" means what the consent
-/// screen treats as vouched for: an operator's word. Org-vouched clients and
-/// clients with no Forseti row are not verified.
+/// Forseti-side metadata row when present. "Verified" means an operator's word:
+/// an admin-vouched or reviewed CIMD row. Org-vouched clients and clients with
+/// no Forseti row are not verified.
 pub(super) fn project_row(
     locale: &crate::locale::LanguageIdentifier,
     c: &OAuthClient,
@@ -83,7 +80,7 @@ pub(super) fn project_row(
     let (self_registered, verified, verified_by, verified_at) = match meta {
         Some(m) => (
             m.is_self_registered(),
-            m.is_admin_vouched(),
+            m.is_admin_vouched() || m.is_reviewed_cimd(),
             m.verified_by.clone().unwrap_or_default(),
             m.verified_at.clone().unwrap_or_default(),
         ),
@@ -119,5 +116,37 @@ mod tests {
         let locale: crate::locale::LanguageIdentifier = "en".parse().unwrap();
         let client = super::OAuthClient::default();
         assert!(!super::project_row(&locale, &client, None).verified);
+    }
+
+    #[test]
+    fn verified_reflects_operator_review_of_admin_and_cimd_rows_only() {
+        use crate::oauth_client_metadata::{Row, source, verification};
+        let locale: crate::locale::LanguageIdentifier = "en".parse().unwrap();
+        let client = super::OAuthClient::default();
+        let row = |src: &str| Row {
+            client_id: "c".to_string(),
+            verification: verification::VERIFIED.to_string(),
+            verified_by: None,
+            verified_at: None,
+            verification_revoked_by: None,
+            verification_revoked_at: None,
+            source: src.to_string(),
+            dcr_iat_id: None,
+            dcr_registered_at: None,
+            created_at: String::new(),
+            audience: None,
+            resource_url: None,
+            org_id: crate::orgs::DEFAULT_ORG_ID.to_string(),
+            template_slug: None,
+            cimd_doc_hash: None,
+        };
+        for (src, want) in [
+            (source::ADMIN, true),
+            (source::CIMD, true),
+            (source::ORG, false),
+        ] {
+            let verified = super::project_row(&locale, &client, Some(&row(src))).verified;
+            assert_eq!(verified, want, "verified {src} row");
+        }
     }
 }

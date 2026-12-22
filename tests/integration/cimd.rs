@@ -1,6 +1,7 @@
 //! CIMD authorization shim (`GET /oauth2/authorize`) integration tests:
 //! document validation rejections, non-CIMD passthrough, the admin-client
-//! collision guard, loopback port-literal upsert + eviction, the warm-path
+//! collision guard, Hydra's loopback port matching and the `localhost`
+//! port-literal upsert + eviction, the warm-path
 //! skip of the Hydra admin write, the golden-path flow (PKCE + RFC 8707
 //! `resource=` + refresh-leg audience assertions), the ports of the retired
 //! DCR suite's audience invariants (client-record-is-never-policy, the
@@ -387,6 +388,25 @@ async fn cimd_confidential_doc_rejected() {
     );
 }
 
+#[tokio::test]
+async fn cimd_document_with_too_many_redirect_uris_is_rejected() {
+    assert!(portal_reachable().await);
+
+    let url = serve_cimd_doc(|d| {
+        let uris: Vec<String> = (0..21)
+            .map(|i| format!("http://127.0.0.1/callback{i}"))
+            .collect();
+        d["redirect_uris"] = serde_json::json!(uris);
+    })
+    .await;
+    let (status, _loc, body) = shim_authorize(&url, "http://127.0.0.1:43210/callback0").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body.contains("at most 20"),
+        "rejection must name the redirect_uris cap; got: {body}"
+    );
+}
+
 /// No auth method property means `none`, and `response_types` only needs to
 /// contain `code`; the client is registered public with `["code"]` alone.
 #[tokio::test]
@@ -462,72 +482,191 @@ async fn cimd_cannot_overwrite_admin_client() {
     );
 }
 
-/// Loopback port-literal compensation for Hydra's `localhost` gap: each flow
-/// with a fresh ephemeral port upserts the literal onto the Hydra row, capped
-/// at 5 with the oldest evicted; the document URIs are never evicted.
+/// Pins Hydra's RFC 8252 §7.3 port matching, bypassing the shim: any port on a
+/// registered `127.0.0.1` or `[::1]` redirect reaches login, while `localhost`
+/// is not port-matched, so the shim still stores `localhost` literals.
 #[tokio::test]
-async fn cimd_loopback_port_literal_upserted_and_capped() {
+async fn hydra_port_matches_ip_loopback_redirects_only() {
+    assert!(portal_reachable().await);
+    if is_native_oauth() {
+        return;
+    }
+
+    let client_id = oauth_admin_create_public_client(
+        "integration-test-hydra-loopback",
+        "openid",
+        &[
+            "http://127.0.0.1/callback",
+            "http://[::1]/callback",
+            "http://localhost/callback",
+        ],
+        &[],
+    )
+    .await;
+    let location = |redirect: String| {
+        let client_id = client_id.clone();
+        async move {
+            let url = format!(
+                "{}/oauth2/auth?client_id={client_id}&response_type=code&scope=openid\
+                 &redirect_uri={}&state=hydra-loopback\
+                 &code_challenge={}&code_challenge_method=S256",
+                oauth_public(),
+                form_urlencode(&redirect),
+                pkce_pair().1
+            );
+            redirect_location(&url).await
+        }
+    };
+    for host in ["127.0.0.1", "[::1]"] {
+        let loc = location(format!("http://{host}:43311/callback")).await;
+        assert!(
+            loc.contains("/oauth/login?login_challenge="),
+            "Hydra must port-match {host}; got {loc}"
+        );
+    }
+    let loc = location("http://localhost:43311/callback".to_string()).await;
+    assert!(
+        loc.contains("redirect_uri") && !loc.contains("login_challenge="),
+        "Hydra must not port-match localhost; got {loc}"
+    );
+
+    oauth_delete_client(&client_id).await;
+}
+
+/// The `Location` of a GET that is not followed, or empty.
+async fn redirect_location(url: &str) -> String {
+    let res = manual_redirect_client()
+        .get(url)
+        .send()
+        .await
+        .expect("authorize transport");
+    res.headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Drive the shim with PKCE and assert it proceeds; on Ory, also follow its
+/// redirect to Hydra and assert Hydra accepts the redirect_uri and asks for login.
+async fn assert_authorize_reaches_login(client_id: &str, redirect_uri: &str) {
+    let res = manual_redirect_client()
+        .get(shim_auth_url(client_id, redirect_uri, "cimd-loopback"))
+        .send()
+        .await
+        .expect("shim transport");
+    let status = res.status();
+    let location = res
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let body = res.text().await.unwrap_or_default();
+    assert_eq!(status, proceeds_status(), "{redirect_uri} body: {body}");
+    assert!(
+        location.starts_with(&proceeds_location()),
+        "{redirect_uri}: got {location}"
+    );
+    if !is_native_oauth() {
+        let hydra =
+            redirect_location(&format!("http://host.containers.internal:3000{location}")).await;
+        assert!(
+            hydra.contains("/oauth/login?login_challenge="),
+            "Hydra must accept {redirect_uri}; got {hydra}"
+        );
+    }
+}
+
+/// Overwrite `client_name` out of band; a cold-path upsert resets it from the document.
+async fn set_warm_canary(client_id: &str) {
+    #[cfg(feature = "oauth-ory")]
+    {
+        let patch = serde_json::json!([
+            { "op": "replace", "path": "/client_name", "value": "cimd-warm-canary" }
+        ]);
+        let res = browser_client()
+            .patch(format!(
+                "{HYDRA_ADMIN}/admin/clients/{}",
+                form_urlencode(client_id)
+            ))
+            .header("content-type", "application/json")
+            .json(&patch)
+            .send()
+            .await
+            .expect("hydra patch transport");
+        assert!(res.status().is_success(), "canary patch: {}", res.status());
+    }
+    #[cfg(feature = "oauth-native")]
+    oauth_set_client_name(client_id, "cimd-warm-canary").await;
+}
+
+/// An IP-literal loopback request on any port is left to Hydra's own port
+/// matching: the row holds exactly the document URIs, and Hydra accepts it.
+#[tokio::test]
+async fn cimd_ip_loopback_port_is_not_stored_and_hydra_accepts_it() {
+    assert!(portal_reachable().await);
+
+    let doc_uris = [
+        "http://127.0.0.1/callback",
+        "http://[::1]/callback",
+        "http://localhost/callback",
+    ];
+    let url = serve_cimd_doc(|d| d["redirect_uris"] = serde_json::json!(doc_uris)).await;
+    for redirect in [
+        "http://127.0.0.1:43321/callback",
+        "http://[::1]:43322/callback",
+        "http://127.0.0.1:43323/callback",
+    ] {
+        assert_authorize_reaches_login(&url, redirect).await;
+    }
+
+    let uris = client_redirect_uris(&oauth_get_client_json(&url).await);
+    assert_eq!(uris, doc_uris, "row must hold the document URIs only");
+
+    cleanup_cimd_client(&url).await;
+}
+
+/// Hydra doesn't port-match `localhost`, so on Ory each fresh port's literal is
+/// stored, capped at 5 with the oldest evicted; native stores none. A repeat
+/// flow on a stored port is warm: no admin write.
+#[tokio::test]
+async fn cimd_localhost_port_literal_is_stored_and_capped() {
     assert!(portal_reachable().await);
 
     let url = serve_cimd_doc(|_| {}).await;
+    let doc_uris = ["http://127.0.0.1/callback", "http://localhost/callback"];
+    let literal = |port: u16| format!("http://localhost:{port}/callback");
     let ports: Vec<u16> = (43301..=43306).collect();
     for port in &ports {
-        let redirect = format!("http://127.0.0.1:{port}/callback");
-        let (status, location, body) = shim_authorize(&url, &redirect).await;
-        assert_eq!(status, proceeds_status(), "port {port} body: {body}");
-        assert!(
-            location.starts_with(&proceeds_location()),
-            "port {port}: got {location}"
-        );
+        assert_authorize_reaches_login(&url, &literal(*port)).await;
     }
 
+    let uris = client_redirect_uris(&oauth_get_client_json(&url).await);
+    let mut expected: Vec<String> = doc_uris.iter().map(|u| u.to_string()).collect();
+    if !is_native_oauth() {
+        expected.extend(ports[1..].iter().map(|p| literal(*p)));
+    }
+    assert_eq!(uris, expected, "document URIs, then the 5 newest literals");
+
+    set_warm_canary(&url).await;
+    assert_authorize_reaches_login(&url, &literal(ports[5])).await;
     let client = oauth_get_client_json(&url).await;
-    let uris = client_redirect_uris(&client);
-    if is_native_oauth() {
-        // Native matches the loopback port at authorize, so no literal is stored.
-        assert_eq!(
-            uris,
-            ["http://127.0.0.1/callback", "http://localhost/callback"],
-            "row must hold the document URIs only; got {uris:?}"
-        );
-        cleanup_cimd_client(&url).await;
-        return;
-    }
-    for doc_uri in ["http://127.0.0.1/callback", "http://localhost/callback"] {
-        assert!(
-            uris.iter().any(|u| u == doc_uri),
-            "document URI {doc_uri} must never be evicted; got {uris:?}"
-        );
-    }
-    assert!(
-        !uris
-            .iter()
-            .any(|u| u == &format!("http://127.0.0.1:{}/callback", ports[0])),
-        "oldest literal (port {}) must be evicted; got {uris:?}",
-        ports[0]
-    );
-    for port in &ports[1..] {
-        assert!(
-            uris.iter()
-                .any(|u| u == &format!("http://127.0.0.1:{port}/callback")),
-            "literal for port {port} must survive; got {uris:?}"
-        );
-    }
     assert_eq!(
-        uris.len(),
-        2 + 5,
-        "row must hold the 2 document URIs + 5 capped literals; got {uris:?}"
+        client["client_name"].as_str(),
+        Some("cimd-warm-canary"),
+        "a repeat flow on a stored port must be warm"
     );
+    assert_eq!(client_redirect_uris(&client), expected);
 
     cleanup_cimd_client(&url).await;
 }
 
 /// Design B hard requirement: a remembered consent must never skip the
-/// consent screen for a `source='cimd'` client (the skip guard keys on
-/// verification, and cimd rows are always unverified), and the rendered page
-/// shows the client_id URL's host as the primary identity with the
-/// self-asserted document name demoted to a secondary line — never the
-/// verification badge.
+/// consent screen for a `source='cimd'` client, reviewed or not, and the
+/// rendered page shows the client_id URL's host as the primary identity with
+/// the self-asserted document name demoted to a secondary line. Only an
+/// operator's review adds the badge.
 #[tokio::test]
 async fn cimd_consent_always_rendered_and_shows_host() {
     assert!(portal_reachable().await);
@@ -570,12 +709,125 @@ async fn cimd_consent_always_rendered_and_shows_host() {
     );
     assert!(
         !body.contains("Reviewed by your administrator"),
-        "the verification badge must never render for a cimd client"
+        "an unreviewed cimd client must not wear the badge"
+    );
+    assert!(body.contains(UNREVIEWED_BANNER), "unreviewed cimd banner");
+
+    // Third flow: an operator's review adds the badge and drops the banner,
+    // but consent stays manual and the host stays the primary label.
+    mark_cimd_client_verified(&url);
+    let (_challenge3, _csrf3, body) = drive_to_consent(
+        &user.client,
+        &shim_auth_url(&url, redirect, "cimd-consent-3"),
+    )
+    .await;
+    assert!(
+        body.contains("Reviewed by your administrator"),
+        "a reviewed cimd client wears the badge"
+    );
+    assert!(
+        !body.contains(UNREVIEWED_BANNER),
+        "a reviewed cimd client has no banner"
+    );
+    assert!(
+        body.contains("Authorize 127.0.0.1"),
+        "the host stays the primary identity"
+    );
+    assert!(
+        !body.contains(r#"name="remember""#),
+        "remember is never offered to a cimd client"
     );
 
     cleanup_cimd_client(&url).await;
     user.cleanup().await;
 }
+
+/// An operator's verify through the admin handler keeps `source = cimd`, so the
+/// detail page offers Revoke, consent shows the badge, and a revoke brings the
+/// banner back.
+#[tokio::test]
+async fn operator_verify_and_revoke_of_a_cimd_client_drive_admin_and_consent() {
+    assert!(portal_reachable().await);
+    let admin = try_admin_signed_in_client()
+        .await
+        .expect("FORSETI_ADMIN_TEST_* must be set");
+
+    let url = serve_cimd_doc(|_| {}).await;
+    let redirect = "http://127.0.0.1:43377/callback";
+    let user = register_test_user("cimd-admin-verify").await;
+    let consent_body = |state: &'static str| {
+        let user_client = user.client.clone();
+        let auth = shim_auth_url(&url, redirect, state);
+        async move { drive_to_consent(&user_client, &auth).await.2 }
+    };
+
+    let body = consent_body("cimd-admin-verify-1").await;
+    assert!(body.contains(UNREVIEWED_BANNER), "unreviewed cimd banner");
+
+    let show_url = format!("{PORTAL}/admin/clients/{}", form_urlencode(&url));
+    let show = || async {
+        admin
+            .get(&show_url)
+            .send()
+            .await
+            .expect("GET client show")
+            .text()
+            .await
+            .expect("show body")
+    };
+    let post = |path: &'static str, body: String| {
+        let admin = admin.clone();
+        let target = format!("{show_url}/{path}");
+        async move {
+            let csrf = regex::Regex::new(r#"name="_csrf"\s+value="([^"]+)""#)
+                .expect("csrf regex")
+                .captures(&body)
+                .map(|c| c[1].to_string())
+                .expect("_csrf on client show");
+            admin
+                .post(target)
+                .form(&[("_csrf", csrf.as_str()), ("confirm", "yes")])
+                .send()
+                .await
+                .expect("POST verification");
+        }
+    };
+    let revoke_link = format!("/admin/clients/{}/unverify", form_urlencode(&url));
+
+    let body = show().await;
+    assert!(
+        !body.contains(&revoke_link),
+        "an unreviewed cimd row offers Verify"
+    );
+    post("verify", body).await;
+    assert_eq!(
+        read_client_metadata_row(&url).map(|(v, s, _)| (v, s)),
+        Some(("verified".to_string(), "cimd".to_string())),
+        "an operator verify keeps source = cimd"
+    );
+    assert!(
+        show().await.contains(&revoke_link),
+        "a reviewed cimd row offers Revoke"
+    );
+    let body = consent_body("cimd-admin-verify-2").await;
+    assert!(
+        body.contains("Reviewed by your administrator"),
+        "a reviewed cimd client wears the badge"
+    );
+    assert!(!body.contains(UNREVIEWED_BANNER), "no banner once reviewed");
+
+    post("unverify", show().await).await;
+    let body = consent_body("cimd-admin-verify-3").await;
+    assert!(
+        body.contains(UNREVIEWED_BANNER),
+        "a revoke brings the banner back"
+    );
+
+    cleanup_cimd_client(&url).await;
+    user.cleanup().await;
+}
+
+const UNREVIEWED_BANNER: &str = "This application has not been reviewed by an administrator.";
 
 /// A CIMD client_id is a URL, so the authorized-apps revoke form has to carry
 /// it as one encoded path segment; posting the action as rendered revokes.
@@ -613,6 +865,14 @@ async fn cimd_grant_revokes_from_the_rendered_authorized_apps_form() {
             .unwrap_or_default()
     };
     let body = page(user.client.clone()).await;
+    assert!(
+        body.contains("<bdi>127.0.0.1</bdi>"),
+        "the client_id host must title the cimd row"
+    );
+    assert!(
+        body.contains("Calls itself “integration-test-cimd”"),
+        "the document's name must sit under the host"
+    );
     let prefix = "action=\"/settings/authorized-apps/";
     let start = body.find(prefix).expect("a revoke form for the cimd grant") + "action=\"".len();
     let action = &body[start..start + body[start..].find('"').expect("closing quote")];
@@ -644,7 +904,7 @@ async fn cimd_grant_revokes_from_the_rendered_authorized_apps_form() {
 }
 
 /// Warm path: a second identical flow (same cached document, redirect_uri
-/// already on the row) must skip the Hydra admin write entirely. An
+/// port-matching a row entry) must skip the Hydra admin write entirely. An
 /// out-of-band `client_name` canary distinguishes skip from an idempotent
 /// rewrite: a cold-path upsert would reset it from the document.
 #[tokio::test]
@@ -662,34 +922,13 @@ async fn cimd_warm_path_skips_admin_write() {
     );
     let uris_after_first = client_redirect_uris(&oauth_get_client_json(&url).await);
 
-    // Canary a cold-path upsert would overwrite from the document.
-    #[cfg(feature = "oauth-ory")]
-    {
-        let patch = serde_json::json!([
-            { "op": "replace", "path": "/client_name", "value": "cimd-warm-canary" }
-        ]);
-        let res = browser_client()
-            .patch(format!(
-                "{HYDRA_ADMIN}/admin/clients/{}",
-                form_urlencode(&url)
-            ))
-            .header("content-type", "application/json")
-            .json(&patch)
-            .send()
-            .await
-            .expect("hydra patch transport");
-        assert!(res.status().is_success(), "canary patch: {}", res.status());
-    }
-    #[cfg(feature = "oauth-native")]
-    oauth_set_client_name(&url, "cimd-warm-canary").await;
+    set_warm_canary(&url).await;
 
     let (status, _loc, body) = shim_authorize(&url, redirect).await;
     assert_eq!(status, proceeds_status(), "second flow body: {body}");
-    if is_native_oauth() {
-        // No literal on the row: another loopback port is warm as well.
-        let (status, _loc, body) = shim_authorize(&url, "http://127.0.0.1:43400/callback").await;
-        assert_eq!(status, proceeds_status(), "other-port flow body: {body}");
-    }
+    // No IP-literal loopback port is stored, so another port is warm as well.
+    let (status, _loc, body) = shim_authorize(&url, "http://127.0.0.1:43400/callback").await;
+    assert_eq!(status, proceeds_status(), "other-port flow body: {body}");
 
     let client = oauth_get_client_json(&url).await;
     assert_eq!(
@@ -1396,6 +1635,70 @@ async fn cimd_refuses_a_new_client_past_the_per_host_ceiling() {
     }
     delete_client_metadata(&known);
     oauth_delete_client(&known).await;
+}
+
+/// Deleting a CIMD client on `/admin/clients` drops its metadata row, so a
+/// host at its ceiling gets the slot back.
+#[tokio::test]
+async fn deleting_a_cimd_client_frees_its_ceiling_slot() {
+    assert!(portal_reachable().await);
+    let admin = try_admin_signed_in_client()
+        .await
+        .expect("admin session: export FORSETI_ADMIN_TEST_EMAIL/PASSWORD/TOTP_SECRET");
+
+    let (known, fresh) = serve_two_cimd_docs().await;
+    let origin = known.trim_end_matches("/doc").to_string();
+
+    let (status, location, body) = shim_authorize(&known, "http://127.0.0.1/callback").await;
+    assert!(
+        status.is_redirection(),
+        "first registration should pass: {status} {location} {body}"
+    );
+
+    // `known` plus 49 fillers puts the host exactly at its allowance (default 50).
+    let filler: Vec<String> = (0..49).map(|i| format!("{origin}/filler-{i}")).collect();
+    for id in &filler {
+        seed_cimd_metadata_row(id);
+    }
+    let (status, _, body) = shim_authorize(&fresh, "http://127.0.0.1/callback").await;
+    assert_eq!(
+        status.as_u16(),
+        400,
+        "the host must be at its ceiling before the delete; body: {body}"
+    );
+
+    let delete_url = format!("{PORTAL}/admin/clients/{}/delete", form_urlencode(&known));
+    let res = admin
+        .get(&delete_url)
+        .send()
+        .await
+        .expect("GET delete-confirm");
+    assert_eq!(res.status().as_u16(), 200, "delete-confirm status");
+    let page = res.text().await.unwrap_or_default();
+    let csrf = extract_csrf_form_token(&page).expect("csrf in confirm form");
+    let res = admin
+        .post(&delete_url)
+        .form(&[("_csrf", csrf.as_str()), ("confirm", "yes")])
+        .send()
+        .await
+        .expect("POST delete");
+    assert!(res.status().is_success(), "delete status {}", res.status());
+    assert!(
+        read_client_metadata_row(&known).is_none(),
+        "the admin delete must drop the metadata row"
+    );
+
+    let (status, location, body) = shim_authorize(&fresh, "http://127.0.0.1/callback").await;
+    assert!(
+        status.is_redirection(),
+        "the freed slot must admit a new client_id: {status} {location} {body}"
+    );
+
+    for id in &filler {
+        delete_client_metadata(id);
+    }
+    delete_client_metadata(&fresh);
+    oauth_delete_client(&fresh).await;
 }
 
 /// A CIMD client's POSTed authorization request materializes the client like

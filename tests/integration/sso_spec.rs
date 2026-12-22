@@ -1253,6 +1253,46 @@ async fn authorize_via_post_completes_with_a_code() {
 }
 
 #[tokio::test]
+async fn authorize_post_reencodes_a_raw_hash_in_a_value() {
+    assert!(portal_reachable().await);
+    let (id, _secret, redirect) = oauth_create_test_client(&["openid"]).await;
+    let (_client, manual, _jar) = paired_clients();
+    let body = format!(
+        "client_id={}&response_type=code&state=a#b&scope=openid&redirect_uri={}",
+        form_urlencode(&id),
+        form_urlencode(&redirect)
+    );
+    let resp = manual
+        .post(format!("{}/oauth2/authorize", authorize_origin()))
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(body)
+        .send()
+        .await
+        .expect("POST authorize");
+    assert_eq!(resp.status().as_u16(), 303);
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|h| h.to_str().ok())
+        .expect("Location")
+        .to_string();
+    assert!(location.contains("state=a%23b"), "{location}");
+    assert_eq!(
+        extract_query_param(&location, "scope").as_deref(),
+        Some("openid")
+    );
+    assert_eq!(
+        extract_query_param(&location, "redirect_uri").as_deref(),
+        Some(redirect.as_str())
+    );
+
+    oauth_delete_client(&id).await;
+}
+
+#[tokio::test]
 async fn prompt_create_lands_on_registration_with_challenge() {
     assert!(portal_reachable().await);
     let (id, secret, redirect) = oauth_create_test_client(&["openid"]).await;

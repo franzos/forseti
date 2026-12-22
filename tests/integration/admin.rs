@@ -266,6 +266,7 @@ async fn admin_happy_clients_create_and_delete() {
         .strip_prefix("/admin/clients/")
         .map(|s| s.to_string())
         .expect("client_id in show URL path");
+    assert_eq!(client_metadata_source(&client_id).as_deref(), Some("admin"));
 
     // 3. Delete the client via the confirm + POST cycle.
     let res = client
@@ -303,6 +304,10 @@ async fn admin_happy_clients_create_and_delete() {
     assert!(
         oauth_client_field(&client_id, "client_id").await.is_none(),
         "client should be gone after delete"
+    );
+    assert!(
+        client_metadata_source(&client_id).is_none(),
+        "metadata row should be gone after delete"
     );
 }
 

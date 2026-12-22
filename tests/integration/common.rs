@@ -2110,6 +2110,22 @@ pub fn mark_client_verified(client_id: &str) {
     }
 }
 
+/// Flip an existing CIMD row to `verification = 'verified'` the way an
+/// operator's Verify does, leaving `source = 'cimd'` in place.
+pub fn mark_cimd_client_verified(client_id: &str) {
+    let now = chrono::Utc::now().to_rfc3339();
+    let updated = forseti_db_conn()
+        .execute(
+            "UPDATE oauth_client_metadata SET \
+                verification = 'verified', verified_by = 'test-fixture', verified_at = ?1, \
+                verification_revoked_by = NULL, verification_revoked_at = NULL \
+             WHERE client_id = ?2 AND source = 'cimd'",
+            params![now, client_id],
+        )
+        .unwrap_or_else(|e| panic!("verify cimd oauth_client_metadata: {e}"));
+    assert_eq!(updated, 1, "no cimd row for {client_id}");
+}
+
 /// Plant an `oauth_client_metadata` row with the given `source` and owning org,
 /// unverified - the shape an org owner's create leaves behind.
 pub fn set_client_metadata_owner(client_id: &str, source: &str, org_id: &str) {

@@ -70,7 +70,7 @@ The MCP 2025-06-18 spec is OAuth 2.1 + OIDC, so Hydra fits. What it's missing is
 - **You decide which audiences exist.** One row at `/admin/resources` naming your canonical resource URI lets consent bind it into an access token's `aud`. Default deny: an unregistered resource comes back `aud: []`, and a CIMD document can't mint itself an audience. Effective on the next consent, no restart.
 - **Discovery says so.** Forseti serves the RFC 8414 path-insertion documents with `client_id_metadata_document_supported: true` and the shim's `authorization_endpoint`, cross-origin, because claude.ai reads them from the browser.
 
-A CIMD client's consent screen leads with the **host** of its metadata URL (`claude.ai`) — the part whoever runs it provably controls — with the self-asserted name on a second line. No verified badge, no auto-grant; the screen renders every time.
+A CIMD client's consent screen leads with the **host** of its metadata URL (`claude.ai`) — the part whoever runs it provably controls — with the self-asserted name on a second line. The verified badge shows only after an operator reviews the client. No auto-grant; the screen renders every time.
 
 Your side is two endpoints and a header: an RFC 9728 metadata document, `WWW-Authenticate` on the 401, and local JWT validation against Hydra's JWKS.
 
