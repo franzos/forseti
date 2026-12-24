@@ -73,6 +73,7 @@ error-page-security-title = 安全校验失败
 error-page-already-signed-in-title = 已登录
 error-page-default-message = 无法完成该请求。
 error-page-oauth-title = 登录请求失败
+error-page-request-expired-body = 此登录请求已过期。请返回应用重新开始。
 
 # Admin gate forbidden page (admin/forbidden.html), set in Rust.
 error-admin-access-denied-title = 访问被拒绝

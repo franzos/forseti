@@ -19,7 +19,8 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::admin::{
-    AdminCtx, AdminSection, ConfirmForm, ConfirmTemplate, render_admin_error, with_org,
+    AdminCtx, AdminSection, ConfirmForm, ConfirmTemplate, render_admin_error, render_scoped_error,
+    with_org,
 };
 use crate::audit::{self, AuditCtx, action, target_kind};
 use crate::audit_metadata;
@@ -108,8 +109,9 @@ pub async fn list(
         Ok(r) => r,
         Err(e) => {
             tracing::error!(error = ?e, "admin: list resources failed");
-            return render_admin_error(
+            return render_scoped_error(
                 &state,
+                &scope,
                 "Resources unavailable",
                 "We couldn't list registered resources. Please try again in a moment.",
             );
@@ -341,8 +343,9 @@ pub async fn create(
                 Ok(None) => rerender!("That organization doesn't exist."),
                 Err(e) => {
                     tracing::error!(error = ?e, "admin/resources: org lookup failed");
-                    return render_admin_error(
+                    return render_scoped_error(
                         &state,
+                        &scope,
                         "Create failed",
                         "We couldn't verify the organization. Please try again in a moment.",
                     );
@@ -375,8 +378,9 @@ pub async fn create(
             rerender!("That resource is already registered.");
         }
         tracing::error!(error = ?e, resource = %stored, "admin/resources: insert failed");
-        return render_admin_error(
+        return render_scoped_error(
             &state,
+            &scope,
             "Create failed",
             "We couldn't register the resource. Please try again in a moment.",
         );
@@ -401,8 +405,9 @@ pub async fn create(
                 }
             }
             tracing::error!(error = ?e, resource = %stored, "admin/resources: storing access-token claims failed");
-            return render_admin_error(
+            return render_scoped_error(
                 &state,
+                &scope,
                 "Claims not saved",
                 "The resource was registered, but its access-token claims were not saved. \
                  Set them again from the resource list.",
@@ -453,16 +458,18 @@ async fn load_row_in_scope(
         Ok(r) => r,
         Err(e) => {
             tracing::error!(error = ?e, id, "admin/resources: row lookup failed");
-            return Err(render_admin_error(
+            return Err(render_scoped_error(
                 state,
+                scope,
                 "Resource unavailable",
                 "We couldn't load that resource. Please try again in a moment.",
             ));
         }
     };
     let not_found = || {
-        render_admin_error(
+        render_scoped_error(
             state,
+            scope,
             "Not found",
             "We couldn't find that resource in this organization.",
         )
@@ -494,8 +501,9 @@ pub async fn toggle(
     let enabled = !row.enabled;
     if let Err(e) = resource_registry::set_enabled(&state.db, id, enabled).await {
         tracing::error!(error = ?e, id, "admin/resources: set_enabled failed");
-        return render_admin_error(
+        return render_scoped_error(
             &state,
+            &scope,
             "Toggle failed",
             "We couldn't update that resource. Please try again in a moment.",
         );
@@ -628,8 +636,9 @@ async fn load_row_for_claims(
     id: i64,
 ) -> Result<resource_registry::Row, Response> {
     if matches!(scope, AdminScope::Org { .. }) {
-        return Err(render_admin_error(
+        return Err(render_scoped_error(
             state,
+            scope,
             "Not found",
             "We couldn't find that resource in this organization.",
         ));
@@ -734,8 +743,9 @@ pub async fn claims_update(
             return rerender(fields, conflict.to_string());
         }
         tracing::error!(error = ?e, id, "admin/resources: set_claims_and_self_service failed");
-        return render_admin_error(
+        return render_scoped_error(
             &state,
+            &scope,
             "Update failed",
             "We couldn't update that resource. Please try again in a moment.",
         );
@@ -782,8 +792,9 @@ pub async fn recheck(
     // Verbatim non-URI identifiers have nothing to fetch; stay `unchecked`.
     if let Err(e) = check_and_store(&state, &ctx, &actx, id, &row.resource).await {
         tracing::error!(error = ?e, id, "admin/resources: storing corroboration failed");
-        return render_admin_error(
+        return render_scoped_error(
             &state,
+            &scope,
             "Re-check failed",
             "We checked the resource but couldn't store the result. Please try again in a moment.",
         );
@@ -836,8 +847,9 @@ pub async fn delete(
 
     if let Err(e) = resource_registry::delete(&state.db, id).await {
         tracing::error!(error = ?e, id, "admin/resources: delete failed");
-        return render_admin_error(
+        return render_scoped_error(
             &state,
+            &scope,
             "Delete failed",
             "We couldn't delete that resource. Please try again in a moment.",
         );

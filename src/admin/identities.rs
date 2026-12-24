@@ -15,15 +15,16 @@ use serde::Deserialize;
 use crate::admin::{AdminSection, ConfirmForm, ConfirmTemplate, render_admin_error};
 use crate::audit::{self, AuditCtx, action, target_kind};
 use crate::backend::IdentityBackend;
-use crate::backend::identity::Identity;
+use crate::backend::identity::{Identity, PasswordRemoved};
 use crate::csrf::CsrfForm;
 use crate::extractors::{Csrf, RequireAdmin};
 use crate::flash::{self, SecretReveal, attach_set_cookie as attach_cookie_if_some};
 use crate::format::{humanise_timestamp, looks_like_uuid};
 use crate::identity::delete::{
-    DeleteActor, DeleteError, DeleteReason, DeleteRequest, delete_identity_detached,
+    DeleteActor, DeleteEnv, DeleteError, DeleteReason, DeleteRequest, delete_identity,
 };
 use crate::page_chrome::PageChrome;
+use crate::posix::db as posix_db;
 use crate::render::render;
 use crate::state::AppState;
 
@@ -146,12 +147,19 @@ pub(crate) async fn search_identities(
     // UUID-shaped query: single-identity admin GET, because Kratos's
     // `credentials_identifier` filter is name/email-only and won't match IDs.
     let identities = if looks_like_uuid(filter_q) {
-        match state.identity.admin_get_identity_full(filter_q).await {
-            Ok(id) => vec![id],
-            // A 404 here is just an empty result, not a render error.
+        match state
+            .identity
+            .admin_get_identity_full_optional(filter_q)
+            .await
+        {
+            Ok(found) => found.into_iter().collect(),
             Err(e) => {
-                tracing::info!(error = ?e, "admin: identity ID lookup miss");
-                Vec::new()
+                tracing::error!(error = ?e, "admin: identity ID lookup failed");
+                return Err(render_admin_error(
+                    state,
+                    "Identities unavailable",
+                    "We couldn't look up that identity. Please try again in a moment.",
+                ));
             }
         }
     } else {
@@ -605,6 +613,23 @@ pub async fn disable(
             let mut event = ctx
                 .audit_event(action::ADMIN_IDENTITY_DISABLED, &actx)
                 .target(target_kind::IDENTITY, id.clone());
+            let (posix_disabled, flash) =
+                match posix_db::set_account_enabled(&state.db, &id, false).await {
+                    Ok(true) => (Some(true), "flash-identity-disabled-linux"),
+                    Ok(false) => (None, "flash-identity-disabled"),
+                    Err(e) => {
+                        tracing::error!(
+                            error = ?e,
+                            id,
+                            "admin: identity disabled, but its POSIX account was not"
+                        );
+                        (Some(false), "flash-identity-disabled-linux-failed")
+                    }
+                };
+            if let Some(disabled) = posix_disabled {
+                event = event
+                    .merge_metadata(crate::audit_metadata!("posix_account_disabled" => disabled));
+            }
             if !ended {
                 tracing::warn!(
                     id,
@@ -621,7 +646,7 @@ pub async fn disable(
                 &target,
                 &crate::oauth::op_sessions::flash_with_partial_end(
                     &ctx.locale,
-                    crate::i18n::lookup(&ctx.locale, "flash-identity-disabled"),
+                    crate::i18n::lookup(&ctx.locale, flash),
                     ended && sessions_revoked,
                 ),
             )
@@ -658,10 +683,15 @@ pub async fn enable(
                     .target(target_kind::IDENTITY, id.clone()),
             )
             .await;
-            state.flash_redirect(
-                &target,
-                &crate::i18n::lookup(&ctx.locale, "flash-identity-enabled"),
-            )
+            let flash = match posix_db::account_by_identity(&state.db, &id).await {
+                Ok(Some(account)) if account.enabled == 0 => "flash-identity-enabled-linux",
+                Ok(_) => "flash-identity-enabled",
+                Err(e) => {
+                    tracing::warn!(error = ?e, id, "admin: POSIX account lookup failed");
+                    "flash-identity-enabled"
+                }
+            };
+            state.flash_redirect(&target, &crate::i18n::lookup(&ctx.locale, flash))
         }
         Err(e) => {
             tracing::error!(error = ?e, id, "admin: enable failed");
@@ -801,22 +831,43 @@ pub async fn remove_password(
         return r;
     }
     match state.identity.admin_remove_password(&id).await {
-        Ok(false) => state.flash_redirect(
+        Ok(None) => state.flash_redirect(
             &target,
             &crate::i18n::lookup(&ctx.locale, "flash-identity-password-none"),
         ),
-        Ok(true) => {
-            let _ = audit::log(
+        Ok(Some(PasswordRemoved { sessions_revoked })) => {
+            let ended = crate::oauth::op_sessions::end_op_sessions_for_subject(
                 &state.db,
-                ctx.audit_event(action::ADMIN_IDENTITY_PASSWORD_REMOVED, &actx)
-                    .target(target_kind::IDENTITY, id.clone())
-                    .metadata(crate::audit_metadata!("removed" => ["password"]))
-                    .critical(),
+                &state.oauth,
+                &id,
+                None,
+                crate::oauth::op_sessions::GrantRevocation::Revoke,
             )
             .await;
+            let mut event = ctx
+                .audit_event(action::ADMIN_IDENTITY_PASSWORD_REMOVED, &actx)
+                .target(target_kind::IDENTITY, id.clone())
+                .metadata(crate::audit_metadata!("removed" => ["password"]))
+                .critical();
+            if !ended {
+                tracing::warn!(
+                    id,
+                    "admin: password removed, but the OAuth sessions and grants were not all ended"
+                );
+                event =
+                    event.merge_metadata(crate::audit_metadata!("op_sessions_revoked" => false));
+            }
+            if !sessions_revoked {
+                event = event.merge_metadata(crate::audit_metadata!("sessions_revoked" => false));
+            }
+            let _ = audit::log(&state.db, event).await;
             state.flash_redirect(
                 &target,
-                &crate::i18n::lookup(&ctx.locale, "flash-identity-password-removed"),
+                &crate::oauth::op_sessions::flash_with_partial_end(
+                    &ctx.locale,
+                    crate::i18n::lookup(&ctx.locale, "flash-identity-password-removed"),
+                    ended && sessions_revoked,
+                ),
             )
         }
         Err(e) => {
@@ -878,7 +929,7 @@ pub async fn delete(
         ctx: Some(actx),
         metadata: crate::audit::SafeMetadata::empty(),
     };
-    match delete_identity_detached(&state, req).await {
+    match delete_identity(&DeleteEnv::from_state(&state), req).await {
         Ok(_) => Redirect::to(list_target).into_response(),
         Err(DeleteError::SoleOwner(names)) => {
             tracing::warn!(id, orgs = %names.join(", "), "admin: delete refused, sole owner");
@@ -935,15 +986,62 @@ mod tests {
 
     /// [`stub`] with an identity holding `credentials`.
     async fn stub_with(revoke: StatusCode, credentials: serde_json::Value) -> (AppState, Log) {
+        stub_scripted(Script {
+            revokes: vec![revoke],
+            credentials,
+            ..Script::default()
+        })
+        .await
+    }
+
+    #[derive(Clone)]
+    struct Script {
+        /// Answers to the session revokes in turn; the last one repeats.
+        revokes: Vec<StatusCode>,
+        /// The credentials of the identity, without `password` once its delete was sent.
+        credentials: serde_json::Value,
+        password_delete: StatusCode,
+        /// Hydra's answer to every revoke.
+        oauth_revoke: StatusCode,
+    }
+
+    impl Default for Script {
+        fn default() -> Self {
+            Self {
+                revokes: vec![StatusCode::NO_CONTENT],
+                credentials: serde_json::json!({"password": {"identifiers": ["t@x.test"]}}),
+                password_delete: StatusCode::NO_CONTENT,
+                oauth_revoke: StatusCode::NO_CONTENT,
+            }
+        }
+    }
+
+    async fn stub_scripted(script: Script) -> (AppState, Log) {
         let log: Log = Arc::default();
         let seen = log.clone();
         let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
             let seen = seen.clone();
-            let credentials = credentials.clone();
+            let Script {
+                revokes,
+                mut credentials,
+                password_delete,
+                oauth_revoke,
+            } = script.clone();
             async move {
                 seen.lock().unwrap().push(format!("{method} {uri}"));
                 let identity = format!("/admin/identities/{ID}");
+                let password = format!("{identity}/credentials/password");
+                if method == Method::DELETE && uri.path() == password {
+                    return password_delete.into_response();
+                }
+                if method == Method::DELETE && uri.path().starts_with("/admin/oauth2/") {
+                    return oauth_revoke.into_response();
+                }
                 if uri.path() == identity && method != Method::DELETE {
+                    let sent = format!("DELETE {password}");
+                    if seen.lock().unwrap().contains(&sent) {
+                        credentials.as_object_mut().unwrap().remove("password");
+                    }
                     return axum::Json(serde_json::json!({
                         "id": ID,
                         "schema_id": "default",
@@ -955,7 +1053,9 @@ mod tests {
                     .into_response();
                 }
                 if method == Method::DELETE && uri.path() == format!("{identity}/sessions") {
-                    return revoke.into_response();
+                    let call = format!("{method} {uri}");
+                    let nth = seen.lock().unwrap().iter().filter(|e| **e == call).count();
+                    return revokes[nth.min(revokes.len()) - 1].into_response();
                 }
                 if method == Method::DELETE {
                     StatusCode::NO_CONTENT.into_response()
@@ -1086,6 +1186,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_uuid_lookup_is_an_error_page_not_an_empty_list() {
+        let (state, _) = stub(StatusCode::NO_CONTENT).await;
+        let page = get(&state, &format!("/admin/identities?q={ID}")).await;
+        assert!(page.contains("t@x.test"), "{page}");
+        // The stub's answer for any other id is not an identity.
+        let other = ID.replace('1', "2");
+        let page = get(&state, &format!("/admin/identities?q={other}")).await;
+        assert!(page.contains("Identities unavailable"), "{page}");
+    }
+
+    #[tokio::test]
     async fn disable_revokes_the_sessions_after_the_state_change() {
         let (state, log) = stub(StatusCode::NO_CONTENT).await;
         let show = format!("/admin/identities/{ID}");
@@ -1117,6 +1228,103 @@ mod tests {
         let rows = audit_metadata(&state.db, crate::audit::action::ADMIN_IDENTITY_DISABLED).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["sessions_revoked"], false);
+    }
+
+    /// A Linux account `alice` with one SSH key for the identity.
+    async fn plant_linux_account(state: &AppState) {
+        use crate::posix::db;
+        db::provision_account(
+            &state.db,
+            ID,
+            "alice",
+            10_000,
+            20_000,
+            "/bin/sh",
+            "/home/alice",
+        )
+        .await
+        .unwrap();
+        db::insert_ssh_key(&state.db, ID, "ssh-ed25519 AAAA alice", "", None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn disable_withdraws_the_linux_account_and_enable_leaves_it_disabled() {
+        use crate::posix::test_harness::{ORG_ID, ResolverHarness};
+        let (state, _) = stub(StatusCode::NO_CONTENT).await;
+        plant_linux_account(&state).await;
+        crate::orgs::db::create_org(&state.db, ORG_ID, "acme", "Acme", None)
+            .await
+            .unwrap();
+        crate::orgs::db::add_member_race_safe(&state.db, ID, ORG_ID, crate::orgs::Role::Member)
+            .await
+            .unwrap();
+        let host = ResolverHarness::with_state(state.clone()).await;
+        let keys = "/posix/v1/authorized_keys/alice";
+        assert_eq!(host.get(keys).await.body, "ssh-ed25519 AAAA alice");
+
+        let show = format!("/admin/identities/{ID}");
+        assert!(
+            get(&state, &format!("{show}/disable"))
+                .await
+                .contains("Linux account")
+        );
+        let page = confirm(&state, &format!("{show}/disable")).await;
+        assert!(
+            page.contains("Identity disabled. Its Linux account is disabled too."),
+            "{page}"
+        );
+        assert_eq!(host.get(keys).await.body, "");
+        let rows = audit_metadata(&state.db, crate::audit::action::ADMIN_IDENTITY_DISABLED).await;
+        assert_eq!(rows, [serde_json::json!({"posix_account_disabled": true})]);
+
+        let page = confirm(&state, &format!("{show}/enable")).await;
+        assert!(
+            page.contains("Identity enabled. Its Linux account stays disabled"),
+            "{page}"
+        );
+        assert_eq!(host.get(keys).await.body, "");
+    }
+
+    #[tokio::test]
+    async fn a_failed_linux_account_disable_is_flashed_and_audited() {
+        let (state, _) = stub(StatusCode::NO_CONTENT).await;
+        plant_linux_account(&state).await;
+        let block = async {
+            Ok::<_, anyhow::Error>(crate::db_interact!(state.db, |c| {
+                use diesel::RunQueryDsl;
+                diesel::sql_query(
+                    "CREATE TRIGGER block_disable BEFORE UPDATE ON posix_accounts \
+                     BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+                )
+                .execute(c)
+            })?)
+        };
+        block.await.unwrap();
+
+        let page = confirm(&state, &format!("/admin/identities/{ID}/disable")).await;
+        assert!(
+            page.contains("Identity disabled. Its Linux account could not be disabled."),
+            "{page}"
+        );
+        let rows = audit_metadata(&state.db, crate::audit::action::ADMIN_IDENTITY_DISABLED).await;
+        assert_eq!(rows, [serde_json::json!({"posix_account_disabled": false})]);
+    }
+
+    #[tokio::test]
+    async fn without_a_linux_account_the_flashes_do_not_mention_one() {
+        let (state, _) = stub(StatusCode::NO_CONTENT).await;
+        for (verb, flash) in [
+            ("disable", "Identity disabled."),
+            ("enable", "Identity enabled."),
+        ] {
+            let page = confirm(&state, &format!("/admin/identities/{ID}/{verb}")).await;
+            assert!(page.contains(flash), "{page}");
+            assert!(!page.contains("Linux account"), "{page}");
+        }
+        let rows = audit_metadata(&state.db, crate::audit::action::ADMIN_IDENTITY_DISABLED).await;
+        assert_eq!(rows, [serde_json::json!({})]);
     }
 
     #[tokio::test]
@@ -1215,6 +1423,136 @@ mod tests {
         )
         .await;
         assert_eq!(rows, [serde_json::json!({"removed": ["password"]})]);
+    }
+
+    /// The identity signed in to an app from a browser, recorded as the handlers record it.
+    #[cfg(feature = "oauth-ory")]
+    async fn plant_op_session(state: &AppState) {
+        use crate::oauth::op_sessions;
+        op_sessions::record(&state.db, "sid-1", ID, "ks-1", 86400)
+            .await
+            .unwrap();
+        op_sessions::record_consent(&state.db, "cr-1", "sid-1", ID, "app")
+            .await
+            .unwrap();
+    }
+
+    #[cfg(feature = "oauth-ory")]
+    fn oauth_deletes(log: &Log) -> Vec<String> {
+        let log = log.lock().unwrap();
+        log.iter()
+            .filter_map(|e| e.strip_prefix("DELETE /admin/oauth2/auth/sessions/"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Hydra sends the back-channel logout for a revoke by `sid`.
+    #[cfg(feature = "oauth-ory")]
+    fn every_oauth_delete() -> [String; 4] {
+        [
+            "login?sid=sid-1".to_string(),
+            "consent?consent_request_id=cr-1".to_string(),
+            format!("login?subject={ID}"),
+            format!("consent?subject={ID}&all=true"),
+        ]
+    }
+
+    #[cfg(feature = "oauth-ory")]
+    #[tokio::test]
+    async fn password_removal_ends_the_app_sessions_and_grants() {
+        let (state, log) = stub(StatusCode::NO_CONTENT).await;
+        plant_op_session(&state).await;
+        let uri = format!("/admin/identities/{ID}/remove-password");
+        let page = confirm(&state, &uri).await;
+        assert!(page.contains("Password removed."), "{page}");
+        assert!(!page.contains("could not be ended"), "{page}");
+        assert_eq!(oauth_deletes(&log), every_oauth_delete());
+    }
+
+    /// The password is gone when the second session revoke fails.
+    #[cfg(feature = "oauth-ory")]
+    #[tokio::test]
+    async fn a_password_removal_with_a_failed_last_revoke_still_ends_the_app_sessions() {
+        let (state, log) = stub_scripted(Script {
+            revokes: vec![StatusCode::NO_CONTENT, StatusCode::INTERNAL_SERVER_ERROR],
+            ..Script::default()
+        })
+        .await;
+        plant_op_session(&state).await;
+        let uri = format!("/admin/identities/{ID}/remove-password");
+        let page = confirm(&state, &uri).await;
+        assert!(
+            page.contains("Password removed. Some sessions could not be ended."),
+            "{page}"
+        );
+        assert_eq!(oauth_deletes(&log), every_oauth_delete());
+        let rows = audit_metadata(
+            &state.db,
+            crate::audit::action::ADMIN_IDENTITY_PASSWORD_REMOVED,
+        )
+        .await;
+        assert_eq!(
+            rows,
+            [serde_json::json!({"removed": ["password"], "sessions_revoked": false})]
+        );
+    }
+
+    /// Kratos answers the delete with a 500, but the password is gone.
+    #[cfg(feature = "oauth-ory")]
+    #[tokio::test]
+    async fn a_failed_password_delete_that_took_the_password_ends_the_app_sessions() {
+        let (state, log) = stub_scripted(Script {
+            password_delete: StatusCode::INTERNAL_SERVER_ERROR,
+            ..Script::default()
+        })
+        .await;
+        plant_op_session(&state).await;
+        let uri = format!("/admin/identities/{ID}/remove-password");
+        let page = confirm(&state, &uri).await;
+        assert!(page.contains("Password removed."), "{page}");
+        assert!(!page.contains("could not be ended"), "{page}");
+        assert_eq!(oauth_deletes(&log), every_oauth_delete());
+    }
+
+    #[cfg(feature = "oauth-ory")]
+    #[tokio::test]
+    async fn a_failed_oauth_revoke_after_a_password_removal_is_flashed_and_audited() {
+        let (state, _) = stub_scripted(Script {
+            oauth_revoke: StatusCode::INTERNAL_SERVER_ERROR,
+            ..Script::default()
+        })
+        .await;
+        plant_op_session(&state).await;
+        let uri = format!("/admin/identities/{ID}/remove-password");
+        let page = confirm(&state, &uri).await;
+        assert!(
+            page.contains("Password removed. Some sessions could not be ended."),
+            "{page}"
+        );
+        let rows = audit_metadata(
+            &state.db,
+            crate::audit::action::ADMIN_IDENTITY_PASSWORD_REMOVED,
+        )
+        .await;
+        assert_eq!(
+            rows,
+            [serde_json::json!({"removed": ["password"], "op_sessions_revoked": false})]
+        );
+    }
+
+    /// Nothing went when the first session revoke fails, so the apps stay signed in.
+    #[cfg(feature = "oauth-ory")]
+    #[tokio::test]
+    async fn a_password_removal_that_removed_nothing_keeps_the_app_sessions() {
+        let (state, log) = stub(StatusCode::INTERNAL_SERVER_ERROR).await;
+        plant_op_session(&state).await;
+        let req = Request::post(format!("/admin/identities/{ID}/remove-password"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("_csrf={CSRF}&confirm=yes")))
+            .unwrap();
+        let page = text(as_admin(&state, req).await).await;
+        assert!(page.contains("Could not remove the password"), "{page}");
+        assert!(oauth_deletes(&log).is_empty(), "{log:?}");
     }
 
     #[tokio::test]

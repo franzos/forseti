@@ -4,7 +4,7 @@
 
 {% block admin_content %}
   <div class="mb-stack-md">
-    <a href="/admin/webhooks"
+    <a href="/admin/webhooks{{ chrome.org_param("?") }}"
        class="font-label-md text-label-md text-on-surface-variant hover:text-primary transition-colors">{{ chrome.t("admin-webhook-back") }}</a>
   </div>
 
@@ -15,7 +15,7 @@
     </div>
     <div class="flex items-center gap-stack-sm shrink-0">
       <form method="POST"
-            action="/admin/webhooks/{{ row.id }}/requeue"
+            action="/admin/webhooks/{{ row.id }}/requeue{{ chrome.org_param("?") }}"
             class="inline">
         <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
         <input type="hidden" name="confirm" value="yes">
@@ -25,7 +25,7 @@
         </button>
       </form>
       <form method="POST"
-            action="/admin/webhooks/{{ row.id }}/discard"
+            action="/admin/webhooks/{{ row.id }}/discard{{ chrome.org_param("?") }}"
             class="inline">
         <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
         <input type="hidden" name="confirm" value="yes">
@@ -45,7 +45,7 @@
         <dd class="font-body-md text-body-md mt-1">
           {% if let Some(client_id) = row.client_id %}
             {% if row.client_exists %}
-              <a href="/admin/clients/{{ client_id|urlencode_strict }}"
+              <a href="/admin/clients/{{ client_id|urlencode_strict }}{{ chrome.org_param("?") }}"
                  class="text-primary font-bold hover:underline">{{ row.client_name }}</a>
               <p class="font-label-sm text-label-sm text-outline mt-1 font-mono">{{ client_id }}</p>
             {% else %}
@@ -98,10 +98,12 @@
     </section>
   {% endif %}
 
+  {% if !row.payload_pretty.is_empty() %}
   <section>
     <h2 class="font-label-sm text-label-sm text-on-surface-variant mb-stack-md uppercase tracking-widest">
       {{ chrome.t("admin-webhook-section-payload") }}
     </h2>
     <pre class="bg-surface-container-lowest border border-outline-variant rounded-xl p-4 font-mono text-sm text-on-surface overflow-x-auto whitespace-pre-wrap break-all">{{ row.payload_pretty }}</pre>
   </section>
+  {% endif %}
 {% endblock %}

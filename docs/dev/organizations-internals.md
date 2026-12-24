@@ -57,7 +57,7 @@ Placement is never silent. There are exactly three ways into an org, all explici
 
 1. **Invite** — any org; the accepting identity's matching address must be `verified` (kept as a deliberate control, see [Invites](#invites)).
 2. **Domain auto-join** — internal orgs only, and only when the org set `domain_join_policy = auto_join`; a user with a **verified** address at an ownership-proven domain gets a profile prompt (see [Domain auto-join](#domain-auto-join-prompt-based)).
-3. **Public self-serve** — external orgs only; any user can self-serve join via `/o/{slug}` → `/join/confirm` (verify-later, see below).
+3. **Public self-serve** — external orgs only; any user with a **verified** address can self-serve join via `/o/{slug}` → `/join/confirm` (see [Public self-serve join flow](#public-self-serve-join-flow)).
 
 ### The Default floor
 
@@ -74,14 +74,27 @@ The Tower middleware `auto_join_default_org` (`src/orgs/middleware.rs`) runs on 
 
 The invariant is maintained by every join and leave path, not just the middleware:
 
-- **Every non-default join** goes through `join_org_race_safe(db, identity_id, org_id, role, drop_default)` (`src/orgs/db.rs`): one serialized transaction that inserts the tenant row, then (for non-allowlisted identities only) deletes the Default row, insert-before-delete so a concurrent floor-add can't strand the user in both. Callers: org creation, invite finalize, the domain-join prompt, `/join/confirm`, and SAML SSO JIT-join (`src/saml/flow.rs`).
-- **Genuine single leave** (`members_remove`, `src/orgs/settings_page/members.rs`) re-adds Default as member when a non-allowlisted identity drops to zero non-default orgs.
+- **Every non-default join** inserts the tenant row and (for non-allowlisted identities only) deletes the Default row in one serialized transaction that holds the org locks below. `join_org_race_safe(db, identity_id, org_id, role, drop_default)` (`src/orgs/db.rs`) does it for the domain-join prompt and `/join/confirm`, and returns `false` without a write when the org is gone. `join_org_with_saml_link` is the same join for a SAML just-in-time identity (`src/saml/flow.rs`), with its `saml_links` row in the transaction. `finalize_invite_txn` does the same for an invite, and `create_org_with_owner` inserts the org, its owner row and the Default change together, so no org exists without an owner.
+- **Genuine single leave** (`members_remove`, `src/orgs/settings_page/members.rs`) re-adds Default as member through `add_default_floor_member_txn` when the identity drops to zero non-default orgs.
 - **Identity deletion** (`remove_member_everywhere`, `src/orgs/db.rs`, called from `identity::delete::delete_identity`) is *not* a floor transition — it strips all rows and must leave no Default row (re-adding one would recreate a ghost membership for a deleted identity).
-- **Org deletion** (`delete_org`) relies on the lazy floor to re-home affected members on their next request after their `floor_seen` entry expires, within 60 s. The same holds for an owner removing a member-less identity from Default.
+- **Org deletion** (`delete_org`) returns `false` when the org is already gone. It relies on the lazy floor to re-home affected members on their next request after their `floor_seen` entry expires, within 60 s. The same holds for an owner removing a member-less identity from Default.
+
+### The org lock
+
+Role changes, removals, joins, org deletion and the Default floor insert serialize on the `organizations` row. `org_lock` (`src/orgs/db.rs`) is a no-op `UPDATE` of that row: on Postgres it holds the row lock until the transaction ends, on sqlite `serialized_txn!` already holds the write lock, and on both zero updated rows mean the org is gone. It runs before the transaction reads anything it decides on. A transaction that touches both a tenant org and Default takes the tenant org first (`lock_for_join!`). Never take it together with the native `store::identity_lock`. Three membership writes take no org lock: `remove_member_everywhere` (identity deletion), `promote_default_owner`, and the `add_member_race_safe` insert that makes an operator an owner of Default.
 
 ### Removing members / changing roles
 
-Both live in `src/orgs/settings_page/members.rs`, owner-gated and license-gated. There's a **last-owner guard**: the app refuses to demote or remove the sole owner of any org. Note this guard is application-layer, not a DB constraint — nothing stops a direct `DELETE` of the final owner row.
+Both live in `src/orgs/settings_page/members.rs`, owner-gated and license-gated. `update_role` and `remove_member` (`src/orgs/db.rs`) take the org lock, check, write, and return a `MemberWrite`:
+
+| Outcome | Response |
+|---|---|
+| `Done` | Redirect to the members page, one audit row; a removal also runs the Default floor. |
+| `LastOwner` | `409`. The sole owner of any org, Default included, can't be demoted or removed. |
+| `NotMember`, `OrgGone` | `404`, no audit row. |
+| database error | `500`, no audit row. |
+
+A removal deletes the member row, the SAML link for that org, the person's team rows in it and the pending invites they sent. A demotion to member deletes only the pending owner invites they sent. The last-owner guard is application-layer, not a DB constraint: nothing stops a direct `DELETE` of the final owner row.
 
 Identity deletion (`identity::delete::delete_identity`, `src/identity/delete.rs`) applies the same guard up front through `orgs_where_sole_owner_with_other_members()` (`src/orgs/db.rs`): the settings page, the admin page, `forseti delete-identity` and `forseti unverified-prune` refuse to delete the sole owner of an org that still has other members, naming the orgs. `forseti delete-identity --force` proceeds anyway; the org is left with no owner and the names land in the output and in the audit row's `orgs_left_without_owner`. A refused prune counts as failed in the run's summary. Email reclaim skips the guard. After the Kratos delete, `remove_member_everywhere()` strips all of the identity's memberships and team memberships, and `identity::pseudonymise::null_references()` sets `organizations.created_by`, `org_teams.created_by`, `organization_members.added_by`, `org_allowed_domains.added_by` and the invite `invited_by`/`accepted_by` columns pointing at it to NULL; the orgs, teams, domains and other members' invites themselves stay.
 
@@ -127,12 +140,12 @@ Private orgs, and external orgs with public login disabled, are never eligible f
 
 Full flow in `src/orgs/invite.rs`. Owner-only, and (for named orgs) license-gated.
 
-1. **Mint** — an owner POSTs the members page (`/settings/organization/members/invite` for Default, `/settings/organizations/{slug}/members/invite` for named). The handler checks owner role + CSRF + the license gate (a named org needs `Allowed`; in grace it redirects to the members page with the `org-invite-license-grace` flash), inserts a 48-hex token row, and sends the invite email via Forseti's own SMTP transport (`src/mailer.rs`) — **not** Kratos's courier.
+1. **Mint** — an owner POSTs the members page (`/settings/organization/members/invite` for Default, `/settings/organizations/{slug}/members/invite` for named). The handler checks owner role + CSRF + the license gate (a named org needs `Allowed`; in grace it redirects to the members page with the `org-invite-license-grace` flash) and that the owner's address is verified (else a redirect to `/verification?return_to=<members page>`), inserts a 48-hex token row, and sends the invite email via Forseti's own SMTP transport (`src/mailer.rs`) — **not** Kratos's courier.
 2. **Accept** — the invitee opens `GET /invite/accept?token=…`, which branches three ways:
    - anonymous → bounce through Kratos registration with `return_to=/invite/finalize`,
    - signed in with the matching email → render a CSRF-protected accept form,
    - signed in with the *wrong* email → show a "sign out and retry" CTA.
-3. **Finalize** — `POST /invite/accept` runs `finalize_invite_txn()`: first `UPDATE … WHERE accepted_at IS NULL`; zero rows affected → the token was already redeemed (`AlreadyAccepted`) and nothing else is written. Then it inserts the membership (idempotent on duplicate). On an existing row, an owner invite raises a member to owner; a member invite never downgrades an owner. The result is `Accepted(Added | Upgraded | Unchanged)`. Every accept logs `org.invite.accepted`; `Added` also logs `org.member.added`, `Upgraded` logs `org.member.role_changed` with `via=invite`, `new_role=owner`. `GET /invite/finalize` has no side effects — it just bounces back to the accept GET.
+3. **Finalize** — `POST /invite/accept` runs `finalize_invite_txn()`: it takes the [org locks](#the-org-lock) (`OrgGone` when the org was deleted), then `UPDATE … WHERE accepted_at IS NULL`; zero rows affected → the token was already redeemed (`AlreadyAccepted`) and nothing else is written. Then it inserts the membership (idempotent on duplicate). On an existing row, an owner invite raises a member to owner; a member invite never downgrades an owner. The result is `Accepted(Added | Upgraded | Unchanged)`. Every accept logs `org.invite.accepted`; `Added` also logs `org.member.added`, `Upgraded` logs `org.member.role_changed` with `via=invite`, `new_role=owner`. `GET /invite/finalize` has no side effects — it just bounces back to the accept GET.
 
 Only **verified** emails can accept — the finalize path checks the identity's Kratos `verifiable_addresses`. Invite TTL defaults to 7 days (`[orgs].invite_ttl_days`); the bound `{ org_id, email, role, expires_at }` lives on the row, so a leaked URL can't be replayed after the row expires.
 
@@ -159,6 +172,8 @@ Surfaces that honour the org scope (each filters its listing to the scoped org):
 Identities and sessions are deliberately **not** on that list. A Kratos identity is global — one identity spans every org, and Forseti's membership table is a join on top of it — so anything reached through `/admin/identities/*` or `/admin/sessions/*` operates on the member's whole account, not on their membership. Scope those routes by `?org=` and an org owner can mint a Kratos recovery code for any co-member and take the account outright, across every org and connected app. So they take `RequireAdmin` (`src/admin/identities.rs`, `src/admin/sessions.rs`); the org-owner member view is `/settings/organization/members`.
 
 Client creation and update under `AdminScope::Org` are constrained rather than merely filtered (`constrain_org_scoped_client`, `src/admin/clients/scope.rs`): `skip_consent` is forced off; each `audience` entry must be an enabled `resource_registry` row belonging to that org; `grant_types` are limited to `authorization_code` and `refresh_token` (a device-code grant survives an edit of a client that already had it, but can't be introduced); `response_types` must be `code`; and every `scope` must be one Forseti or the operator describes, never `orgs` or `groups`, which stay operator-only. The metadata row is stamped `source = org` (`src/oauth_client_metadata.rs`), including the row verify/unverify lazily inserts for a rowless client when acting from an org scope. That matters at consent time twice: `read_client_audience` (`src/oauth/consent.rs`) treats a client's registered audience as operator policy only for `source = admin`, and the org claims below are scoped by it.
+
+`source` never changes on an edit, so an operator-created client in a named org gets two extra rules under that org's scope, both off for the Default org. `update` and `logo_upload` call `drop_operator_mark` (`src/admin/clients/scope.rs`) before they write, which runs `mark_unverified` on a verified `source = admin` row and audits it; `update` also refuses a changed `audience` on such a row. `set_verification` (`src/admin/clients/handlers/verify.rs`) refuses to verify a row whose source isn't `org`. `rotate` drops the mark only for a client with the device grant, and a delete takes the row along.
 
 The Default org's `?org=default` scope additionally requires an allowlisted operator: it holds the operator's own clients.
 
@@ -221,7 +236,7 @@ Two tables, mirrored across `migrations/sqlite/` and `migrations/postgres/`, die
 | `source` | TEXT. `"manual"` today; reserved for rule-derived membership later. |
 | `added_at` | provenance. |
 
-Cascades: `delete_team` returns `DeleteTeam::InUse` with the hostnames, and deletes nothing, while any host has a `host_allowed_groups` row for the team, so a host never loses its last team and widens to whole-org; otherwise it removes the team and its members in one transaction (`src/orgs/teams.rs:174`). Member-removal and identity-delete purge team rows via `remove_identity_from_org_teams` / `remove_identity_from_all_teams` (`src/orgs/teams.rs:227,250`).
+Cascades: `delete_team` returns `DeleteTeam::InUse` with the hostnames, and deletes nothing, while any host has a `host_allowed_groups` row for the team, so a host never loses its last team and widens to whole-org; otherwise it removes the team and its members in one transaction (`src/orgs/teams.rs:174`). Member removal and identity deletion purge team rows in the same transaction as the member row (`remove_member`, `remove_member_everywhere` in `src/orgs/db.rs`).
 
 ### Hosts and scope
 
@@ -277,7 +292,7 @@ Every org carries an `access_mode` column, modelled by the `AccessMode` enum (`s
 
 ### Switching to external
 
-Flipping a licensed, non-Default org to `External` (`orgs::db::set_access_mode`) runs `apply_external_defaults()` (`src/orgs/db.rs`) in the same call site, which sets two defaults in one update: `member_visibility = admins_only` and `public_login_enabled = 1`. Both the overview mode-change path (`src/orgs/settings_page/overview.rs::access_mode_save`) and the create-form path (`src/orgs/settings_page/list_create.rs::orgs_create`) call this pair and both audit the transition as `org.access_mode.changed` — the create path adds `via=create` to its metadata so the two call sites are distinguishable in the audit feed.
+`orgs::db::set_access_mode` writes the mode and what comes with it in one `UPDATE`. `External` sets `member_visibility = admins_only` and `public_login_enabled = 1`; `Internal` sets `public_login_enabled = 0` and leaves `member_visibility` as it is. Both the overview mode-change path (`src/orgs/settings_page/overview.rs::access_mode_save`) and the create-form path (`src/orgs/settings_page/list_create.rs::orgs_create`) call it and both audit the transition as `org.access_mode.changed` — the create path adds `via=create` to its metadata so the two call sites are distinguishable in the audit feed.
 
 ### Hard enforcement: `visibility_allowed`
 
@@ -295,9 +310,9 @@ The page also renders a **sign-in CTA** (`login_href()`, `/login?organization_id
 `/join/confirm` (`src/orgs/join.rs`) is a two-step GET-then-POST:
 
 1. `GET /join/confirm?org=<slug>` re-resolves the org (TOCTOU-safe against a mode/toggle flip since the landing page rendered), and branches on session state: anonymous → CTA into Kratos registration with `return_to=/join/confirm?org=<slug>`; already a member → redirect `/`; otherwise → CSRF-protected confirm form.
-2. `POST /join/confirm` re-resolves the org again, re-checks membership, then writes the row via `join_org_race_safe(.., Role::Member, drop_default)` (`src/orgs/db.rs`) — so the join also drops the Default floor for non-allowlisted users — and logs `org.member.added` with `via=self_serve`.
+2. `POST /join/confirm` re-resolves the org again, re-checks membership, redirects an unverified address to `/verification?return_to=<confirm page>`, then writes the row via `join_org_race_safe(.., Role::Member, drop_default)` (`src/orgs/db.rs`) — so the join also drops the Default floor for non-allowlisted users — and logs `org.member.added` with `via=self_serve`.
 
-**No verification gate (by design).** Public self-serve joins immediately on explicit CSRF-confirmed consent; there is no "verified email required" step. This is deliberate: verification only gates placement that is *derived from the email* (domain auto-join). Public self-serve derives membership from an explicit action for a specific org, not from the email, so the email is not the credential and verification adds nothing here. Operators who want verified-first public onboarding force it at the Kratos layer (`show_verification_ui` on the registration flow); see the [operator guide](../operator-guide.md#external-access-mode-public-self-serve).
+**Verified addresses only.** `join_confirm_post` checks the session's address with `address_is_verified`, as invite acceptance does, and writes no membership for an unverified one. The confirm page itself renders either way.
 
 ### Domain auto-join (prompt-based)
 
@@ -310,16 +325,17 @@ Internal orgs can admit users whose **verified** email is at a domain the org ha
 
 This is why scenario "unverified corporate registrant" resolves cleanly: the floor puts them in Default while unverified; once they verify, the prompt appears and one click moves them to their company org (dropping Default).
 
-### Org delete and domain policy audit
+### Org rename, delete and domain policy audit
 
 | Route | Handler | Audit action |
 |---|---|---|
-| `POST /settings/organizations/{slug}/delete` | `named_delete` (with `[saml]` configured and a connection on the org, first calls `jackson::delete_connection`; a failure is logged and the delete goes on) | `org.deleted` with `org_id`, `org_slug`, after `delete_org` succeeds |
+| `POST /settings/organizations/{slug}/delete` | `named_delete` (with `[saml]` configured and a connection on the org, first calls `jackson::delete_connection`; a failure is logged and the delete goes on). `409` while an OAuth client or a host still belongs to the org, `500` when either count fails, `404` when the org is gone by the time of the write. `delete_org` also deletes the org's `resource_registry` rows | `org.deleted` with `org_id`, `org_slug`, after `delete_org` succeeds |
+| `POST /settings/organization`, `POST /settings/organizations/{slug}` | `overview_save` | `org.renamed` with `org_id`, `old_name`, `new_name`, `old_slug`, `new_slug`, only when the name or the slug changed |
 | `POST …/domains/policy` | `domains_set_policy` | `org.domain.policy_changed` with `from` / `to` (none when the posted policy equals the stored one) |
 
 ### Rate limiting
 
-Both `GET /o/{slug}` (`orgs::public_landing::router`) and `GET /registration` (`auth::registration_router`) are wrapped in `rate_limit::dual_window_with_global` — a per-IP pair (`[orgs].landing_ip_rate_per_*` / `[auth].registration_ip_rate_per_*`) plus a `GlobalKeyExtractor`-keyed pair (`*_global_rate_*`) that bounds total traffic even when a spoofed `X-Forwarded-For` defeats the per-IP bucket. `/registration` has no per-org dimension in its URL (the target org lives inside the opaque Kratos flow), so a per-org key extractor was declined as a third dimension — it isn't cheaply buildable there, and adding it for only one of the two routes would be inconsistent.
+Both `GET /o/{slug}` (`orgs::public_landing::router`) and `GET /registration` (`auth::registration_router`) are wrapped in `rate_limit::dual_window_with_global` — a per-IP pair (`[orgs].landing_ip_rate_per_*` / `[auth].registration_ip_rate_per_*`) plus a `GlobalKeyExtractor`-keyed pair (`*_global_rate_*`) that bounds total traffic even when a spoofed `X-Forwarded-For` defeats the per-IP bucket. The per-IP pair runs first and minute before hour in each pair, so a refused request spends nothing further in. `/registration` has no per-org dimension in its URL (the target org lives inside the opaque Kratos flow), so a per-org key extractor was declined as a third dimension — it isn't cheaply buildable there, and adding it for only one of the two routes would be inconsistent.
 
 ### CAPTCHA: deferred
 

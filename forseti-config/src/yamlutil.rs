@@ -3,6 +3,7 @@ use std::path::Path;
 use rand::{RngExt, distr::Alphanumeric};
 use serde_json::Map;
 use serde_json::Value;
+use toml_edit::DocumentMut;
 
 // ---------------------------------------------------------------------------
 // YAML navigation helpers (mirror how the codebase walks serde_json::Value).
@@ -63,9 +64,13 @@ pub(crate) fn secret_entries<'a>(root: &'a Value, path: &[&str]) -> Vec<&'a str>
 }
 
 /// Strict booleans keep YAML 1.1 spellings like `yes`/`on` as strings, which
-/// is how Kratos and Hydra (YAML 1.2) read them.
+/// is how Kratos and Hydra (YAML 1.2) read them. Errors carry a position and
+/// no snippet: the quoted lines could hold secrets.
 pub fn parse_yaml(text: &str) -> Result<Value, serde_saphyr::DeserializeError> {
-    serde_saphyr::from_str_with_options(text, serde_saphyr::options! { strict_booleans: true })
+    serde_saphyr::from_str_with_options(
+        text,
+        serde_saphyr::options! { strict_booleans: true, with_snippet: false },
+    )
 }
 
 /// Long single-line scalars (DSNs, webhook URLs) stay plain instead of being
@@ -73,6 +78,15 @@ pub fn parse_yaml(text: &str) -> Result<Value, serde_saphyr::DeserializeError> {
 pub fn to_yaml(value: &Value) -> Result<String, serde_saphyr::SerializeError> {
     let options = serde_saphyr::ser_options! { folded_wrap_chars: usize::MAX };
     serde_saphyr::to_string_with_options(value, options)
+}
+
+/// `TomlError`'s own `Display` quotes the offending line, which could hold a secret.
+pub(crate) fn parse_toml(text: &str) -> anyhow::Result<DocumentMut> {
+    text.parse().map_err(|e: toml_edit::TomlError| {
+        let at = e.span().map_or(0, |s| s.start);
+        let line = text.bytes().take(at).filter(|b| *b == b'\n').count() + 1;
+        anyhow::anyhow!("invalid TOML at line {line}: {}", e.message())
+    })
 }
 
 pub(crate) fn load_yaml(path: &Path) -> anyhow::Result<Value> {
@@ -97,9 +111,9 @@ pub fn yaml_scalar(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
+            c if c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}') => {
                 use std::fmt::Write as _;
-                let _ = write!(out, "\\x{:02x}", c as u32);
+                let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
         }
@@ -129,4 +143,17 @@ pub(crate) fn random_secret(len: usize) -> String {
         .take(len)
         .map(char::from)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_quoted_scalar_with_characters_yaml_forbids_reads_back() {
+        for s in ["a\u{fffe}b", "\u{ffff}", "\u{0}\u{1b}\u{85}"] {
+            let doc = parse_yaml(&format!("k: {}\n", yaml_scalar(s))).expect(s);
+            assert_eq!(dig_str(&doc, &["k"]), Some(s));
+        }
+    }
 }

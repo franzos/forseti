@@ -20,7 +20,8 @@ use super::response::Navigation;
 use super::sessions::{self, LoginSession, SessionRow};
 use super::{FLOW_TTL_SECS, NativeOAuth, clients, from_json, random_token, to_json, token_hash};
 use crate::backend::oauth::{
-    ChallengeGone, ConsentRequest, GrantPath, LoginAccept, LoginRequest, OidcContext, RedirectTo,
+    ChallengeExpired, ChallengeGone, ConsentRequest, GrantPath, LoginAccept, LoginRequest,
+    OidcContext, RedirectTo,
 };
 use crate::db::{DbPool, rfc3339};
 use crate::oauth::claims_request::{ClaimSpec, ClaimsRequest, GrantedClaims};
@@ -523,7 +524,7 @@ async fn pending_or(
     past: impl FnOnce(FlowRow) -> anyhow::Error,
 ) -> Result<FlowRow> {
     match find(db, by).await? {
-        Some(row) if !is_live(&row, Utc::now()) => Err(ChallengeError::Unknown.into()),
+        Some(row) if !is_live(&row, Utc::now()) => Err(ChallengeExpired.into()),
         Some(row) if row.state == state => Ok(row),
         Some(row) => Err(past(row)),
         None => Err(ChallengeError::Unknown.into()),
@@ -1044,21 +1045,14 @@ async fn issue_code(
     let amr = to_json(&login.amr)?;
     let delivery = row.delivery();
     let flow_id = row.id.clone();
-    let skipped = row.skip_login != 0;
     let code = settle(
         serialized_txn!(db, Result<String, &'static str>, Abort, |c| {
             if consume!(c, row, verifier_hash, CONSENT_ACCEPTED, DONE)? == 0 {
                 return Err(Abort::Refused(ChallengeError::Used));
             }
             // A code under a sid with no session row could never get a back-channel logout.
-            if skipped
-                && oauth_login_sessions::table
-                    .find(&row.session_id)
-                    .select(oauth_login_sessions::sid)
-                    .first::<String>(c)
-                    .optional()?
-                    .is_none()
-            {
+            if sessions::session_lock(row.session_id.clone()).execute(c)? == 0 {
+                diesel::delete(oauth_consent_grants::table.find(&row.id)).execute(c)?;
                 return Ok(Err("The sign-in session ended."));
             }
             let Some(grant) = oauth_consent_grants::table
@@ -1150,8 +1144,8 @@ macro_rules! settle_device_row {
 /// Ends a consented device request: the device row moves from `pending` to `approved` and the code
 /// is stored under the device code's hash, with the verifier consumed, in one transaction. A
 /// revoked grant, or a grant that does not match the device row, denies it instead. A device row
-/// another request settled, or an expired one, is left as it is. A request that settles nothing
-/// keeps no consent grant.
+/// another request settled, or an expired one, is left as it is, as is any once the request's login
+/// session ended. A request that settles nothing keeps no consent grant.
 async fn approve_device(
     db: &DbPool,
     row: FlowRow,
@@ -1165,6 +1159,10 @@ async fn approve_device(
     let end = settle(serialized_txn!(db, DeviceEnd, Abort, |c| {
         if consume!(c, row, verifier_hash, CONSENT_ACCEPTED, DONE)? == 0 {
             return Err(Abort::Refused(ChallengeError::Used));
+        }
+        if sessions::session_lock(row.session_id.clone()).execute(c)? == 0 {
+            diesel::delete(oauth_consent_grants::table.find(&row.id)).execute(c)?;
+            return Ok(DeviceEnd::Failed);
         }
         let device: Option<(String, String, String)> = oauth_device_codes::table
             .find(row.device_code_hash())

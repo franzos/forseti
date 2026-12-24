@@ -13,6 +13,7 @@ HOST_ID="${HOST_ID:-linux-test-host}"
 IDENTITY_ID="${IDENTITY_ID:-00000000-0000-0000-0000-0000linuxtest}"
 TEST_USER="${TEST_USER:-linuxtester}"
 ORG_ID="${ORG_ID:-00000000-0000-0000-0000-00000linuxorg}"
+TEAM_ID="${TEAM_ID:-00000000-0000-0000-0000-0000linuxteam}"
 KEY_ID="linux-test-key"
 COLLIDE_USER="${COLLIDE_USER:-linuxclash}"
 COLLIDE_IDENTITY_ID="${COLLIDE_IDENTITY_ID:-00000000-0000-0000-0000-000linuxclash}"
@@ -39,6 +40,8 @@ DELETE FROM posix_group_members  WHERE identity_id = '${COLLIDE_IDENTITY_ID}';
 DELETE FROM posix_accounts       WHERE identity_id = '${COLLIDE_IDENTITY_ID}';
 DELETE FROM posix_groups         WHERE name = '${COLLIDE_USER}' AND kind = 'user';
 DELETE FROM host_account_logins  WHERE identity_id = '${COLLIDE_IDENTITY_ID}';
+DELETE FROM org_team_members     WHERE team_id = '${TEAM_ID}';
+DELETE FROM org_teams            WHERE id = '${TEAM_ID}';
 DELETE FROM organization_members WHERE org_id = '${ORG_ID}';
 DELETE FROM organizations        WHERE id = '${ORG_ID}';
 SQL

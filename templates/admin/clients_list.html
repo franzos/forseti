@@ -11,13 +11,14 @@
       </h1>
       <p class="font-body-md text-body-md text-on-surface-variant mt-1">{{ chrome.t("admin-clients-subtitle") }}</p>
     </div>
-    <a href="/admin/clients/new"
+    <a href="/admin/clients/new{{ chrome.org_param("?") }}"
        class="bg-primary text-on-primary font-label-md text-label-md font-bold px-4 py-2 rounded-lg hover:opacity-90 transition-opacity">{{ chrome.t("admin-clients-action-new") }}</a>
   </div>
 
   <form method="GET"
         action="/admin/clients"
-        class="mb-stack-md flex items-center gap-stack-sm flex-wrap">
+        class="mb-stack-md flex items-center gap-stack-sm flex-wrap">{% if let Some(org) = chrome.admin_org %}
+    <input type="hidden" name="org" value="{{ org }}">{% endif %}
     <input type="text"
            name="q"
            value="{{ filter_q }}"
@@ -68,7 +69,7 @@
               <td class="px-4 py-3 font-body-md text-body-md text-on-surface">
                 <div class="flex items-center gap-stack-xs flex-wrap">
                   {% if r.logo.is_some() %}<span class="flex items-center justify-center w-8 h-8 rounded-lg bg-surface-container-high shrink-0">{{ logo_macro::app_logo(r.logo, r.logo_dark) }}</span>{% endif %}
-                  <a href="/admin/clients/{{ r.id|urlencode_strict }}"
+                  <a href="/admin/clients/{{ r.id|urlencode_strict }}{{ chrome.org_param("?") }}"
                      class="text-primary font-bold hover:underline"
                      title="{{ r.id }}"><bdi>{{ r.name }}</bdi></a>
                   {% if r.verified %}
@@ -108,13 +109,13 @@
   {% if has_prev || !next_page_token.is_empty() %}
     <div class="mt-stack-md flex justify-between items-center">
       {% if has_prev %}
-        <a href="/admin/clients{% if !filter_q.is_empty() %}?q={{ filter_q }}{% endif %}{% if !filter_type.is_empty() %}{% if filter_q.is_empty() %}?{% else %}&{% endif %}type={{ filter_type }}{% endif %}{% if !filter_verification.is_empty() %}{% if filter_q.is_empty() && filter_type.is_empty() %}?{% else %}&{% endif %}verification={{ filter_verification }}{% endif %}"
+        <a href="/admin/clients{{ chrome.org_param("?") }}{% if !filter_q.is_empty() %}{% if chrome.admin_org.is_none() %}?{% else %}&{% endif %}q={{ filter_q }}{% endif %}{% if !filter_type.is_empty() %}{% if chrome.admin_org.is_none() && filter_q.is_empty() %}?{% else %}&{% endif %}type={{ filter_type }}{% endif %}{% if !filter_verification.is_empty() %}{% if chrome.admin_org.is_none() && filter_q.is_empty() && filter_type.is_empty() %}?{% else %}&{% endif %}verification={{ filter_verification }}{% endif %}"
            class="font-label-md text-label-md text-on-surface-variant border border-outline-variant rounded-lg px-4 py-2 hover:bg-surface-container-high transition-colors"><span class="dir-flip">&larr;</span> {{ chrome.t("admin-clients-prev") }}</a>
       {% else %}
         <span></span>
       {% endif %}
       {% if !next_page_token.is_empty() %}
-        <a href="/admin/clients?page_token={{ next_page_token|urlencode_strict }}{% if !filter_q.is_empty() %}&q={{ filter_q }}{% endif %}{% if !filter_type.is_empty() %}&type={{ filter_type }}{% endif %}{% if !filter_verification.is_empty() %}&verification={{ filter_verification }}{% endif %}"
+        <a href="/admin/clients?page_token={{ next_page_token|urlencode_strict }}{{ chrome.org_param("&") }}{% if !filter_q.is_empty() %}&q={{ filter_q }}{% endif %}{% if !filter_type.is_empty() %}&type={{ filter_type }}{% endif %}{% if !filter_verification.is_empty() %}&verification={{ filter_verification }}{% endif %}"
            class="font-label-md text-label-md text-primary border border-outline-variant rounded-lg px-4 py-2 hover:bg-surface-container-high transition-colors">{{ chrome.t("admin-clients-next") }} <span class="dir-flip">&rarr;</span></a>
       {% endif %}
     </div>

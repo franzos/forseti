@@ -15,7 +15,7 @@ use diesel::prelude::*;
 
 use super::challenge::ChallengeError;
 use super::keys::{Alg, KeySet};
-use super::{NativeOAuth, clients, from_json, jwt, random_token, sessions, token_hash};
+use super::{NativeOAuth, clients, from_json, jwt, random_token, response, sessions, token_hash};
 use crate::audit::{self, AuditEvent, action, severity, target_kind};
 use crate::backend::oauth::{LogoutAccepted, LogoutRequest};
 use crate::db::{DbPool, rfc3339};
@@ -52,6 +52,33 @@ pub(super) enum Refused {
     RedirectScheme,
     /// No hint, and no `forseti_op` cookie naming a stored session.
     NoSession,
+}
+
+impl Refused {
+    /// The `error_description` of the error page; never echoes request input.
+    fn description(self) -> &'static str {
+        match self {
+            Self::TooLarge => "Sign-out failed: the request is too large.",
+            Self::StateTooLong => "Sign-out failed: the state is too long.",
+            Self::RepeatedParameter => "Sign-out failed: a parameter was sent more than once.",
+            Self::InvalidHint => {
+                "Sign-out failed: the id_token_hint is not an ID token of this server."
+            }
+            Self::ClientMismatch => {
+                "Sign-out failed: the client_id is not the client of the id_token_hint."
+            }
+            Self::RedirectWithoutHint => {
+                "Sign-out failed: a post_logout_redirect_uri needs an id_token_hint."
+            }
+            Self::UnregisteredRedirect => {
+                "Sign-out failed: the post_logout_redirect_uri is not registered for the client."
+            }
+            Self::RedirectScheme => {
+                "Sign-out failed: the post_logout_redirect_uri is not http or https."
+            }
+            Self::NoSession => "Sign-out failed: there is no session to end.",
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -142,7 +169,7 @@ async fn respond(state: &AppState, raw: &[u8], headers: &HeaderMap) -> Response 
         }
         Ok(Err(reason)) => {
             tracing::info!(?reason, "logout request refused");
-            Redirect::to("/error").into_response()
+            response::refusal_page("invalid_request", reason.description())
         }
         Err(e) => {
             tracing::error!(error = ?e, "opening the logout request failed");

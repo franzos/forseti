@@ -372,9 +372,9 @@ async fn bootstrap_db(cfg: &config::AppConfig) -> anyhow::Result<db::DbPool> {
     Ok(db)
 }
 
-/// Back the consent badge's rowless-is-unverified inversion: walk the clients
-/// Hydra knows and write an `oauth_client_metadata` row for the ones Forseti
-/// has none for, marking them operator-created and verified.
+/// Walk the clients Hydra knows and write an `oauth_client_metadata` row for
+/// the ones Forseti has none for, marking them operator-created and verified.
+/// URL-shaped ids are skipped: such a client registered itself through CIMD.
 ///
 /// A deploy step, not a boot task. Forseti's database and Hydra's are separate
 /// servers, so no migration can enumerate Hydra's clients; and a half-finished
@@ -396,6 +396,9 @@ async fn reconcile_client_metadata(
                 continue;
             };
             seen += 1;
+            if oauth::cimd::client_id_is_cimd(Some(client_id), true) {
+                continue;
+            }
             if oauth_client_metadata::backfill_legacy_admin(db, client_id).await? {
                 stamped += 1;
                 println!("  stamped {client_id}");
@@ -437,5 +440,36 @@ mod tests {
             reconcile_client_metadata(&db, &oauth, 2).await.unwrap(),
             (0, 3)
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_client_metadata_leaves_url_shaped_ids_without_a_row() {
+        let cfg = config::AppConfig::test_fixture();
+        let db = db::test_pool().await;
+        let oauth = backend::build_oauth(&cfg, &db, &secrets::Secrets::single(&[0x42; 32]));
+        let urls = ["https://mcp.example/c.json", "http://127.0.0.1:1/c.json"];
+        for id in ["a", urls[0], urls[1]] {
+            oauth
+                .create_client(OAuthClient {
+                    client_id: Some(id.to_string()),
+                    redirect_uris: Some(vec!["https://app.example/cb".to_string()]),
+                    token_endpoint_auth_method: Some("none".to_string()),
+                    ..OAuthClient::default()
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            reconcile_client_metadata(&db, &oauth, 2).await.unwrap(),
+            (1, 3)
+        );
+        for url in urls {
+            assert!(
+                oauth_client_metadata::get(&db, url)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 }

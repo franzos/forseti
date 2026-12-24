@@ -100,6 +100,8 @@ pub(crate) enum BlockedReason {
     /// The user came back from the credential-confirmation bounce signed in as
     /// somebody else, or not signed in at all.
     ConfirmFailed,
+    /// The user came back from the confirmation signed in over SSO again.
+    ConfirmedBySaml,
 }
 
 #[derive(Template)]
@@ -134,28 +136,14 @@ struct StatePayload {
     o: String,
 }
 
-pub async fn start(
-    State(state): State<AppState>,
-    Path(slug): Path<String>,
-    actx: AuditCtx,
-) -> Response {
+pub async fn start(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
     // Defensive: the router is only mounted when [saml] is configured.
     let Some(cfg) = state.cfg.saml.as_ref() else {
         return neutral_unavailable(&state);
     };
     // GraceReadOnly keeps logins working; only a hard lock gates.
     if matches!(state.license.feature(Feature::Saml), FeatureStatus::Locked) {
-        let _ = audit::log(
-            &state.db,
-            AuditEvent::new(action::SAML_LOGIN_FAILED)
-                .failed("license locked")
-                .with_ctx(&actx)
-                .metadata(audit_metadata!(
-                    "reason" => "license_locked",
-                    "org_slug" => slug.as_str(),
-                )),
-        )
-        .await;
+        tracing::info!(reason = "license_locked", "saml start: refused");
         return neutral_unavailable(&state);
     }
     let org = match orgs::db::org_by_slug(&state.db, &slug).await {
@@ -228,19 +216,30 @@ pub async fn callback(
         _ => None,
     };
     let Some((org_id, nonce, code)) = validated else {
-        let _ = audit::log(
-            &state.db,
-            AuditEvent::new(action::SAML_LOGIN_FAILED)
-                .failed("state validation failed")
-                .with_ctx(&actx)
-                .metadata(audit_metadata!("reason" => "state_mismatch")),
-        )
-        .await;
+        // Anyone can send this request, so it earns no audit row.
+        tracing::info!(
+            reason = "state_mismatch",
+            "saml callback: state validation failed"
+        );
         let mut resp = error_page(&state, VALIDATION_FAILED_KEY);
         *resp.status_mut() = StatusCode::BAD_REQUEST;
         append_set_cookie(&mut resp, Some(clear));
         return resp;
     };
+
+    match db::get_connection(&state.db, &org_id).await {
+        Ok(Some(conn)) if conn.is_enabled() => {}
+        Ok(_) => {
+            tracing::info!(org_id = %org_id, "saml callback: connection disabled or deleted");
+            let mut resp = neutral_unavailable(&state);
+            append_set_cookie(&mut resp, Some(clear));
+            return resp;
+        }
+        Err(e) => {
+            tracing::error!(error = ?e, "saml callback: connection lookup failed");
+            return fail_upstream(&state, &actx, &org_id, "connection_lookup", clear).await;
+        }
+    }
 
     let client = http_client();
     let token =
@@ -259,7 +258,7 @@ pub async fn callback(
         }
     };
     if !profile.belongs_to(&org_id) {
-        tracing::warn!(org_id = %org_id, "saml callback: code bound to another tenant or IdP-initiated");
+        tracing::warn!(org_id = %org_id, "saml callback: code bound to another tenant, IdP-initiated or requested with an idp_hint");
         return fail_upstream(&state, &actx, &org_id, "tenant_mismatch", clear).await;
     }
 
@@ -316,6 +315,7 @@ pub async fn callback(
                 e: email.clone(),
                 s: subject,
                 i: identity_id.clone(),
+                r: false,
             };
             let _ = audit::log(
                 &state.db,
@@ -325,19 +325,8 @@ pub async fn callback(
                     .metadata(audit_metadata!("org_id" => org_id.as_str())),
             )
             .await;
-            let codec = crate::saml::pending_link_cookie(state.cfg.self_.is_https());
-            let payload = serde_json::to_vec(&pending).unwrap_or_default();
-            let encoded = codec.encode(&state.cookie_secret, &payload, unix_seconds_now());
-            let mut resp = Redirect::to(&format!(
-                "/login?refresh=true&return_to={}",
-                crate::web::urlencode(format!(
-                    "{}/sso/confirm",
-                    state.cfg.self_.url.trim_end_matches('/')
-                ))
-            ))
-            .into_response();
+            let mut resp = confirm_credential(&state, &pending);
             append_set_cookie(&mut resp, Some(clear));
-            append_set_cookie(&mut resp, Some(codec.set_header(&encoded)));
             return resp;
         }
         Ok(Resolution::Blocked {
@@ -373,31 +362,6 @@ pub async fn callback(
         }
     };
     let identity_id = identity.id.clone();
-
-    // Membership is best-effort: a DB blip must not abort an otherwise
-    // valid login.
-    match orgs::db::find_member(&state.db, &identity_id, &org_id).await {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            // Race-safe join that drops the Default floor for non-allowlisted
-            // identities in the same txn (H1 — SAML is a floor site).
-            let drop_default = !state.cfg.admin.is_admin_actor(&email, identity.addresses());
-            if let Err(e) = orgs::db::join_org_race_safe(
-                &state.db,
-                &identity_id,
-                &org_id,
-                orgs::Role::Member,
-                drop_default,
-            )
-            .await
-            {
-                tracing::error!(error = ?e, "saml callback: org membership add failed");
-            }
-        }
-        Err(e) => {
-            tracing::error!(error = ?e, "saml callback: org membership lookup failed");
-        }
-    }
 
     let origin = SessionOrigin {
         method: "saml",
@@ -436,6 +400,11 @@ pub async fn callback(
             return fail_upstream(&state, &actx, &org_id, "recovery_link", clear).await;
         }
     };
+    // On Kratos the browser has yet to redeem the link that replaces its session.
+    if cfg!(feature = "identity-native") {
+        let cookie = crate::cookies::cookie_header(&headers);
+        state.identity.tear_down_session(&cookie).await;
+    }
     let _ = audit::log(
         &state.db,
         AuditEvent::new(action::SAML_LOGIN_SUCCEEDED)
@@ -467,6 +436,26 @@ struct PendingLink {
     s: String,
     /// The pre-existing Kratos identity the assertion matched.
     i: String,
+    /// `confirm` already sent the browser back once for a sign-in without SAML.
+    #[serde(default)]
+    r: bool,
+}
+
+/// Send the browser through its own credential and back to `/sso/confirm`, carrying `pending`.
+fn confirm_credential(state: &AppState, pending: &PendingLink) -> Response {
+    let codec = crate::saml::pending_link_cookie(state.cfg.self_.is_https());
+    let payload = serde_json::to_vec(pending).unwrap_or_default();
+    let encoded = codec.encode(&state.cookie_secret, &payload, unix_seconds_now());
+    let mut resp = Redirect::to(&format!(
+        "/login?refresh=true&return_to={}",
+        crate::web::urlencode(format!(
+            "{}/sso/confirm",
+            state.cfg.self_.url.trim_end_matches('/')
+        ))
+    ))
+    .into_response();
+    append_set_cookie(&mut resp, Some(codec.set_header(&encoded)));
+    resp
 }
 
 /// `GET /sso/confirm` — the return leg of the credential-confirmation bounce.
@@ -502,9 +491,8 @@ pub async fn confirm(
     // The load-bearing check: the live session must BE the matched identity.
     // Without this, anyone holding the cookie could link someone else's
     // account to the IdP.
-    let signed_in_as = session
-        .ok()
-        .and_then(|s| s.identity.as_ref().map(|i| i.id.clone()));
+    let session = session.ok();
+    let signed_in_as = session.and_then(|s| s.identity.as_ref().map(|i| i.id.clone()));
     if signed_in_as.as_deref() != Some(pending.i.as_str()) {
         let _ = audit::log(
             &state.db,
@@ -524,7 +512,7 @@ pub async fn confirm(
 
     // Holding the session is not proof: it must come from the bounce itself.
     // An older, ambient session would let a cross-site GET here write the link.
-    if !authenticated_since(session.ok(), minted_at) {
+    if !authenticated_since(session, minted_at) {
         let _ = audit::log(
             &state.db,
             AuditEvent::new(action::SAML_LOGIN_FAILED)
@@ -539,6 +527,37 @@ pub async fn confirm(
         let mut resp = render_blocked(&state, &pending.e, BlockedReason::ConfirmFailed);
         append_set_cookie(&mut resp, Some(clear));
         return resp;
+    }
+
+    // Another org's IdP is no proof of the user's own credential, and its word would outlive it.
+    let session_id = session.map(|s| s.id.as_str()).unwrap_or_default();
+    match state.identity.vouched_by_saml_only(session_id).await {
+        Ok(false) => {}
+        Ok(true) if !pending.r => {
+            return confirm_credential(&state, &PendingLink { r: true, ..pending });
+        }
+        Ok(true) => {
+            let _ = audit::log(
+                &state.db,
+                AuditEvent::new(action::SAML_LOGIN_FAILED)
+                    .failed("credential confirmation came from a SAML session")
+                    .with_ctx(&actx)
+                    .metadata(audit_metadata!(
+                        "reason" => "confirm_saml_session",
+                        "org_id" => pending.o.as_str(),
+                    )),
+            )
+            .await;
+            let mut resp = render_blocked(&state, &pending.e, BlockedReason::ConfirmedBySaml);
+            append_set_cookie(&mut resp, Some(clear));
+            return resp;
+        }
+        Err(e) => {
+            tracing::error!(error = ?e, "saml confirm: session lookup failed");
+            let mut resp = error_page(&state, UPSTREAM_FAILED_KEY);
+            append_set_cookie(&mut resp, Some(clear));
+            return resp;
+        }
     }
 
     // Re-run the policy against live facts, now with the confirmation in hand.
@@ -600,22 +619,6 @@ pub async fn confirm(
             .metadata(audit_metadata!("org_id" => pending.o.as_str())),
     )
     .await;
-
-    // Org membership, same best-effort shape as the callback's.
-    if !matched_is_member {
-        let drop_default = !state.cfg.admin.is_admin(&pending.e);
-        if let Err(e) = orgs::db::join_org_race_safe(
-            &state.db,
-            &pending.i,
-            &pending.o,
-            orgs::Role::Member,
-            drop_default,
-        )
-        .await
-        {
-            tracing::error!(error = ?e, "saml confirm: org membership add failed");
-        }
-    }
 
     let _ = audit::log(
         &state.db,
@@ -1003,7 +1006,27 @@ async fn resolve_identity<'a>(
         .await?
     {
         Some(identity) => {
-            db::upsert_link(&state.db, org_id, email, subject_opt, &identity.id).await?;
+            let drop_default = !state.cfg.admin.is_admin_actor(email, identity.addresses());
+            let joined = orgs::db::join_org_with_saml_link(
+                &state.db,
+                &identity.id,
+                org_id,
+                drop_default,
+                email,
+                subject_opt,
+            )
+            .await
+            .and_then(|joined| {
+                anyhow::ensure!(joined, "org {org_id} is gone");
+                Ok(())
+            });
+            if let Err(e) = joined {
+                // Nobody has seen this identity, so the plain delete does: no webhooks, no audit row.
+                if let Err(e) = state.identity.admin_delete_identity(&identity.id).await {
+                    tracing::error!(error = ?e, identity_id = %identity.id, "saml callback: new identity not deleted after a failed join");
+                }
+                return Err(e);
+            }
             let _ = audit::log(
                 &state.db,
                 AuditEvent::new(action::SAML_IDENTITY_JIT_CREATED)
@@ -1309,6 +1332,56 @@ mod link_decision_tests {
     }
 }
 
+#[cfg(test)]
+mod anonymous_tests {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt as _;
+
+    use super::*;
+    use crate::config::{AppConfig, Redacted};
+
+    const SECRET: &[u8] = &[0x42; 32];
+
+    #[tokio::test]
+    async fn requests_without_a_state_or_a_license_write_no_audit_row() {
+        let mut cfg = AppConfig::test_fixture();
+        cfg.saml = Some(SamlConfig {
+            jackson_url: "http://127.0.0.1:1".to_string(),
+            jackson_internal_url: None,
+            jackson_api_key: Redacted("api-key".to_string()),
+            client_secret_verifier: Redacted("verifier".to_string()),
+            identity_schema_id: "default".to_string(),
+            sp_entity_id: None,
+        });
+        let db = crate::db::test_pool().await;
+        let secrets = crate::secrets::Secrets::single(SECRET);
+        let identity = crate::backend::build_identity(&cfg, &db, &secrets);
+        let state = AppState::for_test(cfg, db.clone(), identity, SECRET);
+        assert!(matches!(
+            state.license.feature(Feature::Saml),
+            FeatureStatus::Locked
+        ));
+        let router = crate::saml::router().with_state(state);
+        for (uri, status) in [
+            (
+                "/sso/callback?code=c0de&state=nonce-1",
+                StatusCode::BAD_REQUEST,
+            ),
+            ("/sso/callback", StatusCode::BAD_REQUEST),
+            ("/sso/acme", StatusCode::OK),
+        ] {
+            let req = Request::get(uri).body(Body::empty()).unwrap();
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), status, "{uri}");
+        }
+        let (rows, _) = audit::query(&db, audit::AuditFilter::default())
+            .await
+            .unwrap();
+        assert!(rows.is_empty(), "{rows:?}");
+    }
+}
+
 #[cfg(all(test, feature = "identity-native"))]
 mod native_callback_tests {
     use std::sync::Arc;
@@ -1328,7 +1401,11 @@ mod native_callback_tests {
     const EMAIL: &str = "sso@acme.test";
     const SUBJECT: &str = "idp-subject-1";
 
-    async fn jackson_stub(subject: &'static str, tenant: &'static str) -> String {
+    fn requested(tenant: &str) -> serde_json::Value {
+        serde_json::json!({ "tenant": tenant, "product": "forseti" })
+    }
+
+    async fn jackson_stub(subject: &'static str, requested: serde_json::Value) -> String {
         let app = Router::new()
             .route(
                 "/api/oauth/token",
@@ -1336,7 +1413,7 @@ mod native_callback_tests {
             )
             .route(
                 "/api/oauth/userinfo",
-                get(move |headers: HeaderMap| async move {
+                get(async move |headers: HeaderMap| {
                     let bearer = headers
                         .get(header::AUTHORIZATION)
                         .and_then(|v| v.to_str().ok());
@@ -1348,7 +1425,7 @@ mod native_callback_tests {
                         "email": EMAIL,
                         "firstName": "Sam",
                         "lastName": "So",
-                        "requested": { "tenant": tenant, "product": "forseti" },
+                        "requested": requested.clone(),
                     }))
                     .into_response()
                 }),
@@ -1380,21 +1457,34 @@ mod native_callback_tests {
             verified,
             stored_subject,
             asserted_subject,
-            tenant,
+            requested(tenant),
         )
         .await
     }
 
-    /// As [`callback_for`], under `cfg`.
+    /// As [`callback_for`], under `cfg` and with the whole `requested` object given.
     async fn callback_on(
-        mut cfg: AppConfig,
+        cfg: AppConfig,
         verified: bool,
         stored_subject: Option<&str>,
         asserted_subject: &'static str,
-        tenant: &'static str,
+        requested: serde_json::Value,
     ) -> (Response, Arc<NativeBackend>, crate::db::DbPool, String) {
+        let secure = cfg.self_.is_https();
+        let (router, backend, db) = app(cfg, asserted_subject, requested).await;
+        let id = link(&backend, &db, verified, stored_subject).await;
+        let resp = router.oneshot(callback_request(secure, "")).await.unwrap();
+        (resp, backend, db, id)
+    }
+
+    /// The SAML routes over a stub bridge, with org `o1` and its enabled connection.
+    async fn app(
+        mut cfg: AppConfig,
+        asserted_subject: &'static str,
+        requested: serde_json::Value,
+    ) -> (Router, Arc<NativeBackend>, crate::db::DbPool) {
         cfg.saml = Some(SamlConfig {
-            jackson_url: jackson_stub(asserted_subject, tenant).await,
+            jackson_url: jackson_stub(asserted_subject, requested).await,
             jackson_internal_url: None,
             jackson_api_key: Redacted("api-key".to_string()),
             client_secret_verifier: Redacted("verifier".to_string()),
@@ -1403,6 +1493,23 @@ mod native_callback_tests {
         });
         let db = crate::db::test_pool().await;
         let backend = NativeBackend::new(&cfg, &db, &crate::secrets::Secrets::single(SECRET));
+        orgs::db::create_org(&db, "o1", "acme", "Acme", None)
+            .await
+            .unwrap();
+        db::insert_connection(&db, "o1", "idp", "admin")
+            .await
+            .unwrap();
+        let state = AppState::for_test(cfg, db.clone(), backend.clone(), SECRET);
+        (crate::saml::router().with_state(state), backend, db)
+    }
+
+    /// A member of `o1` holding [`EMAIL`] with a SAML link; returns the identity id.
+    async fn link(
+        backend: &NativeBackend,
+        db: &crate::db::DbPool,
+        verified: bool,
+        stored_subject: Option<&str>,
+    ) -> String {
         let identity = backend
             .admin_create_identity_verified("default", EMAIL, "Sam", "So")
             .await
@@ -1424,35 +1531,75 @@ mod native_callback_tests {
             };
             unverify.await.unwrap();
         }
-        orgs::db::create_org(&db, "o1", "acme", "Acme", None)
+        orgs::db::add_member_race_safe(db, &identity.id, "o1", orgs::Role::Member)
             .await
             .unwrap();
-        orgs::db::add_member_race_safe(&db, &identity.id, "o1", orgs::Role::Member)
+        db::upsert_link(db, "o1", EMAIL, stored_subject, &identity.id)
             .await
             .unwrap();
-        db::upsert_link(&db, "o1", EMAIL, stored_subject, &identity.id)
-            .await
-            .unwrap();
-        let state = AppState::for_test(cfg, db.clone(), backend.clone(), SECRET);
-        let router = crate::saml::router().with_state(state);
+        identity.id
+    }
 
+    /// The bridge's redirect back to a browser that also holds `cookies`.
+    fn callback_request(secure: bool, cookies: &str) -> Request<Body> {
         let payload = serde_json::to_vec(&StatePayload {
             s: "nonce-1".to_string(),
             o: "o1".to_string(),
         })
         .unwrap();
-        let state_value = crate::saml::state_cookie(false).encode(
+        let codec = crate::saml::state_cookie(secure);
+        let state_value = codec.encode(
             &crate::secrets::Secrets::single(SECRET),
             &payload,
             unix_seconds_now(),
         );
-        let req = Request::get("/sso/callback?code=c0de&state=nonce-1")
-            .header(header::COOKIE, format!("forseti_saml_state={state_value}"))
+        let cookie = format!("{}={state_value}; {cookies}", codec.name);
+        Request::get("/sso/callback?code=c0de&state=nonce-1")
+            .header(header::COOKIE, cookie)
             .header(header::USER_AGENT, "Mozilla/5.0 sso")
             .body(Body::empty())
+            .unwrap()
+    }
+
+    async fn sql(db: &crate::db::DbPool, statement: &'static str) {
+        use diesel::RunQueryDsl as _;
+        let done = async {
+            Ok::<_, anyhow::Error>(crate::db_interact!(db, |c| {
+                diesel::sql_query(statement).execute(c)
+            })?)
+        };
+        done.await.unwrap();
+    }
+
+    async fn audit_rows(db: &crate::db::DbPool) -> Vec<audit::AuditRow> {
+        audit::query(db, audit::AuditFilter::default())
+            .await
+            .unwrap()
+            .0
+    }
+
+    async fn html(resp: Response) -> String {
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
             .unwrap();
-        let resp = router.oneshot(req).await.unwrap();
-        (resp, backend, db, identity.id)
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    /// The `forseti_session=<token>` pair the response sets.
+    fn session_pair(resp: &Response) -> String {
+        set_cookies(resp)
+            .into_iter()
+            .find(|c| c.starts_with("forseti_session="))
+            .and_then(|c| c.split(';').next())
+            .expect("a session cookie")
+            .to_string()
+    }
+
+    async fn is_live(backend: &NativeBackend, session: &str) -> bool {
+        matches!(
+            backend.whoami(Some(session)).await.unwrap(),
+            WhoamiOutcome::Ok(_)
+        )
     }
 
     fn set_cookies(resp: &Response) -> Vec<&str> {
@@ -1556,12 +1703,94 @@ mod native_callback_tests {
         );
     }
 
+    /// A `/sso/confirm` visit with the session pair and pending-link pair given.
+    async fn confirm_with(router: &Router, session: &str, pending: &str) -> Response {
+        let req = Request::get("/sso/confirm")
+            .header(header::COOKIE, format!("{session}; {pending}"))
+            .body(Body::empty())
+            .unwrap();
+        router.clone().oneshot(req).await.unwrap()
+    }
+
+    async fn session_by(backend: &NativeBackend, identity: &str, method: &'static str) -> String {
+        let origin = SessionOrigin {
+            method,
+            ip: None,
+            user_agent: None,
+        };
+        let browser = backend.establish_browser_session(identity, "/", origin);
+        let browser = browser.await.unwrap();
+        browser.set_cookies[0]
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    fn pending_pair(resp: &Response) -> Option<String> {
+        set_cookies(resp)
+            .into_iter()
+            .find(|c| c.starts_with("forseti_saml_pending=") && !c.contains("Expires=Thu, 01"))
+            .and_then(|c| c.split(';').next())
+            .map(str::to_string)
+    }
+
+    #[tokio::test]
+    async fn a_saml_session_confirms_no_link_to_another_connection() {
+        let cfg = AppConfig::test_fixture();
+        let (router, backend, db) = app(cfg, SUBJECT, requested("o1")).await;
+        let id = link(&backend, &db, true, Some("idp-subject-other")).await;
+        let resp = router
+            .clone()
+            .oneshot(callback_request(false, ""))
+            .await
+            .unwrap();
+        let bounce = resp.headers()[header::LOCATION].clone();
+        let pending = pending_pair(&resp).expect("the pending-link cookie");
+
+        let sso = session_by(&backend, &id, "saml").await;
+        let resp = confirm_with(&router, &sso, &pending).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers()[header::LOCATION], bounce, "a fresh sign-in");
+        let pending = pending_pair(&resp).expect("the link stays pending");
+
+        let again = session_by(&backend, &id, "saml").await;
+        let resp = confirm_with(&router, &again, &pending).await;
+        assert_eq!(resp.status(), StatusCode::OK, "no second bounce");
+        assert_eq!(pending_pair(&resp), None);
+        let page = html(resp).await;
+        assert!(
+            page.contains("You signed in through your organization."),
+            "{page}"
+        );
+        assert_eq!(
+            stored_subject(&db).await.as_deref(),
+            Some("idp-subject-other")
+        );
+        let rows = audit_rows(&db).await;
+        assert!(
+            rows.iter()
+                .any(|r| r.metadata.contains("confirm_saml_session"))
+        );
+
+        let own = session_by(&backend, &id, "password").await;
+        let resp = confirm_with(&router, &own, &pending).await;
+        assert_eq!(resp.headers()[header::LOCATION], "/");
+        assert_eq!(stored_subject(&db).await.as_deref(), Some(SUBJECT));
+    }
+
     #[tokio::test]
     async fn an_https_confirmation_bounce_sets_the_host_prefixed_pending_cookie() {
         let mut cfg = AppConfig::test_fixture();
         cfg.self_.url = "https://id.example.test".into();
-        let (resp, _, _, _) =
-            callback_on(cfg, true, Some("idp-subject-other"), SUBJECT, "o1").await;
+        let (resp, _, _, _) = callback_on(
+            cfg,
+            true,
+            Some("idp-subject-other"),
+            SUBJECT,
+            requested("o1"),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         let pending = set_cookies(&resp)
             .into_iter()
@@ -1584,27 +1813,17 @@ mod native_callback_tests {
         assert_eq!(stored_subject(&db).await.as_deref(), Some(SUBJECT));
     }
 
-    #[tokio::test]
-    async fn a_code_bound_to_another_tenant_ends_on_the_upstream_error_page() {
-        let (resp, _, db, _) = callback_for(true, Some(SUBJECT), SUBJECT, "o2").await;
+    async fn assert_tenant_mismatch(resp: Response, db: &crate::db::DbPool) {
         assert!(!has_session(&resp), "no session");
         assert!(
             set_cookies(&resp)
                 .iter()
                 .any(|c| c.starts_with("forseti_saml_state=;"))
         );
-        let html = String::from_utf8(
-            axum::body::to_bytes(resp.into_body(), 1 << 20)
-                .await
-                .unwrap()
-                .to_vec(),
-        )
-        .unwrap();
         let locale = crate::locale::default_locale();
-        assert!(html.contains(&crate::i18n::lookup(&locale, UPSTREAM_FAILED_KEY)));
-        let (rows, _) = audit::query(&db, audit::AuditFilter::default())
-            .await
-            .unwrap();
+        let copy = crate::i18n::lookup(&locale, UPSTREAM_FAILED_KEY);
+        assert!(html(resp).await.contains(&copy));
+        let rows = audit_rows(db).await;
         let failed = rows
             .iter()
             .find(|r| r.action == action::SAML_LOGIN_FAILED)
@@ -1612,6 +1831,136 @@ mod native_callback_tests {
         let meta: serde_json::Value = serde_json::from_str(&failed.metadata).unwrap();
         assert_eq!(meta["reason"], "tenant_mismatch");
         assert_eq!(meta["org_id"], "o1");
+    }
+
+    #[tokio::test]
+    async fn a_code_bound_to_another_tenant_ends_on_the_upstream_error_page() {
+        let (resp, _, db, _) = callback_for(true, Some(SUBJECT), SUBJECT, "o2").await;
+        assert_tenant_mismatch(resp, &db).await;
+    }
+
+    #[tokio::test]
+    async fn a_code_requested_with_an_idp_hint_ends_on_the_upstream_error_page() {
+        let mut requested = requested("o1");
+        requested["idp_hint"] = "another-orgs-connection".into();
+        let cfg = AppConfig::test_fixture();
+        let (resp, _, db, _) = callback_on(cfg, true, Some(SUBJECT), SUBJECT, requested).await;
+        assert_tenant_mismatch(resp, &db).await;
+    }
+
+    #[tokio::test]
+    async fn a_disabled_or_deleted_connection_refuses_the_callback() {
+        for deleted in [false, true] {
+            let (router, backend, db) =
+                app(AppConfig::test_fixture(), SUBJECT, requested("o1")).await;
+            link(&backend, &db, true, Some(SUBJECT)).await;
+            if deleted {
+                sql(&db, "DELETE FROM saml_connections").await;
+            } else {
+                assert!(db::set_enabled(&db, "o1", false).await.unwrap());
+            }
+            let resp = router.oneshot(callback_request(false, "")).await.unwrap();
+            assert!(!has_session(&resp), "deleted: {deleted}");
+            assert!(
+                set_cookies(&resp)
+                    .iter()
+                    .any(|c| c.starts_with("forseti_saml_state=;"))
+            );
+            let locale = crate::locale::default_locale();
+            let title = crate::i18n::lookup(&locale, "error-boundary-sso-unavailable-title");
+            assert!(html(resp).await.contains(&title), "deleted: {deleted}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_sign_in_leaves_no_identity_and_the_next_one_works() {
+        for (trigger, drop) in [
+            (
+                "CREATE TRIGGER no_member BEFORE INSERT ON organization_members \
+                 BEGIN SELECT RAISE(ABORT, 'no'); END",
+                "DROP TRIGGER no_member",
+            ),
+            (
+                "CREATE TRIGGER org_gone BEFORE UPDATE ON organizations \
+                 BEGIN SELECT RAISE(IGNORE); END",
+                "DROP TRIGGER org_gone",
+            ),
+        ] {
+            let (router, backend, db) =
+                app(AppConfig::test_fixture(), SUBJECT, requested("o1")).await;
+            orgs::domains::add_pending_domain(&db, "o1", "acme.test", "dns", "t", None)
+                .await
+                .unwrap();
+            orgs::domains::mark_domain_verified(&db, "o1", "acme.test")
+                .await
+                .unwrap();
+            sql(&db, trigger).await;
+
+            let request = callback_request(false, "");
+            let resp = router.clone().oneshot(request).await.unwrap();
+            assert!(!has_session(&resp), "{trigger}");
+            let found = backend.admin_find_identity_by_email(EMAIL).await.unwrap();
+            assert!(found.is_none(), "{trigger}");
+            assert_eq!(db::link_for(&db, "o1", EMAIL).await.unwrap(), None);
+            let rows = audit_rows(&db).await;
+            let actions: Vec<&str> = rows.iter().map(|r| r.action.as_str()).collect();
+            assert_eq!(actions, [action::SAML_LOGIN_FAILED]);
+            let meta: serde_json::Value = serde_json::from_str(&rows[0].metadata).unwrap();
+            assert_eq!(meta["reason"], "identity_resolution");
+
+            sql(&db, drop).await;
+            let resp = router.oneshot(callback_request(false, "")).await.unwrap();
+            assert!(is_live(&backend, &session_pair(&resp)).await);
+            let (identity, _) = backend
+                .admin_find_identity_by_email(EMAIL)
+                .await
+                .unwrap()
+                .expect("the identity");
+            assert_eq!(
+                orgs::org_role(&db, &identity.id, "o1").await,
+                Some(orgs::Role::Member)
+            );
+            assert_eq!(
+                db::link_for(&db, "o1", EMAIL).await.unwrap(),
+                Some((identity.id, Some(SUBJECT.to_string())))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_ends_the_session_the_browser_presented() {
+        // A refused sign-in issues no session, so the presented one stays.
+        for (same_person, verified) in [(true, true), (false, true), (false, false)] {
+            let (router, backend, db) =
+                app(AppConfig::test_fixture(), SUBJECT, requested("o1")).await;
+            let linked = link(&backend, &db, verified, Some(SUBJECT)).await;
+            let other = backend
+                .admin_create_identity_verified("default", "other@acme.test", "O", "T")
+                .await
+                .unwrap()
+                .unwrap();
+            let holder = if same_person { &linked } else { &other.id };
+            let origin = SessionOrigin {
+                method: "password",
+                ip: None,
+                user_agent: None,
+            };
+            let session = async || {
+                let issued = backend.establish_browser_session(holder, "/", origin).await;
+                let cookies = issued.unwrap().set_cookies;
+                cookies[0].split(';').next().unwrap().to_string()
+            };
+            let (presented, elsewhere) = (session().await, session().await);
+
+            let request = callback_request(false, &presented);
+            let resp = router.oneshot(request).await.unwrap();
+            assert_eq!(has_session(&resp), verified);
+            if verified {
+                assert!(is_live(&backend, &session_pair(&resp)).await);
+            }
+            assert_eq!(is_live(&backend, &presented).await, !verified);
+            assert!(is_live(&backend, &elsewhere).await, "another browser's");
+        }
     }
 
     #[tokio::test]
@@ -1660,7 +2009,7 @@ mod native_callback_tests {
                 can_interrupt,
             }];
             let (resp, _, db, identity) =
-                callback_on(cfg, true, Some(SUBJECT), SUBJECT, "o1").await;
+                callback_on(cfg, true, Some(SUBJECT), SUBJECT, requested("o1")).await;
             assert_eq!(resp.status(), status, "{reason}");
             assert!(!has_session(&resp), "{reason}");
             assert!(

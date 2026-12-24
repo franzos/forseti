@@ -64,7 +64,7 @@ The backends are cargo features, one for identity and one for OAuth, so the two 
 
 ## Authorizing MCP servers
 
-The MCP 2025-06-18 spec is OAuth 2.1 + OIDC, so Hydra fits. What it's missing is CIMD ([ory/hydra#4061](https://github.com/ory/hydra/issues/4061)) and RFC 8707 `resource=`, which it ignores entirely. Forseti fills both gaps:
+The MCP 2026-07-28 spec is OAuth 2.1 + OIDC, so Hydra fits. What it's missing is CIMD ([ory/hydra#4061](https://github.com/ory/hydra/issues/4061)) and RFC 8707 `resource=`, which it ignores entirely. Forseti fills both gaps:
 
 - **Clients onboard themselves.** Under CIMD the `client_id` *is* an HTTPS URL pointing at a metadata document the client's vendor hosts. Forseti's `/oauth2/authorize` shim fetches it (https only, public IPs, no redirects, 5 s timeout, 64 KiB cap), validates it, upserts the Hydra client and forwards into Hydra; the built-in OAuth server does the same against its own client store. Someone runs `claude mcp add yourapp https://mcp.yourapp.com/mcp --transport http`, signs in, and it works. RFC 7591 Dynamic Client Registration is retired: no `registration_endpoint` anywhere.
 - **You decide which audiences exist.** One row at `/admin/resources` naming your canonical resource URI lets consent bind it into an access token's `aud`. Default deny: an unregistered resource comes back `aud: []`, and a CIMD document can't mint itself an audience. Effective on the next consent, no restart.

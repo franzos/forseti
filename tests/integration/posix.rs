@@ -661,11 +661,11 @@ async fn host_scoped_to_two_groups_resolves_either() {
 /// Seeds the team-model shape directly via rusqlite (org membership + a team +
 /// a team membership), proves the scoped host resolves the member, then applies
 /// the exact net effect of removing the identity from the org — purge their
-/// team memberships (`teams::remove_identity_from_org_teams`) and drop the org
+/// team memberships and drop the org
 /// membership row — and asserts the host no longer resolves the ex-member.
 ///
 /// TODO: the full handler path (`POST .../members` remove → the wired
-/// `remove_identity_from_org_teams` call) needs an active Orgs license to pass
+/// `orgs::db::remove_member` call) needs an active Orgs license to pass
 /// `require_org_owner_with_license`; the integration harness has no
 /// license-activation path (the licensed e2e bucket does it over HTTP). The
 /// handler → helper wiring is covered by `cargo check`; this test pins the
@@ -717,7 +717,7 @@ async fn org_member_removal_revokes_scoped_host_access() {
     );
 
     // The org-removal cleanup: purge team membership + drop the org membership.
-    // Mirrors `remove_identity_from_org_teams` + the org-members handler delete.
+    // Mirrors `orgs::db::remove_member`.
     remove_team_member(&team_id, &member_id);
     delete_org_membership(&org_id, &member_id);
 

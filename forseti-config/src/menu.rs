@@ -326,9 +326,7 @@ fn detail_actions_line(key: &str) -> &'static str {
         }
         "audit.webhook-token" => "[r] rotate  [p] prune  [b] back",
         "kratos.secrets" => "[r] rotate  [p] prune  [b] back",
-        "hydra.system" => {
-            "[r] rotate system secret  [x] rotate pairwise salt  [p] prune system secret  [b] back"
-        }
+        "hydra.system" => "[r] rotate system secret  [x] rotate pairwise salt  [b] back",
         "kratos.courier-smtp" => "[e] edit  [b] back",
         _ => "[b] back",
     }
@@ -396,10 +394,6 @@ fn run_detail(
             }
             ("hydra.system", "r") => {
                 run_ctx_action(io, paths, modify::rotate_hydra_system);
-                return;
-            }
-            ("hydra.system", "p") => {
-                run_ctx_action(io, paths, modify::prune_hydra_system);
                 return;
             }
             ("hydra.system", "x") => {

@@ -192,6 +192,7 @@ pub(super) fn sample(flow: FlowKind, when: HookWhen) -> Value {
             ("accept-language".into(), "en".into()),
             ("user-agent".into(), "Mozilla/5.0".into()),
         ],
+        hooks_until: RequestMeta::hook_deadline(),
     };
     if when == HookWhen::Before {
         return before(&flow_row, &req);

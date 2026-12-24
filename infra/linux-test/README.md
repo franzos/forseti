@@ -13,7 +13,7 @@ glibc and init" case. Guix-System wiring (nscd-dlopen, the Shepherd service,
 
 1. `getent passwd <user>` resolves the Forseti account with the correct
    uid/gid/home/shell — the NSS module loads and resolves.
-2. `id <user>` works.
+2. `id <user>` works, and `id -G <user>` lists the gid of the seeded team, which comes from the module's `initgroups` hook.
 3. `ssh -i <key> <user>@localhost` succeeds via `AuthorizedKeysCommand`, landing
    in a `$HOME` that `pam_mkhomedir` created.
 4. **Local account guard:** a second seeded central account (`linuxclash`)
@@ -21,11 +21,11 @@ glibc and init" case. Guix-System wiring (nscd-dlopen, the Shepherd service,
    exists it resolves and is served the key; after the entrypoint appends
    `linuxclash` to `/etc/passwd`, `forseti_ssh_authorizedkeys linuxclash` prints
    nothing, `ssh` as `linuxclash` with that key is refused, and the same key
-   still logs `linuxtester` in (control). The image has no `pam_forseti.so`,
-   so this covers the keys path only, not device login or the PAM account
-   check.
-5. **Fail-open:** stop the daemon → local `getent passwd root` still works,
-   `getent passwd <user>` returns empty (no hang), and `ssh` fails fast.
+   still logs `linuxtester` in (control).
+5. **PAM stack:** `pamtester` drives `pam_forseti.so` under the shipped control maps (`forseti-test.pam`). A local user without a password (`linuxnopass`) passes the account phase, a local user with one (`linuxpass`) signs in with it, a wrong or missing password is refused, and `linuxtester` passes the account phase.
+6. **Daemon stopped:** local `getent passwd root` still works, `getent passwd <user>` returns empty (no hang), and `ssh` fails fast. The local PAM checks of step 5 give the same results, and `pam_forseti.so` denies `linuxtester` in the account phase.
+
+Device and offline login aren't covered: they need a browser approval or a provisioned verifier.
 
 ## Topology
 
@@ -57,16 +57,17 @@ guix shell make -- make test-linux-host
 ```
 
 That target: seeds `forseti.db` (host enrollment + two POSIX accounts sharing
-one ssh key, ephemeral keypair), builds the image, runs the container with the
+one ssh key, a team with `linuxtester` in it, ephemeral keypair), builds the image, runs the container with the
 privkey mounted and host_id/secret/users in env, captures the exit code, then
-unseeds and removes the container. Exit 0 means all five assertions passed.
+unseeds and removes the container. Exit 0 means all six assertions passed.
 
 ## Pieces
 
 | File | Runs | Does |
 |---|---|---|
-| `Containerfile` | build | stage1 builds `forseti-unix/` (Debian glibc); stage2 = Debian + sshd + PAM + nscd, the 3 artifacts installed, NSS/PAM/sshd wired, `forseti` user created |
-| `entrypoint.sh` | container | runtime dirs + config, start nscd/daemon/sshd, create the colliding local user, run the 5 assertions (PASS/FAIL per step, non-zero on any failure) |
+| `Containerfile` | build | stage1 builds `forseti-unix/` (Debian glibc); stage2 = Debian + sshd + PAM + nscd + pamtester, the 4 artifacts installed, NSS/PAM/sshd wired, `forseti` user created |
+| `forseti-test.pam` | container | PAM service `forseti-test`: `pam_forseti.so` before `pam_unix.so` with the control values of `infra/guix/forseti-unix-service.scm` |
+| `entrypoint.sh` | container | runtime dirs + config, start nscd/daemon/sshd, create the local users, run the 6 assertions (PASS/FAIL per step, non-zero on any failure) |
 | `seed.sh` | host | ephemeral ed25519 key; random secret; `sha256_hex(secret)`; `INSERT OR REPLACE` the rows via `guix shell sqlite`; write `.seed.env` |
 | `unseed.sh` | host | delete the seeded rows + ephemeral keys |
 
@@ -100,8 +101,8 @@ guix shell make -- make linux-test-unseed    # just clean up
   ("Access denied by PAM account configuration"). The image prepends
   `account sufficient pam_succeed_if.so uid >= 1000 quiet` to `/etc/pam.d/sshd`
   so NSS-resolved users clear the account phase; pubkey-only auth via
-  `AuthorizedKeysCommand` is the real gate. A dedicated forseti PAM account
-  module is M2 work.
+  `AuthorizedKeysCommand` is the real gate. sshd in this image doesn't use
+  `pam_forseti.so`; only the `forseti-test` service does.
 - **The host secret is hashed as plain `sha256_hex(secret)`** — single-pass
   SHA-256, lowercase hex — matching the server's `hash_token`. Not bcrypt, not
   salted.

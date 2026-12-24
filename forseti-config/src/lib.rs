@@ -9,6 +9,7 @@ mod init;
 mod io;
 mod menu;
 mod modify;
+mod redact;
 mod yamlutil;
 
 pub use yamlutil::{parse_yaml, to_yaml, yaml_scalar};
@@ -48,9 +49,6 @@ pub async fn run() -> i32 {
         Some(ConfigCmd::Prune {
             cmd: PruneCmd::KratosSecrets { cookie, cipher },
         }) => modify::run_prune_kratos_secrets(&paths, cookie, cipher),
-        Some(ConfigCmd::Prune {
-            cmd: PruneCmd::HydraSystem,
-        }) => modify::run_prune_hydra_system(&paths),
         Some(ConfigCmd::Restore { from }) => modify::run_restore(&paths, from),
         Some(ConfigCmd::Smtp { cmd }) => modify::run_smtp(cmd, &paths),
         None if std::io::stdin().is_terminal() => {

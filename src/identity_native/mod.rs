@@ -77,6 +77,8 @@ pub(crate) struct RequestMeta {
     pub(crate) url: String,
     /// Lowercase names in request order, only those on `[identity].hook_header_allowlist`.
     pub(crate) headers: Vec<(String, String)>,
+    /// When the request's `before` hooks must be done.
+    pub(crate) hooks_until: tokio::time::Instant,
 }
 
 impl RequestMeta {
@@ -120,7 +122,12 @@ impl RequestMeta {
             method: method.to_string(),
             url: format!("{}{path}", self_url.trim_end_matches('/')),
             headers,
+            hooks_until: Self::hook_deadline(),
         }
+    }
+
+    fn hook_deadline() -> tokio::time::Instant {
+        tokio::time::Instant::now() + flows::BLOCKING_BUDGET
     }
 
     /// An English `GET` without headers.
@@ -136,6 +143,7 @@ impl RequestMeta {
             method: "GET".to_string(),
             url: "http://localhost:3000/".to_string(),
             headers: Vec::new(),
+            hooks_until: Self::hook_deadline(),
         }
     }
 }

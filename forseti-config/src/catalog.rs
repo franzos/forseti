@@ -8,13 +8,13 @@ use std::path::Path;
 use serde_json::Value;
 use toml_edit::DocumentMut;
 
-use super::check::redact_uri;
 use super::check::{
     Finding, PLACEHOLDER_TOKENS, Severity, check_oidc_providers, extract_hook_token,
     webhook_token_entries,
 };
 use super::init::is_dev_smtp;
 use super::io::fingerprint;
+use super::redact::redact_uri;
 use super::yamlutil::{dig, dig_str, is_placeholder, secret_entries};
 
 pub(crate) struct Setting {
@@ -58,7 +58,7 @@ pub(crate) const SETTINGS: &[Setting] = &[
         key: "audit.webhook-token",
         group: "Secrets & delivery",
         title: "Audit webhook token",
-        description: "Shared bearer token that authenticates Kratos's flow webhooks to Forseti's `/internal/audit/kratos` receiver. Forseti reads it from `[audit].webhook_token`; Kratos sends it from the `auth.config.value` field on every `web_hook` in kratos.yml. Forseti refuses to boot when it's unset. `webhook_token` accepts either a single string or an array (an accept list): to rotate without a 401 window, add the new token as an additional array entry, restart Forseti, update every `web_hook` in kratos.yml to the new value and restart/HUP Kratos, then prune the old entry once it's no longer presented. There's no online rotation on the Kratos side — Kratos's config loader doesn't support env-var overrides for fields inside arrays (ory/kratos#2663), so kratos.yml has to be edited and Kratos restarted directly.",
+        description: "Shared bearer token that authenticates Kratos's flow webhooks to Forseti's `/internal/audit/kratos` receiver. Forseti reads it from `[audit].webhook_token`; Kratos sends it from the `auth.config.value` field on every audit `web_hook` in kratos.yml. Forseti refuses to boot when it's unset. `webhook_token` accepts either a single string or an array (an accept list): to rotate without a 401 window, add the new token as an additional array entry, restart Forseti, update every audit `web_hook` in kratos.yml to the new value and restart/HUP Kratos, then prune the old entry once it's no longer presented. There's no online rotation on the Kratos side — Kratos's config loader doesn't support env-var overrides for fields inside arrays (ory/kratos#2663), so kratos.yml has to be edited and Kratos restarted directly.",
         targets: &["kratos.yml", "config.toml"],
     },
     Setting {
@@ -72,7 +72,7 @@ pub(crate) const SETTINGS: &[Setting] = &[
         key: "hydra.system",
         group: "Secrets & delivery",
         title: "Hydra secrets (system) + pairwise salt",
-        description: "`secrets.system` encrypts everything in Hydra's database — consent grants, refresh tokens. Rotate it the same rolling way as Kratos's secrets: prepend the new value and keep the old one for decryption until nothing depends on it. `oidc.subject_identifiers.pairwise.salt` is a different kind of secret: it derives every pairwise subject identifier Hydra has ever issued, per client. Changing it changes ALL pairwise `sub` values permanently — any downstream app that matched a user by their old pairwise subject will see what looks like a brand-new account after rotation. Only rotate the pairwise salt deliberately, with the affected client applications aware.",
+        description: "`secrets.system` encrypts Hydra's signing keys, stored token sessions and trusted-issuer keys. Rotating prepends the new value and keeps the old ones. Hydra never re-encrypts what it stored, so an old value has to stay in the list for as long as anything was written with it; without it Hydra can't read its signing keys. While `secrets.cookie` is unset, the first system secret also keys Hydra's cookies, and rotating it ends remembered logins. `oidc.subject_identifiers.pairwise.salt` is a different kind of secret: it derives every pairwise subject identifier Hydra has ever issued, per client. Changing it changes ALL pairwise `sub` values permanently — any downstream app that matched a user by their old pairwise subject will see what looks like a brand-new account after rotation. Only rotate the pairwise salt deliberately, with the affected client applications aware.",
         targets: &["hydra.yml"],
     },
     Setting {
@@ -346,12 +346,6 @@ fn hydra_system_status(hydra: &Value) -> (String, String) {
         return (
             "fail".to_string(),
             "secrets.system entry shorter than 16 chars".to_string(),
-        );
-    }
-    if system.len() > 3 {
-        return (
-            "warn".to_string(),
-            "secrets.system has more than 3 entries; prune stale rotation entries".to_string(),
         );
     }
     (

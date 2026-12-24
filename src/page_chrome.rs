@@ -164,6 +164,8 @@ pub(crate) struct PageChrome {
     /// (Active/Grace/Expired); the admin shell surfaces it so a leaked key
     /// advertises the buyer. `None` for unlicensed installs.
     pub(crate) license_watermark: Option<String>,
+    /// The org's slug on an org-scoped admin page; see [`PageChrome::org_param`].
+    pub(crate) admin_org: Option<String>,
 }
 
 impl PageChrome {
@@ -258,6 +260,7 @@ impl PageChrome {
             theme_css_dark: theme.css_dark(),
             logo_slug: None,
             license_watermark: None,
+            admin_org: None,
         }
     }
 
@@ -282,6 +285,14 @@ impl PageChrome {
     pub(crate) fn with_license_watermark(mut self, state: &AppState) -> Self {
         self.license_watermark = license_watermark(state);
         self
+    }
+
+    /// `org=<slug>` after `sep` on an org-scoped admin page, else empty.
+    pub(crate) fn org_param(&self, sep: &str) -> String {
+        self.admin_org
+            .as_deref()
+            .map(|slug| format!("{sep}org={}", crate::web::urlencode(slug)))
+            .unwrap_or_default()
     }
 
     /// Defence-in-depth: strip `\`/control chars so the operator brand name can't escape the CSS string quote.
@@ -442,7 +453,6 @@ where
 pub(crate) struct ThemedChrome {
     pub(crate) chrome: PageChrome,
     // Reused by `build_nav` on pages that also render the org switcher.
-    #[allow(dead_code)]
     pub(crate) memberships: Vec<crate::orgs::Membership>,
 }
 

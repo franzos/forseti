@@ -62,7 +62,7 @@ webfinger:
 
 oauth2:
   expose_internal_errors: true
-  # MCP 2025-06-18 requires PKCE with S256 for all clients. Globally
+  # MCP 2026-07-28 requires PKCE with S256 for all clients. Globally
   # enforce on public clients so a misconfigured client (auth method
   # `none` without PKCE) is rejected by Hydra rather than silently
   # weakening the flow. Confidential clients aren't required to use

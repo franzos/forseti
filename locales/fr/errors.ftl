@@ -73,6 +73,7 @@ error-page-security-title = Échec du contrôle de sécurité
 error-page-already-signed-in-title = Déjà connecté
 error-page-default-message = Nous n'avons pas pu finaliser cette demande.
 error-page-oauth-title = La demande de connexion a échoué
+error-page-request-expired-body = Cette demande de connexion a expiré. Retournez dans l'application et recommencez.
 
 # Page d'accès interdit du contrôle admin (admin/forbidden.html), définie dans Rust.
 error-admin-access-denied-title = Accès refusé

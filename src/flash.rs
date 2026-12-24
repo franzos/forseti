@@ -62,7 +62,25 @@ struct RevealRow {
     created_at: String,
 }
 
-fn prune_cutoff(ttl_seconds: u64) -> String {
+/// How long an emailed claim code is accepted; the mail and the confirm page name the 15 minutes.
+pub const CLAIM_CODE_TTL_SECONDS: u64 = 15 * 60;
+
+/// Rows don't say which TTL they have, so both kinds stay for the longer one.
+fn retention_cutoff(reveal_ttl_seconds: u64) -> String {
+    ttl_cutoff(reveal_ttl_seconds.max(CLAIM_CODE_TTL_SECONDS))
+}
+
+/// Delete the reveals no reader accepts any more; returns how many. `reveal_ttl_seconds` is
+/// `[flash].reveal_ttl_seconds`.
+pub async fn prune_secret_reveals(db: &DbPool, reveal_ttl_seconds: u64) -> anyhow::Result<usize> {
+    let prune = retention_cutoff(reveal_ttl_seconds);
+    Ok(db_interact!(db, |conn| {
+        diesel::delete(secret_reveals::table.filter(secret_reveals::created_at.lt(&prune)))
+            .execute(conn)
+    })?)
+}
+
+fn ttl_cutoff(ttl_seconds: u64) -> String {
     let secs = i64::try_from(ttl_seconds).unwrap_or(i64::MAX);
     let ttl = TimeDelta::try_seconds(secs).unwrap_or(TimeDelta::MAX);
     let cutoff = Utc::now()
@@ -72,7 +90,7 @@ fn prune_cutoff(ttl_seconds: u64) -> String {
 }
 
 /// Store a reveal payload and return an opaque token to embed in the redirect URL (treat like a session id).
-/// `reveal_ttl_seconds` drives best-effort pruning of stale rows on the same call.
+/// `reveal_ttl_seconds` is `[flash].reveal_ttl_seconds`; rows [`prune_secret_reveals`] would delete go on the same call.
 pub async fn store_secret_reveal(
     db: &DbPool,
     reveal_ttl_seconds: u64,
@@ -88,7 +106,7 @@ pub async fn store_secret_reveal(
         payload,
         created_at: crate::db::now_rfc3339(),
     };
-    let prune = prune_cutoff(reveal_ttl_seconds);
+    let prune = retention_cutoff(reveal_ttl_seconds);
     let result: anyhow::Result<()> = async {
         db_interact!(db, |conn| {
             conn.transaction::<_, diesel::result::Error, _>(|c| {
@@ -126,25 +144,25 @@ pub enum ClaimAttempt {
 /// get at most `max` payloads between them. The row is not consumed; see [`take_secret_reveal`].
 pub async fn claim_attempt(
     db: &DbPool,
-    reveal_ttl_seconds: u64,
+    ttl_seconds: u64,
     token: &str,
     max: i32,
 ) -> anyhow::Result<ClaimAttempt> {
     let token = token_hash(token);
-    let prune = prune_cutoff(reveal_ttl_seconds);
+    let oldest = ttl_cutoff(ttl_seconds);
     let found: Option<Option<String>> =
         serialized_txn!(db, Option<Option<String>>, diesel::result::Error, |c| {
-            diesel::delete(secret_reveals::table.filter(secret_reveals::created_at.lt(&prune)))
-                .execute(c)?;
             let counted = diesel::update(
                 secret_reveals::table
                     .filter(secret_reveals::token.eq(&token))
+                    .filter(secret_reveals::created_at.ge(&oldest))
                     .filter(secret_reveals::attempts.lt(max)),
             )
             .set(secret_reveals::attempts.eq(secret_reveals::attempts + 1))
             .execute(c)?;
             secret_reveals::table
                 .filter(secret_reveals::token.eq(&token))
+                .filter(secret_reveals::created_at.ge(&oldest))
                 .select(secret_reveals::payload)
                 .first::<String>(c)
                 .optional()
@@ -167,10 +185,10 @@ pub async fn claim_attempt(
 /// `None` for unknown / expired / failed tokens.
 pub async fn take_secret_reveal(
     db: &DbPool,
-    reveal_ttl_seconds: u64,
+    ttl_seconds: u64,
     token: &str,
 ) -> Option<SecretReveal> {
-    let payload = match take_secret_reveal_inner(db, reveal_ttl_seconds, token).await {
+    let payload = match take_secret_reveal_inner(db, ttl_seconds, token).await {
         Ok(p) => p?,
         Err(e) => {
             tracing::error!(error = ?e, "secret_reveal: take failed");
@@ -188,17 +206,16 @@ pub async fn take_secret_reveal(
 
 async fn take_secret_reveal_inner(
     db: &DbPool,
-    reveal_ttl_seconds: u64,
+    ttl_seconds: u64,
     token: &str,
 ) -> anyhow::Result<Option<String>> {
     let token = token_hash(token);
-    let prune = prune_cutoff(reveal_ttl_seconds);
-    let payload: Option<String> = db_interact!(db, |conn| {
-        conn.transaction::<_, diesel::result::Error, _>(|c| {
-            diesel::delete(secret_reveals::table.filter(secret_reveals::created_at.lt(&prune)))
-                .execute(c)?;
+    let oldest = ttl_cutoff(ttl_seconds);
+    let payload: Option<String> =
+        serialized_txn!(db, Option<String>, diesel::result::Error, |c| {
             let row: Option<RevealRow> = secret_reveals::table
                 .filter(secret_reveals::token.eq(&token))
+                .filter(secret_reveals::created_at.ge(&oldest))
                 .select(RevealRow::as_select())
                 .first(c)
                 .optional()?;
@@ -210,8 +227,7 @@ async fn take_secret_reveal_inner(
                 diesel::delete(secret_reveals::table.filter(secret_reveals::token.eq(&token)))
                     .execute(c)?;
             Ok(row.filter(|_| removed == 1).map(|r| r.payload))
-        })
-    })?;
+        })?;
     Ok(payload)
 }
 
@@ -300,7 +316,7 @@ pub(crate) fn attach_set_cookie(mut resp: Response, cookie: Option<String>) -> R
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::http::HeaderMap;
     use axum::http::header::COOKIE;
@@ -375,6 +391,52 @@ mod tests {
         assert!(!sc_plain.contains("Secure"));
     }
 
+    /// Moves the reveal behind `token` to `secs` seconds ago.
+    pub(crate) async fn age(db: &DbPool, token: &str, secs: u64) {
+        let (token, then) = (token_hash(token), ttl_cutoff(secs));
+        let update = async {
+            Ok::<_, anyhow::Error>(db_interact!(db, |c| {
+                diesel::update(secret_reveals::table.find(&token))
+                    .set(secret_reveals::created_at.eq(&then))
+                    .execute(c)
+            })?)
+        };
+        assert_eq!(update.await.unwrap(), 1);
+    }
+
+    pub(crate) async fn stored(db: &DbPool, token: &str) -> bool {
+        let token = token_hash(token);
+        let count = async {
+            Ok::<i64, anyhow::Error>(db_interact!(db, |c| {
+                secret_reveals::table.find(&token).count().get_result(c)
+            })?)
+        };
+        count.await.unwrap() == 1
+    }
+
+    #[tokio::test]
+    async fn a_read_goes_by_its_own_ttl_and_leaves_other_rows() {
+        let db = crate::db::test_pool().await;
+        let claim = claim_token(&db).await;
+        let secret = SecretReveal::ClientSecretRotated { secret: "s".into() };
+        let secret = store_secret_reveal(&db, TTL, secret).await.unwrap();
+        age(&db, &claim, 5 * 60).await;
+        age(&db, &secret, TTL + 1).await;
+
+        assert!(take_secret_reveal(&db, TTL, &secret).await.is_none());
+        claim_token(&db).await;
+        assert!(stored(&db, &claim).await);
+        assert!(matches!(
+            claim_attempt(&db, CLAIM_CODE_TTL_SECONDS, &claim, 5).await,
+            Ok(ClaimAttempt::Payload(_))
+        ));
+        age(&db, &claim, CLAIM_CODE_TTL_SECONDS + 1).await;
+        assert!(matches!(
+            claim_attempt(&db, CLAIM_CODE_TTL_SECONDS, &claim, 5).await,
+            Ok(ClaimAttempt::Missing)
+        ));
+    }
+
     async fn claim_token(db: &DbPool) -> String {
         let reveal = SecretReveal::ClaimEmailCode {
             code: "123456".to_string(),
@@ -445,11 +507,11 @@ mod tests {
     }
 
     #[test]
-    fn prune_cutoff_clamps_oversized_ttls_into_the_past() {
+    fn ttl_cutoff_clamps_oversized_ttls_into_the_past() {
         let now = crate::db::rfc3339(Utc::now());
         for ttl in [u64::MAX, i64::MAX as u64, i64::MAX as u64 / 1000 + 1] {
-            assert!(prune_cutoff(ttl) < now, "ttl {ttl}");
+            assert!(ttl_cutoff(ttl) < now, "ttl {ttl}");
         }
-        assert!(prune_cutoff(TTL) < now);
+        assert!(ttl_cutoff(TTL) < now);
     }
 }

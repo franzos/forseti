@@ -5,7 +5,7 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 
 use crate::admin::with_org;
-use crate::admin::{AdminCtx, render_admin_error};
+use crate::admin::{AdminCtx, render_scoped_error};
 use crate::audit::{self, AuditCtx, action, target_kind};
 use crate::audit_metadata;
 use crate::client_logo;
@@ -14,7 +14,7 @@ use crate::orgs::AdminScope;
 use crate::state::AppState;
 use crate::theming::image::{MAX_LOGO_BYTES, validate_logo};
 
-use crate::admin::clients::scope::RequireClientInScope;
+use crate::admin::clients::scope::{RequireClientInScope, drop_operator_mark};
 
 /// Parsed multipart body. `_csrf` rides in the body because a multipart
 /// POST can't use the form extractor's CSRF wrapper.
@@ -79,7 +79,7 @@ pub async fn logo_upload(
 
     let form = match read_form(&mut multipart).await {
         Ok(f) => f,
-        Err(msg) => return reject(&state, msg),
+        Err(msg) => return reject(&state, &scope, msg),
     };
 
     // After the drain, not before: multipart field order isn't guaranteed,
@@ -93,17 +93,21 @@ pub async fn logo_upload(
     }
 
     let Some(bytes) = form.bytes else {
-        return reject(&state, "no logo file provided");
+        return reject(&state, &scope, "no logo file provided");
     };
     let content_type = match validate_logo(&bytes) {
         Ok(ct) => ct,
-        Err(msg) => return reject(&state, msg),
+        Err(msg) => return reject(&state, &scope, msg),
     };
+    if let Err(resp) = drop_operator_mark(&state, &scope, &ctx, &actx, &id).await {
+        return resp;
+    }
     let etag = crate::orgs::logo::etag_of(&bytes);
     if let Err(e) = client_logo::upsert(&state.db, &id, bytes, content_type, &etag).await {
         tracing::error!(error = ?e, id, "admin: client logo upsert failed");
-        return render_admin_error(
+        return render_scoped_error(
             &state,
+            &scope,
             "Upload failed",
             &format!("Could not save the client logo: {e}"),
         );
@@ -128,10 +132,14 @@ async fn remove_logo(
     actx: &AuditCtx,
     scope: &AdminScope,
 ) -> Response {
+    if let Err(resp) = drop_operator_mark(state, scope, ctx, actx, id).await {
+        return resp;
+    }
     if let Err(e) = client_logo::delete(&state.db, id).await {
         tracing::error!(error = ?e, id, "admin: client logo delete failed");
-        return render_admin_error(
+        return render_scoped_error(
             state,
+            scope,
             "Remove failed",
             &format!("Could not remove the client logo: {e}"),
         );
@@ -159,8 +167,8 @@ fn show_url(id: &str, scope: &AdminScope) -> String {
     )
 }
 
-fn reject(state: &AppState, msg: &str) -> Response {
-    render_admin_error(state, "Logo rejected", msg)
+fn reject(state: &AppState, scope: &AdminScope, msg: &str) -> Response {
+    render_scoped_error(state, scope, "Logo rejected", msg)
 }
 
 #[cfg(test)]

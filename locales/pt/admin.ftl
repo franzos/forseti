@@ -54,9 +54,9 @@ dialog-reset-second-factors-body-native = Esta ação remove a aplicação de au
 dialog-reset-second-factors-body-kratos = Esta ação remove a aplicação de autenticação, as chaves de segurança e os códigos de recuperação da identidade. As chaves de acesso mantêm-se. Todas as sessões de navegador da identidade são terminadas. O utilizador inicia sessão sem segundo fator até voltar a configurar o 2FA.
 admin-identity-action-remove-password = Remover palavra-passe
 dialog-remove-password-failed-title = Falha ao remover a palavra-passe
-dialog-remove-password-body-native = Esta ação remove a palavra-passe da identidade. Todas as sessões de navegador da identidade são terminadas e o utilizador recebe um e-mail sobre a alteração. Se a palavra-passe era o único método de início de sessão, o utilizador define uma nova através da recuperação da conta.
-dialog-remove-password-body-kratos = Esta ação remove a palavra-passe da identidade. Todas as sessões de navegador da identidade são terminadas. O Kratos recusa quando a palavra-passe é o único método de início de sessão; as sessões são terminadas em qualquer caso.
-dialog-identity-disable-body = A identidade deixará de poder iniciar sessão. O seu início de sessão OAuth, as autorizações de aplicações e as sessões de navegador do Forseti são revogados. Reativá-la não restaura nenhum deles.
+dialog-remove-password-body-native = Esta ação remove a palavra-passe da identidade. Todas as sessões de navegador da identidade são terminadas, o seu início de sessão OAuth e as autorizações de aplicações são revogados e o utilizador recebe um e-mail sobre a alteração. Se a palavra-passe era o único método de início de sessão, o utilizador define uma nova através da recuperação da conta.
+dialog-remove-password-body-kratos = Esta ação remove a palavra-passe da identidade. Todas as sessões de navegador da identidade são terminadas, e o seu início de sessão OAuth e as autorizações de aplicações são revogados. O Kratos recusa quando a palavra-passe é o único método de início de sessão; as sessões de navegador são terminadas em qualquer caso.
+dialog-identity-disable-body = A identidade deixará de poder iniciar sessão. O seu início de sessão OAuth, as autorizações de aplicações e as sessões de navegador do Forseti são revogados. Se tiver uma conta Linux, essa conta é desativada; uma sessão SSH aberta continua aberta. Reativar a identidade não restaura nada disto.
 admin-identity-section-traits = Traits
 admin-identity-section-addresses = Endereços verificáveis
 admin-identity-addresses-empty = Nenhum endereço verificável nesta identidade.
@@ -705,7 +705,10 @@ admin-saml-not-configured-part4 = .
 
 # Mensagens flash da administração (mostradas como banner após um redirecionamento)
 flash-identity-disabled = Identidade desativada.
+flash-identity-disabled-linux = Identidade desativada. A sua conta Linux também está desativada.
+flash-identity-disabled-linux-failed = Identidade desativada. Não foi possível desativar a sua conta Linux. Desative-a em Contas POSIX.
 flash-identity-enabled = Identidade ativada.
+flash-identity-enabled-linux = Identidade ativada. A sua conta Linux continua desativada, porque ativá-la ocupa um lugar. Ative-a em Contas POSIX.
 flash-identity-second-factors-reset = 2FA reposto.
 flash-identity-second-factors-none = Esta identidade não tem 2FA para repor.
 flash-identity-password-removed = Palavra-passe removida.

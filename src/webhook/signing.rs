@@ -47,13 +47,10 @@ fn p384_der(pem: &str) -> Option<SecretDocument> {
 }
 
 /// Forseti-owned Ed25519 or P-384 signing key + the pre-derived public JWK we hand
-/// out at `/.well-known/webhook-jwks.json`. Cloned around via `Arc` (held
-/// in `AppState`) so handlers don't have to re-parse the PEM on every
-/// request.
-#[derive(Clone)]
+/// out at `/.well-known/webhook-jwks.json`. `AppState` shares one behind an
+/// `Arc`, so no request re-parses the PEM.
 pub struct SigningKey {
-    /// Pre-parsed `EncodingKey` built once at load time. `EncodingKey` is
-    /// opaque but `Clone`, so cloning a `SigningKey` is cheap.
+    /// Pre-parsed `EncodingKey` built once at load time.
     encoding_key: EncodingKey,
     alg: Algorithm,
     /// Deterministic JWK `kid`: base64url(SHA-256(public key bytes))[..16] for Ed25519, the
@@ -377,7 +374,7 @@ mod tests {
         subject: "https://forseti.example.com/hydra",
     };
 
-    fn test_key() -> SigningKey {
+    fn test_key() -> &'static SigningKey {
         use std::sync::OnceLock;
         static KEY: OnceLock<SigningKey> = OnceLock::new();
         KEY.get_or_init(|| {
@@ -386,7 +383,6 @@ mod tests {
             SigningKey::load_or_generate(&path, WebhookSigningAlg::EdDsa)
                 .expect("generate test key")
         })
-        .clone()
     }
 
     fn tempdir_path() -> std::path::PathBuf {
@@ -403,7 +399,7 @@ mod tests {
         let when = DateTime::parse_from_rfc3339("2026-05-21T10:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let jws = sign_set(&key, ISSUERS, evt, "kratos-user-id", "client-abc", when).expect("sign");
+        let jws = sign_set(key, ISSUERS, evt, "kratos-user-id", "client-abc", when).expect("sign");
         let segments: Vec<&str> = jws.split('.').collect();
         assert_eq!(segments.len(), 3, "compact JWS has three segments");
         assert!(!segments[0].is_empty());
@@ -416,7 +412,7 @@ mod tests {
         let key = test_key();
         let evt = Uuid::new_v4();
         let when = Utc::now();
-        let jws = sign_set(&key, ISSUERS, evt, "kratos-user-id", "client-abc", when).expect("sign");
+        let jws = sign_set(key, ISSUERS, evt, "kratos-user-id", "client-abc", when).expect("sign");
         let header_b64 = jws.split('.').next().unwrap();
         let header_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(header_b64)
@@ -434,7 +430,7 @@ mod tests {
         let when = DateTime::parse_from_rfc3339("2026-05-21T10:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let jws = sign_set(&key, ISSUERS, evt, "kratos-user-id", "client-abc", when).expect("sign");
+        let jws = sign_set(key, ISSUERS, evt, "kratos-user-id", "client-abc", when).expect("sign");
         let payload_b64 = jws.split('.').nth(1).unwrap();
         let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(payload_b64)
@@ -460,7 +456,7 @@ mod tests {
         let key = test_key();
         let evt = Uuid::new_v4();
         let jws = sign_set(
-            &key,
+            key,
             ISSUERS,
             evt,
             "kratos-user-42",

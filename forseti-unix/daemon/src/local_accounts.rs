@@ -96,42 +96,43 @@ impl<T> LocalFile<T> {
     }
 }
 
-pub struct LocalAccounts(LocalFile<HashSet<String>>);
+/// Names and numeric ids of the entries in one file.
+#[derive(Debug, Default)]
+pub struct LocalSet {
+    pub names: HashSet<String>,
+    pub ids: HashSet<u32>,
+}
+
+pub struct LocalAccounts(LocalFile<LocalSet>);
 
 impl LocalAccounts {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self(LocalFile::new(
             path.into(),
-            parse_passwd,
+            parse,
             "local passwd file unusable; refusing keys and login for all names",
         ))
     }
 
     /// `None` while the file cannot be read or holds no entries.
-    pub fn names(&self) -> Option<Arc<HashSet<String>>> {
+    pub fn get(&self) -> Option<Arc<LocalSet>> {
         self.0.get()
     }
 }
 
-#[derive(Debug, Default)]
-pub struct GroupSet {
-    pub names: HashSet<String>,
-    pub gids: HashSet<u32>,
-}
-
-pub struct LocalGroups(LocalFile<GroupSet>);
+pub struct LocalGroups(LocalFile<LocalSet>);
 
 impl LocalGroups {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self(LocalFile::new(
             path.into(),
-            parse_group,
+            parse,
             "local group file unusable; serving no central groups",
         ))
     }
 
     /// `None` while the file cannot be read or holds no entries.
-    pub fn get(&self) -> Option<Arc<GroupSet>> {
+    pub fn get(&self) -> Option<Arc<LocalSet>> {
         self.0.get()
     }
 }
@@ -149,21 +150,14 @@ fn fields(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     })
 }
 
-fn parse_passwd(bytes: &[u8]) -> Option<HashSet<String>> {
-    let names: HashSet<String> = fields(bytes)
-        .map(|(name, _)| String::from_utf8_lossy(name).into_owned())
-        .collect();
-    (!names.is_empty()).then_some(names)
-}
-
-/// `name:passwd:gid:members`; a line with an unparsable gid still reserves its name.
-fn parse_group(bytes: &[u8]) -> Option<GroupSet> {
-    let mut set = GroupSet::default();
+/// Both files start `name:passwd:id:`; a line with an unparsable id still reserves its name.
+fn parse(bytes: &[u8]) -> Option<LocalSet> {
+    let mut set = LocalSet::default();
     for (name, rest) in fields(bytes) {
         set.names.insert(String::from_utf8_lossy(name).into_owned());
-        let gid = rest.split(|&b| b == b':').nth(1).unwrap_or_default();
-        if let Some(gid) = std::str::from_utf8(gid).ok().and_then(|g| g.parse().ok()) {
-            set.gids.insert(gid);
+        let id = rest.split(|&b| b == b':').nth(1).unwrap_or_default();
+        if let Some(id) = std::str::from_utf8(id).ok().and_then(|i| i.parse().ok()) {
+            set.ids.insert(id);
         }
     }
     (!set.names.is_empty()).then_some(set)
@@ -182,14 +176,13 @@ mod tests {
     }
 
     #[test]
-    fn parses_names_and_skips_malformed_lines() {
-        let names = parse_passwd(
+    fn parses_accounts_and_skips_malformed_lines() {
+        let set = parse(
             b"root:x:0:0::/root:/bin/sh\n\ngarbage\n:x:1:1::/:/bin/sh\n \tcarol:x:1000:1000::/home/carol:/bin/sh\n#dave:x:1001:1001::/:/bin/sh\n  #erin:x:1002:1002::/:/bin/sh",
         )
         .unwrap();
-        assert_eq!(names.len(), 2);
-        assert!(names.contains("root"));
-        assert!(names.contains("carol"));
+        assert_eq!(set.names, HashSet::from(["root".into(), "carol".into()]));
+        assert_eq!(set.ids, HashSet::from([0, 1000]));
     }
 
     #[test]
@@ -198,18 +191,18 @@ mod tests {
         let path = dir.path().join("passwd");
         std::fs::write(&path, BASE).unwrap();
         let la = LocalAccounts::new(&path);
-        let n = la.names().unwrap();
-        assert!(n.contains("carol") && !n.contains("dave"));
+        let n = la.get().unwrap();
+        assert!(n.names.contains("carol") && !n.names.contains("dave"));
 
         replace(
             &path,
             &format!("{BASE}dave:x:1001:1001::/home/dave:/bin/sh\n"),
         );
-        assert!(la.names().unwrap().contains("dave"));
+        assert!(la.get().unwrap().names.contains("dave"));
 
         std::fs::write(&path, "root:x:0:0:root:/root:/bin/sh\n").unwrap();
-        let n = la.names().unwrap();
-        assert!(!n.contains("carol") && !n.contains("dave"));
+        let n = la.get().unwrap();
+        assert!(!n.names.contains("carol") && !n.names.contains("dave"));
     }
 
     #[test]
@@ -218,8 +211,8 @@ mod tests {
         let path = dir.path().join("passwd");
         std::fs::write(&path, BASE).unwrap();
         let la = LocalAccounts::new(&path);
-        let a = la.names().unwrap();
-        let b = la.names().unwrap();
+        let a = la.get().unwrap();
+        let b = la.get().unwrap();
         assert!(Arc::ptr_eq(&a, &b));
     }
 
@@ -228,27 +221,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("passwd");
         let la = LocalAccounts::new(&path);
-        assert!(la.names().is_none());
+        assert!(la.get().is_none());
         std::fs::write(&path, "").unwrap();
-        assert!(la.names().is_none());
+        assert!(la.get().is_none());
         replace(&path, BASE);
-        assert!(la.names().unwrap().contains("carol"));
+        assert!(la.get().unwrap().names.contains("carol"));
         std::fs::remove_file(&path).unwrap();
-        assert!(la.names().is_none());
+        assert!(la.get().is_none());
     }
 
     const GROUPS: &str = "root:x:0:\nwheel:x:10:root\n";
 
     #[test]
     fn parses_group_names_and_gids() {
-        let set =
-            parse_group(b"root:x:0:\n#sudo:x:27:\nwheel:x:10:root,carol\nodd:x:nope:\n").unwrap();
+        let set = parse(b"root:x:0:\n#sudo:x:27:\nwheel:x:10:root,carol\nodd:x:nope:\n").unwrap();
         assert_eq!(
             set.names,
             HashSet::from(["root".into(), "wheel".into(), "odd".into()])
         );
-        assert_eq!(set.gids, HashSet::from([0, 10]));
-        assert!(parse_group(b"# empty\n").is_none());
+        assert_eq!(set.ids, HashSet::from([0, 10]));
+        assert!(parse(b"# empty\n").is_none());
     }
 
     #[test]
@@ -260,16 +252,16 @@ mod tests {
 
         std::fs::write(&path, GROUPS).unwrap();
         let g = lg.get().unwrap();
-        assert!(g.names.contains("wheel") && g.gids.contains(&10) && !g.gids.contains(&27));
+        assert!(g.names.contains("wheel") && g.ids.contains(&10) && !g.ids.contains(&27));
         assert!(Arc::ptr_eq(&g, &lg.get().unwrap()));
 
         replace(&path, &format!("{GROUPS}sudo:x:27:carol\n"));
         let g = lg.get().unwrap();
-        assert!(g.names.contains("sudo") && g.gids.contains(&27));
+        assert!(g.names.contains("sudo") && g.ids.contains(&27));
 
         std::fs::write(&path, "root:x:0:\n").unwrap();
         let g = lg.get().unwrap();
-        assert!(!g.names.contains("wheel") && !g.gids.contains(&10));
+        assert!(!g.names.contains("wheel") && !g.ids.contains(&10));
 
         std::fs::remove_file(&path).unwrap();
         assert!(lg.get().is_none());

@@ -124,6 +124,44 @@ async fn a_failed_before_hook_renders_webhook_request_failed_and_stores_no_flow(
 }
 
 #[tokio::test]
+async fn a_hanging_before_hook_ends_in_the_error_page_inside_the_request_timeout() {
+    let receiver = Receiver::start(Vec::new()).await;
+    receiver.on_request(|| Box::pin(std::future::pending()));
+    let mut cfg = AppConfig::test_fixture();
+    cfg.identity.hooks = vec![before(FlowKind::Login, receiver.url("/hangs"), true)];
+    let app = app_with(cfg).await;
+    let answer = init(&app, Init::Login);
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(28), answer)
+        .await
+        .expect("an answer before the request timeout");
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert!(body(resp).await.contains("webhook_request_failed"));
+    assert!(flow_rows(&app).await.is_empty());
+}
+
+#[tokio::test]
+async fn slow_recovery_hooks_and_the_handoffs_hooks_share_one_budget() {
+    let slow = Receiver::start(Vec::new()).await;
+    slow.on_request(|| Box::pin(tokio::time::sleep(std::time::Duration::from_secs(15))));
+    let hanging = Receiver::start(Vec::new()).await;
+    hanging.on_request(|| Box::pin(std::future::pending()));
+    let mut cfg = AppConfig::test_fixture();
+    cfg.identity.hooks = vec![
+        hook(FlowKind::Recovery, slow.url("/slow"), &["code"]),
+        before(FlowKind::Settings, hanging.url("/hangs"), false),
+    ];
+    let app = app_with(cfg).await;
+    identity_with_password(&app.db, "slow@x.test", true).await;
+    let answer = recover(&app, "slow@x.test");
+    let (resp, ..) = tokio::time::timeout(std::time::Duration::from_secs(28), answer)
+        .await
+        .expect("an answer before the request timeout");
+    assert_eq!(location(&resp), "/settings/password");
+    assert!(session_cookie(&resp).is_some());
+    assert_eq!(paths(&hanging), ["/hangs"]);
+}
+
+#[tokio::test]
 async fn a_passing_before_hook_lets_the_flow_be_stored_and_sees_no_identity_or_session() {
     for how in Init::ALL {
         let receiver = Receiver::start(Vec::new()).await;

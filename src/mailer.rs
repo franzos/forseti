@@ -112,6 +112,10 @@ impl Transport {
 /// let an address carry a display name, a comment, a quoted local part or a
 /// second recipient. Stricter than RFC 5321; the real bounce check is delivery.
 pub fn is_valid_email(addr: &str) -> bool {
+    // RFC 5321 path limit; a longer address cannot be mailed.
+    if addr.len() > 254 {
+        return false;
+    }
     let Some((local, domain)) = addr.split_once('@') else {
         return false;
     };
@@ -238,5 +242,16 @@ mod tests {
         ] {
             assert!(!is_valid_email(bad), "should reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn rejects_an_address_over_254_bytes() {
+        let max = format!("{}@example.com", "a".repeat(254 - 12));
+        assert_eq!(max.len(), 254);
+        assert!(is_valid_email(&max));
+        assert!(!is_valid_email(&format!("a{max}")));
+        let multibyte = format!("{}@example.com", "ä".repeat(122));
+        assert_eq!((multibyte.len(), multibyte.chars().count()), (256, 134));
+        assert!(!is_valid_email(&multibyte));
     }
 }

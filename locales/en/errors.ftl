@@ -73,6 +73,7 @@ error-page-security-title = Security check failed
 error-page-already-signed-in-title = Already signed in
 error-page-default-message = We couldn't complete that request.
 error-page-oauth-title = Sign-in request failed
+error-page-request-expired-body = This sign-in request has expired. Go back to the app and start again.
 
 # Admin gate forbidden page (admin/forbidden.html), set in Rust.
 error-admin-access-denied-title = Access denied

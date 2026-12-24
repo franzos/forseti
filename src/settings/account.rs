@@ -19,7 +19,7 @@ use crate::backend::IdentityBackend;
 use crate::backend::identity::Session;
 use crate::csrf;
 use crate::identity::delete::{
-    CollectStep, DeleteActor, DeleteError, DeleteReason, DeleteRequest, delete_identity_detached,
+    CollectStep, DeleteActor, DeleteEnv, DeleteError, DeleteReason, DeleteRequest, delete_identity,
     notified_clients,
 };
 use crate::locale::LanguageIdentifier;
@@ -186,7 +186,7 @@ async fn run_delete_saga(
         ctx: Some(actx.clone()),
         metadata: SafeMetadata::empty(),
     };
-    let failure_key = match delete_identity_detached(state, req).await {
+    let failure_key = match delete_identity(&DeleteEnv::from_state(state), req).await {
         Ok(_) => {
             // Clear the now-stale Kratos session cookie the browser still
             // holds, so it isn't carried back to a surface that hasn't yet
@@ -238,7 +238,7 @@ async fn run_delete_saga(
             tracing::error!(error = %e, user_id = %user_id, "self-delete aborted before destructive call");
             "error-boundary-account-delete-consent-unreachable"
         }
-        Err(e @ DeleteError::Collect(CollectStep::Identity, _)) => {
+        Err(e @ (DeleteError::Collect(CollectStep::Identity, _) | DeleteError::Verified)) => {
             tracing::error!(error = %e, user_id = %user_id, "self-delete aborted before destructive call");
             "error-boundary-account-delete-failed"
         }

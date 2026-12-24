@@ -267,17 +267,21 @@ async fn join_confirm_post(
         .cfg
         .admin
         .is_admin_actor(&session_email, session.addresses());
-    if let Err(e) = crate::orgs::db::join_org_race_safe(
+    let joined = crate::orgs::db::join_org_race_safe(
         &state.db,
         &identity_id,
         &org.id,
         Role::Member,
         drop_default,
     )
-    .await
-    {
-        tracing::error!(error = ?e, org_id = %org.id, "join_confirm_post: join_org_race_safe failed");
-        return (StatusCode::INTERNAL_SERVER_ERROR, "could not join").into_response();
+    .await;
+    match joined {
+        Ok(true) => {}
+        Ok(false) => return (StatusCode::NOT_FOUND, "not found").into_response(),
+        Err(e) => {
+            tracing::error!(error = ?e, org_id = %org.id, "join_confirm_post: join_org_race_safe failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "could not join").into_response();
+        }
     }
     let event = AuditEvent::new(action::ORG_MEMBER_ADDED)
         .actor_user(&identity_id, &session_email)
@@ -342,6 +346,9 @@ mod tests {
         let db = test_pool().await;
         create_org(&db, "o1", "acme", "Acme", None).await.unwrap();
         set_access_mode(&db, "o1", AccessMode::External)
+            .await
+            .unwrap();
+        update_theme(&db, "o1", None, None, None, None, 0)
             .await
             .unwrap();
         assert!(resolve_signup_org(&db, "acme").await.is_none());
@@ -511,5 +518,22 @@ mod confirm_page_tests {
             "{body}"
         );
         assert!(body.contains(">Sign in</a>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn joining_a_deleted_org_is_a_404() {
+        use crate::orgs::test_harness::Actor;
+        let h = OrgHarness::new().await;
+        anonymous_page(&h).await;
+        let actor = Actor::new("ident-1", "u@acme.test");
+        h.lose_orgs_at_the_lock().await;
+
+        let resp = h
+            .post_form("/join/confirm", &actor, &[("org", "acme")])
+            .await;
+        assert_eq!(resp.status, StatusCode::NOT_FOUND, "{}", resp.body);
+        assert_eq!(crate::orgs::org_role(h.db(), "ident-1", "o1").await, None);
+        let added = h.audit(crate::audit::action::ORG_MEMBER_ADDED).await;
+        assert!(added.is_empty());
     }
 }

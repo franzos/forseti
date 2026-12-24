@@ -11,7 +11,7 @@
 
   <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-stack-md">
     {% for opt in options %}
-      <a href="/admin/clients/new?type={{ opt.slug }}"
+      <a href="/admin/clients/new?type={{ opt.slug }}{{ chrome.org_param("&") }}"
          class="block p-stack-md bg-surface-container-lowest border border-outline-variant rounded-2xl hover:border-primary hover:bg-surface-container-low transition-colors">
         <h2 class="font-headline-sm text-headline-sm text-on-surface mb-2">{{ opt.label }}</h2>
         <p class="font-body-sm text-body-sm text-on-surface-variant">{{ opt.blurb }}</p>
@@ -27,7 +27,7 @@
       </p>
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-stack-md">
         {% for app in app_cards %}
-          <a href="/admin/clients/new?template={{ app.slug }}"
+          <a href="/admin/clients/new?template={{ app.slug }}{{ chrome.org_param("&") }}"
              class="group flex items-center gap-stack-sm p-stack-md bg-surface-container-lowest border border-outline-variant rounded-2xl hover:border-primary hover:bg-surface-container-low transition-colors">
             {% if app.logo.is_some() %}
               <span class="flex items-center justify-center w-10 h-10 rounded-xl bg-surface-container-high shrink-0">{{ logo_macro::app_logo(app.logo, app.logo_dark) }}</span>
@@ -42,7 +42,7 @@
   {% endif %}
 
   <div class="mt-stack-lg">
-    <a href="/admin/clients"
+    <a href="/admin/clients{{ chrome.org_param("?") }}"
        class="font-label-md text-label-md text-on-surface-variant border border-outline-variant rounded-lg px-4 py-2 hover:bg-surface-container-high transition-colors">{{ chrome.t("admin-client-type-action-cancel") }}</a>
   </div>
 {% endblock %}

@@ -73,6 +73,7 @@ error-page-security-title = Controllo di sicurezza non riuscito
 error-page-already-signed-in-title = Già connesso
 error-page-default-message = Non è stato possibile completare questa richiesta.
 error-page-oauth-title = Richiesta di accesso non riuscita
+error-page-request-expired-body = Questa richiesta di accesso è scaduta. Torna all'app e ricomincia.
 
 # Pagina di accesso negato dell'admin gate (admin/forbidden.html), impostata in Rust.
 error-admin-access-denied-title = Accesso negato

@@ -14,9 +14,9 @@ use serde_json::{Map, Value};
 use super::*;
 use crate::backend::OAuthBackend;
 use crate::backend::oauth::{
-    ChallengeGone, ConsentRequest, ConsentSession, DeviceAuthorization, DeviceTokenOutcome,
-    GrantPath, IdTokenClaims, JwkSummary, LoginAccept, LoginRequest, LogoutAccepted, LogoutRequest,
-    OAuthClient, OidcContext, OidcDiscovery, RedirectTo, TokenSet,
+    ChallengeExpired, ChallengeGone, ConsentRequest, ConsentSession, DeviceAuthorization,
+    DeviceTokenOutcome, GrantPath, IdTokenClaims, JwkSummary, LoginAccept, LoginRequest,
+    LogoutAccepted, LogoutRequest, OAuthClient, OidcContext, OidcDiscovery, RedirectTo, TokenSet,
 };
 use crate::oauth::claims_request::GrantedClaims;
 use crate::web::urlencode;
@@ -25,10 +25,12 @@ fn decode<T: DeserializeOwned>(v: Value) -> Result<T, CallError> {
     serde_json::from_value(v).map_err(|e| CallError::Decode(e.to_string()))
 }
 
-/// A failed login or consent getter; a handled challenge stays a downcastable [`ChallengeGone`].
+/// A failed login or consent getter; a handled challenge stays a downcastable [`ChallengeGone`],
+/// and a 401, Hydra's answer for an expired request, a [`ChallengeExpired`].
 fn challenge_error(op: &str, e: CallError) -> anyhow::Error {
     match e {
         CallError::Gone(redirect_to) => anyhow::Error::new(ChallengeGone { redirect_to }),
+        CallError::Status(StatusCode::UNAUTHORIZED, _) => anyhow::Error::new(ChallengeExpired),
         e => anyhow::anyhow!("hydra {op} failed: {e}"),
     }
 }
@@ -860,7 +862,16 @@ impl OAuthBackend for HydraBackend {
         send_json(req)
             .await
             .and_then(client_from_wire)
-            .map_err(|e| anyhow::anyhow!("hydra create_client failed: {e}"))
+            .map_err(|e| {
+                let why = format!("hydra create_client failed: {e}");
+                match e {
+                    // 500 is a document its database refuses, such as an id over 255 characters.
+                    super::CallError::Status(s, _) if matches!(s.as_u16(), 400 | 500) => {
+                        crate::backend::oauth::ClientRefused(why).into()
+                    }
+                    _ => anyhow::anyhow!(why),
+                }
+            })
     }
 
     /// Replace a client. Hydra's `PUT /admin/clients/{id}` fully overrides the stored client,

@@ -59,7 +59,8 @@
                 {% when RowAction::Unlink %}
                   <form method="{{ form_method }}"
                         action="{{ form_action }}"
-                        onsubmit="return confirm('{{ chrome.tv1("settings-providers-confirm-unlink", "provider", row.display_name.as_str()) }}');">
+                        data-confirm="{{ chrome.tv1("settings-providers-confirm-unlink", "provider", row.display_name.as_str()) }}"
+                        onsubmit="return confirm(this.dataset.confirm)">
                     {% for node in hidden_defaults %}
                       {% include "partials/flow_node.html" %}
                     {% endfor %}

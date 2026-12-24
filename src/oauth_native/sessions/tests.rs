@@ -167,37 +167,48 @@ async fn an_expired_session_is_not_skippable_and_refuses_a_skipped_accept() {
 }
 
 #[tokio::test]
-async fn a_skipped_login_whose_session_ended_before_the_code_is_denied() {
+async fn a_login_whose_session_ended_before_the_code_is_denied() {
     let o = backend().await;
     register(&o, "app").await;
-    let (first, _) = login(&o, "alice", true, 3600).await;
-    let sid = sid_of(&o.db, &first.id).await;
-    let session = find(&o.db, &sid).await.unwrap().unwrap();
-    let s = start_raw(&o, &raw_query("app", ""), Some(&session)).await;
-    let consent = to_consent(&o, &s, "alice", true).await;
-    let r = accept_consent(&o, &consent, &["openid"], &[], true)
-        .await
-        .unwrap();
+    for (skipped, by_sid) in [(true, true), (false, true), (false, false)] {
+        let remembered = if skipped {
+            let (first, _) = login(&o, "alice", true, 3600).await;
+            find(&o.db, &sid_of(&o.db, &first.id).await).await.unwrap()
+        } else {
+            None
+        };
+        let s = start_raw(&o, &raw_query("app", ""), remembered.as_ref()).await;
+        let consent = to_consent(&o, &s, "alice", true).await;
+        let r = accept_consent(&o, &consent, &["openid"], &[], true)
+            .await
+            .unwrap();
 
-    o.revoke_login_session_by_sid(&sid).await.unwrap();
-    match resume(&o, &s, &r).await.unwrap() {
-        Resumed::Error {
-            delivery,
-            error,
-            description,
-            nav,
-            ..
-        } => {
-            assert_eq!(error, "access_denied");
-            assert_eq!(description, "The sign-in session ended.");
-            assert_eq!(nav, crate::oauth_native::response::Navigation::Redirect);
-            assert_eq!(delivery.redirect_uri, REDIRECT);
-            assert_eq!(delivery.state.as_deref(), Some("xyz"));
+        if by_sid {
+            let sid = sid_of(&o.db, &s.id).await;
+            o.revoke_login_session_by_sid(&sid).await.unwrap();
+        } else {
+            o.revoke_login_sessions_for_subject("alice").await.unwrap();
         }
-        other => panic!("{other:?}"),
+        match resume(&o, &s, &r).await.unwrap() {
+            Resumed::Error {
+                delivery,
+                error,
+                description,
+                nav,
+                ..
+            } => {
+                assert_eq!(error, "access_denied");
+                assert_eq!(description, "The sign-in session ended.");
+                assert_eq!(nav, crate::oauth_native::response::Navigation::Redirect);
+                assert_eq!(delivery.redirect_uri, REDIRECT);
+                assert_eq!(delivery.state.as_deref(), Some("xyz"));
+            }
+            other => panic!("skipped {skipped}, by sid {by_sid}: {other:?}"),
+        }
+        assert_eq!(code_count(&o.db).await, 0);
+        assert_eq!(grant_count(&o.db, "alice").await, 0);
+        assert_eq!(flow_state(&o.db, &s.id).await.0, "done");
     }
-    assert_eq!(code_count(&o.db).await, 0);
-    assert_eq!(flow_state(&o.db, &s.id).await.0, "done");
 }
 
 #[tokio::test]

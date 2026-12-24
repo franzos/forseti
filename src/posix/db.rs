@@ -338,6 +338,24 @@ pub async fn team_by_gid_in_org(
     })?)
 }
 
+/// Every team of `org_id` with a gid, by name. Uncapped: supplementary groups come from it.
+pub async fn teams_with_gid_in_org(
+    db: &DbPool,
+    org_id: &str,
+) -> anyhow::Result<Vec<crate::orgs::teams::Team>> {
+    use crate::orgs::teams::Team;
+    use crate::schema::org_teams;
+    let org = org_id.to_string();
+    Ok(db_interact!(db, |conn| {
+        org_teams::table
+            .filter(org_teams::org_id.eq(&org))
+            .filter(org_teams::gid.is_not_null())
+            .order(org_teams::name.asc())
+            .select(Team::as_select())
+            .load(conn)
+    })?)
+}
+
 /// The team (within `org_id`) whose POSIX name matches, if any. The name is
 /// either the slug or `team-<id>` (see `allocate::group_name`), so the query
 /// loads the teams matching either form and the exact rule, fed the usernames
@@ -387,9 +405,7 @@ pub async fn usernames_among(
 }
 
 /// Usernames of enabled provisioned members per team, for the teams given,
-/// all asserted to belong to `org_id`. One query for the whole set; the row
-/// cap scales with the number of teams so a large team isn't truncated by
-/// its neighbours. Enumeration only, never an auth decision.
+/// all asserted to belong to `org_id`. Uncapped: supplementary groups come from it.
 pub async fn usernames_by_team(
     db: &DbPool,
     org_id: &str,
@@ -401,7 +417,6 @@ pub async fn usernames_by_team(
         return Ok(out);
     }
     let (org, ids) = (org_id.to_string(), team_ids.to_vec());
-    let cap = MAX_ROWS_PER_LIST.saturating_mul(ids.len() as i64);
     let rows: Vec<(String, String)> = db_interact!(db, |conn| {
         posix_accounts::table
             .inner_join(
@@ -426,7 +441,6 @@ pub async fn usernames_by_team(
                 org_team_members::team_id.asc(),
                 posix_accounts::username.asc(),
             ))
-            .limit(cap)
             .select((org_team_members::team_id, posix_accounts::username))
             .load(conn)
     })?;
@@ -1020,24 +1034,24 @@ pub async fn provision_account(
     Ok(account)
 }
 
+/// `false` when the identity has no account.
 pub async fn set_account_enabled(
     db: &DbPool,
     identity_id: &str,
     enabled: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let id = identity_id.to_string();
     let flag = i32::from(enabled);
     let now = crate::db::now_rfc3339();
-    db_interact!(db, |conn| {
+    let updated = db_interact!(db, |conn| {
         diesel::update(posix_accounts::table.filter(posix_accounts::identity_id.eq(&id)))
             .set((
                 posix_accounts::enabled.eq(flag),
                 posix_accounts::updated_at.eq(&now),
             ))
             .execute(conn)
-            .map(|_| ())
     })?;
-    Ok(())
+    Ok(updated > 0)
 }
 
 /// Cascade-delete every POSIX row tied to `identity_id`: keys, memberships,
@@ -1949,15 +1963,16 @@ mod tests {
         ] {
             if account_by_identity(&db, id).await.unwrap().is_none() {
                 provision(&db, id, id).await;
-                orgs::db::add_member_race_safe(&db, id, "orgA", Role::Member)
-                    .await
-                    .unwrap();
+                // erin has a team row without being in the org.
+                if id != "erin" {
+                    orgs::db::add_member_race_safe(&db, id, "orgA", Role::Member)
+                        .await
+                        .unwrap();
+                }
             }
             teams::add_member(&db, "orgA", &team.id, id).await.unwrap();
         }
         set_account_enabled(&db, "dave", false).await.unwrap();
-        // erin left the org but is still a team row.
-        orgs::db::remove_member(&db, "orgA", "erin").await.unwrap();
 
         let ids = [t1.id.clone(), t2.id.clone()];
         for capped in [true, false] {

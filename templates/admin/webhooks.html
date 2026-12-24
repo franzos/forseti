@@ -32,7 +32,7 @@
               <td class="px-4 py-3">
                 {% if let Some(client_id) = r.client_id %}
                   {% if r.client_exists %}
-                    <a href="/admin/clients/{{ client_id|urlencode_strict }}"
+                    <a href="/admin/clients/{{ client_id|urlencode_strict }}{{ chrome.org_param("?") }}"
                        class="font-body-md text-body-md text-primary font-bold hover:underline"
                        title="{{ client_id }}">{{ r.client_name }}</a>
                   {% else %}
@@ -45,7 +45,7 @@
                 {% endif %}
               </td>
               <td class="px-4 py-3">
-                <a href="/admin/webhooks/{{ r.id }}"
+                <a href="/admin/webhooks/{{ r.id }}{{ chrome.org_param("?") }}"
                    class="font-mono text-xs text-primary hover:underline"
                    title="{{ r.event_id }}">{{ r.event_id_short }}&hellip;</a>
               </td>
@@ -54,10 +54,10 @@
                 {{ r.created_at_pretty }}
               </td>
               <td class="px-4 py-3 text-end whitespace-nowrap">
-                <a href="/admin/webhooks/{{ r.id }}"
+                <a href="/admin/webhooks/{{ r.id }}{{ chrome.org_param("?") }}"
                    class="font-label-sm text-label-sm text-primary border border-outline-variant rounded-lg px-3 py-1 hover:bg-surface-container-high transition-colors">{{ chrome.t("admin-webhooks-action-view") }}</a>
                 <form method="POST"
-                      action="/admin/webhooks/{{ r.id }}/requeue"
+                      action="/admin/webhooks/{{ r.id }}/requeue{{ chrome.org_param("?") }}"
                       class="inline ms-2">
                   <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
                   <input type="hidden" name="confirm" value="yes">

@@ -448,7 +448,10 @@ async fn cimd_non_https_client_id_passes_through() {
     if is_native_oauth() {
         // Unregistered and not URL-shaped: client validation answers, CIMD never runs.
         assert_eq!(status, StatusCode::SEE_OTHER, "body: {body}");
-        assert_eq!(location, "/error", "body: {body}");
+        assert!(
+            location.starts_with("/error?error=invalid_client&"),
+            "{location}, body: {body}"
+        );
         return;
     }
     assert_eq!(status, StatusCode::FOUND, "body: {body}");
@@ -480,6 +483,36 @@ async fn cimd_cannot_overwrite_admin_client() {
         body.contains("collides"),
         "rejection must name the collision; got: {body}"
     );
+}
+
+/// A metadata row without a client is completed by the next request. A client
+/// without a row is refused until it is deleted.
+#[tokio::test]
+async fn cimd_completes_a_row_without_a_client_and_refuses_a_client_without_a_row() {
+    assert!(portal_reachable().await);
+    let redirect = "http://127.0.0.1/callback";
+
+    let url = serve_cimd_doc(|_| {}).await;
+    seed_cimd_metadata_row(&url);
+    let (status, _loc, body) = shim_authorize(&url, redirect).await;
+    assert_eq!(status, proceeds_status(), "body: {body}");
+    assert!(read_client_cimd_doc_hash(&url).is_some(), "hash stored");
+
+    delete_client_metadata(&url);
+    let (status, _loc, body) = shim_authorize(&url, redirect).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body.contains("an operator has to delete the client"),
+        "got: {body}"
+    );
+    assert!(read_client_metadata_row(&url).is_none(), "no row written");
+
+    oauth_delete_client(&url).await;
+    let (status, _loc, body) = shim_authorize(&url, redirect).await;
+    assert_eq!(status, proceeds_status(), "body: {body}");
+
+    delete_client_metadata(&url);
+    cleanup_cimd_client(&url).await;
 }
 
 /// Pins Hydra's RFC 8252 §7.3 port matching, bypassing the shim: any port on a

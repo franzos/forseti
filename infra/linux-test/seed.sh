@@ -34,6 +34,9 @@ TEST_SHELL="${TEST_SHELL:-/bin/sh}"
 IDENTITY_ID="${IDENTITY_ID:-00000000-0000-0000-0000-0000linuxtest}"
 ORG_ID="${ORG_ID:-00000000-0000-0000-0000-00000linuxorg}"
 ORG_SLUG="${ORG_SLUG:-linux-test-org}"
+# A team of TEST_USER, so its gid must show up as a supplementary group.
+TEAM_ID="${TEAM_ID:-00000000-0000-0000-0000-0000linuxteam}"
+TEAM_GID="${TEAM_GID:-60005}"
 # Also a local user in the container; shares TEST_USER's key so only the guard can refuse it.
 COLLIDE_USER="${COLLIDE_USER:-linuxclash}"
 COLLIDE_UID="${COLLIDE_UID:-60003}"
@@ -87,6 +90,16 @@ VALUES
   ('${HOST_ID}', '${HOSTNAME_LABEL}', '${SECRET_HASH}', '${ORG_ID}', 0, 'linux-test-seed', '${NOW}', NULL);
 
 DELETE FROM host_allowed_groups WHERE host_id = '${HOST_ID}';
+
+INSERT OR REPLACE INTO org_teams
+  (id, org_id, name, slug, gid, created_at, created_by)
+VALUES
+  ('${TEAM_ID}', '${ORG_ID}', 'Linux Test Team', 'linux-test-team', ${TEAM_GID}, '${NOW}', 'linux-test-seed');
+
+INSERT OR REPLACE INTO org_team_members
+  (team_id, identity_id, source, added_at)
+VALUES
+  ('${TEAM_ID}', '${IDENTITY_ID}', 'manual', '${NOW}');
 
 INSERT OR REPLACE INTO posix_accounts
   (identity_id, username, uid, gid, gecos, shell, home_dir, enabled, created_at, updated_at)
@@ -147,6 +160,7 @@ TEST_GID=${TEST_GID}
 TEST_HOME=${TEST_HOME}
 TEST_SHELL=${TEST_SHELL}
 IDENTITY_ID=${IDENTITY_ID}
+TEAM_GID=${TEAM_GID}
 COLLIDE_USER=${COLLIDE_USER}
 COLLIDE_UID=${COLLIDE_UID}
 COLLIDE_IDENTITY_ID=${COLLIDE_IDENTITY_ID}
@@ -154,6 +168,7 @@ PRIVKEY_PATH=${KEY}
 EOF
 
 echo "seed: enrolled host '${HOST_ID}', account '${TEST_USER}' (uid ${TEST_UID}/gid ${TEST_GID})"
+echo "seed: team gid ${TEAM_GID} with member '${TEST_USER}'"
 echo "seed: colliding account '${COLLIDE_USER}' (uid ${COLLIDE_UID}/gid ${COLLIDE_GID})"
 echo "seed: ephemeral key  ${KEY}"
 echo "seed: env written to  ${ENV_OUT}"

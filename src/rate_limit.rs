@@ -200,8 +200,9 @@ where
     F: Fn(tower_governor::GovernorError) -> Response + Copy + Send + Sync + 'static,
 {
     let key = ClientIpKeyExtractor::from_config(proxy);
-    let r = apply(r, key, 60_000, per_minute, error_handler);
-    apply(r, key, 3_600_000, per_hour, error_handler)
+    // The layer attached last runs first: a request the minute bucket refuses keeps its hour token.
+    let r = apply(r, key, 3_600_000, per_hour, error_handler);
+    apply(r, key, 60_000, per_minute, error_handler)
 }
 
 /// [`dual_window`] plus a derived global pair ([`GLOBAL_BACKSTOP_FACTOR`]
@@ -228,10 +229,10 @@ where
     )
 }
 
-/// Layer a global (all-callers-share-one-bucket) pair on top of `dual_window`'s
-/// per-client pair. Per-client alone is bypassed by distributed signup and by
-/// a forwarded-for chain the proxy failed to append to; the global bucket
-/// bounds total traffic regardless of claimed source.
+/// `dual_window`'s per-client pair in front of a global (all-callers-share-one-bucket) pair, so
+/// one client over its limit can't drain the shared budget. Per-client alone is bypassed by
+/// distributed signup and by a forwarded-for chain the proxy failed to append to; the global
+/// bucket bounds total traffic regardless of claimed source.
 pub(crate) fn dual_window_with_global<F>(
     r: Router<AppState>,
     proxy: &ProxyConfig,
@@ -244,7 +245,14 @@ pub(crate) fn dual_window_with_global<F>(
 where
     F: Fn(tower_governor::GovernorError) -> Response + Copy + Send + Sync + 'static,
 {
-    let r = dual_window(r, proxy, per_minute, per_hour, error_handler);
+    // The layer attached last runs first.
+    let r = apply(
+        r,
+        GlobalKeyExtractor,
+        3_600_000,
+        global_per_hour,
+        error_handler,
+    );
     let r = apply(
         r,
         GlobalKeyExtractor,
@@ -252,13 +260,7 @@ where
         global_per_minute,
         error_handler,
     );
-    apply(
-        r,
-        GlobalKeyExtractor,
-        3_600_000,
-        global_per_hour,
-        error_handler,
-    )
+    dual_window(r, proxy, per_minute, per_hour, error_handler)
 }
 
 /// Paired per-minute + per-hour per-client buckets on the routes of `r` only, so an unmatched
@@ -363,13 +365,11 @@ mod tests {
     // threads by default, so two tests asserting on its length race each
     // other (and a failing assert while a guard is alive poisons the mutex
     // for the rest of the suite). Serialize the RETAINERS-touching tests here.
-    static TEST_SERIAL: Mutex<()> = Mutex::new(());
+    static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
     fn apply_registers_retainer_only_for_active_buckets() {
-        let _guard = TEST_SERIAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = TEST_SERIAL.blocking_lock();
         let before = RETAINERS.lock().unwrap().len();
         let key = ClientIpKeyExtractor::from_config(&ProxyConfig::default());
         let r: Router<AppState> = Router::new();
@@ -383,9 +383,7 @@ mod tests {
 
     #[test]
     fn dual_window_with_global_registers_four_retainers() {
-        let _guard = TEST_SERIAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = TEST_SERIAL.blocking_lock();
         let before = RETAINERS.lock().unwrap().len();
         let r: Router<AppState> = Router::new();
         let _r = dual_window_with_global(
@@ -403,9 +401,7 @@ mod tests {
 
     #[test]
     fn dual_window_with_backstop_registers_four_retainers() {
-        let _guard = TEST_SERIAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = TEST_SERIAL.blocking_lock();
         let before = RETAINERS.lock().unwrap().len();
         let r: Router<AppState> = Router::new();
         let _r =
@@ -414,12 +410,96 @@ mod tests {
         assert_eq!(after, before + 4);
     }
 
+    async fn limited(mount: impl FnOnce(Router<AppState>) -> Router<AppState>) -> Router {
+        const SECRET: &[u8] = &[0x42; 32];
+        let cfg = crate::config::AppConfig::test_fixture();
+        let db = crate::db::test_pool().await;
+        let identity =
+            crate::backend::build_identity(&cfg, &db, &crate::secrets::Secrets::single(SECRET));
+        mount(Router::new().route("/", axum::routing::get(|| async {})))
+            .with_state(AppState::for_test(cfg, db, identity, SECRET))
+    }
+
+    /// `None` when the request from `ip` got through, else the 429's `Retry-After`.
+    async fn refused_for(router: &Router, ip: &str) -> Option<u64> {
+        use tower::ServiceExt as _;
+        let mut req = axum::http::Request::get("/")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let peer = std::net::SocketAddr::new(ip.parse().unwrap(), 443);
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
+        let resp = router.clone().oneshot(req).await.unwrap();
+        if resp.status() == axum::http::StatusCode::OK {
+            return None;
+        }
+        assert_eq!(resp.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        Some(
+            resp.headers()["retry-after"]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
+        )
+    }
+
+    const A: &str = "192.0.2.1";
+    const B: &str = "192.0.2.2";
+
+    #[tokio::test]
+    async fn a_client_over_its_limit_leaves_the_global_bucket_to_others() {
+        let _guard = TEST_SERIAL.lock().await;
+        let proxy = ProxyConfig::default();
+        for (global_minute, global_hour) in [(3, 100), (100, 3)] {
+            let app = limited(|r| {
+                dual_window_with_global(
+                    r,
+                    &proxy,
+                    2,
+                    100,
+                    global_minute,
+                    global_hour,
+                    plain_text_error("test"),
+                )
+            })
+            .await;
+            assert_eq!(refused_for(&app, A).await, None);
+            assert_eq!(refused_for(&app, A).await, None);
+            for _ in 0..5 {
+                assert!(refused_for(&app, A).await.is_some());
+            }
+            assert_eq!(refused_for(&app, B).await, None);
+            assert!(
+                refused_for(&app, B).await.is_some(),
+                "the global bucket caps the total"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_the_minute_bucket_refuses_keeps_its_hour_token() {
+        let _guard = TEST_SERIAL.lock().await;
+        let proxy = ProxyConfig::default();
+        let err = plain_text_error("test");
+        let apps = [
+            limited(|r| dual_window(r, &proxy, 1, 2, err)).await,
+            limited(|r| dual_window_with_global(r, &proxy, 1, 2, 100, 100, err)).await,
+            limited(|r| dual_window_with_global(r, &proxy, 100, 100, 1, 2, err)).await,
+        ];
+        for app in apps {
+            assert_eq!(refused_for(&app, A).await, None);
+            for _ in 0..5 {
+                // A spent hour bucket of 2 answers with a wait of up to 1800 s.
+                let wait = refused_for(&app, A).await.expect("over the minute bucket");
+                assert!(wait <= 60, "the hour bucket refused: {wait}");
+            }
+        }
+    }
+
     #[cfg(any(feature = "identity-native", feature = "oauth-native"))]
     #[test]
     fn shared_buckets_charge_the_layers_buckets_per_client_then_global() {
-        let _guard = TEST_SERIAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = TEST_SERIAL.blocking_lock();
         let r: Router<AppState> = Router::new().route("/", axum::routing::get(|| async {}));
         let (_r, buckets) = route_dual_window_then_global(
             r,

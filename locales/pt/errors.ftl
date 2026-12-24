@@ -73,6 +73,7 @@ error-page-security-title = Falha na verificação de segurança
 error-page-already-signed-in-title = Sessão já iniciada
 error-page-default-message = Não foi possível concluir esse pedido.
 error-page-oauth-title = O pedido de início de sessão falhou
+error-page-request-expired-body = Este pedido de início de sessão expirou. Volte à aplicação e comece de novo.
 
 # Página de acesso proibido da administração (admin/forbidden.html), definida em Rust.
 error-admin-access-denied-title = Acesso negado

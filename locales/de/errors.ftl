@@ -73,6 +73,7 @@ error-page-security-title = Sicherheitsprüfung fehlgeschlagen
 error-page-already-signed-in-title = Bereits angemeldet
 error-page-default-message = Wir konnten diese Anfrage nicht abschließen.
 error-page-oauth-title = Anmeldeanfrage fehlgeschlagen
+error-page-request-expired-body = Diese Anmeldeanfrage ist abgelaufen. Kehren Sie zur App zurück und beginnen Sie erneut.
 
 # Admin-Sperrseite (admin/forbidden.html), in Rust gesetzt.
 error-admin-access-denied-title = Zugriff verweigert

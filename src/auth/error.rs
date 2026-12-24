@@ -1,7 +1,8 @@
 //! `/error?id=<error_id>` — landing page for Kratos self-service errors that
 //! have no flow context (stale links, already-consumed flows, etc.). Also
 //! Hydra's `urls.error` (`?error=&error_description=`), for OAuth errors it
-//! can't redirect back to the client.
+//! can't redirect back to the client; the native OAuth server sends its own
+//! here the same way. `?error=request_expired` is Forseti's, with a fixed text.
 
 use askama::Template;
 use axum::extract::{Query, State};
@@ -42,15 +43,20 @@ pub(crate) async fn error_page(
     if let Some(code) = query.error.filter(|s| !s.is_empty()) {
         let title = chrome.t("error-page-oauth-title");
         let cta_label = chrome.t("error-boundary-cta-back-to-dashboard");
-        let message = query
-            .error_description
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| chrome.t("error-page-default-message"));
+        let (message, reason) = if code == "request_expired" {
+            (chrome.t("error-page-request-expired-body"), String::new())
+        } else {
+            let message = query
+                .error_description
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| chrome.t("error-page-default-message"));
+            (message, code)
+        };
         return render(&ErrorTemplate {
             chrome,
             error_title: title,
             error_message: message,
-            error_reason: code,
+            error_reason: reason,
             error_id: String::new(),
             cta_href: "/".to_string(),
             cta_label,
@@ -151,4 +157,69 @@ fn error_strings(
         .unwrap_or_else(|| crate::i18n::lookup(locale, "error-page-default-message"));
     let reason = err.reason.clone().unwrap_or_default();
     (title, message, reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt as _;
+
+    use super::*;
+
+    async fn page(uri: &str) -> String {
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        #[cfg(feature = "identity-ory")]
+        {
+            cfg.kratos.public_url = "http://127.0.0.1:1".to_string();
+            cfg.kratos.admin_url = "http://127.0.0.1:1".to_string();
+        }
+        cfg.brand.name = "Example".to_string();
+        let db = crate::db::test_pool().await;
+        let secret = crate::secrets::Secrets::single(&[0x42; 32]);
+        let identity = crate::backend::build_identity(&cfg, &db, &secret);
+        let app = axum::Router::new()
+            .route("/error", axum::routing::get(error_page))
+            .with_state(AppState::for_test(cfg, db, identity, &[0x42; 32]));
+        let resp = app
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_oauth_error_is_shown_escaped_and_its_hint_is_not() {
+        let body = page(
+            "/error?error=%3Cimg%20src%3Dx%3E&error_description=%3Cscript%3Ealert(1)%3C/script%3E\
+             &error_hint=hinted",
+        )
+        .await;
+        assert!(body.contains("&#60;img src=x&#62;"), "{body}");
+        assert!(body.contains("&#60;script&#62;alert(1)"), "{body}");
+        for raw in ["<img src=x", "<script>alert", "hinted"] {
+            assert!(!body.contains(raw), "{raw}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_request_shows_only_the_translated_text() {
+        for (lang, text) in [
+            (
+                "en",
+                "This sign-in request has expired. Go back to the app and start again.",
+            ),
+            ("de", "Diese Anmeldeanfrage ist abgelaufen."),
+        ] {
+            let body = page(&format!(
+                "/error?error=request_expired&error_description=Call%20us&lang={lang}"
+            ))
+            .await;
+            assert!(body.contains(text), "{lang}: {body}");
+            assert!(!body.contains("Call us"), "{lang}: {body}");
+            assert!(!body.contains(">request_expired<"), "{lang}: {body}");
+        }
+    }
 }

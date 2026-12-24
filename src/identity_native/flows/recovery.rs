@@ -71,11 +71,19 @@ async fn check_code(
         flow.add_message(Message::error(INVALID_CODE.0, INVALID_CODE.1));
         return page(backend, flow).await;
     };
-    let after = reset.as_ref().map(|reset| AfterEffect::AccountReset {
-        previous_id: reset.previous_id.clone(),
-        identity_id: row.id.clone(),
-        email: row.email.clone(),
-    });
+    // What the code did is stored, so this goes out whatever stops the recovery below.
+    let after = match &reset {
+        Some(reset) => Some(AfterEffect::AccountReset {
+            previous_id: reset.previous_id.clone(),
+            identity_id: row.id.clone(),
+            email: row.email.clone(),
+        }),
+        None if flow.ctx.admin_code => None,
+        None => Some(AfterEffect::EndOpSessions {
+            identity_id: row.id.clone(),
+            kept_session: None,
+        }),
+    };
     let ctx = |flow: &_| hooks::ctx::after(flow, req, &row, None);
     let gate = completion::blocking(
         backend,
@@ -95,8 +103,8 @@ async fn check_code(
     };
     let stopped = match stopped {
         Ok(stopped) => stopped,
-        Err(e) if reset.is_some() => {
-            tracing::error!(error = ?e, flow_id = %flow.row.id, "recovery hooks not run after reset");
+        Err(e) if after.is_some() => {
+            tracing::error!(error = ?e, flow_id = %flow.row.id, "recovery hooks not run");
             Some(completion::failed())
         }
         Err(e) => return Err(e),
@@ -118,9 +126,8 @@ async fn check_code(
     }
     let issued = match finish_and_issue(backend, &mut flow, &row, device, presented).await {
         Ok(issued) => issued,
-        // The reset is stored, so its audit row and the old identity's deletion must still go out.
-        Err(e) if reset.is_some() => {
-            tracing::error!(error = ?e, flow_id = %flow.row.id, "recovery session not issued after reset");
+        Err(e) if after.is_some() => {
+            tracing::error!(error = ?e, flow_id = %flow.row.id, "recovery session not issued");
             None
         }
         Err(e) => return Err(e),
@@ -240,7 +247,8 @@ pub(super) fn recovered_event(
 /// reset done to get there. A mailed code proved that mailbox, so the address is marked verified,
 /// as Kratos does for self-service recovery codes, a never-verified identity is emptied and its
 /// address moves to a new identity, which is the one returned, and `end_sessions` revokes a
-/// verified identity's sessions and clears its password failure count; an admin-minted code
+/// verified identity's sessions, clears its password failure count and drops its recovery and
+/// sign-in codes; an admin-minted code
 /// proved nothing and changes nothing but the failure counts, all of which it clears.
 pub(super) async fn recovered_identity(
     backend: &NativeBackend,
@@ -756,6 +764,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mailed_recovery_ends_every_oauth_session_and_an_admins_code_none() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "ops@x.test", true).await;
+        let (_, _, done) = recover(&backend, "ops@x.test").await;
+        assert_eq!(
+            done.after,
+            Some(AfterEffect::EndOpSessions {
+                identity_id: identity.clone(),
+                kept_session: None,
+            })
+        );
+
+        let minted = backend.admin_create_recovery_code(&identity).await.unwrap();
+        let id = minted.recovery_link.rsplit("flow=").next().unwrap();
+        let done = enter(&backend, &Browser::new(), id, &minted.recovery_code).await;
+        assert!(session_cookie(&done).is_some());
+        assert_eq!(done.after, None, "an admin's code proves no mailbox");
+    }
+
+    /// A code of `purpose` for `identity` on a fresh flow.
+    async fn outstanding(
+        backend: &NativeBackend,
+        identity: &str,
+        purpose: Purpose,
+    ) -> (String, String) {
+        let kind = match purpose {
+            Purpose::Verification => FlowKind::Verification,
+            Purpose::Recovery => FlowKind::Recovery,
+            Purpose::Login => FlowKind::Login,
+        };
+        let flow = start(backend, &Browser::new(), kind, InitParams::default()).await;
+        let code = backend.issue_code(&flow, purpose, identity, "codes@x.test");
+        let code = code.await.unwrap();
+        (flow, code)
+    }
+
+    #[tokio::test]
+    async fn recovery_and_sign_in_codes_die_with_a_recovery_and_a_password_change() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "codes@x.test", true).await;
+        let all = [Purpose::Recovery, Purpose::Login, Purpose::Verification];
+        let mut codes = Vec::new();
+        for purpose in all {
+            codes.push((purpose, outstanding(&backend, &identity, purpose).await));
+        }
+        let (browser, _, done) = recover(&backend, "codes@x.test").await;
+        for (purpose, (flow, code)) in codes {
+            let used = backend.use_code(&flow, purpose, &code).await.unwrap();
+            let survives = purpose == Purpose::Verification;
+            assert_eq!(used.is_some(), survives, "{purpose:?} after a recovery");
+        }
+
+        let mut codes = Vec::new();
+        for purpose in all {
+            codes.push((purpose, outstanding(&backend, &identity, purpose).await));
+        }
+        let fields = [("method", "password"), ("password", NEW_PASSWORD)];
+        let settings = handoff_id(&done);
+        let recovered = signed_in(&browser, &done);
+        let kind = FlowKind::Settings;
+        let changed = submit(&backend, &recovered, kind, &settings, &fields).await;
+        assert!(changed.after.is_some());
+        for (purpose, (flow, code)) in codes {
+            let used = backend.use_code(&flow, purpose, &code).await.unwrap();
+            let survives = purpose == Purpose::Verification;
+            assert_eq!(used.is_some(), survives, "{purpose:?} after a new password");
+        }
+    }
+
+    #[tokio::test]
     async fn an_identity_disabled_after_the_mail_is_not_recovered() {
         let (db, backend) = setup().await;
         let identity = identity_with_password(&db, "off@x.test", true).await;
@@ -799,9 +877,9 @@ mod tests {
             .id;
         assert_eq!(
             changed.after,
-            Some(AfterEffect::PasswordChanged {
+            Some(AfterEffect::EndOpSessions {
                 identity_id: identity.clone(),
-                session_id,
+                kept_session: Some(session_id),
             })
         );
         let FlowFetch::Ok(page) = settings_page(&backend, &recovered, &settings).await else {
@@ -1261,7 +1339,11 @@ mod tests {
         assert!(login(&backend, "squat@x.test", NEW_PASSWORD).await.0);
 
         let (_, _, again) = recover(&backend, "squat@x.test").await;
-        assert_eq!(again.after, None, "a verified account is reset once");
+        assert!(
+            matches!(again.after, Some(AfterEffect::EndOpSessions { .. })),
+            "a verified account is reset once: {:?}",
+            again.after
+        );
         assert!(!audit_lines(&again)[0].contains("unverified_reset"));
         assert!(left(&backend, &new_id).await[0], "the new password stays");
         assert_eq!(
@@ -1481,7 +1563,11 @@ mod tests {
             let squatter = squatted(&backend, &identity).await;
             let (_, _, done) = recover(&backend, email).await;
             handoff_id(&done);
-            assert_eq!(done.after, None, "{email}");
+            assert!(
+                matches!(done.after, Some(AfterEffect::EndOpSessions { .. })),
+                "{email}: {:?}",
+                done.after
+            );
             assert!(!audit_lines(&done)[0].contains("unverified_reset"));
             assert!(!signed_in_now(&backend, &squatter).await, "{email}");
             assert_eq!(left(&backend, &identity).await, [true; 6], "{email}");

@@ -219,22 +219,12 @@ pub(super) fn narrowed_audience(
     granted: &[String],
     requested: &[String],
 ) -> Result<Vec<String>, Invalid> {
-    use crate::oauth::canonical_resource;
     if requested.is_empty() {
         return Ok(granted.to_vec());
     }
     let mut out: Vec<String> = Vec::with_capacity(requested.len());
     for r in requested {
-        let held = granted
-            .iter()
-            .find(|g| *g == r)
-            .or_else(|| {
-                let wanted = canonical_resource(r)?;
-                granted
-                    .iter()
-                    .find(|g| canonical_resource(g).as_deref() == Some(wanted.as_str()))
-            })
-            .ok_or(Invalid::Target)?;
+        let held = crate::oauth::held_audience(granted, r).ok_or(Invalid::Target)?;
         if !out.contains(held) {
             out.push(held.clone());
         }

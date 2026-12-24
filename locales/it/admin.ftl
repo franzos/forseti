@@ -54,9 +54,9 @@ dialog-reset-second-factors-body-native = Questa azione rimuove l'app di autenti
 dialog-reset-second-factors-body-kratos = Questa azione rimuove l'app di autenticazione, le chiavi di sicurezza e i codici di recupero dell'identità. Le passkey restano. Tutte le sessioni del browser dell'identità vengono disconnesse. L'utente accede senza secondo fattore finché non configura di nuovo il 2FA.
 admin-identity-action-remove-password = Rimuovi password
 dialog-remove-password-failed-title = Rimozione della password non riuscita
-dialog-remove-password-body-native = Questa azione rimuove la password dell'identità. Tutte le sessioni del browser dell'identità vengono disconnesse e l'utente riceve un'email sulla modifica. Se la password era l'unico metodo di accesso, l'utente ne imposta una nuova tramite il recupero dell'account.
-dialog-remove-password-body-kratos = Questa azione rimuove la password dell'identità. Tutte le sessioni del browser dell'identità vengono disconnesse. Kratos rifiuta quando la password è l'unico metodo di accesso; le sessioni vengono disconnesse in ogni caso.
-dialog-identity-disable-body = L'identità non potrà più accedere. Il suo accesso OAuth, le autorizzazioni delle app e le sessioni del browser di Forseti vengono revocati. Riattivarla non ne ripristina nessuno.
+dialog-remove-password-body-native = Questa azione rimuove la password dell'identità. Tutte le sessioni del browser dell'identità vengono disconnesse, il suo accesso OAuth e le autorizzazioni delle app vengono revocati e l'utente riceve un'email sulla modifica. Se la password era l'unico metodo di accesso, l'utente ne imposta una nuova tramite il recupero dell'account.
+dialog-remove-password-body-kratos = Questa azione rimuove la password dell'identità. Tutte le sessioni del browser dell'identità vengono disconnesse e il suo accesso OAuth e le autorizzazioni delle app vengono revocati. Kratos rifiuta quando la password è l'unico metodo di accesso; le sessioni del browser vengono disconnesse in ogni caso.
+dialog-identity-disable-body = L'identità non potrà più accedere. Il suo accesso OAuth, le autorizzazioni delle app e le sessioni del browser di Forseti vengono revocati. Se ha un account Linux, l'account viene disattivato; una sessione SSH aperta resta aperta. Riattivare l'identità non ripristina nulla di tutto ciò.
 admin-identity-section-traits = Trait
 admin-identity-section-addresses = Indirizzi verificabili
 admin-identity-addresses-empty = Nessun indirizzo verificabile su questa identità.
@@ -705,7 +705,10 @@ admin-saml-not-configured-part4 = .
 
 # Messaggi flash admin (mostrati come banner dopo un reindirizzamento)
 flash-identity-disabled = Identità disattivata.
+flash-identity-disabled-linux = Identità disattivata. Anche il suo account Linux è disattivato.
+flash-identity-disabled-linux-failed = Identità disattivata. Non è stato possibile disattivare il suo account Linux. Disattivalo in Account POSIX.
 flash-identity-enabled = Identità attivata.
+flash-identity-enabled-linux = Identità attivata. Il suo account Linux resta disattivato, perché attivarlo occupa un posto. Attivalo in Account POSIX.
 flash-identity-second-factors-reset = 2FA reimpostato.
 flash-identity-second-factors-none = Questa identità non ha 2FA da reimpostare.
 flash-identity-password-removed = Password rimossa.

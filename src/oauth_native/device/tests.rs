@@ -765,6 +765,22 @@ async fn device_authorization_refusals() {
 }
 
 #[tokio::test]
+async fn device_authorization_refuses_audience_and_resource() {
+    let (app, state) = app().await;
+    let other = "https://other.example";
+    for target in [
+        &[("audience", API)][..],
+        &[("resource", API)],
+        &[("resource", API), ("resource", other)],
+    ] {
+        let pairs = [&[("scope", "openid")][..], target].concat();
+        let a = post(&app, DEVICE_AUTHORIZATION_PATH, &pairs, true).await;
+        assert_error(&a, StatusCode::BAD_REQUEST, "invalid_target");
+    }
+    assert_eq!(device_count(&state.db).await, 0);
+}
+
+#[tokio::test]
 async fn each_client_has_at_most_1000_undecided_authorizations() {
     let (app, state) = app().await;
     let o = &state.oauth;

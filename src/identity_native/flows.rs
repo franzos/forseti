@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tokio::time::Instant;
 use webauthn_rs::prelude::{CredentialID, Passkey, SecurityKey, Uuid};
 
 use super::session::{Device, SessionRow};
@@ -34,6 +35,7 @@ mod settings;
 mod upstream;
 mod verification;
 
+pub(super) use completion::BLOCKING_BUDGET;
 #[cfg(test)]
 pub(super) use upstream::link_cookie;
 pub(super) use upstream::{
@@ -431,11 +433,11 @@ impl From<SubmitOutcome> for Submitted {
 /// Work a submit leaves to the route layer.
 #[derive(Debug, PartialEq)]
 pub(super) enum AfterEffect {
-    /// The password changed: end the identity's OP sessions and grants in every browser but the
-    /// one holding `session_id`.
-    PasswordChanged {
+    /// The password changed or a mailed code recovered the account: end the identity's OP sessions
+    /// and grants, all of them or all but those of the browser holding `kept_session`.
+    EndOpSessions {
         identity_id: String,
-        session_id: String,
+        kept_session: Option<String>,
     },
     /// A mailed code reset a never-verified identity and gave its address to `identity_id`: delete
     /// `previous_id` as an account deletion does.
@@ -741,9 +743,9 @@ impl NativeBackend {
             .map(|kind| self.hooks.before(kind).collect())
             .unwrap_or_default();
         if !hooks.is_empty() {
-            let outcome = self
-                .run_hooks(hooks, &super::hooks::ctx::before(&rec.row, req))
-                .await;
+            let ctx = super::hooks::ctx::before(&rec.row, req);
+            let left = req.hooks_until.saturating_duration_since(Instant::now());
+            let outcome = completion::within(left, self.run_hooks(hooks, &ctx)).await;
             if let Some(refusal) = completion::refusal(outcome, &rec.row.id) {
                 return Ok(Err(refusal));
             }

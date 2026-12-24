@@ -54,9 +54,9 @@ dialog-reset-second-factors-body-native = 此操作会移除该身份的身份�
 dialog-reset-second-factors-body-kratos = 此操作会移除该身份的身份验证器应用、安全密钥和恢复码。通行密钥会保留。该身份的所有浏览器会话都将被登出。在重新设置两步验证之前，用户登录时无需第二重验证。
 admin-identity-action-remove-password = 移除密码
 dialog-remove-password-failed-title = 移除密码失败
-dialog-remove-password-body-native = 此操作会移除该身份的密码。该身份的所有浏览器会话都将被登出，用户会收到一封关于此更改的邮件。如果密码是唯一的登录方式，用户可通过账号恢复设置新密码。
-dialog-remove-password-body-kratos = 此操作会移除该身份的密码。该身份的所有浏览器会话都将被登出。如果密码是唯一的登录方式，Kratos 会拒绝移除；无论如何，会话都会被登出。
-dialog-identity-disable-body = 该身份将无法再登录。其 OAuth 登录、应用授权和 Forseti 浏览器会话都会被撤销。重新启用不会恢复其中任何一项。
+dialog-remove-password-body-native = 此操作会移除该身份的密码。该身份的所有浏览器会话都将被登出，其 OAuth 登录和应用授权会被撤销，用户会收到一封关于此更改的邮件。如果密码是唯一的登录方式，用户可通过账号恢复设置新密码。
+dialog-remove-password-body-kratos = 此操作会移除该身份的密码。该身份的所有浏览器会话都将被登出，其 OAuth 登录和应用授权会被撤销。如果密码是唯一的登录方式，Kratos 会拒绝移除；无论如何，浏览器会话都会被登出。
+dialog-identity-disable-body = 该身份将无法再登录。其 OAuth 登录、应用授权和 Forseti 浏览器会话都会被撤销。如果它有 Linux 账户，该账户会被停用；已打开的 SSH 会话保持打开。重新启用该身份不会恢复其中任何一项。
 admin-identity-section-traits = 属性
 admin-identity-section-addresses = 可验证地址
 admin-identity-addresses-empty = 该身份没有可验证地址。
@@ -704,7 +704,10 @@ admin-saml-not-configured-part4 = 。
 
 # Admin flash messages (shown as banner after a redirect)
 flash-identity-disabled = 身份已停用。
+flash-identity-disabled-linux = 身份已停用。其 Linux 账户也已停用。
+flash-identity-disabled-linux-failed = 身份已停用。无法停用其 Linux 账户。请在“POSIX 账户”中停用。
 flash-identity-enabled = 身份已启用。
+flash-identity-enabled-linux = 身份已启用。其 Linux 账户仍处于停用状态，因为启用它会占用一个席位。请在“POSIX 账户”中启用。
 flash-identity-second-factors-reset = 两步验证已重置。
 flash-identity-second-factors-none = 此身份没有可重置的两步验证。
 flash-identity-password-removed = 密码已移除。

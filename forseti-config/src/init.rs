@@ -248,6 +248,10 @@ selfservice:
       ui_url: {forseti_settings}
       privileged_session_max_age: 15m
       required_aal: highest_available
+      after:
+        password:
+          hooks:
+            - hook: revoke_active_sessions
 
     recovery:
       enabled: true
@@ -403,8 +407,7 @@ ttl:
 }
 
 /// Write `contents` to `path` truncating any existing file, owner-only (0600)
-/// on Unix so the embedded secrets aren't world-readable. The `--force`
-/// overwrite path reopens with truncate, re-applying the mode.
+/// on Unix so the embedded secrets aren't world-readable.
 #[cfg(unix)]
 pub(crate) fn write_secret_file(path: &str, contents: &str) -> std::io::Result<()> {
     use std::io::Write as _;
@@ -412,11 +415,12 @@ pub(crate) fn write_secret_file(path: &str, contents: &str) -> std::io::Result<(
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
-        .truncate(true)
+        // Emptied only once the mode is set, which fails for a file someone else owns.
+        .truncate(false)
         .mode(0o600)
         .open(path)?;
-    // .mode() only applies to a fresh file; reapply for the --force overwrite path.
     f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    f.set_len(0)?;
     f.write_all(contents.as_bytes())
 }
 
@@ -546,6 +550,17 @@ mod tests {
             kratos_v["selfservice"]["flows"]["recovery"]["after"]
                 .get("hooks")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn generated_password_change_ends_other_sessions() {
+        let (kratos_yaml, _, _) = render_configs(&InitInputs::default());
+        let kratos_v: Value =
+            crate::yamlutil::parse_yaml(&kratos_yaml).expect("kratos yaml parses");
+        assert_eq!(
+            kratos_v["selfservice"]["flows"]["settings"]["after"]["password"]["hooks"],
+            serde_json::json!([{"hook": "revoke_active_sessions"}])
         );
     }
 

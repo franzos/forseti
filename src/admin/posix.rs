@@ -663,7 +663,7 @@ async fn set_enabled(
         }
     }
     match posix_db::set_account_enabled(&state.db, id, enabled).await {
-        Ok(()) => {
+        Ok(_) => {
             let act = if enabled {
                 action::POSIX_ACCOUNT_ENABLED
             } else {

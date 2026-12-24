@@ -1,0 +1,16 @@
+<script>
+  // A form's request runs to its end even when a second click replaces it, and its answer is lost.
+  (function() {
+    var sent = null;
+    document.addEventListener('submit', function(e) {
+      if (e.defaultPrevented) return;
+      if (sent === e.target) {
+        e.preventDefault();
+        return;
+      }
+      sent = e.target;
+      setTimeout(function() { sent = null; }, 5000);
+    });
+    window.addEventListener('pageshow', function() { sent = null; });
+  })();
+</script>

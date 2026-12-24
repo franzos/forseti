@@ -10,7 +10,8 @@
 
   <form method="GET"
         action="/admin/audit"
-        class="mb-stack-md flex flex-wrap items-end gap-stack-sm">
+        class="mb-stack-md flex flex-wrap items-end gap-stack-sm">{% if let Some(org) = chrome.admin_org %}
+    <input type="hidden" name="org" value="{{ org }}">{% endif %}
     <label class="flex flex-col gap-1">
       <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-audit-filter-email") }}</span>
       <input type="text"
@@ -125,7 +126,7 @@
               </td>
               <td class="px-4 py-3 font-body-sm text-body-sm text-on-surface font-mono">{{ r.action }}</td>
               <td class="px-4 py-3 text-end whitespace-nowrap">
-                <a href="/admin/audit/{{ r.id }}"
+                <a href="/admin/audit/{{ r.id }}{{ chrome.org_param("?") }}"
                    class="font-label-sm text-label-sm text-primary border border-outline-variant rounded-lg px-3 py-1 hover:bg-surface-container-high transition-colors"
                    title="{{ r.id }}">{{ chrome.t("admin-audit-action-view") }}</a>
               </td>

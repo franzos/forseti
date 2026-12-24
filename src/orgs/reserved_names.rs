@@ -92,15 +92,23 @@ fn normalise_for_reserved_check(input: &str) -> String {
     skeleton(stripped.trim()).collect()
 }
 
-/// Zero-width and bidi-control characters that render as nothing (or flip
-/// direction) and so could spoof a reserved name past a substring check.
-fn is_invisible_control(c: char) -> bool {
+/// Zero-width, bidi-control, variation-selector and tag characters that render
+/// as nothing (or flip direction) and so could spoof a reserved name or an address.
+pub(crate) fn is_invisible_control(c: char) -> bool {
     matches!(
         c as u32,
-        0x200B..=0x200D   // ZWSP, ZWNJ, ZWJ
+        0x00AD            // soft hyphen
+        | 0x034F          // combining grapheme joiner
+        | 0x061C          // Arabic letter mark
+        | 0x180E          // Mongolian vowel separator
+        | 0x200B..=0x200F // ZWSP, ZWNJ, ZWJ, LRM, RLM
+        | 0x2060..=0x2064 // word joiner, invisible operators
+        | 0xFE00..=0xFE0F // variation selectors
         | 0xFEFF          // BOM / zero-width no-break space
         | 0x202A..=0x202E // LRE, RLE, PDF, LRO, RLO
-        | 0x2066..=0x2069 // LRI, RLI, FSI, PDI
+        | 0x2066..=0x206F // LRI, RLI, FSI, PDI, deprecated format characters
+        | 0xE0000..=0xE007F // tags
+        | 0xE0100..=0xE01EF // variation selectors supplement
     )
 }
 
@@ -115,6 +123,19 @@ mod tests {
     #[test]
     fn reserved_plain_ascii_still_matches() {
         let hit = reserved_name_hit(&None, "Google Login");
+        assert_eq!(hit.as_deref(), Some("google"));
+    }
+
+    /// An emoji's variation selector and joiner stay legitimate in a name.
+    #[test]
+    fn emoji_names_are_not_reserved() {
+        for name in [
+            "Caf\u{00E9} \u{2615}\u{FE0F}",
+            "\u{1F469}\u{200D}\u{1F373} Kitchen",
+        ] {
+            assert_eq!(reserved_name_hit(&None, name), None, "{name}");
+        }
+        let hit = reserved_name_hit(&None, "Goo\u{200E}gle\u{E0061}");
         assert_eq!(hit.as_deref(), Some("google"));
     }
 

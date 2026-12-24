@@ -4,16 +4,17 @@ use crate::device::{
     DeviceClient, DeviceFlowState, InitOutcome, SessionLookup, SessionStore, capped_expiry,
 };
 use crate::local_accounts::{
-    DEFAULT_GROUP_PATH, DEFAULT_PASSWD_PATH, GroupSet, LocalAccounts, LocalGroups,
+    DEFAULT_GROUP_PATH, DEFAULT_PASSWD_PATH, LocalAccounts, LocalGroups, LocalSet,
 };
 use crate::upstream::{Upstream, UpstreamStatus, is_valid_posix_name};
 use anyhow::{Context, Result};
 use forseti_unix_proto::offline_audit::{OfflineAuditEvent, OfflineAuditResult};
 use forseti_unix_proto::{
     ClientRequest, ClientResponse, GroupEntry, MAX_REQUEST_FRAME, PamRequest, PamResponse,
+    PasswdEntry,
 };
 use reqwest::StatusCode;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -42,8 +43,11 @@ const UNKNOWN_PEER: u32 = u32::MAX;
 
 const CACHE_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
+/// A stale entry answers after this; below the NSS client's 2 s timeout.
+const STALE_ANSWER_AFTER: Duration = Duration::from_millis(1500);
+
 struct Handler {
-    upstream: Upstream,
+    upstream: Arc<Upstream>,
     cache: Cache,
     ttl_secs: u64,
     offline_max_lifetime_secs: u64,
@@ -214,21 +218,23 @@ fn empty_response(req: &ClientRequest) -> ClientResponse {
     }
 }
 
-/// Group members are stripped too: glibc derives supplementary groups from member lists.
-fn strip_local(resp: ClientResponse, local: &HashSet<String>) -> ClientResponse {
+/// Group members are stripped too: supplementary groups come from member lists.
+fn strip_local(resp: ClientResponse, local: &LocalSet) -> ClientResponse {
+    // A central account under a local uid would share that user's files.
+    let collides = |e: &PasswdEntry| local.names.contains(&e.name) || local.ids.contains(&e.uid);
     match resp {
-        ClientResponse::Passwd(Some(e)) if local.contains(&e.name) => ClientResponse::Passwd(None),
+        ClientResponse::Passwd(Some(e)) if collides(&e) => ClientResponse::Passwd(None),
         ClientResponse::PasswdList(mut v) => {
-            v.retain(|e| !local.contains(&e.name));
+            v.retain(|e| !collides(e));
             ClientResponse::PasswdList(v)
         }
         ClientResponse::Group(Some(mut g)) => {
-            g.members.retain(|m| !local.contains(m));
+            g.members.retain(|m| !local.names.contains(m));
             ClientResponse::Group(Some(g))
         }
         ClientResponse::GroupList(mut v) => {
             for g in &mut v {
-                g.members.retain(|m| !local.contains(m));
+                g.members.retain(|m| !local.names.contains(m));
             }
             ClientResponse::GroupList(v)
         }
@@ -237,42 +243,60 @@ fn strip_local(resp: ClientResponse, local: &HashSet<String>) -> ClientResponse 
 }
 
 /// A central group under a local name or gid would hand its members that local group's rights.
-fn strip_local_groups(resp: ClientResponse, local: Option<&GroupSet>) -> ClientResponse {
+fn strip_local_groups(resp: ClientResponse, local: Option<&LocalSet>) -> ClientResponse {
     let collides =
-        |g: &GroupEntry| local.is_none_or(|l| l.names.contains(&g.name) || l.gids.contains(&g.gid));
+        |g: &GroupEntry| local.is_none_or(|l| l.names.contains(&g.name) || l.ids.contains(&g.gid));
     match resp {
         ClientResponse::Group(Some(g)) if collides(&g) => ClientResponse::Group(None),
         ClientResponse::GroupList(mut v) => {
             v.retain(|g| !collides(g));
             ClientResponse::GroupList(v)
         }
-        ClientResponse::Passwd(Some(e)) if local.is_some_and(|l| l.gids.contains(&e.gid)) => {
+        ClientResponse::Passwd(Some(e)) if local.is_some_and(|l| l.ids.contains(&e.gid)) => {
             ClientResponse::Passwd(None)
         }
         ClientResponse::PasswdList(mut v) => {
-            v.retain(|e| local.is_none_or(|l| !l.gids.contains(&e.gid)));
+            v.retain(|e| local.is_none_or(|l| !l.ids.contains(&e.gid)));
             ClientResponse::PasswdList(v)
         }
         other => other,
     }
 }
 
+async fn fetch_upstream(upstream: &Upstream, req: &ClientRequest) -> Result<ClientResponse> {
+    match req {
+        ClientRequest::PasswdByName(n) => upstream.passwd_by_name(n).await,
+        ClientRequest::PasswdByUid(u) => upstream.passwd_by_uid(*u).await,
+        ClientRequest::PasswdAll => upstream.passwd_all().await,
+        ClientRequest::GroupByName(n) => upstream.group_by_name(n).await,
+        ClientRequest::GroupByGid(g) => upstream.group_by_gid(*g).await,
+        ClientRequest::GroupAll => upstream.group_all().await,
+        ClientRequest::SshKeys(n) => upstream.ssh_keys(n).await,
+    }
+}
+
+/// Asks the server and caches its answer under `key`; logs a failure, as the caller may be gone.
+async fn fetch_and_cache(
+    upstream: Arc<Upstream>,
+    cache: Cache,
+    req: ClientRequest,
+    key: Option<String>,
+) -> Result<ClientResponse> {
+    let resp = fetch_upstream(&upstream, &req)
+        .await
+        .inspect_err(|e| tracing::warn!(error = %e, "upstream request failed"))?;
+    if let Some(k) = &key
+        && let Err(e) = cache.put(k, &resp)
+    {
+        tracing::warn!(error = %e, key = %k, "cache write failed");
+    }
+    Ok(resp)
+}
+
 impl Handler {
     /// Fails closed for every name while the passwd file is unusable.
     fn refuse_name(&self, name: &str) -> bool {
-        self.local.names().is_none_or(|n| n.contains(name))
-    }
-
-    async fn fetch_upstream(&self, req: &ClientRequest) -> Result<ClientResponse> {
-        match req {
-            ClientRequest::PasswdByName(n) => self.upstream.passwd_by_name(n).await,
-            ClientRequest::PasswdByUid(u) => self.upstream.passwd_by_uid(*u).await,
-            ClientRequest::PasswdAll => self.upstream.passwd_all().await,
-            ClientRequest::GroupByName(n) => self.upstream.group_by_name(n).await,
-            ClientRequest::GroupByGid(g) => self.upstream.group_by_gid(*g).await,
-            ClientRequest::GroupAll => self.upstream.group_all().await,
-            ClientRequest::SshKeys(n) => self.upstream.ssh_keys(n).await,
-        }
+        self.local.get().is_none_or(|l| l.names.contains(name))
     }
 
     #[cfg(test)]
@@ -292,10 +316,10 @@ impl Handler {
             return empty_response(&req);
         }
 
-        let local = self.local.names();
+        let local = self.local.get();
         let refused = match &req {
-            ClientRequest::SshKeys(n) => local.as_ref().is_none_or(|l| l.contains(n)),
-            ClientRequest::PasswdByName(n) => local.as_ref().is_some_and(|l| l.contains(n)),
+            ClientRequest::SshKeys(n) => local.as_ref().is_none_or(|l| l.names.contains(n)),
+            ClientRequest::PasswdByName(n) => local.as_ref().is_some_and(|l| l.names.contains(n)),
             _ => false,
         };
         if refused {
@@ -328,17 +352,31 @@ impl Handler {
             return self.stale_or_empty(req, key.as_deref());
         }
 
-        match self.fetch_upstream(req).await {
-            Ok(resp) => {
-                if let Some(k) = &key
-                    && let Err(e) = self.cache.put(k, &resp)
-                {
-                    tracing::warn!(error = %e, key = %k, "cache write failed");
+        let fetch = fetch_and_cache(
+            Arc::clone(&self.upstream),
+            self.cache.clone(),
+            req.clone(),
+            key.clone(),
+        );
+        let has_stale = key
+            .as_deref()
+            .is_some_and(|k| self.cache.get(k, self.offline_max_lifetime_secs).is_some());
+        let fetched = if has_stale {
+            // Spawned, so a slow answer still replaces the stale entry.
+            match tokio::time::timeout(STALE_ANSWER_AFTER, tokio::spawn(fetch)).await {
+                Ok(joined) => joined.unwrap_or_else(|e| Err(e.into())),
+                Err(_) => {
+                    tracing::warn!("upstream slow; answering from the stale entry");
+                    return self.stale_or_empty(req, key.as_deref());
                 }
-                resp
             }
+        } else {
+            fetch.await
+        };
+
+        match fetched {
+            Ok(resp) => resp,
             Err(e) => {
-                tracing::warn!(error = %e, "upstream request failed");
                 // A 4xx other than 429 is the server refusing this host, so stale rows must not outlive their TTL.
                 let server_refused = e
                     .downcast_ref::<UpstreamStatus>()
@@ -788,14 +826,14 @@ pub async fn run(config: Config) -> Result<()> {
     let socket_path = std::path::PathBuf::from(&config.socket_path);
     check_socket_dir(&socket_path)?;
 
-    let upstream = Upstream::new(
+    let upstream = Arc::new(Upstream::new(
         &config.server_url,
         &config.host_id,
         &config.host_secret,
         config.request_timeout_secs,
         config.min_id,
         config.max_id,
-    )?;
+    )?);
     let cache = Cache::open(Path::new(&config.cache_db))?;
     // Own client/timeout for the device path; never reuses the NSS Upstream.
     let device = DeviceClient::new(
@@ -1038,7 +1076,7 @@ mod tests {
         std::fs::write(&group, LOCAL_GROUP).unwrap();
         std::mem::forget(group_dir);
         Handler {
-            upstream: Upstream::new(url, "host", "secret", 3, 1, 0).unwrap(),
+            upstream: Arc::new(Upstream::new(url, "host", "secret", 3, 1, 0).unwrap()),
             cache,
             ttl_secs: 3600,
             offline_max_lifetime_secs: 604_800,
@@ -1881,8 +1919,6 @@ mod tests {
 
     // --- local account guard ---
 
-    use forseti_unix_proto::{GroupEntry, PasswdEntry};
-
     fn entry(name: &str, uid: u32) -> PasswdEntry {
         PasswdEntry {
             name: name.into(),
@@ -2340,5 +2376,100 @@ mod tests {
                 .await,
             ClientResponse::Passwd(Some(entry("alice", 2_000_000)))
         );
+    }
+
+    #[tokio::test]
+    async fn a_central_account_with_a_local_uid_is_dropped() {
+        let server = failing_upstream(500).await;
+        let h = handler_for(&server.uri());
+        let mut dave = entry("dave", 1000);
+        dave.gid = 2_000_004;
+        let bob = entry("bob", 2_000_003);
+        for key in ["passwd_name:dave", "passwd_uid:1000"] {
+            h.cache
+                .put(key, &ClientResponse::Passwd(Some(dave.clone())))
+                .unwrap();
+        }
+        h.cache
+            .put(
+                "passwd_all",
+                &ClientResponse::PasswdList(vec![dave, bob.clone()]),
+            )
+            .unwrap();
+        for req in [
+            ClientRequest::PasswdByName("dave".into()),
+            ClientRequest::PasswdByUid(1000),
+        ] {
+            assert_eq!(
+                h.dispatch(req.clone()).await,
+                ClientResponse::Passwd(None),
+                "{req:?}"
+            );
+        }
+        assert_eq!(
+            h.dispatch(ClientRequest::PasswdAll).await,
+            ClientResponse::PasswdList(vec![bob])
+        );
+    }
+
+    fn moved_alice() -> PasswdEntry {
+        PasswdEntry {
+            shell: "/bin/zsh".into(),
+            ..entry("alice", 2_000_000)
+        }
+    }
+
+    /// Answers `/passwd/name/alice` after 2 s, inside the client's 3 s timeout.
+    async fn slow_upstream() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/posix/v1/passwd/name/alice"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(moved_alice())
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_slow_server_answers_from_the_stale_entry_and_still_refreshes_it() {
+        let server = slow_upstream().await;
+        let h = handler_for(&server.uri());
+        let age = i64::try_from(h.ttl_secs).unwrap() + 60;
+        h.cache
+            .put_aged("passwd_name:alice", &cached_passwd("alice"), age)
+            .unwrap();
+        let fresh = ClientResponse::Passwd(Some(moved_alice()));
+
+        let started = Instant::now();
+        let resp = h
+            .dispatch(ClientRequest::PasswdByName("alice".into()))
+            .await;
+        assert_eq!(resp, cached_passwd("alice"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while h.cache.get("passwd_name:alice", h.ttl_secs) != Some(fresh.clone()) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the slow answer never reached the cache");
+    }
+
+    #[tokio::test]
+    async fn a_slow_server_is_waited_for_without_a_stale_entry() {
+        let server = slow_upstream().await;
+        let h = handler_for(&server.uri());
+        let started = Instant::now();
+        assert_eq!(
+            h.dispatch(ClientRequest::PasswdByName("alice".into()))
+                .await,
+            ClientResponse::Passwd(Some(moved_alice()))
+        );
+        assert!(started.elapsed() >= Duration::from_secs(2));
     }
 }

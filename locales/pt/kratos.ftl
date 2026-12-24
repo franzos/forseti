@@ -33,6 +33,7 @@ kratos-1040005 = Foi enviado um código para o(s) endereço(s) que indicou. Se n
 kratos-1040006 = Enviar código de registo
 kratos-1040007 = Registar com chave de acesso
 kratos-1040008 = Voltar
+kratos-1040009 = Escolha um método de autenticação.
 
 # --- Definições (1050xxx) ---
 kratos-1050001 = As suas alterações foram guardadas!
@@ -119,3 +120,4 @@ kratos-9000001 = Demasiadas tentativas de início de sessão neste momento. Tent
 kratos-9000002 = Não foi possível iniciar sessão através do fornecedor. Tente novamente.
 kratos-9000003 = Este método de início de sessão está desativado após demasiadas tentativas falhadas. Recupere a sua conta ou peça a um administrador que reponha o seu segundo fator.
 kratos-9000004 = Palavra-passe atual
+kratos-9000005 = Iniciou sessão através da sua organização. Inicie sessão novamente com a sua própria palavra-passe, chave de acesso ou fornecedor, ou termine a sessão e recupere primeiro a sua conta.

@@ -62,6 +62,20 @@ environment:
 
 For production hardening (TLS, DB choice, secrets), follow the [Ory Polis deployment docs](https://www.ory.com/docs/polis) — Forseti has no opinion beyond the URLs and the two shared secrets. One playground caveat: `make stack-down` does **not** remove the `saml`-profile containers; remove them explicitly if you need a truly clean slate.
 
+### What to publish
+
+Browsers need only these paths of Jackson, so publish them at `jackson_url` and nothing else:
+
+- `/api/oauth/authorize`: where `/sso/{org-slug}` sends the browser.
+- `/api/oauth/saml`: the ACS URL the IdP posts the assertion to.
+- `/error` and `/_next/`: the page Jackson shows when it refuses a sign-in. Without them the user gets your proxy's error page instead.
+
+Keep the rest on a private network, above all the admin UI (`/admin`, `/api/admin`, `/api/auth`) and the management API (`/api/v1`). Set `jackson_internal_url` to Jackson's address there: Forseti calls `/api/oauth/token`, `/api/oauth/userinfo` and `/api/v1/connections` itself, and uses `jackson_url` for them when the key is unset. Forseti manages the connections through the API, so the admin UI isn't needed for day-to-day work.
+
+### SP entity id
+
+Set `SAML_AUDIENCE` on Jackson to a URL of your own, such as `https://sso.example.com`, and `[saml].sp_entity_id` to the same value. It is the audience an assertion has to name. The default, `https://saml.boxyhq.com`, is the same for every Jackson that doesn't set it, so an assertion an IdP issued for another deployment passes that check at yours. Do it before the first customer sets up their IdP: a later change breaks every connection until its IdP has the new entity id.
+
 ## Creating a connection
 
 Connections are operator-managed at `/admin/saml` (Forseti-tier admin only — org owners see a read-only status line on their org's overview page instead). One connection per org.
@@ -79,7 +93,7 @@ Each connected org gets `https://<forseti>/sso/{org-slug}` — that's the contra
 
 Any reason the URL can't start a login (unknown slug, no connection, connection disabled, license locked) renders one uniform "SSO unavailable" page — outsiders can't probe which orgs have SSO configured.
 
-The **enable/disable toggle** on `/admin/saml` is an instant kill switch: disabled connections render that same neutral page. **Delete** removes the connection from Jackson first (IdP metadata included), then the local record and its email links.
+The **enable/disable toggle** on `/admin/saml` is an instant kill switch: disabled connections render that same neutral page, also for a sign-in that is already at the IdP when you flip it. **Delete** removes the connection from Jackson first (IdP metadata included), then the local record and its email links.
 
 ## JIT provisioning and linking
 
@@ -87,7 +101,7 @@ Forseti resolves the assertion to an identity, in order:
 
 0. **Durable subject link** — a prior SSO login recorded a link keyed on the stable SAML subject (NameID) for this org; reuse that identity. This is the primary key, so logins survive an email change at the IdP. Stale links (identity since deleted) are pruned automatically.
 1. **Existing email link** — a legacy or bootstrap link for this (org, email) pair; reuse that identity and backfill its subject so step 0 carries it next time. A link already bound to a different subject is skipped, so the login continues with steps 2 and 3.
-2. **Verified-email match** — an existing identity whose verified address matches is linked once the user confirms it by signing in to that identity with its own credential (the password, or an upstream provider linked to it), and used from then on.
+2. **Verified-email match** — an existing identity whose verified address matches is linked once the user confirms it by signing in to that identity with its own credential (the password, or an upstream provider linked to it), and used from then on. On the native build another SSO sign-in doesn't count as that confirmation: Forseti asks for the own credential once more, then refuses.
 3. **JIT create** — no match, and the address's domain is a verified domain of the org: a new identity is created with the email pre-verified (on the Kratos build through the Kratos admin API, under `[saml].identity_schema_id`).
 
 Every link records the SAML subject alongside the email, so the (org, subject) pair becomes the durable key once a user has logged in at least once.
@@ -98,16 +112,23 @@ Three cases fail closed to a blocked page (no session is established):
 - **Unverified match** — an existing identity holds the email but hasn't verified it. Linking would let an IdP assertion capture a squatted-but-unproven account. The user must verify the address (or you reap it via `unverified-prune`) before SSO works.
 - **Email conflict** — the JIT create hits a 409 because an identity holds the address in a way the verified-lookup didn't surface (e.g. imported or passwordless identities). Resolve manually via `/admin/identities`.
 
-Successful logins also ensure org membership: the identity is added to the org as `member` if not already a member.
+A JIT-created identity joins the org as `member`. The link and the membership are stored together; if that fails, Forseti deletes the new identity again and shows the SSO error page, and the user can just retry. No other SSO login adds a membership, so someone you removed from the org is refused. Removing them also removes their SSO link: once you add them again, step 2 applies again, so someone who only ever used SSO needs a credential of their own first.
 
-Audit trail: `saml.login.succeeded` / `saml.login.failed` / `saml.login.blocked_unverified`, `saml.identity.jit_created` / `saml.identity.linked`, and `admin.saml.connection_created` / `_toggled` / `_deleted` for the admin surface.
+Audit trail: `saml.login.succeeded` / `saml.login.failed` / `saml.login.blocked_unverified`, `saml.identity.jit_created` / `saml.identity.linked`, and `admin.saml.connection_created` / `_toggled` / `_deleted` for the admin surface. A callback without a valid sign-in state and a sign-in while the license is locked go to the log only, since anyone can trigger them.
 
 ## Session semantics
 
-SSO logins get an ordinary session from the identity backend, with no parallel session machinery. On the Kratos build the browser redeems a short-lived (1-minute) Kratos recovery link and ends up with a Kratos session cookie (`ory_kratos_session`, or `__Host-ory_kratos_session` where the Kratos config sets it); on the native build Forseti issues its own session cookie directly, with no recovery link. Two consequences:
+SSO logins get an ordinary session from the identity backend, with no parallel session machinery. On the Kratos build the browser redeems a short-lived (1-minute) Kratos recovery link and ends up with a Kratos session cookie (`ory_kratos_session`, or `__Host-ory_kratos_session` where the Kratos config sets it); on the native build Forseti issues its own session cookie directly, with no recovery link, and ends the session the browser held before, whichever account it belonged to. Two consequences:
 
 - **Sessions are AAL1.** MFA happens at the corporate IdP; Forseti doesn't see it and doesn't step the session up. AAL2-gated surfaces (the admin UI) still require a second factor enrolled in Forseti.
 - Users land on the dashboard. On the Kratos build that means skipping the password-change page Kratos shows after recovery: Forseti intercepts that landing and bounces them home.
+
+## What an IdP admin can reach
+
+Whoever administers the customer's IdP can sign in as every account linked to that connection. Disabling the connection, deleting it or removing the member stops new SSO logins. What they changed while signed in depends on the build:
+
+- **Native build.** A session signed in through SSO alone can't set a first password, change the email address, add a passkey or link another sign-in provider, nor confirm a link to another org's connection, so SSO access doesn't become a sign-in of its own. The user is told to sign in again with their own password, passkey or provider, or to sign out and recover the account by email. Names, second factors, removals and the offline passphrase stay open. Sessions opened over SSO, and apps the account was connected to from one, keep working after the connection is disabled or deleted. If you no longer trust an IdP, end the sessions of every account it was linked to at `/admin/identities`, and have the owners check their connected apps at `/settings/authorized-apps`; a recovery by mailed code ends both. See [SAML SSO](../operator-guide-native.md#saml-sso) in the native guide.
+- **Kratos build.** Kratos owns the settings pages and doesn't make that distinction. An IdP admin signed in as a linked account can set a password, change its email address, add a passkey or link a provider, and with that keep access for good. Unlinking the account, removing the member or deleting the connection doesn't undo it, and Forseti writes no separate audit event for it. If you no longer trust an IdP, check the credentials and the address of every account it was linked to at `/admin/identities`, end their sessions, and have the owners recover their accounts.
 
 ## Grace period
 
@@ -115,7 +136,7 @@ When the license is past expiry but inside the fixed 30-day grace window, SSO lo
 
 ## Not in v1
 
-- IdP-initiated logins (SP-initiated only). Jackson's `IDP_ENABLED` must stay off. Forseti refuses a login Jackson reports as IdP-initiated or as issued for another org, and the user lands on the SSO error page.
+- IdP-initiated logins (SP-initiated only). Jackson's `IDP_ENABLED` must stay off. Forseti refuses a login Jackson reports as IdP-initiated, as issued for another org or as requested with an `idp_hint` (a parameter Forseti never sends), and the user lands on the SSO error page.
 - SAML Single Logout — Forseti logout ends the Forseti session; the IdP session survives.
 - More than one connection per org.
 - Self-serve connection management for org owners — connections are operator-managed; org owners get a read-only status line.

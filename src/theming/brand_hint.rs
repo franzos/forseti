@@ -20,7 +20,6 @@ fn codec<'a>(secure: bool) -> SignedCookie<'a> {
 }
 
 /// Build a `Set-Cookie` header value hinting `slug` as the org to theme registration for.
-#[allow(dead_code)]
 pub fn set_brand_hint(secret: &Secrets, slug: &str, secure: bool) -> String {
     let c = codec(secure);
     let encoded = c.encode(secret, slug.as_bytes(), unix_seconds_now());
@@ -31,12 +30,6 @@ pub fn set_brand_hint(secret: &Secrets, slug: &str, secure: bool) -> String {
 pub fn read_brand_hint(headers: &HeaderMap, secret: &Secrets) -> Option<String> {
     let payload = codec(false).decode(secret, headers, unix_seconds_now())?;
     String::from_utf8(payload).ok()
-}
-
-/// `Set-Cookie` line that clears the brand-hint cookie.
-#[allow(dead_code)]
-pub fn clear_brand_hint(secure: bool) -> String {
-    codec(secure).clear_header()
 }
 
 #[cfg(test)]

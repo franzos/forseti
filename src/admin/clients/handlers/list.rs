@@ -6,7 +6,7 @@ use axum::{
 };
 use serde::Deserialize;
 
-use crate::admin::{AdminSection, render_admin_error};
+use crate::admin::{AdminSection, render_scoped_error};
 use crate::backend::OAuthBackend;
 use crate::extractors::Csrf;
 use crate::format::looks_like_uuid;
@@ -61,7 +61,7 @@ pub struct ListQuery {
     /// Verification filter — `"verified"` / `"unverified"`. Empty = all.
     /// Applied client-side after merging in `oauth_client_metadata`
     /// rows for the visible page. A missing metadata row counts as
-    /// "verified" (legacy fallback — see `oauth_client_metadata`).
+    /// "unverified".
     #[serde(default)]
     verification: Option<String>,
     #[serde(default)]
@@ -122,8 +122,9 @@ pub async fn list(
             Ok(page) => page,
             Err(e) => {
                 tracing::error!(error = ?e, "admin: list_clients failed");
-                return render_admin_error(
+                return render_scoped_error(
                     &state,
+                    &scope,
                     "Clients unavailable",
                     "We couldn't list OAuth2 clients. Please try again in a moment.",
                 );
@@ -139,8 +140,8 @@ pub async fn list(
         Ok(rows) => rows,
         Err(e) => {
             // Don't take /admin/clients down on a metadata lookup miss; render
-            // with legacy defaults (every row verified, none self_registered).
-            tracing::error!(error = ?e, "admin: oauth_client_metadata bulk lookup failed; rendering with legacy defaults");
+            // as if no client had a row (none verified, none self_registered).
+            tracing::error!(error = ?e, "admin: oauth_client_metadata bulk lookup failed; rendering without the rows");
             Vec::new()
         }
     };

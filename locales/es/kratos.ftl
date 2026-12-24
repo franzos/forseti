@@ -33,6 +33,7 @@ kratos-1040005 = Se ha enviado un código a la(s) dirección(es) que proporcion�
 kratos-1040006 = Enviar código de registro
 kratos-1040007 = Registrarse con passkey
 kratos-1040008 = Atrás
+kratos-1040009 = Elija un método para autenticarse.
 
 # --- Configuración (1050xxx) ---
 kratos-1050001 = ¡Sus cambios se han guardado!
@@ -119,3 +120,4 @@ kratos-9000001 = Hay demasiados intentos de inicio de sesión en este momento. I
 kratos-9000002 = No se pudo iniciar sesión con el proveedor. Inténtelo de nuevo.
 kratos-9000003 = Este método de inicio de sesión está desactivado tras demasiados intentos fallidos. Recupere su cuenta o pida a un administrador que restablezca su segundo factor.
 kratos-9000004 = Contraseña actual
+kratos-9000005 = Ha iniciado sesión a través de su organización. Vuelva a iniciar sesión con su propia contraseña, passkey o proveedor, o cierre la sesión y recupere primero su cuenta.

@@ -191,7 +191,8 @@ mod tests {
             }))
             .into_response()
         } else {
-            StatusCode::NOT_FOUND.into_response()
+            let body = include_str!("../ory/fixtures/kratos/error_identity_not_found.json");
+            (StatusCode::NOT_FOUND, body).into_response()
         }
     }
 

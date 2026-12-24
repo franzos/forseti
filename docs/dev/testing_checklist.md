@@ -153,7 +153,7 @@ Run these first. If any of them fail, stop and triage before touching the browse
 ### 4.6 Authorized apps (`/settings/authorized-apps`) — NEW
 
 - [ ] List shows every OAuth2 client the user has consented to
-- [ ] Each row: client name, optional logo, scopes as chips with descriptions, "granted Nd ago" + tooltip with absolute timestamp
+- [ ] Each row: client name, optional logo (never for a CIMD or DCR client), scopes as chips with descriptions, "granted Nd ago" + tooltip with absolute timestamp
 - [ ] Verified vs unverified badge renders correctly
 - [ ] CIMD grant: the client_id host is the title with "Calls itself “<client_name>”" under it; the badge shows once an operator verifies the client
 - [ ] Revoke per-client → consent grant gone from Hydra (`hydra list oauth2-consent ...`)
@@ -171,6 +171,7 @@ Needs a row with self-service set up against the playground `mock-oidc` issuer (
 - [ ] **Link account** with `u:42:<lowercase uuid>` → lands on the mock login page; sign in as `42` → back on the page with "Account linked…" and "Linked"; identity's `metadata_admin` carries the claim with exactly that value, sibling keys untouched (`curl http://127.0.0.1:4434/admin/identities/<id>`)
 - [ ] Same start, sign in as `43` → "The account you signed in with doesn't match the value you entered.", nothing written
 - [ ] **Link again** with a new UUID → value replaced
+- [ ] **Link account** with a sign-in older than the privileged window → sign-in page, then back on `/settings/resource-claims`
 - [ ] **Remove** → "Link removed…", key gone from `metadata_admin`, row back to "Not linked"; a second remove in another tab → "There was no linked value to remove."
 - [ ] Start, then wait over 10 minutes (or delete the `forseti_claim_link` cookie) before signing in → "The link request expired or doesn't belong to this session. Please start again."
 - [ ] Start, sign out of Forseti in another tab, finish at the mock → no bounce through login with the code in the URL, nothing written, `resource.claim.link_failed` with `reason` `no_session`
@@ -235,6 +236,7 @@ These are the classic spec-violation bugs custom IdPs ship. Drive each via Chrom
 - [ ] **`redirect_uri` mismatch on token exchange:** authorize with URI A, send URI B on `/oauth2/token` → `invalid_grant`
 - [ ] **PKCE negatives:** start a flow with `code_challenge` + `S256`, then exchange (a) without `code_verifier` and (b) with a wrong verifier → both → `invalid_grant`
 - [ ] **Consent "Deny":** repeat §5.1 happy path but click Deny → RP receives `error=access_denied`; no consent grant in `hydra list oauth2-consent`; no `oauth.consent.granted` audit row
+- [ ] **Expired request:** leave the consent page open for over 30 minutes, then Allow → the error page says the sign-in request has expired and to start again from the app; the RP gets nothing
 
 ### 5.5 CIMD shim (`/oauth2/authorize`) + augmented discovery
 
@@ -247,6 +249,8 @@ These are the classic spec-violation bugs custom IdPs ship. Drive each via Chrom
 - [ ] `redirect_uri` not matching the document → 400; loopback `localhost:{ephemeral}` matches a port-less doc entry and the literal is upserted; a literal requested in the last 30 minutes isn't evicted by another client IP (past 5, only older ones go; one IP holds at most 8 live ports per client, its ninth evicts its own oldest; 32 in total); a `localhost` URI with a query the document entry doesn't carry, a fragment, userinfo or more than 512 bytes → 400; `127.0.0.1:{ephemeral}` and `[::1]:{ephemeral}` match too, nothing is stored, and Hydra still sends the browser to login
 - [ ] A redirect URI removed from the document is gone from the Hydra row after the next cold upsert
 - [ ] `client_id` colliding with an existing admin-created client → 400, Hydra row untouched
+- [ ] URL-shaped client on Hydra without a metadata row → 400 saying an operator has to delete it; after the delete on `/admin/clients` the same request goes through
+- [ ] Document with a `#` in a redirect URI → 400, no metadata row
 - [ ] Warm path: second flow with unchanged doc + known redirect_uri (or another `127.0.0.1` port) makes no Hydra admin write
 - [ ] Consent for a CIMD client always renders (no remembered-consent skip, no "remember my decision") and shows the client_id host as the primary identity; unverified → caution banner, after an operator's Verify → "Reviewed by your administrator" checkmark and no banner, host still primary
 - [ ] CIMD client's self-written Hydra `audience` never grants (registry rows only)
@@ -400,12 +404,13 @@ All admin pages require AAL2 + Forseti-admin allowlist or org ownership.
 - [ ] Disable identity → user can't log in (session whoami fails)
 - [ ] **Live session bounce on disable:** log the target user in via a second browser, then disable from `/admin/identities` → their next request to any protected route → bounced to `/login`, not silently served from a cached session
 - [ ] Enable identity → user can log in again
+- [ ] Disable an identity with a POSIX account → the flash says its Linux account is disabled too, `/admin/posix` lists it as disabled, its keys no longer resolve, an open SSH session stays open; enable the identity → the flash says the Linux account stays disabled
 - [ ] Delete identity (throwaway user, NOT admin): the confirm page spells out what is removed (credentials, sessions, 2FA and recovery codes, profile and username, linked providers, SSH keys, POSIX account, offline passphrase, org and team memberships, invites to its email), that apps holding a copy are told to delete it, and what stays (audit entries for the retention period; created organizations, teams, hosts and domains with the name removed)
 - [ ] Delete identity → cascaded out of Hydra grants + webhook outbox row(s); same row cleanup as the self-delete in §4.7; sole owner of an organization → refused with an error page, not deleted
 - [ ] Confirm pages render and reject without `confirm=yes`
 - [ ] Native build: disabling an identity revokes its sessions (`/admin/sessions` no longer lists them as active), and enabling it again brings none back
 - [ ] "Reset 2FA" shows only for an identity with TOTP or a security key → confirm → TOTP, security keys and backup codes are gone, passkeys stay, the user signs in with the password alone; audit row `admin.identity.second_factors_reset` (critical). Native build: AAL2 sessions stay and a session waiting at the step-up is signed out. Kratos build: every session of the identity is signed out
-- [ ] "Remove password" shows only for an identity with a password → confirm → the password is gone, every session of the identity is signed out, passkeys and provider links stay; audit row `admin.identity.password_removed` (critical). Native build: an account with only a password is accepted, the user gets the password-changed mail, and recovery sets a new password. Kratos build: an account with only a password shows Kratos's refusal, is still signed out, and its password still works
+- [ ] "Remove password" shows only for an identity with a password → confirm → the password is gone, every session of the identity is signed out, its apps get a back-channel logout and their grants are revoked, passkeys and provider links stay; audit row `admin.identity.password_removed` (critical). Native build: an account with only a password is accepted, the user gets the password-changed mail, and recovery sets a new password. Kratos build: an account with only a password shows Kratos's refusal, is still signed out, and its password still works
 - [ ] Audit rows: `identity.recovered`, `.disabled`, `.enabled`, `.deleted`
 
 ### 7.5 Sessions (`/admin/sessions`)
@@ -425,7 +430,7 @@ All admin pages require AAL2 + Forseti-admin allowlist or org ownership.
 
 - [ ] Page lists `DEAD` rows from the account-deletion fan-out
 - [ ] Detail page renders payload, signature, last error, attempts curve
-- [ ] Requeue → `attempts` reset, next worker tick re-attempts
+- [ ] Requeue → `attempts` reset, `Created` set to now, next worker tick re-attempts
 - [ ] Discard → row marked `DISCARDED`
 - [ ] Audit rows: `webhook.requeued`, `webhook.discarded`
 
@@ -518,7 +523,7 @@ What happens when normal assumptions (single tab, stable session, no back button
 
 - [ ] `tracing` JSON logs render structured events with `error =` fields when something fails
 - [ ] No panics under any normal flow
-- [ ] Graceful shutdown: `SIGTERM` to Forseti → both listeners stop, in-flight requests finish, exit clean
+- [ ] Graceful shutdown: `SIGTERM` to Forseti → both listeners stop, in-flight requests finish, exit clean; a connection left open holds the exit for 30 s at most
 - [ ] Worker shuts down cleanly with the rest of the process
 
 ## 13. Docs sanity

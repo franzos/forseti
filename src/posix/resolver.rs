@@ -192,10 +192,9 @@ async fn group_all(State(state): State<AppState>, host: RequirePosixHost) -> Res
         Ok(HostScope::Teams(org, teams)) => (org, Some(teams)),
         Err(r) => return r,
     };
-    let teams: Vec<_> = match crate::orgs::teams::list_teams(&state.db, &org).await {
+    let teams: Vec<_> = match db::teams_with_gid_in_org(&state.db, &org).await {
         Ok(ts) => ts
             .into_iter()
-            .filter(|t| t.gid.is_some())
             .filter(|t| allowed.as_ref().is_none_or(|ids| ids.contains(&t.id)))
             .collect(),
         Err(e) => return db_error(e, "group_all team list failed"),
@@ -482,8 +481,8 @@ struct OfflineAuditBatch {
 /// Ingest a host's queued offline-auth events into the server audit log as
 /// `posix.offline.auth_{succeeded,failed}` rows (host_id + username + coarse
 /// reason; SafeMetadata blocks the passphrase/verifier regardless). Malformed
-/// entries are skipped; an oversized batch is rejected. `accepted` counts only
-/// rows that actually persisted; the daemon drops its batch on any 2xx.
+/// entries are skipped; an oversized batch is rejected. The daemon drops its
+/// batch on any 2xx, so a failed insert answers 503.
 async fn offline_audit(
     State(state): State<AppState>,
     host: RequirePosixHost,
@@ -537,10 +536,11 @@ async fn offline_audit(
         tracing::warn!(host_id = %host.host_id, malformed, "offline_audit: skipped malformed events");
     }
 
-    // One insert; on failure zero rows landed and the host keeps its queue.
-    let written = audit::log_batch(&state.db, events).await.unwrap_or(0);
-
-    Json(serde_json::json!({ "accepted": written })).into_response()
+    // One insert: on failure zero rows landed, so a retry can't duplicate any.
+    match audit::log_batch(&state.db, events).await {
+        Ok(written) => Json(serde_json::json!({ "accepted": written })).into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 #[cfg(test)]
@@ -933,5 +933,91 @@ mod tests {
             .await;
         assert_eq!(resp.status, StatusCode::PAYLOAD_TOO_LARGE);
         assert!(offline_audit_rows(h.db()).await.is_empty());
+    }
+
+    async fn team_member(db: &crate::db::DbPool, team_id: &str, id: &str) {
+        use crate::orgs::{self, Role, teams};
+        use crate::posix::test_harness::ORG_ID;
+        db::provision_account(db, id, id, 10_000, 20_000, "/bin/sh", "/home")
+            .await
+            .unwrap();
+        orgs::db::add_member_race_safe(db, id, ORG_ID, Role::Member)
+            .await
+            .unwrap();
+        teams::add_member(db, ORG_ID, team_id, id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn group_enumeration_lists_member_501() {
+        use crate::posix::test_harness::{ORG_ID, ResolverHarness};
+        let h = ResolverHarness::new().await;
+        let team = crate::orgs::teams::create_team(h.db(), ORG_ID, "Platform", None)
+            .await
+            .unwrap();
+        db::find_or_create_team_gid(h.db(), &team.id, 3_000_000)
+            .await
+            .unwrap();
+        for i in 0..=500 {
+            team_member(h.db(), &team.id, &format!("u{i:04}")).await;
+        }
+        let all = h.get("/posix/v1/group").await.json();
+        let members = all[0]["members"].as_array().unwrap();
+        assert_eq!(members.len(), 501);
+        assert_eq!(members[500], "u0500");
+    }
+
+    #[tokio::test]
+    async fn group_enumeration_serves_a_team_past_500_by_name() {
+        use crate::orgs::teams::create_team;
+        use crate::posix::test_harness::{ORG_ID, ResolverHarness};
+        let h = ResolverHarness::new().await;
+        for i in 0..500 {
+            create_team(h.db(), ORG_ID, &format!("Team {i:04}"), None)
+                .await
+                .unwrap();
+        }
+        let last = create_team(h.db(), ORG_ID, "Zulu", None).await.unwrap();
+        db::find_or_create_team_gid(h.db(), &last.id, 3_000_000)
+            .await
+            .unwrap();
+        team_member(h.db(), &last.id, "alice").await;
+        let all = h.get("/posix/v1/group").await.json();
+        assert_eq!(all.as_array().unwrap().len(), 1, "{all}");
+        assert_eq!(all[0]["name"], "zulu");
+        assert_eq!(all[0]["members"], serde_json::json!(["alice"]));
+    }
+
+    async fn sql(db: &crate::db::DbPool, statement: &'static str) {
+        let run = async {
+            Ok::<_, anyhow::Error>(crate::db_interact!(db, |c| {
+                use diesel::RunQueryDsl;
+                diesel::sql_query(statement).execute(c)
+            })?)
+        };
+        run.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_offline_audit_insert_answers_503_and_a_retry_lands() {
+        let h = crate::posix::test_harness::ResolverHarness::new().await;
+        let batch = serde_json::json!({ "events": [
+            { "username": "alice", "result": "success", "occurred_at": 1_767_225_600 },
+        ] });
+        sql(
+            h.db(),
+            "CREATE TRIGGER no_audit BEFORE INSERT ON audit_events \
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+        )
+        .await;
+        let refused = h.post_json("/posix/v1/offline_audit", &batch).await;
+        assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(offline_audit_rows(h.db()).await.is_empty());
+
+        sql(h.db(), "DROP TRIGGER no_audit").await;
+        assert_eq!(
+            post_offline_audit(&h, batch["events"].clone()).await["accepted"],
+            1
+        );
+        assert_eq!(offline_audit_rows(h.db()).await.len(), 1);
     }
 }

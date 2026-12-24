@@ -81,6 +81,31 @@ pub(super) struct UsedCode {
     pub(super) address: String,
 }
 
+#[diesel::dsl::auto_type]
+fn sign_in_codes_delete(identity_id: String) -> _ {
+    let recovery: &'static str = Purpose::Recovery.as_str();
+    let login: &'static str = Purpose::Login.as_str();
+    diesel::dsl::delete(
+        identity_codes::table
+            .filter(identity_codes::identity_id.eq(identity_id))
+            .filter(
+                identity_codes::purpose
+                    .eq(recovery)
+                    .or(identity_codes::purpose.eq(login)),
+            ),
+    )
+}
+
+/// Delete the identity's recovery and sign-in codes on the caller's connection, inside its
+/// transaction.
+pub(super) fn retire_sign_in_codes<C>(conn: &mut C, identity_id: &str) -> QueryResult<usize>
+where
+    C: Connection,
+    sign_in_codes_delete: diesel::query_dsl::methods::ExecuteDsl<C>,
+{
+    sign_in_codes_delete(identity_id.to_string()).execute(conn)
+}
+
 impl NativeBackend {
     /// A fresh code for `purpose` on the flow, replacing the flow's earlier one, and the mail that
     /// carries it to `recipient` in `locale`, written in one transaction. Wakes the mail worker.
@@ -183,7 +208,8 @@ impl NativeBackend {
         (code, row)
     }
 
-    /// A fresh code on the flow, and with `mail` its mail in that locale.
+    /// A fresh code on the flow, and with `mail` its mail in that locale. An upsert, so two
+    /// overlapping resends don't both insert.
     async fn store_code(
         &self,
         flow_id: &str,
@@ -197,14 +223,20 @@ impl NativeBackend {
             .map(|locale| self.outbox_row(purpose, identity_id, recipient, flow_id, &code, locale));
         db_interact!(self.db, |c| {
             c.transaction::<_, diesel::result::Error, _>(|c| {
-                diesel::delete(
-                    identity_codes::table
-                        .filter(identity_codes::flow_id.eq(&row.flow_id))
-                        .filter(identity_codes::purpose.eq(&row.purpose)),
-                )
-                .execute(c)?;
                 diesel::insert_into(identity_codes::table)
                     .values(&row)
+                    .on_conflict((identity_codes::flow_id, identity_codes::purpose))
+                    .do_update()
+                    .set((
+                        identity_codes::id.eq(&row.id),
+                        identity_codes::identity_id.eq(&row.identity_id),
+                        identity_codes::address.eq(&row.address),
+                        identity_codes::code_mac.eq(&row.code_mac),
+                        identity_codes::attempts.eq(0),
+                        identity_codes::expires_at.eq(&row.expires_at),
+                        identity_codes::used_at.eq(None::<String>),
+                        identity_codes::created_at.eq(&row.created_at),
+                    ))
                     .execute(c)?;
                 if let Some(mail) = &mail {
                     diesel::insert_into(identity_mail_outbox::table)
@@ -688,6 +720,82 @@ mod tests {
                 address: "bob@x.test".into(),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn a_resent_code_works_after_the_first_was_used() {
+        use crate::backend::identity::FlowKind;
+        use crate::identity_native::flows::InitParams;
+        use crate::identity_native::test_support::{Browser, start, wrong_code};
+
+        let db = crate::db::test_pool().await;
+        let backend = NativeBackend::for_test(&db);
+        let kind = FlowKind::Verification;
+        let flow = start(&backend, &Browser::new(), kind, InitParams::default()).await;
+        let purpose = Purpose::Verification;
+        let first = backend
+            .store_code(&flow, purpose, None, "eve@x.test", None)
+            .await
+            .unwrap();
+        for _ in 0..CODE_ATTEMPTS - 1 {
+            let guess = backend.use_code(&flow, purpose, &wrong_code(&first)).await;
+            assert_eq!(guess.unwrap(), None);
+        }
+        let used = backend.use_code(&flow, purpose, &first).await.unwrap();
+        assert!(used.is_some());
+
+        let second = backend
+            .store_code(&flow, purpose, None, "eva@x.test", None)
+            .await
+            .unwrap();
+        let guess = backend.use_code(&flow, purpose, &wrong_code(&second)).await;
+        assert_eq!(guess.unwrap(), None);
+        let used = backend.use_code(&flow, purpose, &second).await.unwrap();
+        assert_eq!(used.map(|u| u.address).as_deref(), Some("eva@x.test"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    async fn two_overlapping_resends_both_succeed_on_postgres() {
+        use crate::backend::identity::FlowKind;
+        use crate::db::{PostgresGate, test_postgres_pool};
+        use crate::identity_native::flows::InitParams;
+        use crate::identity_native::test_support::{Browser, start};
+
+        let first = NativeBackend::for_test(&test_postgres_pool().await);
+        let second = NativeBackend::for_test(&test_postgres_pool().await);
+        let kind = FlowKind::Verification;
+        let flow = start(&first, &Browser::new(), kind, InitParams::default()).await;
+        let address = format!("{flow}@x.test");
+        let purpose = Purpose::Verification;
+        first
+            .store_code(&flow, purpose, None, &address, None)
+            .await
+            .unwrap();
+
+        let mut gate = PostgresGate::hold(&format!(
+            "SELECT id FROM identity_codes WHERE flow_id = '{flow}' FOR UPDATE"
+        ));
+        let resends = [first.clone(), second].map(|backend| {
+            let (flow, address) = (flow.clone(), address.clone());
+            tokio::spawn(async move {
+                backend
+                    .store_code(&flow, purpose, None, &address, None)
+                    .await
+            })
+        });
+        gate.until_blocked(2, || false).await;
+        gate.release();
+        let mut codes = Vec::new();
+        for resend in resends {
+            codes.push(resend.await.unwrap().expect("a resend"));
+        }
+        let mut accepted = 0;
+        for code in &codes {
+            let used = first.use_code(&flow, purpose, code).await.unwrap();
+            accepted += usize::from(used.is_some());
+        }
+        assert_eq!(accepted, 1, "the later code replaced the earlier one");
     }
 
     #[tokio::test]

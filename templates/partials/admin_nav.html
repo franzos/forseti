@@ -12,9 +12,9 @@
        class="flex items-center gap-3 px-4 py-2 rounded-xl font-label-md text-label-md {% if active == "status" %}bg-secondary-container text-on-secondary-container font-bold{% else %}text-on-surface-variant hover:bg-surface-container-high{% endif %} transition-all">{{ chrome.t("admin-nav-status") }}</a>
     <a href="/admin/configuration"
        class="flex items-center gap-3 px-4 py-2 rounded-xl font-label-md text-label-md {% if active == "configuration" %}bg-secondary-container text-on-secondary-container font-bold{% else %}text-on-surface-variant hover:bg-surface-container-high{% endif %} transition-all">{{ chrome.t("admin-nav-configuration") }}</a>
-    <a href="/admin/audit"
+    <a href="/admin/audit{{ chrome.org_param("?") }}"
        class="flex items-center gap-3 px-4 py-2 rounded-xl font-label-md text-label-md {% if active == "audit" %}bg-secondary-container text-on-secondary-container font-bold{% else %}text-on-surface-variant hover:bg-surface-container-high{% endif %} transition-all">{{ chrome.t("admin-nav-audit") }}</a>
-    <a href="/admin/webhooks"
+    <a href="/admin/webhooks{{ chrome.org_param("?") }}"
        class="flex items-center gap-3 px-4 py-2 rounded-xl font-label-md text-label-md {% if active == "webhooks" %}bg-secondary-container text-on-secondary-container font-bold{% else %}text-on-surface-variant hover:bg-surface-container-high{% endif %} transition-all">{{ chrome.t("admin-nav-webhooks") }}</a>
     <a href="/admin/license"
        class="flex items-center gap-3 px-4 py-2 rounded-xl font-label-md text-label-md {% if active == "license" %}bg-secondary-container text-on-secondary-container font-bold{% else %}text-on-surface-variant hover:bg-surface-container-high{% endif %} transition-all">{{ chrome.t("admin-nav-license") }}</a>
@@ -27,9 +27,9 @@
        class="flex items-center gap-3 px-4 py-2 rounded-xl font-label-md text-label-md {% if active == "identities" %}bg-secondary-container text-on-secondary-container font-bold{% else %}text-on-surface-variant hover:bg-surface-container-high{% endif %} transition-all">{{ chrome.t("admin-nav-identities") }}</a>
     <a href="/admin/sessions"
        class="flex items-center gap-3 px-4 py-2 rounded-xl font-label-md text-label-md {% if active == "sessions" %}bg-secondary-container text-on-secondary-container font-bold{% else %}text-on-surface-variant hover:bg-surface-container-high{% endif %} transition-all">{{ chrome.t("admin-nav-sessions") }}</a>
-    <a href="/admin/clients"
+    <a href="/admin/clients{{ chrome.org_param("?") }}"
        class="flex items-center gap-3 px-4 py-2 rounded-xl font-label-md text-label-md {% if active == "clients" %}bg-secondary-container text-on-secondary-container font-bold{% else %}text-on-surface-variant hover:bg-surface-container-high{% endif %} transition-all">{{ chrome.t("admin-nav-clients") }}</a>
-    <a href="/admin/resources"
+    <a href="/admin/resources{{ chrome.org_param("?") }}"
        class="flex items-center gap-3 px-4 py-2 rounded-xl font-label-md text-label-md {% if active == "resources" %}bg-secondary-container text-on-secondary-container font-bold{% else %}text-on-surface-variant hover:bg-surface-container-high{% endif %} transition-all">{{ chrome.t("admin-nav-resources") }}</a>
     {% if crate::admin::TRUSTED_ISSUERS %}
     <a href="/admin/trusted-issuers"

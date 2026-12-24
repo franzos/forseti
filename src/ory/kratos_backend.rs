@@ -10,8 +10,8 @@ use super::{KratosClients, Result, kratos};
 use crate::backend::IdentityBackend;
 use crate::backend::identity::{
     BrowserSession, CourierStatus, FlowFetch, FlowInit, FlowKind, Identity, IdentityState,
-    RecoveryCode, SecondFactorsReset, SelfServiceError, Session, SessionOrigin, WhoamiOutcome,
-    browser_init_url,
+    PasswordRemoved, RecoveryCode, SecondFactorsReset, SelfServiceError, Session, SessionOrigin,
+    WhoamiOutcome, browser_init_url,
 };
 use crate::config::AppConfig;
 use crate::flow_view::Flow;
@@ -243,7 +243,7 @@ impl IdentityBackend for KratosBackend {
         kratos::admin_reset_second_factors(&self.clients, id).await
     }
 
-    async fn admin_remove_password(&self, id: &str) -> Result<bool> {
+    async fn admin_remove_password(&self, id: &str) -> Result<Option<PasswordRemoved>> {
         kratos::admin_remove_password(&self.clients, id).await
     }
 

@@ -200,15 +200,35 @@ pub async fn link_subject(
     Ok(row)
 }
 
-#[derive(Insertable)]
-#[diesel(table_name = saml_links)]
-struct NewLink<'a> {
-    org_id: &'a str,
-    email: &'a str,
-    identity_id: &'a str,
-    created_at: String,
-    idp_subject: Option<&'a str>,
+/// The write of [`upsert_link`] on an open connection; `$email` is lowercase.
+macro_rules! upsert_link_row {
+    ($conn:expr, $org:expr, $email:expr, $subject:expr, $identity:expr) => {{
+        use $crate::schema::saml_links;
+        let subject: Option<&str> = $subject;
+        let insert = diesel::insert_into(saml_links::table)
+            .values((
+                saml_links::org_id.eq($org),
+                saml_links::email.eq($email),
+                saml_links::identity_id.eq($identity),
+                saml_links::created_at.eq($crate::db::now_rfc3339()),
+                saml_links::idp_subject.eq(subject),
+            ))
+            .on_conflict((saml_links::org_id, saml_links::email))
+            .do_update();
+        match subject {
+            Some(subject) => insert
+                .set((
+                    saml_links::identity_id.eq($identity),
+                    saml_links::idp_subject.eq(subject),
+                ))
+                .execute($conn),
+            None => insert
+                .set(saml_links::identity_id.eq($identity))
+                .execute($conn),
+        }
+    }};
 }
+pub(crate) use upsert_link_row;
 
 /// Insert, or repoint the existing (org, email) row at `identity_id`. The
 /// subject is written only when one is given, so a subjectless relink never
@@ -224,27 +244,8 @@ pub async fn upsert_link(
     let e = email.to_lowercase();
     let i = identity_id.to_string();
     let s = idp_subject.map(str::to_string);
-    let now = crate::db::now_rfc3339();
     db_interact!(db, |conn| {
-        let insert = diesel::insert_into(saml_links::table)
-            .values(NewLink {
-                org_id: &o,
-                email: &e,
-                identity_id: &i,
-                created_at: now.clone(),
-                idp_subject: s.as_deref(),
-            })
-            .on_conflict((saml_links::org_id, saml_links::email))
-            .do_update();
-        match s.as_deref() {
-            Some(subject) => insert
-                .set((
-                    saml_links::identity_id.eq(&i),
-                    saml_links::idp_subject.eq(subject),
-                ))
-                .execute(conn),
-            None => insert.set(saml_links::identity_id.eq(&i)).execute(conn),
-        }
+        upsert_link_row!(conn, &o, &e, s.as_deref(), &i)
     })?;
     Ok(())
 }

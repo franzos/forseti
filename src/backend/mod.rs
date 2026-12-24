@@ -15,8 +15,8 @@ use crate::secrets::Secrets;
 
 use identity::{
     BrowserSession, CourierStatus, FlowFetch, FlowHooks, FlowHooksOutcome, FlowInit, FlowKind,
-    FlowOutcome, Identity, IdentityState, RecoveryCode, SecondFactorsReset, SelfServiceError,
-    Session, SessionOrigin, WhoamiOutcome,
+    FlowOutcome, Identity, IdentityState, PasswordRemoved, RecoveryCode, SecondFactorsReset,
+    SelfServiceError, Session, SessionOrigin, WhoamiOutcome,
 };
 use oauth::{
     ConsentRequest, ConsentSession, DeviceAuthorization, DeviceTokenOutcome, GrantPath,
@@ -183,8 +183,8 @@ pub trait IdentityBackend: Send + Sync + 'static {
     async fn admin_delete_identity(&self, id: &str) -> Result<()>;
     /// Delete the identity's TOTP, lookup codes and security keys; passkeys stay.
     async fn admin_reset_second_factors(&self, id: &str) -> Result<SecondFactorsReset>;
-    /// Delete the identity's password and end its sessions; `false` when it has none.
-    async fn admin_remove_password(&self, id: &str) -> Result<bool>;
+    /// Delete the identity's password and end its sessions; `None` when it has none.
+    async fn admin_remove_password(&self, id: &str) -> Result<Option<PasswordRemoved>>;
     async fn admin_create_recovery_code(&self, identity_id: &str) -> Result<RecoveryCode>;
     /// Hand the browser a session for an identity the server has already authenticated.
     /// `return_to` must already be validated by the caller.
@@ -195,6 +195,11 @@ pub trait IdentityBackend: Send + Sync + 'static {
         origin: SessionOrigin<'_>,
     ) -> Result<BrowserSession>;
     async fn list_identity_schemas(&self) -> Result<Vec<String>>;
+    /// Whether an organization's identity provider is all that vouches for the session. Kratos keeps
+    /// a SAML sign-in as a recovery link's session, so there the answer is always `false`.
+    async fn vouched_by_saml_only(&self, _session_id: &str) -> Result<bool> {
+        Ok(false)
+    }
     /// Run the flow hooks of a sign-in Forseti completes itself (SAML); without hooks all pass.
     async fn run_flow_hooks(&self, _hooks: FlowHooks<'_>) -> Result<FlowHooksOutcome> {
         Ok(FlowHooksOutcome::Passed)

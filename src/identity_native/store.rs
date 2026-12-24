@@ -8,7 +8,7 @@ use diesel::query_dsl::LoadQuery;
 use diesel::result::{DatabaseErrorKind, Error as DieselError};
 use serde_json::{Map, Value, json};
 
-use super::codes::MailedCode;
+use super::codes::{self, MailedCode};
 use super::failures::{self, Factor};
 use super::flows::FlowRow;
 use super::session;
@@ -17,6 +17,7 @@ use crate::backend::identity::{
     Credential, FlowKind, Identity, IdentityState, RecoveryAddress, VerifiableAddress,
 };
 use crate::db::DbPool;
+use crate::orgs::reserved_names::is_invisible_control;
 use crate::schema::{
     identities, identity_codes, identity_credentials, identity_flows, identity_mail_outbox,
     identity_oidc_links, identity_sessions, identity_webauthn_keys, offline_secrets, oidc_links,
@@ -210,7 +211,9 @@ pub(super) const EMAIL_MAX_CHARS: usize = 320;
 /// Whether `email` may be stored and mailed to.
 pub(super) fn is_mailable(email: &str) -> bool {
     // A mail provider may fold compatibility characters (U+212A to `k`) and deliver elsewhere.
-    unicode_normalization::is_nfkc(email) && crate::mailer::is_valid_email(email)
+    unicode_normalization::is_nfkc(email)
+        && !email.chars().any(is_invisible_control)
+        && crate::mailer::is_valid_email(email)
 }
 
 fn ensure_mailable(email: &str) -> Result<()> {
@@ -817,7 +820,8 @@ impl From<Writer<'_>> for OwnedWriter {
 /// Store `config` as the writer's identity's credential of `kind`. `replace` overwrites one it
 /// has, bumping its version; without it an existing one is kept and the answer is `Ok(false)`.
 /// Lookup codes are refused the same way while the identity has no TOTP and no security key.
-/// A stored password revokes every other live session of the identity in the same transaction.
+/// A stored password revokes every other live session of the identity and drops its recovery and
+/// sign-in codes in the same transaction.
 pub(super) async fn write_credential(
     db: &DbPool,
     writer: Writer<'_>,
@@ -874,6 +878,7 @@ pub(super) async fn write_credential(
                     Some(&writer.session_id),
                     &now,
                 )?;
+                codes::retire_sign_in_codes(c, &writer.identity_id)?;
             }
             Ok(Ok(true))
         })?,
@@ -1592,8 +1597,8 @@ pub(super) struct Reset {
 /// pending address changes, then goes inactive under `reset:<id>` while a new verified identity
 /// takes the address, in the same transaction (OIDC Core 5.7: a `sub` is never reassigned to
 /// another End-User). For a verified identity `end_sessions`, set by a completed recovery,
-/// revokes its live sessions, clears its password failure count and bumps its password
-/// credential's version. The identity holding the address afterwards and the reset, if one
+/// revokes its live sessions, clears its password failure count, bumps its password credential's
+/// version and drops its recovery and sign-in codes. The identity holding the address afterwards and the reset, if one
 /// happened; `None` when the identity is gone or holds another address now.
 pub(super) async fn verify_recovered(
     db: &DbPool,
@@ -1632,6 +1637,7 @@ pub(super) async fn verify_recovered(
                     .set(identity_credentials::version.eq(identity_credentials::version + 1))
                     .execute(c)?;
                     session::revoke_live_in(c, &id, None, &now)?;
+                    codes::retire_sign_in_codes(c, &id)?;
                 }
                 diesel::update(target.filter(identities::email_verified_at.is_null()))
                     .set((
@@ -1932,6 +1938,36 @@ mod tests {
         assert!(!is_mailable("\u{212A}evin@x.test"));
         assert!(is_mailable("kevin@x.test"));
         assert!(is_mailable("Ädmin@x.test"));
+    }
+
+    #[test]
+    fn an_address_with_an_invisible_character_is_not_mailable() {
+        for c in [
+            '\u{00AD}',
+            '\u{034F}',
+            '\u{061C}',
+            '\u{180E}',
+            '\u{200B}',
+            '\u{200D}',
+            '\u{200E}',
+            '\u{200F}',
+            '\u{202E}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{2066}',
+            '\u{206A}',
+            '\u{206F}',
+            '\u{FE00}',
+            '\u{FE0F}',
+            '\u{FEFF}',
+            '\u{E0000}',
+            '\u{E007F}',
+            '\u{E0100}',
+            '\u{E01EF}',
+        ] {
+            assert!(!is_mailable(&format!("an{c}n@x.test")), "{c:?}");
+            assert!(!is_mailable(&format!("ann@x{c}.test")), "{c:?}");
+        }
     }
 
     #[tokio::test]

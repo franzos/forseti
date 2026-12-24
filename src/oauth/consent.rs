@@ -135,8 +135,7 @@ pub(crate) async fn oauth_consent(
             if let Some(gone) = e.downcast_ref::<crate::backend::oauth::ChallengeGone>() {
                 return Redirect::to(&gone.redirect_to).into_response();
             }
-            tracing::error!(error = ?e, "hydra get_consent_request failed");
-            return Redirect::to("/error").into_response();
+            return super::unreadable_challenge(&e, "hydra get_consent_request failed");
         }
     };
 
@@ -236,8 +235,18 @@ pub(crate) async fn oauth_consent(
     if let Some(rejected) = reject_unless_session_subject(&subject, &session) {
         return rejected;
     }
-    if auto_grant {
-        let request_url = req.request_url.as_deref().unwrap_or_default();
+    let audience_approved = auto_grant
+        && (cfg!(feature = "oauth-native")
+            || (admin_vouched && client_skip_consent)
+            || audience_already_approved(
+                &state,
+                client_id_lookup,
+                &subject,
+                &requested_audience,
+                request_url,
+            )
+            .await);
+    if audience_approved {
         let requested_org_id =
             crate::oauth::login::parse_organization_id_param(request_url).filter(|s| !s.is_empty());
         return finalize_consent(
@@ -277,6 +286,15 @@ pub(crate) async fn oauth_consent(
             &locale,
         )
         .await;
+    }
+
+    // Hydra never lists a consent given on a skipped request, so the page alone would show every time.
+    if auto_grant && let Some(target) = with_prompt_consent(request_url) {
+        tracing::info!(
+            client_id = %client_id_lookup,
+            "consent: audience not approved by this user; restarting with prompt=consent"
+        );
+        return Redirect::to(&target).into_response();
     }
 
     let self_asserted_name = req
@@ -584,8 +602,10 @@ pub(crate) async fn oauth_consent_submit(
     {
         Ok(r) => r,
         Err(e) => {
-            tracing::error!(error = ?e, "hydra get_consent_request failed during submit");
-            return Redirect::to("/error").into_response();
+            return super::unreadable_challenge(
+                &e,
+                "hydra get_consent_request failed during submit",
+            );
         }
     };
     let subject = req.subject.clone().unwrap_or_default();
@@ -772,7 +792,7 @@ pub(crate) async fn oauth_consent_submit(
 struct ConsentPolicy {
     /// A remembered consent takes effect, so offer the checkbox.
     can_remember: bool,
-    /// Grant without showing the consent screen.
+    /// Grant without showing the consent screen, given [`audience_already_approved`].
     auto_grant: bool,
 }
 
@@ -954,8 +974,10 @@ async fn switch_account(
     let req = match state.oauth.get_consent_request(challenge).await {
         Ok(r) => r,
         Err(e) => {
-            tracing::error!(error = ?e, "hydra get_consent_request failed during account switch");
-            return Redirect::to("/error").into_response();
+            return super::unreadable_challenge(
+                &e,
+                "hydra get_consent_request failed during account switch",
+            );
         }
     };
     let subject = req.subject.clone().unwrap_or_default();
@@ -1140,6 +1162,66 @@ async fn resolve_consent_audience(
     )
 }
 
+/// Whether every audience the page would show is in a consent `subject` gave `client_id` and
+/// chose to remember, or was written on the client by an operator. A registry row on the client,
+/// disabled ones included, proves neither: consent puts it there for any user. Fails closed.
+async fn audience_already_approved(
+    state: &AppState,
+    client_id: &str,
+    subject: &str,
+    requested_audience: &[String],
+    request_url: &str,
+) -> bool {
+    if !audience_requested(requested_audience, request_url) {
+        return true;
+    }
+    let rows = match crate::resource_registry::list_all(&state.db).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::error!(error = ?e, client_id, "consent: resource registry read failed; audience counts as not approved");
+            return false;
+        }
+    };
+    let (enabled, disabled): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.enabled);
+    let mut registry: Vec<String> = enabled.into_iter().map(|r| r.resource).collect();
+    let policy = read_client_audience(state, client_id).await.policy;
+    let resolved = resolve_granted_audience(
+        client_id,
+        requested_audience,
+        request_url,
+        &registry,
+        &policy,
+    );
+    registry.extend(disabled.into_iter().map(|r| r.resource));
+    let mut unapproved = third_party_audience(resolved, client_id);
+    unapproved
+        .retain(|a| !policy.contains(a) || crate::oauth::held_audience(&registry, a).is_some());
+    if unapproved.is_empty() {
+        return true;
+    }
+    let sessions = match state.oauth.list_consent_sessions_by_subject(subject).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = ?e, client_id, "consent: listing consents failed; audience counts as not approved");
+            return false;
+        }
+    };
+    let approved: Vec<String> = sessions
+        .into_iter()
+        .filter(|s| {
+            s.remember == Some(true)
+                && s.consent_request
+                    .as_ref()
+                    .and_then(|r| r.client.as_ref()?.client_id.as_deref())
+                    == Some(client_id)
+        })
+        .flat_map(|s| s.grant_access_token_audience.unwrap_or_default())
+        .collect();
+    unapproved
+        .iter()
+        .all(|a| crate::oauth::held_audience(&approved, a).is_some())
+}
+
 /// One read of the client's Hydra `audience`, split by what a caller may do
 /// with it. The two are not interchangeable: only `policy` may grant, only
 /// `on_record` may dedup.
@@ -1260,6 +1342,33 @@ pub(super) fn with_prompt_login(request_url: &str, login_hint: Option<&str>) -> 
             qp.append_pair("login_hint", hint);
         }
     }
+    Some(url.into())
+}
+
+/// The original `/oauth2/auth` URL with `prompt=consent`, without `none` and `login`. `None` where
+/// a restart can't work (a request object, no `client_id`) or already happened.
+fn with_prompt_consent(request_url: &str) -> Option<String> {
+    let mut url = url::Url::parse(request_url).ok()?;
+    let mut prompts: Vec<String> = Vec::new();
+    let mut preserved: Vec<(String, String)> = Vec::new();
+    for (k, v) in url.query_pairs() {
+        match k.as_ref() {
+            "request" | "request_uri" => return None,
+            "prompt" => prompts.extend(v.split_whitespace().map(str::to_string)),
+            // The user has just signed in for this request, and 0 would ask for it again.
+            "max_age" if v == "0" => {}
+            _ => preserved.push((k.into_owned(), v.into_owned())),
+        }
+    }
+    if !preserved.iter().any(|(k, _)| k == "client_id") || prompts.iter().any(|p| p == "consent") {
+        return None;
+    }
+    prompts.retain(|p| p != "none" && p != "login");
+    prompts.push("consent".to_string());
+    url.query_pairs_mut()
+        .clear()
+        .extend_pairs(preserved)
+        .append_pair("prompt", &prompts.join(" "));
     Some(url.into())
 }
 
@@ -2073,7 +2182,7 @@ mod tests {
         ClientAudience, build_access_token_claims, build_id_token_claims, claim_keys_for_audience,
         extract_resource_url, intersect_requested_scope, project_group_slugs,
         resolve_claim_active_org, resolve_granted_audience, resource_params, subject_is_signed_in,
-        with_prompt_login,
+        with_prompt_consent, with_prompt_login,
     };
     use crate::backend::identity::Identity;
 
@@ -2800,6 +2909,63 @@ mod tests {
     #[test]
     fn with_prompt_login_unparseable_returns_none() {
         assert_eq!(with_prompt_login("not a url", None), None);
+    }
+
+    #[test]
+    fn with_prompt_consent_replaces_none_and_login_and_keeps_the_rest() {
+        for (query, want) in [
+            ("client_id=x", "consent"),
+            ("client_id=x&prompt=none", "consent"),
+            ("client_id=x&prompt=login", "consent"),
+            (
+                "client_id=x&prompt=login+select_account",
+                "select_account consent",
+            ),
+        ] {
+            let out = with_prompt_consent(&format!("https://h/oauth2/auth?{query}")).unwrap();
+            assert_eq!(
+                query_value(&out, "prompt").as_deref(),
+                Some(want),
+                "{query}"
+            );
+        }
+
+        let out = with_prompt_consent(
+            "https://h/oauth2/auth?client_id=x&state=a%26b&login_hint=u%40x.test\
+             &resource=https%3A%2F%2Fa.example&resource=https%3A%2F%2Fb.example&max_age=60",
+        )
+        .unwrap();
+        assert!(out.starts_with("https://h/oauth2/auth?"), "{out}");
+        for (key, want) in [
+            ("state", "a&b"),
+            ("login_hint", "u@x.test"),
+            ("max_age", "60"),
+        ] {
+            assert_eq!(query_value(&out, key).as_deref(), Some(want), "{out}");
+        }
+        assert_eq!(
+            super::resource_params(&out),
+            ["https://a.example", "https://b.example"]
+        );
+
+        let out = with_prompt_consent("https://h/oauth2/auth?client_id=x&max_age=0").unwrap();
+        assert_eq!(query_value(&out, "max_age"), None, "{out}");
+    }
+
+    #[test]
+    fn with_prompt_consent_refuses_a_url_it_cannot_restart() {
+        for url in [
+            "",
+            "not a url",
+            "https://h/oauth2/auth",
+            "https://h/oauth2/auth?state=s",
+            "https://h/oauth2/auth?client_id=x&request=a.b.c",
+            "https://h/oauth2/auth?client_id=x&request_uri=https%3A%2F%2Fa.example%2Fr",
+            "https://h/oauth2/auth?client_id=x&prompt=consent",
+            "https://h/oauth2/auth?client_id=x&prompt=login+consent",
+        ] {
+            assert_eq!(with_prompt_consent(url), None, "{url}");
+        }
     }
 
     #[test]
@@ -3908,5 +4074,432 @@ mod switch_account_tests {
             to.starts_with("https://hydra.example.com/oauth2/auth?") && to.contains("prompt=login"),
             "{to}"
         );
+    }
+}
+
+#[cfg(all(test, feature = "oauth-ory"))]
+mod audience_approval_tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::{Query, State};
+    use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+    use axum::response::IntoResponse;
+    use serde_json::{Value, json};
+
+    use super::{OAuthConsentQuery, oauth_consent};
+    use crate::extractors::{Csrf, OptionalSession};
+    use crate::oauth_client_metadata::{self, source};
+    use crate::state::AppState;
+
+    const AUTH: &str = "https://hydra.example.com/oauth2/auth";
+    const MCP: &str = "https://mcp.example.com/mcp";
+    const MCP_QUERY: &str = "client_id=c&state=s&resource=https%3A%2F%2Fmcp.example.com%2Fmcp";
+    const CONSENTS: &str = "GET /admin/oauth2/auth/sessions/consent";
+
+    /// What Hydra lists as the consent sessions of `bob`.
+    enum Listing {
+        Pages(Vec<Value>),
+        /// Every page links to a next one.
+        Endless(Value),
+        Broken,
+    }
+
+    /// An authorize request of `bob` whose consent Hydra reports as skipped.
+    struct Case {
+        query: &'static str,
+        skip_consent: bool,
+        source: &'static str,
+        /// The `audience` on the client's Hydra record.
+        record: &'static [&'static str],
+        registry: &'static [&'static str],
+        registry_enabled: bool,
+        listing: Listing,
+    }
+
+    impl Default for Case {
+        fn default() -> Self {
+            Self {
+                query: MCP_QUERY,
+                skip_consent: false,
+                source: source::ADMIN,
+                record: &[MCP],
+                registry: &[MCP],
+                registry_enabled: true,
+                listing: Listing::Pages(vec![json!([])]),
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        Granted,
+        Restarted(String),
+        Page,
+        Rejected(String),
+    }
+
+    fn consent_session(client_id: &str, audience: &[&str], remember: bool) -> Value {
+        json!({
+            "consent_request": { "client": { "client_id": client_id } },
+            "grant_access_token_audience": audience,
+            "remember": remember,
+        })
+    }
+
+    fn listed(sessions: &[Value]) -> Listing {
+        Listing::Pages(vec![json!(sessions)])
+    }
+
+    fn param(url: &str, key: &str) -> Option<String> {
+        let url = url::Url::parse(url).unwrap();
+        url.query_pairs()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.into_owned())
+    }
+
+    /// `GET /oauth/consent` as `bob`, and every call Hydra's admin API got.
+    async fn run(case: Case) -> (Outcome, Vec<String>) {
+        let request_url = format!("{AUTH}?{}", case.query);
+        let requested: Vec<String> = param(&request_url, "audience").into_iter().collect();
+        let client = json!({
+            "client_id": "c",
+            "audience": case.record,
+            "skip_consent": case.skip_consent,
+        });
+        let consent = json!({
+            "subject": "bob",
+            "skip": true,
+            "request_url": request_url,
+            "requested_scope": ["openid"],
+            "requested_access_token_audience": requested,
+            "client": client,
+        });
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let rejected = Arc::new(Mutex::new(None));
+        let (seen, refused) = (calls.clone(), rejected.clone());
+        let listing = Arc::new(case.listing);
+        let app = axum::Router::new().fallback(
+            move |method: Method, uri: Uri, body: axum::body::Bytes| {
+                let call = format!("{method} {}", uri.path());
+                seen.lock().unwrap().push(call.clone());
+                let next = |n: usize| {
+                    let link = format!("<{}?page_token={n}>; rel=\"next\"", uri.path());
+                    [(header::LINK, link)]
+                };
+                let resp = match call.as_str() {
+                    "GET /admin/oauth2/auth/requests/consent" => {
+                        axum::Json(consent.clone()).into_response()
+                    }
+                    "GET /admin/clients/c" | "PATCH /admin/clients/c" => {
+                        axum::Json(client.clone()).into_response()
+                    }
+                    CONSENTS => match &*listing {
+                        Listing::Broken => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                        Listing::Endless(page) => {
+                            (next(1), axum::Json(page.clone())).into_response()
+                        }
+                        Listing::Pages(pages) => {
+                            let at = param(&format!("http://h{uri}"), "page_token")
+                                .map_or(0, |t| t.parse::<usize>().unwrap());
+                            let page = axum::Json(pages[at].clone());
+                            if at + 1 < pages.len() {
+                                (next(at + 1), page).into_response()
+                            } else {
+                                page.into_response()
+                            }
+                        }
+                    },
+                    "PUT /admin/oauth2/auth/requests/consent/accept" => {
+                        axum::Json(json!({"redirect_to": "https://app.example/cb"})).into_response()
+                    }
+                    "PUT /admin/oauth2/auth/requests/consent/reject" => {
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        *refused.lock().unwrap() = body["error"].as_str().map(str::to_string);
+                        axum::Json(json!({"redirect_to": "https://app.example/cb"})).into_response()
+                    }
+                    other => panic!("unexpected call {other}"),
+                };
+                async move { resp }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.hydra.admin_url = base;
+        // Refused at once, so the identity lookup does not wait on DNS.
+        #[cfg(feature = "identity-ory")]
+        {
+            cfg.kratos.public_url = "http://127.0.0.1:1".to_string();
+            cfg.kratos.admin_url = "http://127.0.0.1:1".to_string();
+        }
+        let db = crate::db::test_pool().await;
+        let now = chrono::Utc::now();
+        oauth_client_metadata::insert_form_created(
+            &db,
+            "c",
+            "op@example.com",
+            crate::orgs::DEFAULT_ORG_ID,
+            None,
+            case.source,
+            now,
+        )
+        .await
+        .unwrap();
+        for resource in case.registry {
+            crate::resource_registry::insert(
+                &db,
+                crate::resource_registry::NewResource {
+                    resource: (*resource).to_string(),
+                    display_name: "MCP".to_string(),
+                    org_id: crate::orgs::DEFAULT_ORG_ID.to_string(),
+                    created_by: "op@example.com".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        for row in crate::resource_registry::list_all(&db).await.unwrap() {
+            crate::resource_registry::set_enabled(&db, row.id, case.registry_enabled)
+                .await
+                .unwrap();
+        }
+        let secrets = crate::secrets::Secrets::single(&[0x42; 32]);
+        let identity = crate::backend::build_identity(&cfg, &db, &secrets);
+        let state = AppState::for_test(cfg, db, identity, &[0x42; 32]);
+
+        let resp = oauth_consent(
+            State(state),
+            Query(OAuthConsentQuery {
+                consent_challenge: "ch".to_string(),
+            }),
+            Uri::from_static("/oauth/consent"),
+            HeaderMap::new(),
+            Csrf("t".to_string()),
+            OptionalSession::Ok {
+                session: Box::default(),
+                identity_id: "bob".to_string(),
+                email: "bob@example.com".to_string(),
+            },
+            crate::audit::AuditCtx::default(),
+        )
+        .await;
+        let location = resp
+            .headers()
+            .get(header::LOCATION)
+            .map(|l| l.to_str().unwrap().to_string());
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        let calls = calls.lock().unwrap().clone();
+        let rejected = rejected.lock().unwrap().clone();
+        let accepted = calls.iter().any(|c| c.ends_with("/consent/accept"));
+        let outcome = match (rejected, location) {
+            _ if accepted => Outcome::Granted,
+            (Some(error), _) => Outcome::Rejected(error),
+            (_, Some(to)) => Outcome::Restarted(to),
+            _ if body.contains(r#"name="consent_challenge""#) => Outcome::Page,
+            _ => panic!("{body}"),
+        };
+        (outcome, calls)
+    }
+
+    async fn assert_restarts(what: &str, case: Case) {
+        let (outcome, _) = run(case).await;
+        let Outcome::Restarted(to) = outcome else {
+            panic!("{what}: {outcome:?}");
+        };
+        assert!(to.starts_with(&format!("{AUTH}?")), "{what}: {to}");
+        for (key, want) in [("prompt", "consent"), ("state", "s"), ("resource", MCP)] {
+            assert_eq!(param(&to, key).as_deref(), Some(want), "{what}: {to}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_audience_this_user_never_approved_restarts_with_prompt_consent() {
+        // On the client's record since another user's consent.
+        assert_restarts(
+            "remembered without it",
+            Case {
+                listing: listed(&[consent_session("c", &[], true)]),
+                ..Case::default()
+            },
+        )
+        .await;
+        assert_restarts(
+            "a disabled resource another user's consent put on the client",
+            Case {
+                registry_enabled: false,
+                ..Case::default()
+            },
+        )
+        .await;
+        assert_restarts(
+            "org-vouched",
+            Case {
+                source: source::ORG,
+                ..Case::default()
+            },
+        )
+        .await;
+        assert_restarts(
+            "org-vouched with skip_consent",
+            Case {
+                source: source::ORG,
+                skip_consent: true,
+                ..Case::default()
+            },
+        )
+        .await;
+        assert_restarts(
+            "approved but not remembered",
+            Case {
+                listing: listed(&[consent_session("c", &[MCP], false)]),
+                ..Case::default()
+            },
+        )
+        .await;
+        assert_restarts(
+            "approved for another client",
+            Case {
+                listing: listed(&[consent_session("other", &[MCP], true)]),
+                ..Case::default()
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_truncated_listing_approves_nothing() {
+        assert_restarts(
+            "failed",
+            Case {
+                listing: Listing::Broken,
+                ..Case::default()
+            },
+        )
+        .await;
+        assert_restarts(
+            "truncated",
+            Case {
+                listing: Listing::Endless(json!([consent_session("c", &[], true)])),
+                ..Case::default()
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_approved_audience_is_granted_silently() {
+        for (what, sessions) in [
+            ("one consent", vec![consent_session("c", &[MCP], true)]),
+            (
+                "an older consent",
+                vec![
+                    consent_session("c", &[], true),
+                    consent_session("c", &["https://other.example.com", MCP], true),
+                ],
+            ),
+        ] {
+            let case = Case {
+                listing: listed(&sessions),
+                ..Case::default()
+            };
+            assert_eq!(run(case).await.0, Outcome::Granted, "{what}");
+        }
+
+        let trailing_slash = Case {
+            query: "client_id=c&resource=https%3A%2F%2Fmcp.example.com%2Fmcp%2F",
+            listing: listed(&[consent_session("c", &[MCP], true)]),
+            ..Case::default()
+        };
+        assert_eq!(run(trailing_slash).await.0, Outcome::Granted);
+
+        let second_page = Case {
+            listing: Listing::Pages(vec![
+                json!([consent_session("other", &[], true)]),
+                json!([consent_session("c", &[MCP], true)]),
+            ]),
+            ..Case::default()
+        };
+        assert_eq!(run(second_page).await.0, Outcome::Granted);
+    }
+
+    #[tokio::test]
+    async fn the_operators_word_or_no_audience_needs_no_listing() {
+        for (what, case) in [
+            (
+                "skip_consent",
+                Case {
+                    skip_consent: true,
+                    ..Case::default()
+                },
+            ),
+            (
+                "an audience the operator wrote",
+                Case {
+                    query: "client_id=c&audience=stackpit-web",
+                    record: &["stackpit-web", MCP],
+                    ..Case::default()
+                },
+            ),
+            (
+                "the client's own id",
+                Case {
+                    query: "client_id=c&audience=c",
+                    record: &["c"],
+                    ..Case::default()
+                },
+            ),
+            (
+                "none requested",
+                Case {
+                    query: "client_id=c",
+                    ..Case::default()
+                },
+            ),
+            (
+                "an audience consent drops",
+                Case {
+                    record: &[],
+                    registry: &[],
+                    ..Case::default()
+                },
+            ),
+        ] {
+            let (outcome, calls) = run(case).await;
+            assert_eq!(outcome, Outcome::Granted, "{what}");
+            assert!(!calls.iter().any(|c| c == CONSENTS), "{what}: {calls:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unapproved_audience_under_prompt_none_is_consent_required() {
+        let case = Case {
+            query: "client_id=c&prompt=none&resource=https%3A%2F%2Fmcp.example.com%2Fmcp",
+            ..Case::default()
+        };
+        assert_eq!(
+            run(case).await.0,
+            Outcome::Rejected("consent_required".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unapproved_audience_shows_the_page_where_no_restart_works() {
+        for query in [
+            "client_id=c&request=a.b.c&resource=https%3A%2F%2Fmcp.example.com%2Fmcp",
+            "client_id=c&request_uri=x&resource=https%3A%2F%2Fmcp.example.com%2Fmcp",
+            "resource=https%3A%2F%2Fmcp.example.com%2Fmcp",
+            "client_id=c&prompt=consent&resource=https%3A%2F%2Fmcp.example.com%2Fmcp",
+        ] {
+            let case = Case {
+                query,
+                ..Case::default()
+            };
+            assert_eq!(run(case).await.0, Outcome::Page, "{query}");
+        }
     }
 }

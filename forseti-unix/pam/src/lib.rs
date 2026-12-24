@@ -6,12 +6,13 @@
 //! it never sees OAuth tokens — the daemon returns `pending | success | denied`.
 //!
 //! Lockout-safety is paramount (this loads into pre-auth sshd):
+//! - a name in `/etc/passwd` → `PAM_IGNORE` in the auth and the account phase,
+//!   before the daemon is asked, so an outage never reaches local accounts.
 //! - non-interactive callers (no tty) → `PAM_IGNORE`, never start a device flow.
 //! - non-Forseti users → daemon says `Unknown` → `PAM_IGNORE` → falls to `pam_unix`.
 //! - daemon unreachable (auth) → `PAM_AUTHINFO_UNAVAIL` → falls to the next module.
-//! - daemon unreachable (account) → fail closed: local accounts get `PAM_IGNORE`
-//!   (pam_unix handles them), NSS-only users get `PAM_AUTHINFO_UNAVAIL` so the
-//!   control map's `authinfo_unavail=die` denies the login.
+//! - daemon unreachable (account) → `PAM_AUTHINFO_UNAVAIL` → the control map's
+//!   `authinfo_unavail=die` denies the login.
 //! - the poll loop is wall-clock + attempt bounded (< sshd `LoginGraceTime`).
 //! - the conversation always shows state and always has a cancel point.
 //!
@@ -32,9 +33,7 @@ use std::time::{Duration, Instant};
 
 use forseti_unix_proto::{PamRequest, PamResponse};
 
-use crate::core::{
-    Conversation, Daemon, decide_account_unreachable, has_local_shadow_entry, map_account_response,
-};
+use crate::core::{AUTH_CALL_TIMEOUT, Conversation, Daemon, is_local_name, map_account_response};
 use crate::pam::constants::{PamFlag, PamMessageStyle, PamResultCode};
 use crate::pam::conv::PamConv;
 use crate::pam::module::{PamHandle, PamHooks};
@@ -44,10 +43,13 @@ use crate::pam::module::{PamHandle, PamHooks};
 // their own socket and answer as the daemon.
 const SOCKET: &str = "/run/forseti/unixd.sock";
 
-/// Per-call socket timeout. Each request/response is a sub-ms local round-trip;
-/// the long inter-poll wait happens in `core::run_device_auth`, never here. Kept
-/// short so a wedged daemon can't pin the PAM stack.
-const CALL_TIMEOUT: Duration = Duration::from_secs(3);
+/// Above the daemon's `request_timeout_secs` (default 3), after which its cache answers.
+const ACCOUNT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A missing or unreadable file counts as not local.
+fn is_local_user(username: &str) -> bool {
+    std::fs::read("/etc/passwd").is_ok_and(|passwd| is_local_name(&passwd, username))
+}
 
 /// Real conversation seam over a `PamConv`.
 struct PamConvChannel<'a> {
@@ -62,12 +64,12 @@ impl Conversation for PamConvChannel<'_> {
 
 /// Real daemon seam over the blocking socket client (fail-soft `None`).
 struct SocketDaemon {
-    socket: String,
+    timeout: Duration,
 }
 
 impl Daemon for SocketDaemon {
     fn query(&self, req: &PamRequest) -> Option<PamResponse> {
-        forseti_unix_client::query_pam(&self.socket, req, CALL_TIMEOUT)
+        forseti_unix_client::query_pam(SOCKET, req, self.timeout)
     }
 }
 
@@ -79,6 +81,10 @@ impl PamHooks for PamForseti {
             Ok(u) => u,
             Err(e) => return e,
         };
+
+        if is_local_user(&username) {
+            return PamResultCode::PAM_IGNORE;
+        }
 
         // No-tty fast-fail (R8): never start a device flow for a non-interactive
         // caller. Treat a missing tty AND a tty lookup error as "no tty".
@@ -94,7 +100,7 @@ impl PamHooks for PamForseti {
 
         let channel = PamConvChannel { conv };
         let daemon = SocketDaemon {
-            socket: SOCKET.to_string(),
+            timeout: AUTH_CALL_TIMEOUT,
         };
 
         crate::core::run_device_auth(
@@ -113,17 +119,18 @@ impl PamHooks for PamForseti {
             Err(e) => return e,
         };
 
-        let daemon = SocketDaemon {
-            socket: SOCKET.to_string(),
-        };
-        match daemon.query(&PamRequest::AccountAllowed {
-            username: username.clone(),
-        }) {
-            Some(resp) => map_account_response(&resp),
-            // Daemon unreachable: fail closed for NSS-only users, but let local
-            // accounts through pam_unix so an outage can't lock out admins.
-            None => decide_account_unreachable(&username, has_local_shadow_entry),
+        if is_local_user(&username) {
+            return PamResultCode::PAM_IGNORE;
         }
+
+        let daemon = SocketDaemon {
+            timeout: ACCOUNT_CALL_TIMEOUT,
+        };
+        map_account_response(
+            daemon
+                .query(&PamRequest::AccountAllowed { username })
+                .as_ref(),
+        )
     }
 
     fn sm_setcred(_pamh: &PamHandle, _args: Vec<&CStr>, _flags: PamFlag) -> PamResultCode {

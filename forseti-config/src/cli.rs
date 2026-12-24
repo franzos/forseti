@@ -240,8 +240,6 @@ pub enum PruneCmd {
         #[arg(long)]
         cipher: bool,
     },
-    /// Drop all but the newest Hydra system secret
-    HydraSystem,
 }
 
 #[derive(Subcommand)]
@@ -418,5 +416,13 @@ mod tests {
                 && secret.client_secret_file.is_none()
                 && !secret.client_secret_stdin
         );
+    }
+
+    #[test]
+    fn prune_hydra_system_is_an_unknown_command() {
+        let Err(err) = Cli::try_parse_from(["forseti-config", "prune", "hydra-system"]) else {
+            panic!("accepted")
+        };
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
     }
 }

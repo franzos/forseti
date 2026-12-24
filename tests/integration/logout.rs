@@ -329,6 +329,96 @@ async fn a_stale_hint_in_another_users_browser_continues_without_signing_them_ou
     bob.cleanup().await;
 }
 
+/// Drops the browser's remembered login at the OAuth server, so its next authorize gets a new
+/// `sid` under the same Kratos session.
+fn forget_op_login(jar: &reqwest::cookie::Jar) {
+    let (url, path) = if is_native_oauth() {
+        (format!("{}/oauth2/auth", oauth_public()), "/oauth2")
+    } else {
+        (oauth_public().to_string(), "/")
+    };
+    let url: reqwest::Url = url.parse().expect("OAuth server URL");
+    let held = reqwest::cookie::CookieStore::cookies(jar, &url).expect("OAuth server cookies");
+    let names: Vec<&str> = held
+        .to_str()
+        .expect("ascii cookies")
+        .split("; ")
+        .filter_map(|c| c.split_once('=').map(|(name, _)| name))
+        .filter(|name| *name == "forseti_op" || name.contains("hydra_session"))
+        .collect();
+    assert!(!names.is_empty(), "no remembered login in {held:?}");
+    for name in names {
+        jar.add_cookie_str(&format!("{name}=; Path={path}; Max-Age=0"), &url);
+    }
+}
+
+/// Two apps signed in under two `sid`s in one browser both get their logout token when the user
+/// confirms a logout one of them started; another browser's session stays.
+#[tokio::test]
+async fn rp_initiated_logout_ends_every_sid_of_that_browser() {
+    assert!(
+        portal_reachable().await,
+        "portal not reachable at {PORTAL}: bring up the playground first"
+    );
+    let (sink_a, sink_b) = (
+        BackchannelSink::start().await,
+        BackchannelSink::start().await,
+    );
+    let user = register_test_user("rp-logout-sids").await;
+    mark_identity_verified(&user.identity_id).await;
+    let a = oauth_create_backchannel_client(&["openid"], &sink_a.url).await;
+    let b = oauth_create_backchannel_client(&["openid"], &sink_b.url).await;
+    let post_logout = "http://127.0.0.1:5555/logged-out";
+    oauth_set_client_post_logout_redirect_uris(&a.0, &[post_logout]).await;
+    let sid_of = |id_token: &str| {
+        decode_jwt_claims(id_token)["sid"]
+            .as_str()
+            .expect("sid claim")
+            .to_string()
+    };
+
+    let (client, manual_client, jar) = paired_clients();
+    password_login_aal1(&client, &user.email, &user.password).await;
+    let browser = RegisteredUser {
+        client,
+        manual_client,
+        identity_id: user.identity_id.clone(),
+        email: user.email.clone(),
+        password: user.password.clone(),
+    };
+    let sign_in = async |who: &RegisteredUser, rp: &(String, String, String)| {
+        let auth_url = oauth_auth_url(&rp.0, &rp.2, "openid", "");
+        id_token_of(who, (&rp.0, &rp.1, &rp.2), &auth_url).await
+    };
+    let hint = sign_in(&browser, &a).await;
+    forget_op_login(&jar);
+    let sid_b = sid_of(&sign_in(&browser, &b).await);
+    assert_ne!(sid_of(&hint), sid_b, "one browser, two OP sessions");
+    // The first browser, whose session must survive.
+    sign_in(&user, &b).await;
+
+    let (_, _, res) = confirm_logout(&browser, &hint, post_logout, "st4te").await;
+    assert!(res.status().is_success(), "status {}", res.status());
+    if !is_native_oauth() {
+        // Hydra notifies the clients of the request's own `sid` at its logout verifier.
+        let verifier = next_hop(res).await.expect("continue to Hydra");
+        browser
+            .manual_client
+            .get(verifier)
+            .send()
+            .await
+            .expect("GET Hydra's logout verifier");
+    }
+
+    assert_eq!(sink_a.sids_after(1, 10).await, [sid_of(&hint)]);
+    assert_eq!(sink_b.sids_after(1, 10).await, [sid_b]);
+    assert!(whoami_is_active(&user.client).await);
+
+    oauth_delete_client(&a.0).await;
+    oauth_delete_client(&b.0).await;
+    user.cleanup().await;
+}
+
 /// A second submit of the same logout form, after the first one ended the session, lands on
 /// `/signed-out`.
 #[cfg(feature = "oauth-native")]

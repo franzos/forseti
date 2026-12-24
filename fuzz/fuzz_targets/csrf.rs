@@ -10,6 +10,6 @@ fuzz_target!(|input: (&str, &[u8])| {
     let _ = url_origin(s);
     // No forged token verifies: a valid one needs the HMAC over `random`
     // under the derived key, which the fuzzer never sees.
-    assert!(!token_is_valid(&Secrets::single(SECRET), s) || s.len() > 64);
+    assert!(!token_is_valid(&Secrets::single(SECRET), s));
     let _ = token_is_valid(&Secrets::single(other_secret), s);
 });

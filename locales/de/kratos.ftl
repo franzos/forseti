@@ -31,6 +31,7 @@ kratos-1040005 = Ein Code wurde an die angegebene(n) Adresse(n) gesendet. Falls 
 kratos-1040006 = Registrierungscode senden
 kratos-1040007 = Mit Passkey registrieren
 kratos-1040008 = Zurück
+kratos-1040009 = Bitte wählen Sie aus, womit Sie sich anmelden möchten.
 
 # --- Einstellungen (1050xxx) ---
 kratos-1050001 = Ihre Änderungen wurden gespeichert!
@@ -114,3 +115,4 @@ kratos-9000001 = Gerade gibt es zu viele Anmeldeversuche. Bitte versuchen Sie es
 kratos-9000002 = Die Anmeldung über den Anbieter hat nicht funktioniert. Bitte versuchen Sie es erneut.
 kratos-9000003 = Diese Anmeldemethode ist nach zu vielen fehlgeschlagenen Versuchen deaktiviert. Stellen Sie Ihr Konto wieder her oder bitten Sie einen Administrator, Ihren zweiten Faktor zurückzusetzen.
 kratos-9000004 = Aktuelles Passwort
+kratos-9000005 = Sie haben sich über Ihre Organisation angemeldet. Melden Sie sich erneut mit Ihrem eigenen Passwort, Passkey oder Anbieter an, oder melden Sie sich ab und stellen Sie zuerst Ihr Konto wieder her.

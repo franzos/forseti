@@ -273,7 +273,7 @@ pub async fn new(
     admin: crate::extractors::RequireAdminScoped,
     csrf: Csrf,
 ) -> Response {
-    let ctx = admin.ctx;
+    let crate::extractors::RequireAdminScoped { ctx, scope } = admin;
     let chrome = ctx.chrome(&csrf);
 
     // App template takes precedence over a bare ?type=.
@@ -289,7 +289,7 @@ pub async fn new(
                     String::new(),
                 ))
             }
-            None => Redirect::to("/admin/clients/new").into_response(),
+            None => Redirect::to(&with_org("/admin/clients/new", &scope)).into_response(),
         };
     }
 
@@ -313,7 +313,7 @@ pub async fn new(
             }
             // Unknown slug bounces to the picker, so a stale link doesn't
             // land on a half-filled form.
-            None => Redirect::to("/admin/clients/new").into_response(),
+            None => Redirect::to(&with_org("/admin/clients/new", &scope)).into_response(),
         },
     }
 }
@@ -409,8 +409,8 @@ pub async fn create(
             // `verification = "unverified"`. The source records who vouched,
             // which is what the consent path reads for audience policy.
             // INSERT failure is logged but doesn't fail the create (Hydra
-            // already committed); the row is created lazily on first
-            // verify/unverify.
+            // already committed); a client without a row is untrusted until
+            // an operator verifies it, which creates the row.
             if !id.is_empty() {
                 let target_org = resolve_create_target_org(&state, &headers, &ctx, &scope).await;
                 let source = match scope {
@@ -434,7 +434,7 @@ pub async fn create(
                         error = ?e,
                         client_id = %id,
                         "admin: create_client succeeded but Forseti metadata INSERT failed — \
-                         client will render as verified (legacy fallback) until reconciled",
+                         client stays unverified until an operator verifies it",
                     );
                 }
             }

@@ -42,7 +42,7 @@ pub enum Cmd {
     DeleteIdentity {
         /// Kratos identity id
         id: String,
-        /// Skip the confirmation prompt (required when stdin is not a terminal)
+        /// Skip the confirmation prompt (required when stdin is not a terminal). An id that doesn't exist counts as deleted: exit 0 and an audit row
         #[arg(long)]
         yes: bool,
         /// Delete even if the identity is the only owner of an organization with other members, or its OAuth sessions could not all be ended

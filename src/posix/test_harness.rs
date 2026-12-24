@@ -58,7 +58,11 @@ impl ResolverHarness {
             &db,
             &crate::secrets::Secrets::single(COOKIE_SECRET),
         );
-        let state = AppState::for_test(cfg, db, identity, COOKIE_SECRET);
+        Self::with_state(AppState::for_test(cfg, db, identity, COOKIE_SECRET)).await
+    }
+
+    /// [`with_config`](Self::with_config) on an existing state.
+    pub(crate) async fn with_state(state: AppState) -> Self {
         crate::posix::db::insert_host(
             &state.db,
             HOST_ID,

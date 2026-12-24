@@ -249,6 +249,7 @@ pub(super) async fn overview_save(
     OrgSlug(slug): OrgSlug,
     sess: RequireSession,
     csrf: Csrf,
+    actx: AuditCtx,
     crate::page_chrome::ReqLocale(locale): crate::page_chrome::ReqLocale,
     CsrfForm(form): CsrfForm<OverviewForm>,
 ) -> Response {
@@ -306,6 +307,23 @@ pub(super) async fn overview_save(
         tracing::error!(error = ?e, "overview_save: update_branding failed");
         return (StatusCode::INTERNAL_SERVER_ERROR, "save failed").into_response();
     }
+    if new_name != target.org.name || new_slug != target.org.slug {
+        let _ = audit::log(
+            &state.db,
+            AuditEvent::new(action::ORG_RENAMED)
+                .actor_user(sess.identity_id.as_str(), sess.email.as_str())
+                .target(target_kind::ORG, org_id.clone())
+                .with_ctx(&actx)
+                .metadata(audit_metadata!(
+                    "org_id" => org_id.as_str(),
+                    "old_name" => target.org.name.as_str(),
+                    "new_name" => new_name,
+                    "old_slug" => target.org.slug.as_str(),
+                    "new_slug" => new_slug.as_str(),
+                )),
+        )
+        .await;
+    }
     // Named orgs land on the renamed slug; the Default route's slug is fixed.
     let redirect_to = match slug {
         Some(_) => format!("/settings/organizations/{new_slug}"),
@@ -352,23 +370,7 @@ pub(super) async fn access_mode_save(
     };
     let current = orgs::parse_access_mode(&target.org.access_mode);
     if requested != current {
-        let write = match requested {
-            orgs::AccessMode::External => {
-                match orgs::db::set_access_mode(&state.db, org_id, orgs::AccessMode::External).await
-                {
-                    Ok(()) => orgs::db::apply_external_defaults(&state.db, org_id).await,
-                    Err(e) => Err(e),
-                }
-            }
-            orgs::AccessMode::Internal => {
-                match orgs::db::set_access_mode(&state.db, org_id, orgs::AccessMode::Internal).await
-                {
-                    Ok(()) => orgs::db::set_public_login_enabled(&state.db, org_id, 0).await,
-                    Err(e) => Err(e),
-                }
-            }
-        };
-        if let Err(e) = write {
+        if let Err(e) = orgs::db::set_access_mode(&state.db, org_id, requested).await {
             tracing::error!(error = ?e, "access_mode_save: failed");
             return (StatusCode::INTERNAL_SERVER_ERROR, "save failed").into_response();
         }
@@ -475,5 +477,43 @@ mod tests {
             super::access_mode_change_action(AccessMode::Internal, AccessMode::Internal),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn a_rename_is_audited_once_and_a_plain_save_is_not() {
+        use crate::orgs::Role;
+        use crate::orgs::test_harness::{Actor, OrgHarness};
+        let h = OrgHarness::new().await;
+        orgs::create_org(h.db(), "acme-id", "acme", "Acme", None)
+            .await
+            .unwrap();
+        let owner = Actor::new("ident-owner", "owner@acme.test");
+        orgs::db::add_member_race_safe(h.db(), &owner.identity_id, "acme-id", Role::Owner)
+            .await
+            .unwrap();
+        for name in ["Acme", "Acme Labs"] {
+            let resp = h
+                .post_form(
+                    "/settings/organizations/acme",
+                    &owner,
+                    &[("name", name), ("slug", name)],
+                )
+                .await;
+            assert_eq!(
+                resp.status,
+                axum::http::StatusCode::SEE_OTHER,
+                "{}",
+                resp.body
+            );
+        }
+
+        let rows = h.audit("org.renamed").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].target_id.as_deref(), Some("acme-id"));
+        let meta: serde_json::Value = serde_json::from_str(&rows[0].metadata).unwrap();
+        assert_eq!(meta["old_name"], "Acme");
+        assert_eq!(meta["new_name"], "Acme Labs");
+        assert_eq!(meta["old_slug"], "acme");
+        assert_eq!(meta["new_slug"], "acme-labs");
     }
 }

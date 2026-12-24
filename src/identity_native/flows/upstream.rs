@@ -10,7 +10,7 @@ use subtle::ConstantTimeEq;
 use super::completion::{self, Blocking, Gate};
 use super::login::{INVALID_CREDENTIALS, NOT_VERIFIED, reauthenticated};
 use super::registration::{ACCOUNT_EXISTS, traits_of};
-use super::settings::{self, NO_STRATEGY as SETTINGS_NO_STRATEGY};
+use super::settings::{self, NO_STRATEGY as SETTINGS_NO_STRATEGY, SAML_ONLY};
 use super::verification::{INVALID_CODE, address_problem};
 use super::{
     Checked, Context, Dispatch, FINISHED, FlowRecord, LinkHint, PendingTraits, SAVE_ATTEMPTS,
@@ -417,6 +417,9 @@ async fn settings_start(backend: &NativeBackend, mut s: Submission<'_>) -> Resul
         return Ok(settings::refresh_required(&s.flow));
     }
     if let Some(provider) = link {
+        if session::saml_only(&session) {
+            return page(backend, s.flow, Some(SAML_ONLY), Vec::new()).await;
+        }
         if row.first_verified_at.is_none() {
             return page(backend, s.flow, Some(NOT_VERIFIED), Vec::new()).await;
         }
@@ -1124,6 +1127,8 @@ pub(in crate::identity_native) enum Landing {
 pub(in crate::identity_native) enum LinkRefusal {
     /// The session is not a sign-in, made after the cookie, of the identity holding the address.
     NotConfirmed,
+    /// SAML is all that vouches for the session.
+    SamlOnly,
     /// The provider account is linked to another identity.
     LinkedElsewhere,
     /// The identity links the provider under another subject.
@@ -1176,6 +1181,10 @@ impl NativeBackend {
         };
         if !first_factor_since(session, minted_at) {
             return refused(LinkRefusal::NotConfirmed, "stale_authentication");
+        }
+        let live = session::find_live(&self.db, &session.id).await?;
+        if live.is_some_and(|s| session::saml_only(&s)) {
+            return refused(LinkRefusal::SamlOnly, "saml_session");
         }
         let (identity_id, _) = session.principal();
         let row = store::row_by_id(&self.db, &identity_id).await?;
@@ -1421,6 +1430,9 @@ async fn settings_callback(
     // The window can lapse during the provider hop; a password change would be refused then too.
     if !settings::privileged(backend, &session) {
         return Ok(settings::refresh_required(&cb.flow));
+    }
+    if session::saml_only(&session) {
+        return page(backend, cb.flow, Some(SAML_ONLY), Vec::new()).await;
     }
     if row.first_verified_at.is_none() {
         return page(backend, cb.flow, Some(NOT_VERIFIED), Vec::new()).await;

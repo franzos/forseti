@@ -74,14 +74,17 @@ pub struct Requested {
     pub product: String,
     #[serde(default, rename = "isIdPFlow")]
     pub is_idp_flow: bool,
+    #[serde(default)]
+    pub idp_hint: Option<String>,
 }
 
 impl JacksonProfile {
-    /// Polis skips its token-endpoint tenant check for IdP-initiated codes.
+    /// Polis skips its token-endpoint tenant check for IdP-initiated codes, and an `idp_hint`,
+    /// which Forseti never sends, can pick another tenant's connection.
     pub fn belongs_to(&self, org_id: &str) -> bool {
-        self.requested
-            .as_ref()
-            .is_some_and(|r| r.tenant == org_id && r.product == PRODUCT && !r.is_idp_flow)
+        self.requested.as_ref().is_some_and(|r| {
+            r.tenant == org_id && r.product == PRODUCT && !r.is_idp_flow && r.idp_hint.is_none()
+        })
     }
 }
 
@@ -272,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn belongs_to_needs_the_org_the_product_and_an_sp_initiated_flow() {
+    fn belongs_to_needs_the_org_the_product_and_an_sp_initiated_flow_without_a_hint() {
         let with = |requested: Option<serde_json::Value>| {
             let mut v = serde_json::json!({ "id": "s1", "email": "a@acme.test" });
             if let Some(r) = requested {
@@ -306,6 +309,7 @@ mod tests {
             Some(serde_json::json!({ "tenant": "o2", "product": "forseti" })),
             Some(serde_json::json!({ "tenant": "o1", "product": "other" })),
             Some(serde_json::json!({ "tenant": "o1", "product": "forseti", "isIdPFlow": true })),
+            Some(serde_json::json!({ "tenant": "o1", "product": "forseti", "idp_hint": "c2" })),
         ] {
             assert!(!with(refused.clone()).belongs_to("o1"), "{refused:?}");
         }

@@ -54,9 +54,9 @@ dialog-reset-second-factors-body-native = This removes the identity's authentica
 dialog-reset-second-factors-body-kratos = This removes the identity's authenticator app, security keys and recovery codes. Passkeys stay. All of the identity's browser sessions are signed out. The user signs in without a second factor until they set up 2FA again.
 admin-identity-action-remove-password = Remove password
 dialog-remove-password-failed-title = Password removal failed
-dialog-remove-password-body-native = This removes the identity's password. Every browser session of the identity is signed out and the user gets an email about the change. When the password was the only sign-in method, the user sets a new one through account recovery.
-dialog-remove-password-body-kratos = This removes the identity's password. Every browser session of the identity is signed out. Kratos refuses when the password is the only sign-in method; the sessions are signed out either way.
-dialog-identity-disable-body = The identity will no longer be able to sign in. Its OAuth sign-in, app grants and Forseti browser sessions are revoked. Enabling it again restores none of them.
+dialog-remove-password-body-native = This removes the identity's password. Every browser session of the identity is signed out, its OAuth sign-in and app grants are revoked, and the user gets an email about the change. When the password was the only sign-in method, the user sets a new one through account recovery.
+dialog-remove-password-body-kratos = This removes the identity's password. Every browser session of the identity is signed out, and its OAuth sign-in and app grants are revoked. Kratos refuses when the password is the only sign-in method; the browser sessions are signed out either way.
+dialog-identity-disable-body = The identity will no longer be able to sign in. Its OAuth sign-in, app grants and Forseti browser sessions are revoked. If it has a Linux account, that account is disabled; an open SSH session stays open. Enabling the identity again restores none of this.
 admin-identity-section-traits = Traits
 admin-identity-section-addresses = Verifiable addresses
 admin-identity-addresses-empty = No verifiable addresses on this identity.
@@ -705,7 +705,10 @@ admin-saml-not-configured-part4 = .
 
 # Admin flash messages (shown as banner after a redirect)
 flash-identity-disabled = Identity disabled.
+flash-identity-disabled-linux = Identity disabled. Its Linux account is disabled too.
+flash-identity-disabled-linux-failed = Identity disabled. Its Linux account could not be disabled. Disable it under POSIX accounts.
 flash-identity-enabled = Identity enabled.
+flash-identity-enabled-linux = Identity enabled. Its Linux account stays disabled, because enabling it takes a seat. Enable it under POSIX accounts.
 flash-identity-second-factors-reset = 2FA reset.
 flash-identity-second-factors-none = This identity has no 2FA to reset.
 flash-identity-password-removed = Password removed.

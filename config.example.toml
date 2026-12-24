@@ -596,7 +596,10 @@ support_email = "support@example.com"
 
 # One-shot flash + secret-reveal TTLs (seconds). Both defaulted to 60s
 # — long enough for a slow-network redirect, short enough that an
-# admin who navigates away loses the reveal.
+# admin who navigates away loses the reveal. A code mailed by
+# /claim-email is accepted for 15 minutes whatever `reveal_ttl_seconds`
+# says. Unopened rows of both kinds are deleted at the larger of the two
+# ages, checked every minute.
 # [flash]
 # cookie_ttl_seconds = 60
 # reveal_ttl_seconds = 60

@@ -3,7 +3,7 @@
 use axum::{extract::State, response::Response};
 
 use crate::admin::with_org;
-use crate::admin::{AdminSection, ConfirmForm, ConfirmTemplate, render_admin_error};
+use crate::admin::{AdminSection, ConfirmForm, ConfirmTemplate, render_scoped_error};
 use crate::audit::{self, AuditCtx, AuditEvent, action, target_kind};
 use crate::audit_metadata;
 use crate::backend::OAuthBackend;
@@ -14,7 +14,7 @@ use crate::orgs::AdminScope;
 use crate::render::render;
 use crate::state::AppState;
 
-use crate::admin::clients::scope::RequireClientInScope;
+use crate::admin::clients::scope::{RequireClientInScope, is_named_org};
 
 /// `POST /admin/clients/{id}/verify` — admin vouches for the client. Writes
 /// the `oauth_client_metadata` row (lazy-creating for legacy clients). No
@@ -41,15 +41,21 @@ pub async fn verify(
 /// `GET /admin/clients/{id}/unverify` — interstitial confirm for the
 /// destructive side. Mirrors `delete_confirm` / `rotate_confirm`.
 pub async fn unverify_confirm(client_in_scope: RequireClientInScope, csrf: Csrf) -> Response {
-    let RequireClientInScope { id, ctx, .. } = client_in_scope;
+    let RequireClientInScope { id, ctx, scope } = client_in_scope;
     let chrome = ctx.chrome(&csrf);
     render(&ConfirmTemplate {
         chrome,
         admin_active: AdminSection::Clients,
         title: format!("Revoke verification for {id}?"),
         body: "End-users will see a caution banner on the consent screen for this client until it is verified again.".to_string(),
-        action_url: format!("/admin/clients/{}/unverify", crate::web::urlencode(&id)),
-        cancel_url: format!("/admin/clients/{}", crate::web::urlencode(&id)),
+        action_url: with_org(
+            &format!("/admin/clients/{}/unverify", crate::web::urlencode(&id)),
+            &scope,
+        ),
+        cancel_url: with_org(
+            &format!("/admin/clients/{}", crate::web::urlencode(&id)),
+            &scope,
+        ),
         submit_label: "Revoke verification".to_string(),
     })
 }
@@ -93,22 +99,51 @@ async fn set_verification(
     if matches!(scope, AdminScope::Org { .. }) {
         match oauth_client_metadata::get(&state.db, id).await {
             Ok(Some(row)) if row.source == oauth_client_metadata::source::CIMD => {
-                return render_admin_error(
+                return render_scoped_error(
                     state,
+                    scope,
                     "Verification unchanged",
                     "Only a Forseti operator can verify or unverify a CIMD client. Open it from /admin/clients without an organization.",
+                );
+            }
+            Ok(row)
+                if verify_now
+                    && is_named_org(scope)
+                    && row
+                        .as_ref()
+                        .is_none_or(|r| r.source != oauth_client_metadata::source::ORG) =>
+            {
+                return render_scoped_error(
+                    state,
+                    scope,
+                    "Verification unchanged",
+                    "Only a Forseti operator can verify this client. An organization can verify only the clients it created.",
                 );
             }
             Ok(_) => {}
             Err(e) => {
                 tracing::error!(error = ?e, id, "admin: verify source lookup failed");
-                return render_admin_error(
+                return render_scoped_error(
                     state,
+                    scope,
                     "Verification update failed",
                     &format!("Could not update client verification: {e}"),
                 );
             }
         }
+    }
+
+    // Its new row would read as operator-created, which the CIMD shim refuses for good.
+    if verify_now
+        && crate::oauth::cimd::client_id_is_cimd(Some(id), true)
+        && let Ok(None) = oauth_client_metadata::get(&state.db, id).await
+    {
+        return render_scoped_error(
+            state,
+            scope,
+            "Verification unchanged",
+            "This client's id is a URL, but no metadata document was ever recorded for it. Delete the client; it registers again when it is next used.",
+        );
     }
 
     // Best-effort client_name lookup for the audit row. Don't fail the
@@ -134,8 +169,9 @@ async fn set_verification(
             Ok(p) => p,
             Err(e) => {
                 tracing::error!(error = ?e, id, "admin: mark_verified failed");
-                return render_admin_error(
+                return render_scoped_error(
                     state,
+                    scope,
                     "Verification update failed",
                     &format!("Could not update client verification: {e}"),
                 );
@@ -147,8 +183,9 @@ async fn set_verification(
             Ok(p) => p,
             Err(e) => {
                 tracing::error!(error = ?e, id, "admin: mark_unverified failed");
-                return render_admin_error(
+                return render_scoped_error(
                     state,
+                    scope,
                     "Verification update failed",
                     &format!("Could not update client verification: {e}"),
                 );

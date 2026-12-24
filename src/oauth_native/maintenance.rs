@@ -149,23 +149,26 @@ pub(crate) async fn prune(
             oauth_refresh_tokens::table.filter(oauth_refresh_tokens::expires_at.le(&now_s)),
         )
         .execute(c)?;
-        let grants = diesel::delete(
-            oauth_consent_grants::table
-                .filter(
-                    oauth_consent_grants::remember
-                        .eq(0)
-                        .or(oauth_consent_grants::skipped.ne(0)),
-                )
-                .filter(oauth_consent_grants::handled_at.lt(&grace))
-                .filter(diesel::dsl::not(oauth_consent_grants::id.eq_any(
-                    oauth_refresh_tokens::table.select(oauth_refresh_tokens::grant_id),
-                )))
-                // Back-channel logout finds a session's clients through its grants.
-                .filter(diesel::dsl::not(oauth_consent_grants::session_id.eq_any(
-                    oauth_login_sessions::table.select(oauth_login_sessions::sid),
-                ))),
-        )
-        .execute(c)?;
+        let refreshable = diesel::dsl::exists(
+            oauth_refresh_tokens::table
+                .filter(oauth_refresh_tokens::grant_id.eq(oauth_consent_grants::id)),
+        );
+        // Back-channel logout finds a session's clients through its grants.
+        let in_session = diesel::dsl::exists(
+            oauth_login_sessions::table
+                .filter(oauth_login_sessions::sid.eq(oauth_consent_grants::session_id)),
+        );
+        let mut doomed: Vec<String> = oauth_consent_grants::table
+            .filter(
+                oauth_consent_grants::remember
+                    .eq(0)
+                    .or(oauth_consent_grants::skipped.ne(0)),
+            )
+            .filter(oauth_consent_grants::handled_at.lt(&grace))
+            .filter(diesel::dsl::not(refreshable))
+            .filter(diesel::dsl::not(in_session))
+            .select(oauth_consent_grants::id)
+            .load(c)?;
         let remembered = oauth_consent_grants::remember
             .eq(1)
             .and(oauth_consent_grants::skipped.eq(0));
@@ -186,18 +189,15 @@ pub(crate) async fn prune(
             .into_iter()
             .filter_map(|(subject, client, auto, newest)| Some(((subject, client, auto), newest?)))
             .collect();
-        let superseded: Vec<String> = oauth_consent_grants::table
+        let superseded = oauth_consent_grants::table
             .filter(remembered)
             .filter(oauth_consent_grants::handled_at.lt(&superseded_grace))
-            .filter(diesel::dsl::not(oauth_consent_grants::id.eq_any(
-                oauth_refresh_tokens::table.select(oauth_refresh_tokens::grant_id),
+            .filter(diesel::dsl::not(refreshable))
+            .filter(diesel::dsl::not(diesel::dsl::exists(
+                oauth_authorization_codes::table
+                    .filter(oauth_authorization_codes::grant_id.eq(oauth_consent_grants::id)),
             )))
-            .filter(diesel::dsl::not(oauth_consent_grants::id.eq_any(
-                oauth_authorization_codes::table.select(oauth_authorization_codes::grant_id),
-            )))
-            .filter(diesel::dsl::not(oauth_consent_grants::session_id.eq_any(
-                oauth_login_sessions::table.select(oauth_login_sessions::sid),
-            )))
+            .filter(diesel::dsl::not(in_session))
             .select((
                 oauth_consent_grants::id,
                 oauth_consent_grants::subject,
@@ -212,10 +212,10 @@ pub(crate) async fn prune(
                     .get(&(subject, client, auto))
                     .is_some_and(|newest| handled_at < *newest)
                     .then_some(id)
-            })
-            .collect();
-        let mut grants = grants;
-        for chunk in superseded.chunks(GRANT_DELETE_CHUNK) {
+            });
+        doomed.extend(superseded);
+        let mut grants = 0;
+        for chunk in doomed.chunks(GRANT_DELETE_CHUNK) {
             grants += diesel::delete(
                 oauth_consent_grants::table.filter(oauth_consent_grants::id.eq_any(chunk)),
             )
@@ -769,6 +769,91 @@ mod tests {
         prunes_superseded_grants_of(&db, &cid).await;
         let clients = format!("DELETE FROM oauth_clients WHERE client_id IN ('{cid}', '{cid}-d')");
         exec(&db, clients).await;
+        let session = format!("DELETE FROM oauth_login_sessions WHERE sid = '{cid}-s-live'");
+        exec(&db, session).await;
+    }
+
+    /// Seeds one-off and skipped grants of client `cid`, more than one delete chunk of them
+    /// prunable, and checks that exactly those `NOT IN` names go.
+    async fn prunes_one_off_grants_of(db: &DbPool, cid: &str) {
+        let now = Utc::now();
+        let t = |offset| at(now, offset);
+        let (old, young) = (t(-hours(25)), t(-hours(23)));
+        exec(
+            db,
+            format!(
+                "INSERT INTO oauth_clients (client_id, token_endpoint_auth_method, extra, \
+                 created_at, updated_at) VALUES ('{cid}', 'none', '{{}}', '{old}', '{old}')"
+            ),
+        )
+        .await;
+        let (gone, live) = (format!("{cid}-s-gone"), format!("{cid}-s-live"));
+        session(db, &live, &t(days(30))).await;
+        // By `i`: every kind of grant, under either session, old or young.
+        exec(
+            db,
+            format!(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 3999) \
+                 INSERT INTO oauth_consent_grants (id, client_id, subject, session_id, scope, \
+                 audience, id_token_claims, access_token_claims, remember, skipped, handled_at) \
+                 SELECT '{cid}-' || i, '{cid}', 'sub-' || i, \
+                 CASE WHEN i % 5 = 0 THEN '{live}' ELSE '{gone}' END, '[]', '[]', '{{}}', '{{}}', \
+                 i % 2, CASE WHEN i % 4 = 3 THEN 1 ELSE 0 END, \
+                 CASE WHEN i % 7 = 0 THEN '{young}' ELSE '{old}' END FROM n"
+            ),
+        )
+        .await;
+        let expiry = t(days(20));
+        exec(
+            db,
+            format!(
+                "INSERT INTO oauth_refresh_tokens (id, token_hash, family_id, grant_id, client_id, \
+                 subject, session_id, scope, audience, auth_time, amr, created_at, expires_at) \
+                 SELECT id || '-r', id || '-h', 'f', id, client_id, subject, session_id, '[]', \
+                 '[]', '{old}', '[]', '{old}', '{expiry}' FROM oauth_consent_grants \
+                 WHERE client_id = '{cid}' AND (id LIKE '%3' OR id LIKE '%6')"
+            ),
+        )
+        .await;
+        let ids_where = async |filter: &str| {
+            let sql = format!(
+                "id FROM oauth_consent_grants WHERE client_id = '{cid}' AND {filter} ORDER BY id"
+            );
+            let load = async {
+                Ok::<_, anyhow::Error>(db_interact!(db, |c| {
+                    diesel::select(diesel::dsl::sql::<Text>(&sql)).load::<String>(c)
+                })?)
+            };
+            load.await.unwrap()
+        };
+        let prunable = format!(
+            "(remember = 0 OR skipped <> 0) AND handled_at < '{}' \
+             AND id NOT IN (SELECT grant_id FROM oauth_refresh_tokens) \
+             AND session_id NOT IN (SELECT sid FROM oauth_login_sessions)",
+            t(-days(1))
+        );
+        let gone = ids_where(&prunable).await.len();
+        assert!(gone > 2 * GRANT_DELETE_CHUNK, "{gone}");
+        let kept = ids_where(&format!("NOT ({prunable})")).await;
+        assert_eq!(kept.len() + gone, 4000);
+        prune(db, now, days(30)).await.unwrap();
+        assert_eq!(ids_where("1 = 1").await, kept);
+    }
+
+    #[tokio::test]
+    async fn prunes_one_off_grants_in_chunks() {
+        let db = crate::db::test_pool().await;
+        prunes_one_off_grants_of(&db, "c").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    async fn prunes_one_off_grants_in_chunks_on_postgres() {
+        let db = crate::db::test_postgres_pool().await;
+        let cid = format!("test-{}", uuid::Uuid::new_v4());
+        prunes_one_off_grants_of(&db, &cid).await;
+        let client = format!("DELETE FROM oauth_clients WHERE client_id = '{cid}'");
+        exec(&db, client).await;
         let session = format!("DELETE FROM oauth_login_sessions WHERE sid = '{cid}-s-live'");
         exec(&db, session).await;
     }

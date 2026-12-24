@@ -110,7 +110,7 @@ pub(crate) async fn run() -> anyhow::Result<()> {
     let internal = internal_router(&state);
     // One Ctrl+C / SIGTERM fans out to the HTTP listeners and the webhook background tasks.
     let shutdown = CancellationToken::new();
-    let background = spawn_background(&state, &shutdown).await;
+    let background = spawn_background(&state, &shutdown);
     serve(&state, public, internal, shutdown, background).await
 }
 
@@ -230,7 +230,7 @@ async fn build_state(cfg: AppConfig, db: DbPool) -> anyhow::Result<AppState> {
         oauth,
         db,
         webhook_worker: webhook::WorkerHandle::new(),
-        signing_key,
+        signing_key: Arc::new(signing_key),
         license,
         cookie_secret,
         ip_salt,
@@ -247,14 +247,10 @@ async fn build_state(cfg: AppConfig, db: DbPool) -> anyhow::Result<AppState> {
 /// Every background task hands back its JoinHandle; [`serve`] awaits them after
 /// the listeners stop so an in-flight tick (a webhook drain in particular)
 /// finishes its bookkeeping instead of being dropped with the runtime.
-async fn spawn_background(
+fn spawn_background(
     state: &AppState,
     shutdown: &CancellationToken,
 ) -> Vec<tokio::task::JoinHandle<()>> {
-    // Reconcile PENDING rows stranded by a crash between writing the rows and the Kratos delete, then drain CONFIRMED rows.
-    if let Err(e) = webhook::reconcile_pending(&state.db, &state.identity).await {
-        tracing::warn!(error = %e, "webhook reconcile_pending failed at startup");
-    }
     let mut background: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     #[cfg(feature = "identity-native")]
     let hook_resolver = Some(state.identity.hook_resolver());
@@ -267,10 +263,11 @@ async fn spawn_background(
         &state.webhook_worker,
         shutdown.clone(),
     ));
-    // Periodic reconcile (every 60s, rows older than 5 minutes) so stuck PENDING rows don't wait for the next restart.
+    // Settles PENDING rows older than 5 minutes and prunes one-time secrets, at once and then every 60s.
     background.push(webhook::spawn_reconcile(
         state.db.clone(),
         state.identity.clone(),
+        state.cfg.flash.reveal_ttl_seconds,
         shutdown.clone(),
     ));
 
@@ -359,7 +356,9 @@ fn public_router(state: &AppState) -> anyhow::Result<Router> {
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::locale::persist_locale_middleware,
-        ));
+        ))
+        // Outermost, so a write and everything around it survives the request timeout.
+        .route_layer(axum::middleware::from_fn(crate::web::detached_writes));
 
     let public_app = Router::new()
         .merge(csrf_routes)
@@ -542,9 +541,14 @@ async fn serve(
     })
     .into_future();
 
-    tokio::try_join!(public_fut, internal_fut)?;
+    until_drained(
+        async { tokio::try_join!(public_fut, internal_fut).map(drop) },
+        &shutdown,
+        PUBLIC_REQUEST_TIMEOUT,
+    )
+    .await?;
 
-    // Both listeners drained their connections; wait out the back-channel logout deliveries they spawned.
+    // The listeners are done; wait out the back-channel logout deliveries they spawned.
     #[cfg(feature = "oauth-native")]
     state
         .oauth
@@ -570,6 +574,28 @@ async fn serve(
     }
 
     Ok(())
+}
+
+/// Runs `listeners` until they drained their connections, or until `grace` after the shutdown.
+async fn until_drained(
+    listeners: impl Future<Output = std::io::Result<()>>,
+    shutdown: &CancellationToken,
+    grace: Duration,
+) -> std::io::Result<()> {
+    let late = async {
+        shutdown.cancelled().await;
+        tokio::time::sleep(grace).await;
+    };
+    tokio::select! {
+        drained = listeners => drained,
+        () = late => {
+            tracing::warn!(
+                grace_secs = grace.as_secs(),
+                "connections still open after the shutdown grace period; going on without them"
+            );
+            Ok(())
+        }
+    }
 }
 
 /// Upper bound on the post-listener wait for background tasks. Covers one
@@ -1678,7 +1704,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod span_tests {
+pub(crate) mod span_tests {
     use super::PathOnlyMakeSpan;
     use std::sync::{Arc, Mutex};
     use tower_http::trace::MakeSpan;
@@ -1687,7 +1713,14 @@ mod span_tests {
     /// with no subscriber renders as `disabled` with no fields at all, which
     /// would make every "the secret isn't there" assertion pass vacuously.
     #[derive(Clone, Default)]
-    struct Capture(Arc<Mutex<Vec<u8>>>);
+    pub(crate) struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Capture {
+        pub(crate) fn text(&self) -> String {
+            let bytes = self.0.lock().expect("capture buffer").clone();
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+    }
 
     impl std::io::Write for Capture {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -1727,8 +1760,7 @@ mod span_tests {
             let _entered = span.enter();
             tracing::info!("handled");
         });
-        let bytes = capture.0.lock().expect("capture buffer").clone();
-        String::from_utf8_lossy(&bytes).into_owned()
+        capture.text()
     }
 
     /// The finding: request URIs were logged whole, so invite/claim/reveal
@@ -1838,5 +1870,69 @@ mod timeout_tests {
         let internal = &app[app.find("let internal_app").expect("internal_app")..];
         let block = &internal[..internal.find(".with_state(").expect("internal state")];
         assert!(!block.contains("request_timeout_layer"));
+    }
+
+    #[test]
+    fn the_csrf_routes_detach_their_writes_inside_the_timeout() {
+        let app = include_str!("app.rs");
+        let csrf = &app[app.find("let csrf_routes = csrf_routes\n").expect("csrf")..];
+        let layers = &csrf[..csrf.find("let public_app").expect("public app")];
+        let last = &layers[layers.rfind(".route_layer(").expect("layers")..];
+        assert!(last.contains("crate::web::detached_writes"), "{last}");
+        assert!(layers.contains("crate::locale::persist_locale_middleware"));
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use std::time::Duration;
+
+    use axum::{Router, routing::post};
+    use tokio::io::AsyncWriteExt as _;
+    use tokio_util::sync::CancellationToken;
+
+    use super::until_drained;
+
+    /// Shuts a listener down while a client holds back the rest of its body, then waits for it.
+    async fn drain_with_a_stalled_connection(grace: Duration) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let reached = shutdown.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |body: axum::body::Body| async move {
+                reached.cancel();
+                let _ = axum::body::to_bytes(body, 1024).await;
+            }),
+        );
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nhalf")
+            .await
+            .unwrap();
+        let served = axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+            .into_future();
+        until_drained(served, &shutdown, grace).await.unwrap();
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_connection_does_not_hold_the_shutdown() {
+        let drained = drain_with_a_stalled_connection(Duration::from_millis(50));
+        tokio::time::timeout(Duration::from_secs(5), drained)
+            .await
+            .expect("shutdown waits for the stalled connection");
+    }
+
+    #[tokio::test]
+    async fn an_open_connection_gets_the_whole_grace() {
+        let drained = drain_with_a_stalled_connection(Duration::from_secs(30));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), drained)
+                .await
+                .is_err()
+        );
     }
 }

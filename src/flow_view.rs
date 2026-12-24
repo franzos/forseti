@@ -329,16 +329,15 @@ fn trait_label_key(name: &str) -> Option<&'static str> {
 /// `label_id`. Also translates per-node messages recursively.
 pub(crate) fn translate_inputs(nodes: &mut [InputView], locale: &LanguageIdentifier) {
     for node in nodes {
-        if node.label_id > 0
+        // Schema-driven trait labels can't be reached by numeric id, so the name goes first.
+        if let Some(key) = trait_label_key(&node.name) {
+            node.label = Some(crate::i18n::lookup(locale, key));
+        } else if node.label_id > 0
             && let Some(label) = &node.label
         {
             let translated =
                 crate::i18n::translate_ory(locale, node.label_id, &node.label_context, label);
             node.label = Some(translated);
-        }
-        // Schema-driven trait labels can't be reached by numeric id; override by name.
-        if let Some(key) = trait_label_key(&node.name) {
-            node.label = Some(crate::i18n::lookup(locale, key));
         }
         translate_messages(&mut node.messages, locale);
     }
@@ -365,6 +364,51 @@ pub(crate) fn return_to_qs(return_to: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::span_tests::Capture;
+
+    // --- translate_inputs --------------------------------------------------
+
+    fn logged(f: impl FnOnce()) -> String {
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        capture.text()
+    }
+
+    #[test]
+    fn passthrough_ids_keep_their_text_without_a_warning() {
+        let de: LanguageIdentifier = "de".parse().unwrap();
+        let labelled = |name: &str, label_id: u64, label: &str| InputView {
+            name: name.into(),
+            label_id,
+            label: Some(label.into()),
+            ..Default::default()
+        };
+        let mut nodes = vec![
+            labelled("traits.name.first", 1070002, "First Name"),
+            labelled("traits.nickname", 1070002, "Nickname"),
+        ];
+        nodes[1].messages = vec![MessageView {
+            text: "Not this one.".into(),
+            severity: "error",
+            id: 4000001,
+            context: serde_json::Value::Null,
+        }];
+        // tracing caches a callsite first hit without a subscriber as off until the next one starts.
+        crate::i18n::translate_ory(&de, 9999999, &serde_json::Value::Null, "");
+        let log = logged(|| translate_inputs(&mut nodes, &de));
+        assert_eq!(nodes[0].label.as_deref(), Some("Vorname"));
+        assert_eq!(nodes[1].label.as_deref(), Some("Nickname"));
+        assert_eq!(nodes[1].messages[0].text, "Not this one.");
+        assert_eq!(log, "");
+
+        let mut unmapped = vec![labelled("other", 9999999, "Other")];
+        let log = logged(|| translate_inputs(&mut unmapped, &de));
+        assert!(log.contains("kratos_id=9999999"), "{log}");
+    }
 
     // --- mark_primary_submits ----------------------------------------------
 

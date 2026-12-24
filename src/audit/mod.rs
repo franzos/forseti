@@ -46,14 +46,15 @@
 //!
 //! `audit_events` rejects UPDATE / DELETE via a BEFORE trigger in both
 //! backends. The pruner is the only legitimate UPDATE/DELETE writer and
-//! goes through [`with_audit_purge`], which sets the backend-specific
+//! goes through [`prune_older_than`], which sets the backend-specific
 //! override inside the same transaction as the DELETE. A crash mid-prune
-//! rolls everything back atomically — no separate boot-time reset needed.
+//! rolls the open transaction back — no separate boot-time reset needed.
 
 #[cfg(feature = "identity-ory")]
 pub mod kratos_webhook;
 
 use std::convert::Infallible;
+use std::sync::Arc;
 #[cfg(feature = "identity-ory")]
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -199,6 +200,7 @@ pub mod action {
     pub const ORG_INVITE_CREATED: &str = "org.invite.created";
     pub const ORG_INVITE_ACCEPTED: &str = "org.invite.accepted";
     pub const ORG_INVITE_REVOKED: &str = "org.invite.revoked";
+    pub const ORG_RENAMED: &str = "org.renamed";
     pub const ORG_DELETED: &str = "org.deleted";
     pub const ORG_MEMBER_ADDED: &str = "org.member.added";
     pub const ORG_MEMBER_REMOVED: &str = "org.member.removed";
@@ -756,42 +758,25 @@ impl AuditRow {
 /// The Result is `#[must_use]` — a forgotten `let _` lights a warning.
 #[must_use = "audit::log returns Result; use `let _ = ...` to ignore or `?` to propagate"]
 pub async fn log(db: &DbPool, event: AuditEvent) -> anyhow::Result<()> {
-    let row = build_row(event)?;
-    // The deadpool `interact` closure is `'static` + `move`, so the insert
-    // moves `row` into the worker. Hand it back out of the closure paired
-    // with the insert result so the fallback can reuse the full row on error
-    // without an unconditional hot-path clone. A pool-acquire failure returns
-    // through the macro's `?` before the closure runs — that path has no row
-    // to recover.
-    //
-    // The inner async block makes pool/interact `?`s short-circuit *here*
-    // rather than past the caller — without it, a pool failure would skip
-    // both the warn line and the fallback.
-    let outcome: anyhow::Result<(NewAuditEvent, Result<(), diesel::result::Error>)> = async {
-        let pair = db_interact!(db, |conn| {
-            let res = diesel::insert_into(audit_events::table)
-                .values(&row)
+    // Shared, so the fallback still has the row when the pool or the insert fails.
+    let row = Arc::new(build_row(event)?);
+    let insert = row.clone();
+    // The block keeps the macro's `?` from skipping the fallback.
+    let outcome: anyhow::Result<()> = async {
+        db_interact!(db, |conn| {
+            diesel::insert_into(audit_events::table)
+                .values(&*insert)
                 .execute(conn)
-                .map(|_| ());
-            Ok::<_, diesel::result::Error>((row, res))
         })?;
-        Ok(pair)
+        Ok(())
     }
     .await;
-    match outcome {
-        Ok((_, Ok(()))) => Ok(()),
-        Ok((row, Err(e))) => {
-            AUDIT_WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
-            tracing::error!(error = ?e, action = %row.action, "audit log write failed");
-            emit_audit_fallback(&row);
-            Err(e.into())
-        }
-        Err(e) => {
-            AUDIT_WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
-            tracing::error!(error = ?e, "audit log write failed (pool/interact)");
-            Err(e)
-        }
+    if let Err(e) = &outcome {
+        AUDIT_WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
+        tracing::error!(error = ?e, action = %row.action, "audit log write failed");
+        emit_audit_fallback(&row);
     }
+    outcome
 }
 
 /// Persist `events` as one multi-row insert (all-or-nothing). Returns the
@@ -1143,6 +1128,9 @@ pub async fn query(db: &DbPool, filter: AuditFilter) -> anyhow::Result<(Vec<Audi
         let total: i64 = apply_filters!(a::audit_events.into_boxed(), &f)
             .count()
             .get_result(conn)?;
+        if total <= offset {
+            return Ok((Vec::new(), total));
+        }
 
         let rows: Vec<AuditRow> = apply_filters!(a::audit_events.into_boxed(), &f)
             .order((a::created_at.desc(), a::id.desc()))
@@ -1162,6 +1150,7 @@ pub async fn query(db: &DbPool, filter: AuditFilter) -> anyhow::Result<(Vec<Audi
 /// Delete rows older than `days`. Goes through the trigger-override
 /// machinery — the lock is set inside the same transaction as the DELETE,
 /// so a crash mid-prune rolls back atomically (no boot-time reset needed).
+/// On sqlite each chunk of [`SQLITE_PRUNE_CHUNK`] rows is such a transaction.
 ///
 /// Returns the number of rows deleted. The caller is expected to be the
 /// CLI subcommand or an operator-driven cron; this is **not** wired into
@@ -1174,7 +1163,25 @@ pub async fn prune_older_than(db: &DbPool, days: i64) -> anyhow::Result<usize> {
     }
 }
 
+/// Rows one sqlite transaction deletes; other writers wait for its write lock.
+const SQLITE_PRUNE_CHUNK: usize = 1000;
+
+/// Waiting writers poll for the lock up to 100 ms apart, so back-to-back chunks would starve them.
+const SQLITE_PRUNE_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
 async fn prune_sqlite(db: &DbPool, cutoff: String) -> anyhow::Result<usize> {
+    let mut deleted = 0;
+    loop {
+        let n = prune_sqlite_chunk(db, cutoff.clone()).await?;
+        deleted += n;
+        if n < SQLITE_PRUNE_CHUNK {
+            return Ok(deleted);
+        }
+        tokio::time::sleep(SQLITE_PRUNE_PAUSE).await;
+    }
+}
+
+async fn prune_sqlite_chunk(db: &DbPool, cutoff: String) -> anyhow::Result<usize> {
     let count = db_interact!(db, |conn| {
         // sqlite has no session-scoped settings, so we use a sentinel row
         // in `_forseti_meta`. INSERT OR REPLACE keeps the operation
@@ -1186,9 +1193,13 @@ async fn prune_sqlite(db: &DbPool, cutoff: String) -> anyhow::Result<usize> {
             )
             .execute(c)?;
 
-            use crate::schema::audit_events::dsl as a;
-            let n = diesel::delete(a::audit_events.filter(a::created_at.lt(cutoff.clone())))
-                .execute(c)?;
+            // diesel rejects a subquery on the table being deleted from.
+            let n = diesel::sql_query(format!(
+                "DELETE FROM audit_events WHERE id IN (SELECT id FROM audit_events \
+                 WHERE created_at < $1 ORDER BY created_at LIMIT {SQLITE_PRUNE_CHUNK})"
+            ))
+            .bind::<diesel::sql_types::Text, _>(&cutoff)
+            .execute(c)?;
 
             diesel::sql_query(
                 "INSERT OR REPLACE INTO _forseti_meta (key, value, created_at) \
@@ -1613,5 +1624,102 @@ mod action_prefix_tests {
             vec!["a".to_string(), "b".to_string()]
         );
         assert!(prefix(&db, "%").await.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::created_at_boundary_tests::insert_action_at;
+    use super::*;
+    use crate::orgs::db::test_pool;
+
+    async fn exec(db: &DbPool, sql: &str) -> anyhow::Result<usize> {
+        let sql = sql.to_string();
+        Ok(db_interact!(db, |c| { diesel::sql_query(sql).execute(c) })?)
+    }
+
+    async fn rows_left(db: &DbPool) -> i64 {
+        let (_, total) = query(db, AuditFilter::default()).await.unwrap();
+        total
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_prune_keeps_its_chunks_and_the_guard() {
+        let db = test_pool().await;
+        exec(
+            &db,
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500) \
+             INSERT INTO audit_events (id, created_at, actor_kind, action) \
+             SELECT 'old-' || i, '2020-01-01T00:00:00.' || printf('%06d', i) || '+00:00', \
+             'system', 'test.old' FROM n",
+        )
+        .await
+        .unwrap();
+        insert_action_at(&db, "new", Utc::now(), "test.new").await;
+        exec(
+            &db,
+            "CREATE TRIGGER interrupt BEFORE DELETE ON audit_events WHEN OLD.id = 'old-1400' \
+             BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+        )
+        .await
+        .unwrap();
+
+        let err = prune_older_than(&db, 90).await.unwrap_err();
+        assert!(format!("{err:#}").contains("interrupted"), "{err:#}");
+        assert_eq!(rows_left(&db).await, 501);
+        exec(&db, "DROP TRIGGER interrupt").await.unwrap();
+        let err = exec(&db, "DELETE FROM audit_events WHERE id = 'new'")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("append-only"), "{err:#}");
+
+        assert_eq!(prune_older_than(&db, 90).await.unwrap(), 500);
+        assert_eq!(rows_left(&db).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_page_past_the_end_is_empty_and_keeps_the_total() {
+        let db = test_pool().await;
+        insert_action_at(&db, "a", Utc::now(), "test.page").await;
+        let filter = AuditFilter {
+            limit: 50,
+            offset: 50,
+            ..Default::default()
+        };
+        let (rows, total) = query(&db, filter).await.unwrap();
+        assert_eq!((rows.len(), total), (0, 1));
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use crate::app::span_tests::Capture;
+
+    #[tokio::test]
+    async fn a_row_lost_to_a_closed_pool_is_logged() {
+        let db = crate::db::test_pool().await;
+        let DbPool::Sqlite(pool) = &db else {
+            panic!("a sqlite test pool");
+        };
+        pool.close();
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let event = AuditEvent::new(action::ADMIN_SESSION_REVOKED)
+            .target(target_kind::SESSION, "session-7".to_string());
+        assert!(log(&db, event).await.is_err());
+        drop(guard);
+
+        let logged = capture.text();
+        let line = logged
+            .lines()
+            .find(|l| l.contains("audit_fallback"))
+            .unwrap_or_else(|| panic!("no fallback line: {logged}"));
+        assert!(line.contains(action::ADMIN_SESSION_REVOKED), "{line}");
+        assert!(line.contains("session-7"), "{line}");
     }
 }

@@ -503,6 +503,75 @@ async fn a_hint_for_another_session_also_ends_the_browsers_session_once() {
     assert_eq!(sink_b.tokens().len(), 1);
 }
 
+/// Confirms the logout `challenge` as `alice`, signed in from browser `ks-1`.
+async fn confirm(state: &crate::state::AppState, challenge: &str) -> StatusCode {
+    use crate::backend::identity::{Identity, Session, WhoamiOutcome};
+    let app = axum::Router::new()
+        .route(
+            "/oauth/logout",
+            axum::routing::post(crate::oauth::logout::oauth_logout_submit),
+        )
+        .with_state(state.clone());
+    let session = Session {
+        id: "ks-1".to_string(),
+        active: Some(true),
+        identity: Some(Box::new(Identity {
+            id: "alice".to_string(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let cookie = format!("{}=csrf", crate::csrf::CSRF_COOKIE_NAME);
+    let mut req = Request::post("/oauth/logout")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::COOKIE, cookie)
+        .body(axum::body::Body::from(format!(
+            "_csrf=csrf&logout_challenge={challenge}"
+        )))
+        .unwrap();
+    req.extensions_mut()
+        .insert(crate::orgs::middleware::CachedWhoami(Arc::new(
+            WhoamiOutcome::Ok(Box::new(session)),
+        )));
+    app.oneshot(req).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn confirming_a_logout_ends_every_session_this_browser_signed_in() {
+    let (_, state) = token_app_with(|cfg| cfg.oauth.cimd.allow_private_targets = true).await;
+    let o = &state.oauth;
+    let (sink_a, sink_b) = (
+        Sink::start(Answer::Status(200)).await,
+        Sink::start(Answer::Status(200)).await,
+    );
+    register_with(o, "a", Some(&sink_a.url)).await;
+    register_with(o, "b", Some(&sink_b.url)).await;
+    let hinted = signed_in(o, "alice", &["a"]).await;
+    let same_browser = signed_in(o, "alice", &["b"]).await;
+    let other_browser = signed_in(o, "alice", &["a", "b"]).await;
+    recorded(o, &hinted).await;
+    recorded(o, &same_browser).await;
+    op_sessions::record(&o.db, &other_browser, "alice", "ks-2", 86_400)
+        .await
+        .unwrap();
+    let grants = grant_count(&o.db, "alice").await;
+
+    let hint = id_token(o, "a", "alice", &hinted, 3600);
+    let challenge = opened(o, &with_hint(&hint), Some(&hinted)).await;
+    assert_eq!(confirm(&state, &challenge).await, StatusCode::OK);
+
+    assert!(o.drain_deliveries(DELIVERY_DRAIN).await);
+    assert_eq!(announced(&sink_a), [hinted.as_str()]);
+    assert_eq!(announced(&sink_b), [same_browser.as_str()]);
+    assert!(
+        sessions::find(&o.db, &other_browser)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(grant_count(&o.db, "alice").await, grants);
+}
+
 #[tokio::test]
 async fn a_cookie_of_another_subject_is_neither_stored_nor_ended() {
     let o = hatched().await;
@@ -933,10 +1002,19 @@ async fn the_endpoint_answers_the_confirmation_page_or_the_error_page() {
         "id_token_hint={hint}&post_logout_redirect_uri={}",
         crate::web::urlencode("https://evil.example/")
     );
-    for uri in [
-        format!("{LOGOUT_PATH}?{unregistered}"),
-        format!("{LOGOUT_PATH}?id_token_hint=junk"),
-        format!("{LOGOUT_PATH}?state=a&state=b"),
+    for (uri, reason) in [
+        (
+            format!("{LOGOUT_PATH}?{unregistered}"),
+            "the post_logout_redirect_uri is not registered for the client.",
+        ),
+        (
+            format!("{LOGOUT_PATH}?id_token_hint=junk"),
+            "the id_token_hint is not an ID token of this server.",
+        ),
+        (
+            format!("{LOGOUT_PATH}?state=a&state=b"),
+            "a parameter was sent more than once.",
+        ),
     ] {
         let resp = send(
             Request::get(uri.as_str())
@@ -945,7 +1023,7 @@ async fn the_endpoint_answers_the_confirmation_page_or_the_error_page() {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{uri}");
-        assert_eq!(location(&resp), "/error", "{uri}");
+        assert_eq!(location(&resp), refusal_page(reason), "{uri}");
     }
 
     let with_cookie = |sid: &str| {
@@ -1020,8 +1098,14 @@ async fn no_hint_and_no_session_redirects_to_signed_out() {
         "post_logout_redirect_uri={}",
         crate::web::urlencode(POST_LOGOUT)
     );
-    assert_eq!(send(get(&unverified, None)).await, "/error");
-    assert_eq!(send(get("id_token_hint=junk", None)).await, "/error");
+    assert_eq!(
+        send(get(&unverified, None)).await,
+        refusal_page("a post_logout_redirect_uri needs an id_token_hint.")
+    );
+    assert_eq!(
+        send(get("id_token_hint=junk", None)).await,
+        refusal_page("the id_token_hint is not an ID token of this server.")
+    );
     assert_eq!(logout_rows(&o.db).await, 0);
 }
 
@@ -1060,19 +1144,34 @@ async fn an_oversized_request_or_state_lands_on_the_error_page_and_stores_nothin
         "id_token_hint={hint}&state={}",
         "s".repeat(MAX_STATE_BYTES + 1)
     );
-    for req in [
-        get(padded.clone()),
-        post(padded),
-        get(long_state.clone()),
-        post(long_state),
+    let too_large = "the request is too large.";
+    let state_too_long = "the state is too long.";
+    for (req, reason) in [
+        (get(padded.clone()), too_large),
+        (post(padded), too_large),
+        (get(long_state.clone()), state_too_long),
+        (post(long_state), state_too_long),
     ] {
-        assert_eq!(send(req).await, "/error");
+        assert_eq!(send(req).await, refusal_page(reason));
     }
     assert_eq!(logout_rows(&o.db).await, 0);
 
     let max_state = format!("id_token_hint={hint}&state={}", "s".repeat(MAX_STATE_BYTES));
-    assert_ne!(send(get(max_state)).await, "/error");
+    assert!(
+        send(get(max_state))
+            .await
+            .contains("/oauth/logout?logout_challenge=")
+    );
     assert_eq!(logout_rows(&o.db).await, 1);
+}
+
+/// `/error` naming why a logout request was refused.
+fn refusal_page(reason: &str) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("error", "invalid_request")
+        .append_pair("error_description", &format!("Sign-out failed: {reason}"))
+        .finish();
+    format!("/error?{query}")
 }
 
 async fn logout_rows(db: &DbPool) -> i64 {
@@ -1512,15 +1611,58 @@ async fn a_cli_deletion_delivers_before_the_drain_returns() {
     register_with(&o, "app", Some(&sink.url)).await;
     let sid = signed_in(&o, "alice", &["app"]).await;
     recorded(&o, &sid).await;
-    assert_eq!(
-        op_sessions::end_op_sessions_before_deletion(&o.db, &o, "alice").await,
-        op_sessions::SubjectEnd::Done
-    );
+    assert!(op_sessions::end_op_sessions_before_deletion(&o.db, &o, "alice", false).await);
     let started = Instant::now();
     assert!(o.drain_deliveries(DELIVERY_DRAIN).await);
     assert!(started.elapsed() >= Duration::from_millis(250));
     assert_eq!(sink.tokens().len(), 1);
     assert!(delivery_failures(&o.db).await.is_empty());
+}
+
+#[cfg(feature = "identity-native")]
+#[tokio::test]
+async fn removing_a_password_in_the_admin_sends_a_back_channel_logout() {
+    use crate::backend::IdentityBackend as _;
+    use crate::orgs::test_harness::{Actor, OrgHarness};
+    let mut cfg = AppConfig::test_fixture();
+    cfg.oauth.cimd.allow_private_targets = true;
+    cfg.admin.allowed_emails = vec!["admin@forseti.test".into()];
+    let h = OrgHarness::with_config(cfg).await;
+    let o = &h.state.oauth;
+    o.init().await.unwrap();
+    let id = h
+        .state
+        .identity
+        .admin_create_identity_verified("default", "pw@x.test", "Ann", "Lee")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    exec(
+        h.db(),
+        format!(
+            "INSERT INTO identity_credentials \
+             (id, identity_id, kind, config, version, created_at, updated_at) \
+             VALUES ('pw', '{id}', 'password', '{{}}', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        ),
+    )
+    .await;
+    let sink = Sink::start(Answer::Status(200)).await;
+    register_with(o, "app", Some(&sink.url)).await;
+    let sid = signed_in(o, &id, &["app"]).await;
+    op_sessions::record(h.db(), &sid, &id, "ks-1", 86_400)
+        .await
+        .unwrap();
+
+    let mut admin = Actor::new("ident-admin", "admin@forseti.test");
+    admin.aal2 = true;
+    let uri = format!("/admin/identities/{id}/remove-password");
+    let done = h.post_form(&uri, &admin, &[("confirm", "yes")]).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert!(o.drain_deliveries(DELIVERY_DRAIN).await);
+    assert_eq!(sink.tokens().len(), 1);
+    assert_eq!(grant_count(h.db(), &id).await, 0);
+    assert!(sessions::find(h.db(), &sid).await.unwrap().is_none());
 }
 
 #[tokio::test]

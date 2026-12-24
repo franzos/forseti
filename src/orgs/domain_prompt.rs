@@ -91,17 +91,21 @@ async fn domain_join_post(
         return (StatusCode::BAD_REQUEST, "org mismatch").into_response();
     }
     let drop_default = !state.cfg.admin.is_admin_actor(&email, session.addresses());
-    if let Err(e) = orgs::db::join_org_race_safe(
+    let joined = orgs::db::join_org_race_safe(
         &state.db,
         &identity_id,
         &proven.org.id,
         Role::Member,
         drop_default,
     )
-    .await
-    {
-        tracing::error!(error = ?e, org_id = %proven.org.id, "domain_join_post: join_org_race_safe failed");
-        return (StatusCode::INTERNAL_SERVER_ERROR, "could not join").into_response();
+    .await;
+    match joined {
+        Ok(true) => {}
+        Ok(false) => return (StatusCode::NOT_FOUND, "not found").into_response(),
+        Err(e) => {
+            tracing::error!(error = ?e, org_id = %proven.org.id, "domain_join_post: join_org_race_safe failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "could not join").into_response();
+        }
     }
     let _ = audit::log(
         &state.db,
@@ -266,5 +270,21 @@ mod tests {
             Some(Role::Member)
         );
         assert_eq!(orgs::org_role(&db, "ident-1", DEFAULT_ORG_ID).await, None);
+    }
+
+    #[tokio::test]
+    async fn joining_a_deleted_org_is_a_404() {
+        use crate::orgs::test_harness::{Actor, OrgHarness};
+        let h = OrgHarness::new().await;
+        auto_join_org(h.db(), "acme-id", "acme", "acme.com").await;
+        let actor = Actor::new("ident-1", "u@acme.com");
+        h.lose_orgs_at_the_lock().await;
+
+        let resp = h
+            .post_form("/orgs/domain-join", &actor, &[("org", "acme")])
+            .await;
+        assert_eq!(resp.status, StatusCode::NOT_FOUND, "{}", resp.body);
+        assert_eq!(orgs::org_role(h.db(), "ident-1", "acme-id").await, None);
+        assert!(h.audit(action::ORG_MEMBER_ADDED).await.is_empty());
     }
 }

@@ -183,83 +183,22 @@ fn active_session_count(sessions: &[Session], now: chrono::DateTime<chrono::Utc>
         .count()
 }
 
-/// True when a second factor is enrolled. Kratos seeds `webauthn.identifiers`
-/// on every password identity (not enrolment), so test `config.credentials`.
-fn creds_indicate_second_factor(
-    creds: &std::collections::HashMap<String, crate::backend::identity::Credential>,
-) -> bool {
-    if creds.contains_key("totp") || creds.contains_key("lookup_secret") {
-        return true;
-    }
-    ["webauthn", "passkey"].iter().any(|k| {
-        creds
-            .get(*k)
-            .and_then(|c| c.config.as_ref())
-            .and_then(|cfg| cfg.get("credentials"))
-            .and_then(|v| v.as_array())
-            .map(|arr| !arr.is_empty())
-            .unwrap_or(false)
-    })
-}
-
 /// Whether a second factor is enrolled, and whether it lacks recovery codes: a
 /// device second factor (TOTP/WebAuthn) with no `lookup_secret` is the
-/// self-lockout trap. The backend's `has_second_factor` wins over the
-/// credential config shape when it gives one.
+/// self-lockout trap.
 pub(crate) fn second_factor_badges(identity: &crate::backend::identity::Identity) -> (bool, bool) {
-    let empty = std::collections::HashMap::new();
-    let creds = identity.credentials.as_ref().unwrap_or(&empty);
-    let two_factor = identity
-        .has_second_factor
-        .unwrap_or_else(|| creds_indicate_second_factor(creds));
-    (
-        two_factor,
-        two_factor && !creds.contains_key("lookup_secret"),
-    )
+    let two_factor = identity.has_second_factor == Some(true);
+    let has_codes = identity
+        .credentials
+        .as_ref()
+        .is_some_and(|creds| creds.contains_key("lookup_secret"));
+    (two_factor, two_factor && !has_codes)
 }
 
 #[cfg(test)]
 mod tests {
-    //! Locks the "2FA enabled" badge helper against the WebAuthn pre-stub
-    //! false-positive: Kratos seeds `credentials.webauthn.identifiers` with the
-    //! user's email on every password identity, so an `identifiers.is_empty()`
-    //! check flips the badge on for users who never enrolled.
-    use super::{active_session_count, creds_indicate_second_factor, second_factor_badges};
+    use super::{active_session_count, second_factor_badges};
     use crate::backend::identity::{Credential, Identity, Session};
-    use std::collections::HashMap;
-
-    fn empty_cred() -> Credential {
-        Credential::default()
-    }
-
-    fn identity(creds: HashMap<String, Credential>, has_second_factor: Option<bool>) -> Identity {
-        Identity {
-            credentials: Some(creds),
-            has_second_factor,
-            ..Default::default()
-        }
-    }
-
-    /// Pre-stub: `identifiers` seeded but `config` carries no `credentials`
-    /// array, so 2FA is off.
-    fn webauthn_pre_stub() -> Credential {
-        Credential {
-            identifiers: Some(vec!["user@example.com".to_string()]),
-            config: Some(serde_json::json!({ "user_handle": "abc=" })),
-            ..Default::default()
-        }
-    }
-
-    /// Attested credential: non-empty `config.credentials` array.
-    fn webauthn_enrolled() -> Credential {
-        Credential {
-            config: Some(serde_json::json!({
-                "user_handle": "abc=",
-                "credentials": [{ "id": "..." }],
-            })),
-            ..Default::default()
-        }
-    }
 
     #[test]
     fn active_count_skips_inactive_and_expired_sessions() {
@@ -283,87 +222,29 @@ mod tests {
     }
 
     #[test]
-    fn password_only_is_not_second_factor() {
-        let mut creds = HashMap::new();
-        creds.insert("password".to_string(), empty_cred());
-        assert!(!creds_indicate_second_factor(&creds));
-    }
-
-    #[test]
-    fn password_plus_webauthn_pre_stub_is_not_second_factor() {
-        let mut creds = HashMap::new();
-        creds.insert("password".to_string(), empty_cred());
-        creds.insert("webauthn".to_string(), webauthn_pre_stub());
-        assert!(
-            !creds_indicate_second_factor(&creds),
-            "webauthn pre-stub (config.user_handle only) must NOT count as 2FA"
-        );
-    }
-
-    #[test]
-    fn totp_enrolled_is_second_factor() {
-        let mut creds = HashMap::new();
-        creds.insert("password".to_string(), empty_cred());
-        creds.insert("totp".to_string(), empty_cred());
-        assert!(creds_indicate_second_factor(&creds));
-    }
-
-    #[test]
-    fn password_plus_lookup_secret_is_second_factor() {
-        let mut creds = HashMap::new();
-        creds.insert("password".to_string(), empty_cred());
-        creds.insert("lookup_secret".to_string(), empty_cred());
-        assert!(creds_indicate_second_factor(&creds));
-    }
-
-    #[test]
-    fn webauthn_with_attested_credentials_is_second_factor() {
-        let mut creds = HashMap::new();
-        creds.insert("password".to_string(), empty_cred());
-        creds.insert("webauthn".to_string(), webauthn_enrolled());
-        assert!(creds_indicate_second_factor(&creds));
-    }
-
-    #[test]
-    fn device_factor_without_lookup_needs_recovery_codes() {
-        let mut creds = HashMap::new();
-        creds.insert("totp".to_string(), empty_cred());
-        assert_eq!(second_factor_badges(&identity(creds, None)), (true, true));
-    }
-
-    #[test]
-    fn lookup_secret_present_clears_recovery_warning() {
-        let mut creds = HashMap::new();
-        creds.insert("totp".to_string(), empty_cred());
-        creds.insert("lookup_secret".to_string(), empty_cred());
-        assert_eq!(second_factor_badges(&identity(creds, None)), (true, false));
-    }
-
-    #[test]
-    fn no_second_factor_does_not_need_recovery_codes() {
-        let mut creds = HashMap::new();
-        creds.insert("password".to_string(), empty_cred());
-        assert_eq!(second_factor_badges(&identity(creds, None)), (false, false));
-    }
-
-    #[test]
-    fn the_backend_fact_wins_over_the_config_shape() {
-        let mut creds = HashMap::new();
-        creds.insert("password".to_string(), empty_cred());
-        creds.insert("webauthn".to_string(), empty_cred());
+    fn badges_follow_the_backend_and_ask_for_missing_recovery_codes() {
+        let badges = |has_second_factor, kinds: &[&str]| {
+            second_factor_badges(&Identity {
+                credentials: Some(
+                    kinds
+                        .iter()
+                        .map(|k| (k.to_string(), Credential::default()))
+                        .collect(),
+                ),
+                has_second_factor,
+                ..Default::default()
+            })
+        };
+        assert_eq!(badges(Some(true), &["totp"]), (true, true));
         assert_eq!(
-            second_factor_badges(&identity(creds.clone(), Some(true))),
-            (true, true)
-        );
-        creds.insert("lookup_secret".to_string(), empty_cred());
-        assert_eq!(
-            second_factor_badges(&identity(creds.clone(), Some(true))),
+            badges(Some(true), &["totp", "lookup_secret"]),
             (true, false)
         );
-        creds.insert("passkey".to_string(), webauthn_enrolled());
+        // Kratos seeds `webauthn` on every password identity.
         assert_eq!(
-            second_factor_badges(&identity(creds, Some(false))),
+            badges(Some(false), &["password", "webauthn"]),
             (false, false)
         );
+        assert_eq!(badges(None, &["totp"]), (false, false));
     }
 }

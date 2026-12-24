@@ -19,7 +19,6 @@ use crate::rate_limit;
 use crate::schema::{org_logos, organizations};
 use crate::state::AppState;
 
-#[allow(dead_code)]
 #[derive(Queryable, Selectable, Debug, Clone)]
 #[diesel(table_name = org_logos)]
 pub struct LogoRow {
@@ -57,6 +56,10 @@ pub async fn upsert(
     db_interact!(db, |conn| {
         conn.transaction::<_, diesel::result::Error, _>(|c| {
             use diesel::upsert::excluded;
+            // The org row first, the order `delete_org` locks in.
+            diesel::update(organizations::table.filter(organizations::id.eq(&org_id)))
+                .set(organizations::has_logo.eq(1))
+                .execute(c)?;
             diesel::insert_into(org_logos::table)
                 .values(NewLogo {
                     org_id: &org_id,
@@ -74,9 +77,6 @@ pub async fn upsert(
                     org_logos::updated_at.eq(excluded(org_logos::updated_at)),
                 ))
                 .execute(c)?;
-            diesel::update(organizations::table.filter(organizations::id.eq(&org_id)))
-                .set(organizations::has_logo.eq(1))
-                .execute(c)?;
             Ok(())
         })
     })?;
@@ -88,10 +88,10 @@ pub async fn delete(db: &DbPool, org_id: &str) -> anyhow::Result<()> {
     let org_id = org_id.to_string();
     db_interact!(db, |conn| {
         conn.transaction::<_, diesel::result::Error, _>(|c| {
-            diesel::delete(org_logos::table.filter(org_logos::org_id.eq(&org_id))).execute(c)?;
             diesel::update(organizations::table.filter(organizations::id.eq(&org_id)))
                 .set(organizations::has_logo.eq(0))
                 .execute(c)?;
+            diesel::delete(org_logos::table.filter(org_logos::org_id.eq(&org_id))).execute(c)?;
             Ok(())
         })
     })?;

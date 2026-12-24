@@ -6,6 +6,7 @@
 use axum::Router;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
+use axum::middleware::from_fn;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 
@@ -146,7 +147,8 @@ fn resource_claims_router(cfg: &crate::config::AppConfig) -> Router<AppState> {
 fn resource_claims_callback_router(cfg: &crate::config::AppConfig) -> Router<AppState> {
     let r = Router::new().route(
         "/settings/resource-claims/callback",
-        get(resource_claims::settings_resource_claims_callback),
+        get(resource_claims::settings_resource_claims_callback)
+            .layer(from_fn(crate::web::detached)),
     );
     crate::rate_limit::single_window(
         r,

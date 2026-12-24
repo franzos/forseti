@@ -13,12 +13,13 @@ use axum::{
 };
 use serde::Deserialize;
 
-use crate::admin::{AdminSection, render_admin_error};
+use crate::admin::{AdminSection, render_scoped_error, with_org};
 use crate::audit;
 use crate::backend::IdentityBackend;
 use crate::backend::OAuthBackend;
 use crate::extractors::{Csrf, RequireAdminScoped};
 use crate::format::humanise_timestamp;
+use crate::orgs::AdminScope;
 use crate::page_chrome::PageChrome;
 use crate::render::render;
 use crate::state::AppState;
@@ -182,8 +183,9 @@ pub async fn show(
         Ok(r) => r,
         Err(e) => {
             tracing::error!(error = ?e, "admin: audit query failed");
-            return render_admin_error(
+            return render_scoped_error(
                 &state,
+                &scope,
                 "Audit unavailable",
                 "We couldn't load audit events. Please try again in a moment.",
             );
@@ -192,7 +194,7 @@ pub async fn show(
 
     let rows: Vec<AuditRow> = raw_rows
         .into_iter()
-        .map(|r| project_summary_row(&ctx.locale, r))
+        .map(|r| project_summary_row(&ctx.locale, &scope, r))
         .collect();
 
     let has_prev = page > 1;
@@ -202,7 +204,7 @@ pub async fn show(
         &filter_action,
         &filter_severity,
         &filter_since,
-        scope.org_id(),
+        scope.slug(),
     );
     let prev_query = page_query_string(page - 1, &filters_qs);
     let next_query = page_query_string(page + 1, &filters_qs);
@@ -276,16 +278,18 @@ pub async fn show_one(
     let raw = match audit::find_by_id(&state.db, &event_id).await {
         Ok(Some(r)) => r,
         Ok(None) => {
-            return render_admin_error(
+            return render_scoped_error(
                 &state,
+                &scope,
                 "Not found",
                 "That audit event doesn't exist. It may have been pruned by `forseti audit-prune`.",
             );
         }
         Err(e) => {
             tracing::error!(error = ?e, event_id, "admin: audit find_by_id failed");
-            return render_admin_error(
+            return render_scoped_error(
                 &state,
+                &scope,
                 "Audit unavailable",
                 "We couldn't load that audit event. Please try again in a moment.",
             );
@@ -297,15 +301,16 @@ pub async fn show_one(
     if let Some(scope_org) = scope.org_id() {
         let row_org = raw.org_id.as_deref().unwrap_or("");
         if row_org != scope_org {
-            return render_admin_error(
+            return render_scoped_error(
                 &state,
+                &scope,
                 "Not found",
                 "That audit event doesn't exist. It may have been pruned by `forseti audit-prune`.",
             );
         }
     }
 
-    let row = project_detail_row(&state, &ctx.locale, raw).await;
+    let row = project_detail_row(&state, &ctx.locale, &scope, raw).await;
 
     let chrome = ctx.chrome(&csrf);
     render(&AuditShowTemplate {
@@ -317,11 +322,15 @@ pub async fn show_one(
 
 /// Project one DB row into the summary view-model. No external lookups: those
 /// would be O(N) Hydra/Kratos calls per page. The detail view resolves labels.
-fn project_summary_row(locale: &crate::locale::LanguageIdentifier, r: audit::AuditRow) -> AuditRow {
+fn project_summary_row(
+    locale: &crate::locale::LanguageIdentifier,
+    scope: &AdminScope,
+    r: audit::AuditRow,
+) -> AuditRow {
     let success = r.succeeded();
     let target_kind = r.target_kind.clone().unwrap_or_default();
     let target_id = r.target_id.clone().unwrap_or_default();
-    let target_link = target_admin_link(&target_kind, &target_id);
+    let target_link = target_admin_link(&target_kind, &target_id, scope);
     let target_id_short = short_id(&target_id);
     AuditRow {
         when_pretty: humanise_timestamp(locale, &r.created_at),
@@ -344,11 +353,12 @@ fn project_summary_row(locale: &crate::locale::LanguageIdentifier, r: audit::Aud
 async fn project_detail_row(
     state: &AppState,
     locale: &crate::locale::LanguageIdentifier,
+    scope: &AdminScope,
     r: audit::AuditRow,
 ) -> AuditDetail {
     let target_kind = r.target_kind.clone().unwrap_or_default();
     let target_id = r.target_id.clone().unwrap_or_default();
-    let target_link = target_admin_link(&target_kind, &target_id);
+    let target_link = target_admin_link(&target_kind, &target_id, scope);
 
     let (target_label, target_exists) = resolve_target_label(state, &target_kind, &target_id).await;
 
@@ -431,16 +441,20 @@ async fn resolve_target_label(
 }
 
 /// URL of the target's own admin detail page; empty when none exists.
-fn target_admin_link(target_kind: &str, target_id: &str) -> String {
+/// Identity pages are operator-only and take no scope.
+fn target_admin_link(target_kind: &str, target_id: &str, scope: &AdminScope) -> String {
     if target_id.is_empty() {
         return String::new();
     }
     match target_kind {
         audit::target_kind::IDENTITY => format!("/admin/identities/{target_id}"),
-        audit::target_kind::OAUTH_CLIENT => {
-            format!("/admin/clients/{}", crate::web::urlencode(target_id))
+        audit::target_kind::OAUTH_CLIENT => with_org(
+            &format!("/admin/clients/{}", crate::web::urlencode(target_id)),
+            scope,
+        ),
+        audit::target_kind::WEBHOOK_OUTBOX => {
+            with_org(&format!("/admin/webhooks/{target_id}"), scope)
         }
-        audit::target_kind::WEBHOOK_OUTBOX => format!("/admin/webhooks/{target_id}"),
         // sessions/system have no detail page
         _ => String::new(),
     }
@@ -502,30 +516,48 @@ mod tests {
 
     #[test]
     fn target_admin_link_identity() {
-        let url = target_admin_link(audit::target_kind::IDENTITY, "abc-123");
+        let url = target_admin_link(
+            audit::target_kind::IDENTITY,
+            "abc-123",
+            &AdminScope::Forseti,
+        );
         assert_eq!(url, "/admin/identities/abc-123");
     }
 
     #[test]
     fn target_admin_link_oauth_client() {
-        let url = target_admin_link(audit::target_kind::OAUTH_CLIENT, "client-id");
+        let url = target_admin_link(
+            audit::target_kind::OAUTH_CLIENT,
+            "client-id",
+            &AdminScope::Forseti,
+        );
         assert_eq!(url, "/admin/clients/client-id");
     }
 
     #[test]
     fn target_admin_link_webhook_outbox() {
-        let url = target_admin_link(audit::target_kind::WEBHOOK_OUTBOX, "wh-1");
+        let url = target_admin_link(
+            audit::target_kind::WEBHOOK_OUTBOX,
+            "wh-1",
+            &AdminScope::Forseti,
+        );
         assert_eq!(url, "/admin/webhooks/wh-1");
     }
 
     #[test]
     fn target_admin_link_session_has_no_page() {
-        assert_eq!(target_admin_link(audit::target_kind::SESSION, "sess-1"), "");
+        assert_eq!(
+            target_admin_link(audit::target_kind::SESSION, "sess-1", &AdminScope::Forseti),
+            ""
+        );
     }
 
     #[test]
     fn target_admin_link_empty_id() {
-        assert_eq!(target_admin_link(audit::target_kind::IDENTITY, ""), "");
+        assert_eq!(
+            target_admin_link(audit::target_kind::IDENTITY, "", &AdminScope::Forseti),
+            ""
+        );
     }
 
     #[test]

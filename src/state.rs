@@ -71,7 +71,7 @@ pub struct AppState {
     /// Heartbeat for the background webhook worker; `/readyz` reports degraded (still 200) when it hasn't ticked recently.
     pub webhook_worker: WorkerHandle,
     /// Ed25519 or P-384 signing key for outbound Security Event Tokens; public half served at `/.well-known/webhook-jwks.json`.
-    pub signing_key: SigningKey,
+    pub signing_key: Arc<SigningKey>,
     /// Commercial-tier license state. Lock-free; swapped on activation at `/admin/license`.
     pub license: LicenseHandle,
     /// Master secrets for the signed-cookie codec ([`crate::signed_cookie`]); ephemeral per-boot key when unset.
@@ -113,7 +113,7 @@ impl AppState {
             oauth,
             db,
             webhook_worker: WorkerHandle::for_test(),
-            signing_key: SigningKey::ephemeral(),
+            signing_key: Arc::new(SigningKey::ephemeral()),
             license: LicenseHandle::new(
                 crate::commercial::LicenseStatus::Unlicensed,
                 crate::commercial::GRACE_DAYS,
@@ -250,7 +250,9 @@ impl AppState {
 
     /// Stage `msg` for `target` then 303-redirect there carrying the flash cookie.
     pub fn flash_redirect(&self, target: &str, msg: &str) -> Response {
-        let cookie = self.store_flash(target, msg);
+        // A cookie path never matches a query.
+        let path = target.split_once('?').map_or(target, |(path, _)| path);
+        let cookie = self.store_flash(path, msg);
         crate::flash::redirect_with_cookie(target, &cookie)
     }
 }

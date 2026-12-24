@@ -141,7 +141,7 @@ pub struct Identity {
     /// `None` when the backend leaves that to the credential configs.
     pub sole_sign_in_is_oidc: Option<bool>,
     /// Whether the identity has TOTP or a security key, as the backend counts them. `None` when
-    /// the backend leaves that to the credential configs.
+    /// it was read without its credentials.
     pub has_second_factor: Option<bool>,
 }
 
@@ -157,6 +157,13 @@ impl SecondFactorsReset {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// An admin password removal that deleted the password.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PasswordRemoved {
+    /// Whether every session of the identity ended with it.
+    pub sessions_revoked: bool,
 }
 
 /// One-shot admin-minted recovery code and the link that redeems it.

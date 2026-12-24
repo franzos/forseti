@@ -55,6 +55,7 @@ pub(super) const DENIED: &str = "denied";
 pub(super) enum Refused {
     UnauthorizedClient,
     InvalidScope,
+    InvalidTarget,
     TooManyPending,
 }
 
@@ -70,6 +71,11 @@ impl Refused {
                 StatusCode::BAD_REQUEST,
                 "invalid_scope",
                 "a requested scope is not allowed for this client",
+            ),
+            Self::InvalidTarget => (
+                StatusCode::BAD_REQUEST,
+                "invalid_target",
+                "audience and resource are not supported for a device authorization",
             ),
             Self::TooManyPending => {
                 return throttled(
@@ -87,6 +93,7 @@ impl std::fmt::Display for Refused {
         f.write_str(match self {
             Self::UnauthorizedClient => "unauthorized_client",
             Self::InvalidScope => "invalid_scope",
+            Self::InvalidTarget => "invalid_target",
             Self::TooManyPending => "too many pending device authorizations",
         })
     }
@@ -374,7 +381,8 @@ async fn throttle(db: &DbPool, hash: String, row: DeviceRow, now: DateTime<Utc>)
 }
 
 /// `POST /oauth2/device/auth` (RFC 8628 sections 3.1 and 3.2). A public client names itself with
-/// `client_id`; a confidential one authenticates as at the token endpoint.
+/// `client_id`; a confidential one authenticates as at the token endpoint. `audience` and `resource`
+/// are refused (RFC 8707 section 2), as a device code carries neither.
 pub(super) async fn authorize(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -384,7 +392,7 @@ pub(super) async fn authorize(
         Ok(form) => form,
         Err(why) => return invalid_request(why),
     };
-    if form.repeated(&[]) {
+    if form.repeated(&["audience", "resource"]) {
         return invalid_request("a parameter is repeated");
     }
     let oauth = &state.oauth;
@@ -394,7 +402,12 @@ pub(super) async fn authorize(
     };
     let scope = space_list(form.get("scope"));
     let client_id = client.client_id.as_deref().unwrap_or_default();
-    match create(&oauth.db, &oauth.issuer, &client, &scope, Utc::now()).await {
+    let created = if form.get("audience").or(form.get("resource")).is_some() {
+        Ok(Err(Refused::InvalidTarget))
+    } else {
+        create(&oauth.db, &oauth.issuer, &client, &scope, Utc::now()).await
+    };
+    match created {
         Ok(Ok(a)) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],

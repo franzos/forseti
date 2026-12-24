@@ -24,13 +24,14 @@ pub(crate) struct OrgHarness {
     csrf_token: String,
 }
 
-/// A signed-in identity whose email is verified.
+/// A signed-in identity, its email verified unless `verified` is cleared.
 pub(crate) struct Actor {
     pub(crate) identity_id: String,
     pub(crate) email: String,
     /// Org id sent in the signed active-org cookie.
     pub(crate) active_org: Option<String>,
     pub(crate) aal2: bool,
+    pub(crate) verified: bool,
 }
 
 impl Actor {
@@ -40,6 +41,7 @@ impl Actor {
             email: email.to_string(),
             active_org: None,
             aal2: false,
+            verified: true,
         }
     }
 
@@ -55,7 +57,7 @@ impl Actor {
                     value: self.email.clone(),
                     via: "email".into(),
                     status: "completed".into(),
-                    verified: true,
+                    verified: self.verified,
                     ..Default::default()
                 }]),
                 ..Default::default()
@@ -163,6 +165,26 @@ impl OrgHarness {
         &self.state.db
     }
 
+    pub(crate) async fn sql(&self, statement: &'static str) {
+        let ran: anyhow::Result<usize> = async {
+            Ok(crate::db_interact!(self.db(), |conn| {
+                use diesel::RunQueryDsl;
+                diesel::sql_query(statement).execute(conn)
+            })?)
+        }
+        .await;
+        ran.expect("test statement");
+    }
+
+    /// Every UPDATE of an org row hits zero rows, as if the org went after the handler's lookup.
+    pub(crate) async fn lose_orgs_at_the_lock(&self) {
+        self.sql(
+            "CREATE TRIGGER orgs_gone BEFORE UPDATE ON organizations \
+             BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .await;
+    }
+
     pub(crate) async fn get(&self, uri: &str, actor: &Actor) -> TestResponse {
         self.send(
             Request::get(uri),
@@ -234,6 +256,35 @@ impl OrgHarness {
             Body::from(body.finish()),
         )
         .await
+    }
+
+    /// Same-origin multipart POST with the signed CSRF cookie and a matching `_csrf` part.
+    pub(crate) async fn post_multipart(
+        &self,
+        uri: &str,
+        actor: &Actor,
+        parts: &[(&str, &[u8])],
+    ) -> TestResponse {
+        const BOUNDARY: &str = "XbndY";
+        let mut body = Vec::new();
+        for (name, value) in [("_csrf", self.csrf_token.as_bytes())].iter().chain(parts) {
+            body.extend_from_slice(
+                format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n")
+                    .as_bytes(),
+            );
+            body.extend_from_slice(value);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+        let req = Request::post(uri)
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .header(header::ORIGIN, "null")
+            .header("sec-fetch-site", "same-origin");
+        self.send(req, Some(actor), &self.csrf_token, "", Body::from(body))
+            .await
     }
 
     /// Audit rows with `action`, up to 200.

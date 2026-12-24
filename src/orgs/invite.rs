@@ -107,6 +107,8 @@ async fn post_invite_for(
     org_id: String,
     form: InviteForm,
 ) -> Response {
+    let sender_verified =
+        crate::backend::identity::address_is_verified(sess.session.addresses(), &sess.email);
     let identity_id = sess.identity_id;
     let email_for_upsell = sess.email;
     if orgs::org_role(&state.db, &identity_id, &org_id).await != Some(Role::Owner) {
@@ -123,6 +125,14 @@ async fn post_invite_for(
             }
             Err(r) => return r,
         }
+    }
+    // The mail names the sender, so an unproven address sends none.
+    if !sender_verified {
+        return Redirect::to(&format!(
+            "/verification?return_to={}",
+            crate::web::urlencode(&members_path(&state.db, &org_id).await)
+        ))
+        .into_response();
     }
 
     let email = form.email.trim().to_lowercase();
@@ -145,19 +155,20 @@ async fn post_invite_for(
     // owner is a paying customer, not an anonymous caller, so the audit trail
     // (every mint is logged with its actor) is the real backstop — these caps
     // just bound the blast radius.
-    if !state.limits.invite_recipient.admit(&email) {
-        return back_to_members(
-            &state,
-            &org_id,
-            "That address has been invited too many times recently. Try again later.",
-        )
-        .await;
-    }
+    // Org first: an org over its quota must not use up a stranger's.
     if !state.limits.invite_org.admit(&org_id) {
         return back_to_members(
             &state,
             &org_id,
             "This organization has sent too many invites in the last hour. Try again later.",
+        )
+        .await;
+    }
+    if !state.limits.invite_recipient.admit(&email) {
+        return back_to_members(
+            &state,
+            &org_id,
+            "That address has been invited too many times recently. Try again later.",
         )
         .await;
     }
@@ -704,6 +715,13 @@ async fn finalize_membership(
             render_invalid_invite(state, csrf_token, locale, "Invite already accepted")
                 .into_response()
         }
+        Ok(crate::orgs::db::InviteFinalizeOutcome::OrgGone) => render_invalid_invite(
+            state,
+            csrf_token,
+            locale,
+            "This organization no longer exists",
+        )
+        .into_response(),
         Err(e) => {
             tracing::error!(error = ?e, "finalize_membership: txn failed");
             render_invalid_invite(state, csrf_token, locale, "Could not accept invite")
@@ -953,6 +971,42 @@ mod accept_tests {
         );
     }
 
+    #[tokio::test]
+    async fn an_invite_into_a_deleted_org_adds_nobody() {
+        let h = OrgHarness::new().await;
+        orgs::create_org(h.db(), "acme-id", "acme", "Acme", None)
+            .await
+            .unwrap();
+        let actor = Actor::new("ident-new", "new@acme.test");
+        orgs::insert_invite(
+            h.db(),
+            "tok",
+            "acme-id",
+            &actor.email,
+            Role::Member,
+            None,
+            7,
+        )
+        .await
+        .unwrap();
+        h.lose_orgs_at_the_lock().await;
+
+        let resp = h
+            .post_form("/invite/accept", &actor, &[("token", "tok")])
+            .await;
+        assert!(
+            resp.body.contains("This organization no longer exists"),
+            "{}",
+            resp.body
+        );
+        assert_eq!(
+            orgs::org_role(h.db(), &actor.identity_id, "acme-id").await,
+            None
+        );
+        assert!(h.audit(action::ORG_INVITE_ACCEPTED).await.is_empty());
+        assert!(h.audit(action::ORG_MEMBER_ADDED).await.is_empty());
+    }
+
     const SIGN_IN: &str = "/login?return_to=http%3A%2F%2Flocalhost%3A3000%2Finvite%2Ffinalize%3Ftoken%3Dtok&#38;login_hint=new%40acme.test";
 
     async fn anonymous_page(h: &OrgHarness) -> String {
@@ -1130,8 +1184,8 @@ mod invite_post_tests {
         );
     }
 
-    #[tokio::test]
-    async fn invite_is_deleted_when_the_send_fails() {
+    /// Mail is on, every send fails.
+    fn unreachable_mail() -> AppConfig {
         let mut cfg = AppConfig::test_fixture();
         cfg.email = Some(
             serde_json::from_str(
@@ -1139,7 +1193,81 @@ mod invite_post_tests {
             )
             .unwrap(),
         );
+        cfg
+    }
+
+    #[tokio::test]
+    async fn an_unverified_owner_cannot_invite() {
+        let h = OrgHarness::with_config(unreachable_mail()).await;
+        let mut owner = owned_org(&h, "org-unv", "unv").await;
+        owner.verified = false;
+        orgs::db::add_member_race_safe(
+            h.db(),
+            &owner.identity_id,
+            orgs::DEFAULT_ORG_ID,
+            Role::Owner,
+        )
+        .await
+        .unwrap();
+        for (base, back) in [
+            (
+                "/settings/organizations/unv/members",
+                "%2Fsettings%2Forganizations%2Funv%2Fmembers",
+            ),
+            (
+                "/settings/organization/members",
+                "%2Fsettings%2Forganization%2Fmembers",
+            ),
+        ] {
+            let resp = h
+                .post_form(
+                    &format!("{base}/invite"),
+                    &owner,
+                    &[("email", "new@unv.test"), ("role", "member")],
+                )
+                .await;
+            assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+            assert_eq!(
+                resp.location(),
+                Some(format!("/verification?return_to={back}").as_str())
+            );
+        }
+        for _ in 0..h.state.cfg.orgs.invites_per_recipient_per_hour {
+            assert!(h.state.limits.invite_recipient.admit("new@unv.test"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_org_over_its_quota_leaves_the_recipients_quota_alone() {
+        let mut cfg = unreachable_mail();
+        cfg.orgs.invites_per_org_per_hour = 1;
         let h = OrgHarness::with_config(cfg).await;
+        let owner = owned_org(&h, "org-quota", "quota").await;
+        let invite = async |email: &str| {
+            h.post_form(
+                "/settings/organizations/quota/members/invite",
+                &owner,
+                &[("email", email), ("role", "member")],
+            )
+            .await
+        };
+        invite("first@quota.test").await;
+        let refused = invite("second@quota.test").await;
+        let page = h.follow(&refused, &owner).await;
+        assert!(
+            page.body
+                .contains("This organization has sent too many invites"),
+            "{}",
+            page.body
+        );
+        for _ in 0..h.state.cfg.orgs.invites_per_recipient_per_hour {
+            assert!(h.state.limits.invite_recipient.admit("second@quota.test"));
+        }
+    }
+
+    #[tokio::test]
+    async fn invite_is_deleted_when_the_send_fails() {
+        let h = OrgHarness::with_config(unreachable_mail()).await;
         let owner = owned_org(&h, "org-sendfail", "sendfail").await;
         let resp = h
             .post_form(

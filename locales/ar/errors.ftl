@@ -73,6 +73,7 @@ error-page-security-title = فشل الفحص الأمني
 error-page-already-signed-in-title = مسجّل الدخول بالفعل
 error-page-default-message = تعذّر علينا إكمال ذلك الطلب.
 error-page-oauth-title = تعذّر إكمال طلب تسجيل الدخول
+error-page-request-expired-body = انتهت صلاحية طلب تسجيل الدخول هذا. ارجع إلى التطبيق وابدأ من جديد.
 
 # صفحة منع الوصول إلى بوابة الإدارة (admin/forbidden.html)، مضبوطة في Rust.
 error-admin-access-denied-title = تم رفض الوصول

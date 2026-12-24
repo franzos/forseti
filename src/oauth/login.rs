@@ -45,8 +45,7 @@ pub(crate) async fn oauth_login(
             if let Some(gone) = e.downcast_ref::<crate::backend::oauth::ChallengeGone>() {
                 return Redirect::to(&gone.redirect_to).into_response();
             }
-            tracing::error!(error = ?e, "hydra get_login_request failed");
-            return Redirect::to("/error").into_response();
+            return super::unreadable_challenge(&e, "hydra get_login_request failed");
         }
     };
 
@@ -631,8 +630,7 @@ pub(crate) async fn oauth_register(
             if let Some(gone) = e.downcast_ref::<crate::backend::oauth::ChallengeGone>() {
                 return Redirect::to(&gone.redirect_to).into_response();
             }
-            tracing::error!(error = ?e, "hydra get_login_request failed");
-            return Redirect::to("/error").into_response();
+            return super::unreadable_challenge(&e, "hydra get_login_request failed");
         }
     };
     let self_login_url = format!(

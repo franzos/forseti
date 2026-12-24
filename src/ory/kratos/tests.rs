@@ -1978,6 +1978,24 @@ async fn a_failed_first_revoke_deletes_nothing_and_a_retry_completes() {
     );
 }
 
+#[tokio::test]
+async fn a_404_that_is_not_kratoss_own_is_no_missing_identity() {
+    for body in [
+        "<html>404 Not Found</html>",
+        "",
+        r#"{"error":{"code":500}}"#,
+        r#"{"message":"no route"}"#,
+    ] {
+        let stub = Stub::new(vec![reply(404, body), reply(404, body)]).await;
+        let c = &stub.clients;
+        assert!(admin_get_identity_optional(c, "x").await.is_err(), "{body}");
+        assert!(
+            admin_get_identity_full_optional(c, "x").await.is_err(),
+            "{body}"
+        );
+    }
+}
+
 // --- password removal -------------------------------------------------------------
 
 /// The paths of `seen` after the identity fetch, which asks for no credential config.
@@ -2005,7 +2023,12 @@ async fn password_removal_ends_all_sessions_around_the_delete() {
         no_content(),
     ])
     .await;
-    assert!(admin_remove_password(&stub.clients, "x").await.unwrap());
+    assert_eq!(
+        admin_remove_password(&stub.clients, "x").await.unwrap(),
+        Some(PasswordRemoved {
+            sessions_revoked: true
+        })
+    );
     assert_eq!(
         after_plain_fetch(&stub.seen()),
         [
@@ -2037,10 +2060,54 @@ async fn a_refused_password_removal_names_the_rule_and_leaves_the_identity_signe
 }
 
 #[tokio::test]
+async fn a_failed_password_delete_carries_on_only_when_the_password_is_gone() {
+    let without = identity_with(json!({"oidc": {"identifiers": ["t@x.test"]}}));
+    let fetch = "GET /adm/admin/identities/x".to_string();
+    let head = [SESSIONS.to_string(), deleted("password"), fetch];
+
+    let stub = Stub::new(vec![
+        ok(&with_password()),
+        no_content(),
+        reply(500, "{}"),
+        ok(&without),
+        no_content(),
+    ])
+    .await;
+    assert_eq!(
+        admin_remove_password(&stub.clients, "x").await.unwrap(),
+        Some(PasswordRemoved {
+            sessions_revoked: true
+        })
+    );
+    let calls = after_plain_fetch(&stub.seen());
+    assert_eq!(calls[..3], head);
+    assert_eq!(calls[3..], [SESSIONS.to_string()]);
+
+    for reread in [ok(&with_password()), reply(500, "{}")] {
+        let stub = Stub::new(vec![
+            ok(&with_password()),
+            no_content(),
+            reply(503, "{}"),
+            reread,
+        ])
+        .await;
+        let err = admin_remove_password(&stub.clients, "x").await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "kratos admin delete_identity_credentials (password) failed: error in response: status code 503 Service Unavailable"
+        );
+        assert_eq!(after_plain_fetch(&stub.seen()), head);
+    }
+}
+
+#[tokio::test]
 async fn password_removal_without_a_password_calls_nothing() {
     let id = json!({"identifiers": ["t@x.test"]});
     let stub = Stub::new(vec![ok(&identity_with(json!({"oidc": id, "totp": id})))]).await;
-    assert!(!admin_remove_password(&stub.clients, "x").await.unwrap());
+    assert_eq!(
+        admin_remove_password(&stub.clients, "x").await.unwrap(),
+        None
+    );
     assert!(after_plain_fetch(&stub.seen()).is_empty());
 
     let gone = Stub::new(vec![
@@ -2049,7 +2116,10 @@ async fn password_removal_without_a_password_calls_nothing() {
         reply(404, ERROR_NOT_FOUND),
     ])
     .await;
-    assert!(!admin_remove_password(&gone.clients, "x").await.unwrap());
+    assert_eq!(
+        admin_remove_password(&gone.clients, "x").await.unwrap(),
+        None
+    );
     assert_eq!(
         after_plain_fetch(&gone.seen()),
         [SESSIONS.to_string(), deleted("password")],
@@ -2073,7 +2143,12 @@ async fn a_failed_first_revoke_keeps_the_password_and_a_retry_completes() {
         no_content(),
         no_content(),
     ]);
-    assert!(admin_remove_password(&stub.clients, "x").await.unwrap());
+    assert_eq!(
+        admin_remove_password(&stub.clients, "x").await.unwrap(),
+        Some(PasswordRemoved {
+            sessions_revoked: true
+        })
+    );
     assert_eq!(
         after_plain_fetch(&stub.seen()[2..]),
         [
@@ -2085,7 +2160,7 @@ async fn a_failed_first_revoke_keeps_the_password_and_a_retry_completes() {
 }
 
 #[tokio::test]
-async fn a_failed_second_revoke_names_the_removal() {
+async fn a_failed_second_revoke_is_reported_with_the_removal() {
     let stub = Stub::new(vec![
         ok(&with_password()),
         no_content(),
@@ -2093,10 +2168,11 @@ async fn a_failed_second_revoke_names_the_removal() {
         reply(500, "{}"),
     ])
     .await;
-    let err = admin_remove_password(&stub.clients, "x").await.unwrap_err();
     assert_eq!(
-        format!("{err:#}"),
-        "removed [password]: kratos admin delete_identity_sessions failed: error in response: status code 500 Internal Server Error"
+        admin_remove_password(&stub.clients, "x").await.unwrap(),
+        Some(PasswordRemoved {
+            sessions_revoked: false
+        })
     );
 }
 

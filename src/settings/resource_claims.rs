@@ -317,6 +317,18 @@ pub(crate) async fn settings_resource_claims_start(
     if !address_is_verified(sess.session.addresses(), &sess.email) {
         return fail(attempt, "address_unverified", "kratos-4000010").await;
     }
+    if !super::recently_authenticated(
+        &sess.session,
+        chrono::Utc::now(),
+        state.cfg.identity.privileged_window(),
+    ) {
+        let back = format!("{}{PAGE}", state.cfg.self_.url.trim_end_matches('/'));
+        return Redirect::to(&format!(
+            "/login?refresh=true&return_to={}",
+            crate::web::urlencode(&back)
+        ))
+        .into_response();
+    }
     if !state.limits.resource_claim_start.admit(&sess.identity_id) {
         return fail(attempt, "rate_limited", "flash-claim-rate-limited").await;
     }
@@ -496,12 +508,14 @@ async fn finish_link(
             .await;
         }
     };
-    if query
-        .iss
-        .as_ref()
-        .is_some_and(|iss| *iss != provider.issuer)
-    {
-        return fail(attempt, "issuer_mismatch", "flash-claim-failed").await;
+    match &query.iss {
+        Some(iss) if *iss != provider.issuer => {
+            return fail(attempt, "issuer_mismatch", "flash-claim-failed").await;
+        }
+        None if provider.authorization_response_iss_parameter_supported => {
+            return fail(attempt, "issuer_missing", "flash-claim-failed").await;
+        }
+        _ => {}
     }
     let key = oidc_rp::link_key(&state.cookie_secret);
     let pkce = oidc_rp::derive_pkce(&key, &link.state);
@@ -691,7 +705,8 @@ mod tests {
     const EMAIL: &str = "ann@example.test";
 
     async fn state() -> AppState {
-        let cfg = crate::config::AppConfig::test_fixture();
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.oauth.cimd.allow_private_targets = true;
         let db = crate::db::test_pool().await;
         let identity =
             crate::backend::build_identity(&cfg, &db, &crate::secrets::Secrets::single(SECRET));
@@ -703,6 +718,7 @@ mod tests {
         Session {
             id: format!("sess-{identity_id}"),
             active: Some(true),
+            authenticated_at: Some(crate::db::now_rfc3339()),
             identity: Some(Box::new(Identity {
                 id: identity_id.to_string(),
                 traits: Some(serde_json::json!({ "email": EMAIL })),
@@ -753,11 +769,19 @@ mod tests {
     }
 
     async fn start(state: &AppState, identity_id: &str, verified: bool) -> Response {
+        start_with(state, identity_id, session(identity_id, verified)).await
+    }
+
+    async fn start_with(
+        state: &AppState,
+        identity_id: &str,
+        session: crate::backend::identity::Session,
+    ) -> Response {
         settings_resource_claims_start(
             State(state.clone()),
             Path(i64::MAX),
             RequireSession {
-                session: session(identity_id, verified),
+                session,
                 identity_id: identity_id.to_string(),
                 email: EMAIL.to_string(),
             },
@@ -789,6 +813,111 @@ mod tests {
             failure_reason(&state, "id-verified").await.as_deref(),
             Some("not_available")
         );
+    }
+
+    #[tokio::test]
+    async fn start_needs_a_recent_sign_in() {
+        let state = state().await;
+        let mut stale = session("id-stale", true);
+        let window = state.cfg.identity.privileged_window();
+        stale.authenticated_at = Some(crate::db::rfc3339(
+            chrono::Utc::now() - window - chrono::Duration::minutes(1),
+        ));
+        let resp = start_with(&state, "id-stale", stale).await;
+        let page = format!("{}{PAGE}", state.cfg.self_.url.trim_end_matches('/'));
+        assert_eq!(
+            resp.headers()[axum::http::header::LOCATION],
+            format!(
+                "/login?refresh=true&return_to={}",
+                crate::web::urlencode(&page)
+            )
+        );
+        assert_eq!(failure_reason(&state, "id-stale").await, None);
+    }
+
+    /// An issuer that serves only discovery, with `iss_supported` as its RFC 9207 member.
+    async fn issuer(iss_supported: bool) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let doc = serde_json::json!({
+            "issuer": base,
+            "authorization_endpoint": format!("{base}/authorize"),
+            "token_endpoint": format!("{base}/token"),
+            "jwks_uri": format!("{base}/jwks"),
+            "authorization_response_iss_parameter_supported": iss_supported,
+        });
+        let app = axum::Router::new().route(
+            "/.well-known/openid-configuration",
+            axum::routing::get(move || async move { axum::Json(doc) }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    #[tokio::test]
+    async fn callback_needs_iss_from_an_issuer_that_advertises_it() {
+        for (iss_supported, sent, want) in [
+            (true, None, "issuer_missing"),
+            (true, Some("https://other.example"), "issuer_mismatch"),
+            (true, Some(""), "issuer_mismatch"),
+            (false, None, "exchange_failed"),
+        ] {
+            let state = state().await;
+            let issuer = issuer(iss_supported).await;
+            resource_registry::insert(
+                &state.db,
+                resource_registry::NewResource {
+                    resource: "https://mcp.example/mcp".to_string(),
+                    display_name: "MCP".to_string(),
+                    org_id: crate::orgs::DEFAULT_ORG_ID.to_string(),
+                    created_by: EMAIL.to_string(),
+                },
+            )
+            .await
+            .unwrap();
+            let id = resource_registry::list_all(&state.db).await.unwrap()[0].id;
+            resource_registry::set_claims_and_self_service(
+                &state.db,
+                id,
+                &["who".to_string()],
+                Some(&SelfService {
+                    claim: "who".to_string(),
+                    issuer,
+                    client_id: "forseti".to_string(),
+                    template: "{sub}".to_string(),
+                    id_token_signed_response_alg: String::new(),
+                }),
+            )
+            .await
+            .unwrap();
+            finish_link(
+                &state,
+                OptionalSession::Ok {
+                    session: Box::new(session("id-1", true)),
+                    identity_id: "id-1".to_string(),
+                    email: EMAIL.to_string(),
+                },
+                &AuditCtx::default(),
+                &en(),
+                Some(LinkState {
+                    row_id: id,
+                    value: String::new(),
+                    ..link()
+                }),
+                CallbackQuery {
+                    state: Some("st".to_string()),
+                    code: Some("code".to_string()),
+                    iss: sent.map(str::to_string),
+                    ..CallbackQuery::default()
+                },
+            )
+            .await;
+            assert_eq!(
+                failure_reason(&state, "id-1").await.as_deref(),
+                Some(want),
+                "{iss_supported} {sent:?}"
+            );
+        }
     }
 
     #[tokio::test]

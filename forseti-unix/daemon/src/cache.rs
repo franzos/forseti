@@ -56,7 +56,7 @@ impl Cache {
         })
     }
 
-    /// Return the cached response iff `now - fetched_at <= ttl`.
+    /// Return the cached response iff `now - fetched_at <= ttl`; a row from the future is expired.
     pub fn get(&self, key: &str, ttl_secs: u64) -> Option<ClientResponse> {
         self.get_at(key, ttl_secs, now_secs())
     }
@@ -71,7 +71,7 @@ impl Cache {
             )
             .ok();
         let (value, fetched_at) = row?;
-        if now.saturating_sub(fetched_at) > ttl_secs as i64 {
+        if fetched_at > now || now.saturating_sub(fetched_at) > ttl_secs as i64 {
             return None;
         }
         serde_json::from_str(&value).ok()
@@ -143,7 +143,7 @@ impl Cache {
             .unwrap()
     }
 
-    /// Delete negative rows older than `ttl_secs`. Positive rows stay: the
+    /// Delete negative rows that `get` counts as expired. Positive rows stay: the
     /// offline account check reads them through `get_any` past their TTL.
     pub fn prune_negative(&self, ttl_secs: u64) -> Result<usize> {
         self.prune_negative_at(ttl_secs, now_secs())
@@ -156,8 +156,10 @@ impl Cache {
             .map_err(|_| anyhow::anyhow!("cache mutex poisoned"))?;
         let cutoff = now.saturating_sub(i64::try_from(ttl_secs).unwrap_or(i64::MAX));
         conn.execute(
-            &format!("DELETE FROM cache WHERE {NEGATIVE_VALUES_SQL} AND fetched_at < ?1"),
-            [cutoff],
+            &format!(
+                "DELETE FROM cache WHERE {NEGATIVE_VALUES_SQL} AND (fetched_at < ?1 OR fetched_at > ?2)"
+            ),
+            [cutoff, now],
         )
         .context("pruning negative cache rows")
     }
@@ -309,6 +311,21 @@ mod tests {
             Some(ClientResponse::Passwd(None))
         );
         assert_eq!(cache.get_at("passwd_name:alice", 10, 1100), None);
+        assert_eq!(cache.get_any("passwd_name:alice"), Some(entry()));
+    }
+
+    #[test]
+    fn a_row_from_the_future_is_expired() {
+        let (_d, cache) = tmp_cache();
+        cache.put_at("passwd_name:alice", &entry(), 2000).unwrap();
+        cache
+            .put_at("passwd_name:ghost", &ClientResponse::Passwd(None), 2000)
+            .unwrap();
+        assert_eq!(cache.get_at("passwd_name:alice", 3600, 1999), None);
+        assert_eq!(cache.get_at("passwd_name:alice", 3600, 2000), Some(entry()));
+
+        assert_eq!(cache.prune_negative_at(3600, 2000).unwrap(), 0);
+        assert_eq!(cache.prune_negative_at(3600, 1999).unwrap(), 1);
         assert_eq!(cache.get_any("passwd_name:alice"), Some(entry()));
     }
 }

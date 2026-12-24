@@ -44,6 +44,9 @@ pub mod status;
 pub mod trusted_issuers;
 pub mod webhooks;
 
+#[cfg(test)]
+mod org_scope_tests;
+
 /// Build the admin sub-router. Routes are path-prefixed `/admin/...` directly
 /// (not nested) so `require_admin` sees the full request path for redirects.
 pub fn router() -> Router<AppState> {
@@ -235,6 +238,8 @@ pub struct AdminCtx {
     /// unlicensed), captured at gate time while `&AppState` is in scope so the
     /// stateless [`AdminCtx::chrome`] path can surface it on every admin page.
     pub(crate) license_watermark: Option<String>,
+    /// Slug of the org the request is scoped to.
+    pub(crate) org_slug: Option<String>,
 }
 
 impl AdminCtx {
@@ -248,6 +253,7 @@ impl AdminCtx {
             self.locale.clone(),
         );
         chrome.license_watermark = self.license_watermark.clone();
+        chrome.admin_org = self.org_slug.clone();
         chrome
     }
 
@@ -377,6 +383,7 @@ pub async fn require_admin_with_scope(
             is_forseti_admin,
             locale,
             license_watermark: crate::page_chrome::license_watermark(state),
+            org_slug: scope.slug().map(str::to_string),
         },
         scope,
     ))
@@ -416,6 +423,7 @@ pub async fn require_admin(
         is_forseti_admin: true,
         locale,
         license_watermark: crate::page_chrome::license_watermark(state),
+        org_slug: None,
     })
 }
 
@@ -556,15 +564,27 @@ pub(crate) struct ConfirmTemplate {
 
 /// Render a generic admin error page for an irrecoverable upstream failure.
 pub fn render_admin_error(state: &AppState, title: &str, body: &str) -> Response {
+    render_scoped_error(state, &crate::orgs::AdminScope::Forseti, title, body)
+}
+
+/// [`render_admin_error`] whose back link stays in `scope`.
+pub(crate) fn render_scoped_error(
+    state: &AppState,
+    scope: &crate::orgs::AdminScope,
+    title: &str,
+    body: &str,
+) -> Response {
+    // called from error paths throughout admin handlers without Parts; locale is inert here
+    let mut chrome = PageChrome::from_parts(
+        state,
+        String::new(),
+        None,
+        String::new(),
+        crate::locale::default_locale(),
+    );
+    chrome.admin_org = scope.slug().map(str::to_string);
     let tpl = AdminErrorTemplate {
-        // called from error paths throughout admin handlers without Parts; locale is inert here
-        chrome: PageChrome::from_parts(
-            state,
-            String::new(),
-            None,
-            String::new(),
-            crate::locale::default_locale(),
-        ),
+        chrome,
         title: title.to_string(),
         body: body.to_string(),
     };

@@ -10,6 +10,7 @@ pub mod flow;
 pub mod jackson;
 
 use axum::Router;
+use axum::middleware::from_fn;
 use axum::routing::get;
 
 use crate::signed_cookie::SignedCookie;
@@ -21,17 +22,26 @@ pub fn router() -> Router<AppState> {
         .route("/sso/{slug}", get(flow::start))
         .route("/sso/callback", get(flow::callback))
         .route("/sso/confirm", get(flow::confirm))
+        .route_layer(from_fn(crate::web::detached))
 }
+
+const STATE_COOKIE: &str = "forseti_saml_state";
+/// `__Host-` keeps a sibling subdomain from setting it, and needs `Path=/`.
+const STATE_COOKIE_SECURE: &str = "__Host-forseti_saml_state";
 
 /// CSRF/replay binding for the authorize round-trip. 10 minutes is
 /// generous for an IdP login including a slow MFA prompt.
 pub(crate) fn state_cookie(secure: bool) -> SignedCookie<'static> {
     SignedCookie {
-        name: "forseti_saml_state",
+        name: if secure {
+            STATE_COOKIE_SECURE
+        } else {
+            STATE_COOKIE
+        },
         salt: b"forseti::saml_state::v1",
         ttl_secs: 600,
         secure,
-        path: "/sso",
+        path: "/",
     }
 }
 
@@ -93,6 +103,22 @@ mod tests {
             cleared.starts_with("__Host-forseti_saml_pending=;"),
             "{cleared}"
         );
+    }
+
+    #[test]
+    fn the_state_cookie_takes_the_host_prefix_on_https() {
+        assert_eq!(state_cookie(false).name, "forseti_saml_state");
+        for line in [
+            state_cookie(true).set_header("v"),
+            state_cookie(true).clear_header(),
+        ] {
+            assert!(line.starts_with("__Host-forseti_saml_state="), "{line}");
+            assert!(
+                line.split("; ").any(|a| a == "Secure") && line.split("; ").any(|a| a == "Path=/"),
+                "{line}"
+            );
+            assert!(!line.contains("Domain"), "{line}");
+        }
     }
 
     #[test]

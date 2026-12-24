@@ -2,8 +2,10 @@
 //! flow standing for the sign-in's round trip, with its id and the request's URL.
 
 use anyhow::{Result, anyhow};
+use tokio::time::Instant;
 
-use super::{Context, FlowRow, completion, new_flow};
+use super::completion::{self, Blocking};
+use super::{Context, FlowRow, new_flow};
 use crate::backend::identity::{
     BrowserSession, FlowHooks, FlowHooksOutcome, FlowKind, HookPoint, HookRequest,
 };
@@ -64,7 +66,8 @@ impl NativeBackend {
                 let unsaved = store::unsaved_row(email, Some(first), Some(last), true);
                 let flow = round_trip(FlowKind::Registration, run.flow_id, &req);
                 let ctx = hooks::ctx::unsaved_registration(&flow, &req, &unsaved);
-                let outcome = self.run_hooks(interrupting, &ctx).await;
+                let budget = Blocking::Interrupting.budget();
+                let outcome = completion::within(budget, self.run_hooks(interrupting, &ctx)).await;
                 Ok(completion::refusal(outcome, run.flow_id)
                     .map_or(FlowHooksOutcome::Passed, FlowHooksOutcome::Refused))
             }
@@ -114,6 +117,13 @@ impl NativeBackend {
                     hooks::ctx::after(&flow, &req, &row, session).map(|ctx| (hooks, ctx))
                 });
                 let contexts = contexts.into_iter().collect::<Result<Vec<_>>>()?;
+                // The hooks before the identity was created had the other half.
+                let share = if created {
+                    Blocking::Others
+                } else {
+                    Blocking::All
+                };
+                let deadline = Instant::now() + share.budget();
                 let mut ran = false;
                 for (hooks, ctx) in &contexts {
                     let blocking: Vec<&Hook> = hooks
@@ -125,7 +135,8 @@ impl NativeBackend {
                         continue;
                     }
                     ran = true;
-                    let outcome = self.run_hooks(blocking, ctx).await;
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let outcome = completion::within(left, self.run_hooks(blocking, ctx)).await;
                     if let Some(refusal) = completion::refusal(outcome, run.flow_id) {
                         return Ok(FlowHooksOutcome::Refused(refusal));
                     }
@@ -472,6 +483,63 @@ mod tests {
                 "no registration hook on a sign-in"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn hanging_hooks_fail_inside_the_request_timeout() {
+        let receiver = Receiver::start(Vec::new()).await;
+        receiver.on_request(|| Box::pin(std::future::pending()));
+        let (db, backend) = backend(vec![
+            interrupting(FlowKind::Registration, receiver.url("/create"), "saml"),
+            hook(FlowKind::Login, receiver.url("/login"), "saml"),
+        ])
+        .await;
+        let identity = verified_identity(&db, "hang@example.com").await;
+        let cb = Callback::new();
+        let (create, sign_in) = tokio::time::timeout(std::time::Duration::from_secs(28), async {
+            tokio::join!(
+                backend.run_flow_hooks(cb.hooks(create("new@example.com"))),
+                backend.run_flow_hooks(cb.hooks(sign_in(&identity, false))),
+            )
+        })
+        .await
+        .expect("answers before the request timeout");
+        for outcome in [create.unwrap(), sign_in.unwrap()] {
+            assert!(
+                matches!(outcome, FlowHooksOutcome::Refused(HookRefusal::Failed(_))),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(sessions(&db).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_created_identitys_registration_and_login_hooks_share_one_budget() {
+        use std::time::Duration;
+        let slow = Receiver::start(Vec::new()).await;
+        slow.on_request(|| Box::pin(tokio::time::sleep(Duration::from_secs(7))));
+        let hanging = Receiver::start(Vec::new()).await;
+        hanging.on_request(|| Box::pin(std::future::pending()));
+        let (db, backend) = backend(vec![
+            hook(FlowKind::Registration, slow.url("/registration"), "saml"),
+            hook(FlowKind::Login, hanging.url("/login"), "saml"),
+        ])
+        .await;
+        let identity = verified_identity(&db, "slow@example.com").await;
+        let cb = Callback::new();
+        let started = Instant::now();
+        let outcome = backend
+            .run_flow_hooks(cb.hooks(sign_in(&identity, true)))
+            .await
+            .unwrap();
+        let took = started.elapsed();
+        assert!(
+            matches!(outcome, FlowHooksOutcome::Refused(HookRefusal::Failed(_))),
+            "{outcome:?}"
+        );
+        assert_eq!((slow.received().len(), hanging.received().len()), (1, 1));
+        assert!(took < Duration::from_secs(15), "10 s for both: {took:?}");
+        assert_eq!(sessions(&db).await, 0);
     }
 
     #[tokio::test]

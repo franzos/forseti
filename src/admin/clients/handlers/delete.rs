@@ -6,7 +6,7 @@ use axum::{
 };
 
 use crate::admin::with_org;
-use crate::admin::{AdminSection, ConfirmForm, ConfirmTemplate, render_admin_error};
+use crate::admin::{AdminSection, ConfirmForm, ConfirmTemplate, render_scoped_error};
 use crate::audit::{self, AuditCtx, action, target_kind};
 use crate::backend::OAuthBackend;
 use crate::csrf::CsrfForm;
@@ -17,15 +17,21 @@ use crate::state::AppState;
 use crate::admin::clients::scope::RequireClientInScope;
 
 pub async fn delete_confirm(client_in_scope: RequireClientInScope, csrf: Csrf) -> Response {
-    let RequireClientInScope { id, ctx, .. } = client_in_scope;
+    let RequireClientInScope { id, ctx, scope } = client_in_scope;
     let chrome = ctx.chrome(&csrf);
     render(&ConfirmTemplate {
         chrome,
         admin_active: AdminSection::Clients,
         title: format!("Delete client {id}?"),
-        body: "This permanently removes the OAuth2 client. Existing tokens issued by Hydra remain valid until their expiry — Hydra does not invalidate them on client deletion.".to_string(),
-        action_url: format!("/admin/clients/{}/delete", crate::web::urlencode(&id)),
-        cancel_url: format!("/admin/clients/{}", crate::web::urlencode(&id)),
+        body: "This permanently removes the OAuth2 client with its consents and refresh tokens. Services that validate access tokens themselves accept the ones already issued until they expire.".to_string(),
+        action_url: with_org(
+            &format!("/admin/clients/{}/delete", crate::web::urlencode(&id)),
+            &scope,
+        ),
+        cancel_url: with_org(
+            &format!("/admin/clients/{}", crate::web::urlencode(&id)),
+            &scope,
+        ),
         submit_label: "Delete client".to_string(),
     })
 }
@@ -43,6 +49,8 @@ pub async fn delete(
     )) {
         return r;
     }
+    // A CIMD request between the two deletes would leave a client without a row.
+    let _guard = crate::oauth::cimd::lock_client(&id).await;
     match state.oauth.delete_client(&id).await {
         Ok(()) => {
             // Best-effort: an orphaned blob is only wasted storage, not a
@@ -65,8 +73,9 @@ pub async fn delete(
         }
         Err(e) => {
             tracing::error!(error = ?e, id, "admin: delete_client failed");
-            render_admin_error(
+            render_scoped_error(
                 &state,
+                &scope,
                 "Delete failed",
                 &format!("Could not delete client: {e}"),
             )

@@ -8,7 +8,7 @@ use axum::{
 use serde::Deserialize;
 
 use crate::admin::with_org;
-use crate::admin::{AdminSection, render_admin_error};
+use crate::admin::{AdminSection, render_scoped_error};
 use crate::audit::{self, AuditCtx, action, target_kind};
 use crate::audit_metadata;
 use crate::backend::OAuthBackend;
@@ -27,7 +27,9 @@ use crate::admin::clients::form::{
 use crate::admin::clients::projection::{
     ClientRow, project_row, read_client_type, read_require_pkce,
 };
-use crate::admin::clients::scope::{RequireClientInScope, constrain_org_scoped_client};
+use crate::admin::clients::scope::{
+    RequireClientInScope, constrain_org_scoped_client, drop_operator_mark,
+};
 
 /// Provider-wide OIDC endpoints shown on the "Connection details" card.
 /// An empty doc (cold discovery failure) yields all-empty fields, which the
@@ -167,14 +169,15 @@ pub async fn show(
     client_in_scope: RequireClientInScope,
     csrf: Csrf,
 ) -> Response {
-    let RequireClientInScope { id, ctx, .. } = client_in_scope;
+    let RequireClientInScope { id, ctx, scope } = client_in_scope;
 
     let client = match state.oauth.get_client(&id).await {
         Ok(c) => c,
         Err(e) => {
             tracing::error!(error = ?e, id, "admin: get_client failed");
-            return render_admin_error(
+            return render_scoped_error(
                 &state,
+                &scope,
                 "Client unavailable",
                 "We couldn't load that OAuth2 client. It may have been deleted.",
             );
@@ -184,10 +187,10 @@ pub async fn show(
     let meta = match oauth_client_metadata::get(&state.db, &id).await {
         Ok(m) => m,
         Err(e) => {
-            // Render the page with legacy defaults rather than 500ing on
+            // Render the page as if the row were missing rather than 500ing on
             // a DB hiccup — operators still want to inspect the Hydra
             // side of a client they're trying to triage.
-            tracing::error!(error = ?e, id, "admin: oauth_client_metadata lookup failed for show; rendering with legacy defaults");
+            tracing::error!(error = ?e, id, "admin: oauth_client_metadata lookup failed for show; rendering without the row");
             None
         }
     };
@@ -395,8 +398,9 @@ pub async fn update(
     let RequireClientInScope { id, ctx, scope } = client_in_scope;
 
     if let Err(e) = crate::webhook::validate_webhook_url(&form.account_deletion_url) {
-        return render_admin_error(
+        return render_scoped_error(
             &state,
+            &scope,
             "Account-deletion URL rejected",
             &format!("The webhook URL was not accepted: {e}"),
         );
@@ -407,20 +411,20 @@ pub async fn update(
         Ok(c) => c,
         Err(e) => {
             tracing::error!(error = ?e, id, "admin: get_client for update failed");
-            return render_admin_error(
+            return render_scoped_error(
                 &state,
+                &scope,
                 "Client unavailable",
                 "We couldn't load that OAuth2 client. It may have been deleted.",
             );
         }
     };
-    let existing_grants = existing.grant_types.clone();
-    let existing_jwks = existing.extra.get(JWKS).cloned();
-    let mut payload = match form.to_oauth2_client(Some(existing)) {
+    let mut payload = match form.to_oauth2_client(Some(existing.clone())) {
         Ok(c) => c,
         Err(BadLifespanLine(line)) => {
-            return render_admin_error(
+            return render_scoped_error(
                 &state,
+                &scope,
                 "Client not saved",
                 &super::create::lookup_with_error(
                     &ctx.locale,
@@ -431,18 +435,19 @@ pub async fn update(
         }
     };
     if let Err(msg) =
-        constrain_org_scoped_client(&state, &scope, &mut payload, existing_grants.as_deref()).await
+        constrain_org_scoped_client(&state, &scope, &mut payload, Some((&id, &existing))).await
     {
-        return render_admin_error(&state, "Client not saved", &msg);
+        return render_scoped_error(&state, &scope, "Client not saved", &msg);
     }
     // The native store checks the keys and redirect URIs itself.
     if cfg!(feature = "oauth-ory")
-        && let Err(e) = check_keys(&payload, existing_jwks.as_ref()).and_then(|()| {
+        && let Err(e) = check_keys(&payload, existing.extra.get(JWKS)).and_then(|()| {
             check_redirect_uris(&payload, state.cfg.oauth.cimd.allow_private_targets)
         })
     {
-        return render_admin_error(
+        return render_scoped_error(
             &state,
+            &scope,
             "Update failed",
             &format!("Could not update client: {e}"),
         );
@@ -460,8 +465,9 @@ pub async fn update(
         )
     {
         tracing::warn!(client_id = %id, "admin: refused to make the PAM device-auth client public");
-        return render_admin_error(
+        return render_scoped_error(
             &state,
+            &scope,
             "Client must stay confidential",
             "This is the OAuth client Forseti drives Linux PAM device auth as. Forseti redeems \
              its device codes on every enrolled host's behalf, so a token endpoint that needs no \
@@ -474,6 +480,10 @@ pub async fn update(
     // what actually got persisted (handles legacy edits where the form
     // didn't carry a `client_type` input).
     let client_type = read_client_type(&payload);
+    // Before the write, so a failure can't leave the mark on an edited client.
+    if let Err(resp) = drop_operator_mark(&state, &scope, &ctx, &actx, &id).await {
+        return resp;
+    }
     match state.oauth.update_client(&id, payload).await {
         Ok(_) => {
             let _ = audit::log(
@@ -491,8 +501,9 @@ pub async fn update(
         }
         Err(e) => {
             tracing::error!(error = ?e, id, "admin: update_client failed");
-            render_admin_error(
+            render_scoped_error(
                 &state,
+                &scope,
                 "Update failed",
                 &format!("Could not update client: {e}"),
             )

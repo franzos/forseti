@@ -245,7 +245,7 @@ mod tests {
         sql(&db, move |c| {
             use crate::schema::identity_sessions;
             diesel::update(identity_sessions::table.find(&id))
-                .set(identity_sessions::revoked_at.eq(&old))
+                .set(identity_sessions::expires_at.eq(&old))
                 .execute(c)
         })
         .await;

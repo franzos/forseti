@@ -33,6 +33,7 @@ kratos-1040005 = Un codice è stato inviato all'indirizzo (o agli indirizzi) che
 kratos-1040006 = Invia codice di registrazione
 kratos-1040007 = Registrati con passkey
 kratos-1040008 = Indietro
+kratos-1040009 = Scegli un metodo di autenticazione.
 
 # --- Impostazioni (1050xxx) ---
 kratos-1050001 = Le tue modifiche sono state salvate!
@@ -119,3 +120,4 @@ kratos-9000001 = Troppi tentativi di accesso in questo momento. Riprova tra qual
 kratos-9000002 = L'accesso tramite il provider non è riuscito. Riprova.
 kratos-9000003 = Questo metodo di accesso è disattivato dopo troppi tentativi non riusciti. Recupera il tuo account o chiedi a un amministratore di reimpostare il tuo secondo fattore.
 kratos-9000004 = Password attuale
+kratos-9000005 = Hai effettuato l'accesso tramite la tua organizzazione. Accedi di nuovo con la tua password, passkey o il tuo provider, oppure esci e recupera prima il tuo account.

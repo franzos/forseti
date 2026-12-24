@@ -7,14 +7,12 @@ fuzz_target!(|s: &str| {
     if let Ok(v) = parse_yaml(s)
         && let Ok(text) = to_yaml(&v)
     {
-        // What we write back must be readable again.
-        let _ = parse_yaml(&text);
+        assert_eq!(parse_yaml(&text).ok(), Some(v), "{text}");
     }
     // A quoted scalar must survive a YAML round trip unchanged.
     if !s.is_empty() {
         let doc = format!("k: {}\n", yaml_scalar(s));
-        if let Ok(v) = parse_yaml(&doc) {
-            assert_eq!(v.get("k").and_then(|k| k.as_str()), Some(s));
-        }
+        let v = parse_yaml(&doc).expect("a quoted scalar must parse");
+        assert_eq!(v.get("k").and_then(|k| k.as_str()), Some(s));
     }
 });

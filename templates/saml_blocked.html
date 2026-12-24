@@ -36,6 +36,8 @@
   {{ chrome.t("error-saml-unproven-domain") }}
   {% when BlockedReason::ConfirmFailed %}
   {{ chrome.t("error-saml-confirm-failed") }}
+  {% when BlockedReason::ConfirmedBySaml %}
+  {{ chrome.t("kratos-9000005") }}
 {% endmatch %}
 {% endblock %}
 

@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 
-use crate::admin::{AdminSection, ConfirmForm, render_admin_error, with_org};
+use crate::admin::{AdminSection, ConfirmForm, render_scoped_error, with_org};
 use crate::audit::{self, AuditCtx, action, target_kind};
 use crate::backend::OAuthBackend;
 use crate::backend::oauth::OAuthClient;
@@ -137,8 +137,9 @@ pub async fn show(
         Ok(rows) => rows,
         Err(e) => {
             tracing::error!(error = ?e, "admin: list_dead failed");
-            return render_admin_error(
+            return render_scoped_error(
                 &state,
+                &scope,
                 "Webhooks unavailable",
                 "We couldn't list dead-lettered webhook rows. Please try again in a moment.",
             );
@@ -197,16 +198,18 @@ pub async fn show_one(
     let outbox = match webhook::find_by_id(&state.db, &row_id).await {
         Ok(Some(r)) => r,
         Ok(None) => {
-            return render_admin_error(
+            return render_scoped_error(
                 &state,
+                &scope,
                 "Not found",
                 "That webhook row no longer exists. It may have been requeued or discarded.",
             );
         }
         Err(e) => {
             tracing::error!(error = ?e, row_id, "admin: find_by_id failed");
-            return render_admin_error(
+            return render_scoped_error(
                 &state,
+                &scope,
                 "Webhooks unavailable",
                 "We couldn't load that webhook row. Please try again in a moment.",
             );
@@ -216,8 +219,9 @@ pub async fn show_one(
     if !webhook_row_in_scope(&state, &scope, outbox.client_id.as_deref()).await {
         // 404-shape so an org-scoped admin can't probe for sibling-org
         // row IDs by URL-guessing.
-        return render_admin_error(
+        return render_scoped_error(
             &state,
+            &scope,
             "Not found",
             "That webhook row no longer exists. It may have been requeued or discarded.",
         );
@@ -289,8 +293,9 @@ pub async fn requeue(
         }
         Err(e) => {
             tracing::error!(error = ?e, row_id, "admin: requeue failed");
-            return render_admin_error(
+            return render_scoped_error(
                 &state,
+                &scope,
                 "Requeue failed",
                 "We couldn't requeue that row. Please try again.",
             );
@@ -325,8 +330,9 @@ pub async fn discard(
         }
         Err(e) => {
             tracing::error!(error = ?e, row_id, "admin: discard failed");
-            return render_admin_error(
+            return render_scoped_error(
                 &state,
+                &scope,
                 "Discard failed",
                 "We couldn't discard that row. Please try again.",
             );
@@ -349,16 +355,18 @@ async fn enforce_row_scope(
     let outbox = match webhook::find_by_id(&state.db, row_id).await {
         Ok(Some(r)) => r,
         Ok(None) => {
-            return Err(render_admin_error(
+            return Err(render_scoped_error(
                 state,
+                scope,
                 "Not found",
                 "That webhook row no longer exists. It may have been requeued or discarded.",
             ));
         }
         Err(e) => {
             tracing::error!(error = ?e, row_id, "admin: find_by_id failed during scope check");
-            return Err(render_admin_error(
+            return Err(render_scoped_error(
                 state,
+                scope,
                 "Webhooks unavailable",
                 "We couldn't verify access to that webhook row. Please try again in a moment.",
             ));
@@ -367,8 +375,9 @@ async fn enforce_row_scope(
     if webhook_row_in_scope(state, scope, outbox.client_id.as_deref()).await {
         Ok(())
     } else {
-        Err(render_admin_error(
+        Err(render_scoped_error(
             state,
+            scope,
             "Not found",
             "That webhook row no longer exists. It may have been requeued or discarded.",
         ))

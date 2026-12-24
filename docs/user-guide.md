@@ -26,6 +26,8 @@ The account settings pages let you update your profile and email, change your pa
 
 Changing your password asks for your current one first, except right after you recover your account. If you've forgotten it, use the "forgot password" link and set a new one from there. Some sites don't ask for the current password at all.
 
+If you signed in through your organization, some sites don't let you change your email address, set a first password, add a passkey or link another sign-in provider in that session. Sign in with your own password, passkey or provider first. If you don't have one, sign out and use the "forgot password" link: the code goes to your email address, and you can set a password from there.
+
 ## Connected apps and consent
 
 When an app asks to use your account, you'll see a consent screen listing what it wants access to. It also says where you'll be sent back to: the app's web address, or an app on your own device. You can approve or decline.

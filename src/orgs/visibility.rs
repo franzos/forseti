@@ -1,5 +1,4 @@
 //! Per-org member-directory visibility policy + the visibility predicate.
-#![allow(dead_code)] // wired incrementally by the member-directory surface.
 use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

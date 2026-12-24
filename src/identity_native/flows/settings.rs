@@ -45,6 +45,12 @@ const BUSY: (u64, &str) = (
     9_000_001,
     "Too many sign-in attempts right now. Please try again in a few minutes.",
 );
+/// A session [`session::saml_only`] can gain no way to sign in that outlives the organization's
+/// connection.
+pub(super) const SAML_ONLY: (u64, &str) = (
+    9_000_005,
+    "You signed in through your organization. Sign in again with your own password, passkey or provider, or sign out and recover your account first.",
+);
 
 pub(super) async fn submit(backend: &NativeBackend, mut s: Submission<'_>) -> Result<Submitted> {
     let session = s.session.take().ok_or_else(|| {
@@ -373,6 +379,9 @@ async fn profile(mut c: Change<'_>) -> Result<Submitted> {
         if !c.privileged() {
             return Ok(c.refresh_required());
         }
+        if session::saml_only(&c.session) {
+            return c.reject(SAML_ONLY).await;
+        }
         if !c.admit_change()
             || !backend
                 .limiters
@@ -474,14 +483,16 @@ async fn change_password(mut c: Change<'_>) -> Result<Submitted> {
     if !c.privileged() {
         return Ok(c.refresh_required());
     }
+    let written_at = password_written_at(c.backend, &c.row.id).await?;
+    let asks_current = asks_current_password(&c.flow, written_at.as_deref());
+    if !asks_current && session::saml_only(&c.session) {
+        return c.reject(SAML_ONLY).await;
+    }
     if !c.admit_change() {
         return c.reject(BUSY).await;
     }
-    let written_at = password_written_at(c.backend, &c.row.id).await?;
     let exempt = handoff_exempt(&c.flow, written_at.as_deref());
-    if asks_current_password(&c.flow, written_at.as_deref())
-        && let Some(reason) = current_password_refusal(&mut c).await?
-    {
+    if asks_current && let Some(reason) = current_password_refusal(&mut c).await? {
         let event = c
             .event(action::PASSWORD_CHANGED, &c.row.email)
             .failed(reason);
@@ -526,9 +537,9 @@ async fn change_password(mut c: Change<'_>) -> Result<Submitted> {
             .await;
     }
     let event = c.event(action::PASSWORD_CHANGED, &c.row.email);
-    let after = AfterEffect::PasswordChanged {
+    let after = AfterEffect::EndOpSessions {
         identity_id: c.row.id.clone(),
-        session_id: c.session.id.clone(),
+        kept_session: Some(c.session.id.clone()),
     };
     c.saved_after(
         "password",
@@ -740,6 +751,9 @@ async fn keys_method(c: Change<'_>) -> Result<Submitted> {
 /// A new key from the flow's registration ceremony for `kind`. The first security key raises
 /// this session to AAL2.
 async fn add_key(mut c: Change<'_>, kind: KeyKind, response: &str) -> Result<Submitted> {
+    if kind == KeyKind::Passkey && session::saml_only(&c.session) {
+        return c.reject(SAML_ONLY).await;
+    }
     if c.row.first_verified_at.is_none() {
         return c.reject(NOT_VERIFIED).await;
     }
@@ -1235,9 +1249,9 @@ mod tests {
         assert_eq!(location(&done), PASSWORD_PAGE);
         assert_eq!(
             done.after,
-            Some(AfterEffect::PasswordChanged {
+            Some(AfterEffect::EndOpSessions {
                 identity_id: identity.clone(),
-                session_id: held(&backend, &browser).await.id,
+                kept_session: Some(held(&backend, &browser).await.id),
             })
         );
         let audit = audit_lines(&done);
@@ -1487,6 +1501,180 @@ mod tests {
             messages(&backend, &id).await.1,
             [("current_password".to_string(), 4_000_006)]
         );
+    }
+
+    /// A browser whose session an organization's identity provider vouched for.
+    async fn saml_signed_in(backend: &NativeBackend, identity: &str) -> Browser {
+        let issued = backend
+            .issue_session(identity, "saml", None, Aal::Aal1, DEVICE)
+            .await
+            .unwrap();
+        Browser {
+            session: Some(issued.token),
+            ..Browser::new()
+        }
+    }
+
+    async fn without_password(db: &DbPool, email: &str) -> String {
+        store::create(db, email, Some("Ann"), Some("Lee"), true)
+            .await
+            .unwrap()
+            .expect("address is free")
+            .id
+    }
+
+    #[tokio::test]
+    async fn a_saml_session_adds_no_way_to_sign_in_and_moves_no_address() {
+        let (db, backend) = setup().await;
+        let identity = without_password(&db, "sso@x.test").await;
+        let browser = saml_signed_in(&backend, &identity).await;
+        let id = open(&backend, &browser, PASSWORD_PAGE).await;
+        let address = [
+            ("method", "profile"),
+            ("traits.email", "elsewhere@x.test"),
+            ("traits.name.first", "Eve"),
+        ];
+        let password = [("method", "password"), ("password", STRONG)];
+
+        for fields in [&address[..], &password[..]] {
+            let done = change(&backend, &browser, &id, fields).await;
+            refused(&backend, &id, &done, 9_000_005).await;
+        }
+        let mut token = Authenticator::passkey();
+        let done = enrol(&backend, &browser, &id, KeyKind::Passkey, &mut token).await;
+        refused(&backend, &id, &done, 9_000_005).await;
+        let row = store::row_by_id(&db, &identity).await.unwrap().unwrap();
+        assert_eq!(
+            (row.email.as_str(), row.first_name.as_deref()),
+            ("sso@x.test", Some("Ann"))
+        );
+        assert!(!has(&backend, &identity, "password").await);
+        assert!(key_rows(&backend, &identity).await.is_empty());
+        assert!(
+            backend
+                .outbox_for("elsewhere@x.test")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(backend.notices("sso@x.test").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_saml_session_keeps_names_second_factors_and_removals() {
+        let (db, backend) = setup().await;
+        let identity = without_password(&db, "sso-ok@x.test").await;
+        let mut browser = saml_signed_in(&backend, &identity).await;
+        let id = open(&backend, &browser, TWO_FA).await;
+        let names = [
+            ("method", "profile"),
+            ("traits.email", "SSO-ok@x.test"),
+            ("traits.name.first", "Ada"),
+        ];
+        let done = change(&backend, &browser, &id, &names).await;
+        assert_eq!(location(&done), TWO_FA);
+        let row = store::row_by_id(&db, &identity).await.unwrap().unwrap();
+        assert_eq!(row.first_name.as_deref(), Some("Ada"));
+
+        let secret = secret_of(&page(&backend, &browser, &id).await);
+        let code = totp_code(&secret, totp::unix_now());
+        let enrolled = [("method", "totp"), ("totp_code", code.as_str())];
+        let done = change(&backend, &browser, &id, &enrolled).await;
+        assert_eq!(location(&done), TWO_FA);
+        browser.session = session_cookie(&done);
+        assert!(session::saml_only(&held(&backend, &browser).await));
+
+        for field in ["lookup_secret_regenerate", "lookup_secret_confirm"] {
+            let fields = [("method", "lookup_secret"), (field, "true")];
+            change(&backend, &browser, &id, &fields).await;
+        }
+        assert!(has(&backend, &identity, "lookup_secret").await);
+
+        let mut key = Authenticator::security_key();
+        let done = enrol(&backend, &browser, &id, KeyKind::Webauthn, &mut key).await;
+        assert_eq!(location(&done), TWO_FA);
+        let row = key_rows(&backend, &identity).await.remove(0).id;
+        let done = remove(&backend, &browser, &id, "webauthn_remove", &row).await;
+        assert_eq!(location(&done), TWO_FA);
+        for (method, field) in [
+            ("lookup_secret", "lookup_secret_disable"),
+            ("totp", "totp_unlink"),
+        ] {
+            let fields = [("method", method), (field, "true")];
+            let done = change(&backend, &browser, &id, &fields).await;
+            assert_eq!(location(&done), TWO_FA, "{field}");
+        }
+        assert!(!has(&backend, &identity, "totp").await);
+
+        let row = plant(&db, &identity, KeyKind::Passkey).await;
+        plant(&db, &identity, KeyKind::Passkey).await;
+        let done = remove(&backend, &browser, &id, "passkey_remove", &row).await;
+        assert_eq!(location(&done), TWO_FA);
+        assert_eq!(key_rows(&backend, &identity).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_saml_session_changes_a_password_it_can_name() {
+        let (db, backend) = setup().await;
+        let identity = identity_with_password(&db, "sso-pw@x.test", true).await;
+        let browser = saml_signed_in(&backend, &identity).await;
+        let id = open(&backend, &browser, PASSWORD_PAGE).await;
+        let done = change(
+            &backend,
+            &browser,
+            &id,
+            &[
+                ("method", "password"),
+                ("current_password", PASSWORD),
+                ("password", STRONG),
+            ],
+        )
+        .await;
+        assert_eq!(location(&done), PASSWORD_PAGE);
+        assert!(login(&backend, "sso-pw@x.test", STRONG).await.0.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_saml_session_with_a_first_factor_of_its_own_changes_everything() {
+        let (db, backend) = setup().await;
+        let identity = without_password(&db, "sso-own@x.test").await;
+        let mut refreshed = saml_signed_in(&backend, &identity).await;
+        let row = held(&backend, &refreshed).await;
+        let lifespan = backend.session_lifespan();
+        let StepUp::Rotated(token, _) = session::refresh(&db, &row, "password", None, lifespan)
+            .await
+            .unwrap()
+        else {
+            panic!("a live session rotates");
+        };
+        refreshed.session = Some(token);
+        let recovered = {
+            let issued = backend
+                .issue_session(&identity, "code_recovery", None, Aal::Aal1, DEVICE)
+                .await
+                .unwrap();
+            Browser {
+                session: Some(issued.token),
+                ..Browser::new()
+            }
+        };
+        for (n, browser) in [refreshed, recovered].into_iter().enumerate() {
+            let id = open(&backend, &browser, PROFILE).await;
+            let email = format!("own-{n}@x.test");
+            let done = change(
+                &backend,
+                &browser,
+                &id,
+                &[("method", "profile"), ("traits.email", &email)],
+            )
+            .await;
+            assert_eq!(location(&done), PROFILE);
+            assert_eq!(backend.mailed(&email).await.len(), 1);
+            let mut token = Authenticator::passkey();
+            let done = enrol(&backend, &browser, &id, KeyKind::Passkey, &mut token).await;
+            assert_eq!(location(&done), PROFILE);
+        }
+        assert_eq!(key_rows(&backend, &identity).await.len(), 2);
     }
 
     #[tokio::test]

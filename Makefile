@@ -438,7 +438,7 @@ LINUX_TEST_SERVER  ?= http://host.containers.internal:8081
 linux-test-build: ## Build the Debian NSS/PAM/sshd test image (context = repo root)
 	podman build -f infra/linux-test/Containerfile -t $(LINUX_TEST_IMAGE) .
 
-linux-test-seed: ## Seed host enrollment + two posix accounts + ssh key into forseti.db
+linux-test-seed: ## Seed host enrollment + two posix accounts + team + ssh key into forseti.db
 	bash infra/linux-test/seed.sh $(FORSETI_DB)
 
 linux-test-unseed: ## Remove the seeded rows + ephemeral keys
@@ -462,6 +462,7 @@ test-linux-host: ## Build + run the containerized NSS/PAM/ssh harness against th
 		-e TEST_USER="$$TEST_USER" \
 		-e TEST_UID="$$TEST_UID" \
 		-e TEST_GID="$$TEST_GID" \
+		-e TEAM_GID="$$TEAM_GID" \
 		-e TEST_HOME="$$TEST_HOME" \
 		-e TEST_SHELL="$$TEST_SHELL" \
 		-e COLLIDE_USER="$$COLLIDE_USER" \

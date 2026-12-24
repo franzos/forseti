@@ -82,6 +82,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use tracing::Instrument as _;
 
 use crate::audit::{self, AuditEvent, SafeMetadata, action, target_kind};
 use crate::state::AppState;
@@ -247,7 +248,12 @@ pub async fn receive(
     audit::record_kratos_webhook_received();
 
     if action_str == action::PASSWORD_CHANGED {
-        end_other_browsers_after_password_change(&state, &payload).await;
+        // Kratos gives up on a slow hook; the revokes have to finish anyway.
+        crate::web::run_detached(
+            async move { end_other_browsers_after_password_change(&state, &payload).await }
+                .in_current_span(),
+        )
+        .await;
     }
 
     StatusCode::NO_CONTENT.into_response()
@@ -440,6 +446,7 @@ mod tests {
                     let log = log.clone();
                     async move {
                         log.lock().unwrap().push(format!("{method} {uri}"));
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                         if method == axum::http::Method::GET {
                             (
                                 [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -458,7 +465,12 @@ mod tests {
             (base, seen)
         }
 
-        async fn deliver(action: &str) -> Vec<String> {
+        async fn delivery(
+            action: &str,
+        ) -> (
+            impl Future<Output = StatusCode> + Send + 'static,
+            Arc<Mutex<Vec<String>>>,
+        ) {
             let (admin, seen) = kratos_admin().await;
             let token = "t".repeat(32);
             let mut cfg = AppConfig::test_fixture();
@@ -482,17 +494,42 @@ mod tests {
                 issued_at: None,
                 metadata: serde_json::json!({ "kratos_session_id": ACTING }),
             };
-            let resp = receive(
-                State(state),
-                Query(ActionQuery {
-                    action: action.to_string(),
-                }),
-                headers,
-                Ok(Json(payload)),
-            )
-            .await;
-            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+            let action = action.to_string();
+            let received = async move {
+                receive(
+                    State(state),
+                    Query(ActionQuery { action }),
+                    headers,
+                    Ok(Json(payload)),
+                )
+                .await
+                .status()
+            };
+            (received, seen)
+        }
+
+        async fn deliver(action: &str) -> Vec<String> {
+            let (received, seen) = delivery(action).await;
+            assert_eq!(received.await, StatusCode::NO_CONTENT);
             seen.lock().unwrap().clone()
+        }
+
+        #[tokio::test]
+        async fn a_dropped_password_changed_hook_still_revokes_every_session() {
+            let (received, seen) = delivery("password.changed").await;
+            let count = |n: usize| {
+                let seen = seen.clone();
+                tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+                    while seen.lock().unwrap().len() < n {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+            };
+            let hook = tokio::spawn(received);
+            count(1).await.unwrap();
+            hook.abort();
+            assert!(hook.await.unwrap_err().is_cancelled());
+            count(4).await.expect("the revokes stopped with the hook");
         }
 
         #[tokio::test]

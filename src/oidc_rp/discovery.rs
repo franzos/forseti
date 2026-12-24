@@ -25,7 +25,6 @@ pub(crate) struct Provider {
     #[cfg(feature = "identity-native")]
     pub token_endpoint_auth_methods_supported: Option<Vec<String>>,
     /// RFC 9207: the issuer sends `iss` with every authorization response.
-    #[cfg(feature = "identity-native")]
     pub authorization_response_iss_parameter_supported: bool,
 }
 
@@ -41,7 +40,6 @@ struct Document {
     #[cfg(feature = "identity-native")]
     #[serde(default)]
     token_endpoint_auth_methods_supported: Option<serde_json::Value>,
-    #[cfg(feature = "identity-native")]
     #[serde(default)]
     authorization_response_iss_parameter_supported: Option<serde_json::Value>,
 }
@@ -149,7 +147,6 @@ fn parse_document(
         token_endpoint_auth_methods_supported: doc
             .token_endpoint_auth_methods_supported
             .and_then(|v| serde_json::from_value(v).ok()),
-        #[cfg(feature = "identity-native")]
         authorization_response_iss_parameter_supported: doc
             .authorization_response_iss_parameter_supported
             .is_some_and(|v| v == serde_json::Value::Bool(true)),

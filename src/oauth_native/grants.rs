@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 
 use super::clients::{self, AUTH_NONE};
+use super::tokens::narrowed_audience;
 use super::{CODE_TTL_SECS, from_json, random_token, token_hash};
 use crate::backend::oauth::{ConsentRequest, ConsentSession, OAuthClient};
 use crate::db::{DbPool, rfc3339};
@@ -111,8 +112,8 @@ fn identity_is_assured(client: &OAuthClient, redirect_uri: &str) -> bool {
 
 /// Whether the newest remembered, unskipped, user-confirmed grant of `subject` to `client` covers
 /// the request, so the consent request reports `skip`. `audience` holds the requested `audience` and
-/// `resource` values alike; each must be in the grant's audience. Each name in `claims` must be
-/// covered by the grant's scope or its granted claim names.
+/// `resource` values alike; each must be in the grant's audience, per [`narrowed_audience`]. Each
+/// name in `claims` must be covered by the grant's scope or its granted claim names.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn consent_skip(
     db: &DbPool,
@@ -154,7 +155,7 @@ pub(super) async fn consent_skip(
     let granted_audience: Vec<String> = from_json(&granted_audience)?;
     let granted_claims: ClaimNames = from_json(&granted_claims)?;
     Ok(scope.iter().all(|s| granted_scope.contains(s))
-        && audience.iter().all(|a| granted_audience.contains(a))
+        && narrowed_audience(&granted_audience, audience).is_ok()
         && claims.covered_by(&granted_scope, &granted_claims))
 }
 

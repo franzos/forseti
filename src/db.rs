@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use deadpool_diesel::{
+    ManagerConfig, RecyclingMethod,
     postgres::{Manager as PgManager, Pool as PgPool, Runtime as PgRuntime},
     sqlite::{
         Hook, HookError, Manager as SqliteManager, Pool as SqlitePool, Runtime as SqliteRuntime,
@@ -60,6 +61,14 @@ const SQLITE_MAX_POOL: usize = 8;
 
 const POOL_CREATE_TIMEOUT: Duration = Duration::from_secs(5);
 const POOL_RECYCLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Checks each connection before use: one the server or a proxy closed would fail its next query.
+fn postgres_manager(url: &str) -> PgManager {
+    let config = ManagerConfig {
+        recycling_method: RecyclingMethod::Verified,
+    };
+    PgManager::from_config(url, PgRuntime::Tokio1, config)
+}
 
 /// Pool handle stored in `AppState`; both variants share one Rust query API via `interact`.
 #[derive(Clone)]
@@ -122,8 +131,7 @@ impl DbPool {
                 Ok(DbPool::Sqlite(pool))
             }
             DatabaseBackend::Postgres => {
-                let manager = PgManager::new(cfg.url.clone(), PgRuntime::Tokio1);
-                let mut builder = PgPool::builder(manager)
+                let mut builder = PgPool::builder(postgres_manager(&cfg.url))
                     .runtime(PgRuntime::Tokio1)
                     .create_timeout(Some(POOL_CREATE_TIMEOUT))
                     .recycle_timeout(Some(POOL_RECYCLE_TIMEOUT))
@@ -257,8 +265,9 @@ macro_rules! db_interact {
 /// upgrade outright — returning `SQLITE_BUSY` and deliberately ignoring
 /// `busy_timeout`, since blocking mid-upgrade could deadlock two transactions
 /// against each other. `BEGIN IMMEDIATE` claims the write lock up front
-/// instead, which is what `immediate_transaction` issues. Postgres is MVCC and
-/// needs no equivalent, so it gets a plain transaction.
+/// instead, which is what `immediate_transaction` issues. Postgres gets a plain
+/// `READ COMMITTED` transaction, which locks nothing it reads: there a call that
+/// reads before it writes needs its own row lock.
 ///
 /// Write-first transactions don't need this and can use [`db_interact`] with a
 /// plain `conn.transaction`. The failure it prevents is easy to miss: the
@@ -386,14 +395,53 @@ pub(crate) async fn test_pool() -> DbPool {
 #[cfg(test)]
 pub(crate) async fn test_postgres_pool() -> DbPool {
     let url = std::env::var("FORSETI_TEST_POSTGRES_URL").expect("FORSETI_TEST_POSTGRES_URL is set");
-    let manager = PgManager::new(url, PgRuntime::Tokio1);
-    let pool = PgPool::builder(manager)
+    let pool = PgPool::builder(postgres_manager(&url))
         .max_size(1)
         .build()
         .expect("build test postgres pool");
     let db = DbPool::Postgres(pool);
     db.run_migrations().await.expect("run test migrations");
     db
+}
+
+/// A row lock on a third connection that stops one transaction halfway, so two overlap.
+#[cfg(test)]
+pub(crate) struct PostgresGate(PgConnection);
+
+#[cfg(test)]
+impl PostgresGate {
+    pub(crate) fn hold(statement: &str) -> Self {
+        use diesel::connection::{Connection as _, SimpleConnection as _};
+        let url = std::env::var("FORSETI_TEST_POSTGRES_URL").expect("test database URL");
+        let mut conn = PgConnection::establish(&url).unwrap();
+        conn.batch_execute(&format!("BEGIN; {statement}")).unwrap();
+        Self(conn)
+    }
+
+    fn blocked(&mut self) -> i64 {
+        diesel::select(diesel::dsl::sql::<BigInt>(
+            "(SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        ))
+        .get_result(&mut self.0)
+        .unwrap()
+    }
+
+    /// `done` ends the wait early when the second transaction never blocks.
+    pub(crate) async fn until_blocked(&mut self, n: i64, done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if self.blocked() >= n || done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{n} connections never blocked");
+    }
+
+    pub(crate) fn release(mut self) {
+        use diesel::connection::SimpleConnection as _;
+        self.0.batch_execute("ROLLBACK").unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -573,39 +621,59 @@ mod tests {
         );
     }
 
-    /// Runs `20261219000000_audit_org_target_indexes` down and up again on `$conn`.
-    macro_rules! audit_indexes_round_trip {
-        ($conn:ty, $c:expr, $migrations:expr, $indexes:literal) => {{
+    fn sqlite_indexes_among(names: &str) -> String {
+        format!(
+            "SELECT COALESCE(group_concat(name, ','), '') FROM (SELECT name FROM sqlite_master \
+             WHERE type = 'index' AND name IN ({names}) ORDER BY name)"
+        )
+    }
+
+    fn postgres_indexes_among(names: &str) -> String {
+        format!(
+            "SELECT COALESCE(string_agg(indexname, ',' ORDER BY indexname), '') FROM pg_indexes \
+             WHERE indexname IN ({names})"
+        )
+    }
+
+    /// Runs the migration whose name starts with `$version` down and up again on `$conn`;
+    /// `$indexes` selects the index names it leaves behind, `$up` and `$down` are those names.
+    macro_rules! index_migration_round_trip {
+        ($conn:ty, $c:expr, $migrations:expr, $version:literal, $indexes:expr, $up:expr, $down:expr) => {{
             let c: &mut $conn = $c;
             c.run_pending_migrations($migrations).unwrap();
             let all = MigrationSource::<<$conn as Connection>::Backend>::migrations(&$migrations)
                 .unwrap();
             let m = all
                 .iter()
-                .find(|m| m.name().to_string().starts_with("20261219000000"))
-                .expect("audit_org_target_indexes migration");
-            let count = |c: &mut $conn| -> i64 {
-                diesel::select(diesel::dsl::sql::<BigInt>(&format!("({})", $indexes)))
-                    .get_result(c)
-                    .unwrap()
+                .find(|m| m.name().to_string().starts_with($version))
+                .expect("the migration");
+            let names = |c: &mut $conn| -> String {
+                diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(&format!(
+                    "({})",
+                    $indexes
+                )))
+                .get_result(c)
+                .unwrap()
             };
-            assert_eq!(count(c), 2);
+            assert_eq!(names(c), $up);
             c.revert_migration(&**m).unwrap();
-            assert_eq!(count(c), 0);
+            assert_eq!(names(c), $down);
             c.run_migration(&**m).unwrap();
-            assert_eq!(count(c), 2);
+            assert_eq!(names(c), $up);
         }};
     }
 
     #[test]
     fn the_audit_indexes_migration_goes_down_and_up_on_sqlite() {
         let mut c = SqliteConnection::establish(":memory:").unwrap();
-        audit_indexes_round_trip!(
+        index_migration_round_trip!(
             SqliteConnection,
             &mut c,
             SQLITE_MIGRATIONS,
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN \
-             ('idx_audit_org', 'idx_audit_target_id')"
+            "20261219000000",
+            sqlite_indexes_among("'idx_audit_org', 'idx_audit_target_id'"),
+            "idx_audit_org,idx_audit_target_id",
+            ""
         );
     }
 
@@ -614,13 +682,80 @@ mod tests {
     fn the_audit_indexes_migration_goes_down_and_up_on_postgres() {
         let url = std::env::var("FORSETI_TEST_POSTGRES_URL").expect("FORSETI_TEST_POSTGRES_URL");
         let mut c = PgConnection::establish(&url).unwrap();
-        audit_indexes_round_trip!(
+        index_migration_round_trip!(
             PgConnection,
             &mut c,
             POSTGRES_MIGRATIONS,
-            "SELECT COUNT(*) FROM pg_indexes WHERE tablename = 'audit_events' AND indexname IN \
-             ('idx_audit_org', 'idx_audit_target_id')"
+            "20261219000000",
+            postgres_indexes_among("'idx_audit_org', 'idx_audit_target_id'"),
+            "idx_audit_org,idx_audit_target_id",
+            ""
         );
+    }
+
+    const LOGIN_CREATED_INDEXES: &str = "'idx_audit_target', 'idx_hydra_consent_grants_created_at', \
+        'idx_hydra_login_sessions_created_at'";
+
+    #[test]
+    fn the_login_indexes_migration_goes_down_and_up_on_sqlite() {
+        let mut c = SqliteConnection::establish(":memory:").unwrap();
+        index_migration_round_trip!(
+            SqliteConnection,
+            &mut c,
+            SQLITE_MIGRATIONS,
+            "20261223000000",
+            sqlite_indexes_among(LOGIN_CREATED_INDEXES),
+            "idx_hydra_consent_grants_created_at,idx_hydra_login_sessions_created_at",
+            "idx_audit_target"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    fn the_login_indexes_migration_goes_down_and_up_on_postgres() {
+        let url = std::env::var("FORSETI_TEST_POSTGRES_URL").expect("FORSETI_TEST_POSTGRES_URL");
+        let mut c = PgConnection::establish(&url).unwrap();
+        index_migration_round_trip!(
+            PgConnection,
+            &mut c,
+            POSTGRES_MIGRATIONS,
+            "20261223000000",
+            postgres_indexes_among(LOGIN_CREATED_INDEXES),
+            "idx_hydra_consent_grants_created_at,idx_hydra_login_sessions_created_at",
+            "idx_audit_target"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    async fn a_terminated_postgres_connection_is_replaced_before_use() {
+        let url = std::env::var("FORSETI_TEST_POSTGRES_URL").expect("FORSETI_TEST_POSTGRES_URL");
+        let db = DbPool::init(&DatabaseConfig {
+            url: url.clone(),
+            max_connections: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+        let DbPool::Postgres(pool) = &db else {
+            panic!("a postgres url");
+        };
+        let backend = diesel::dsl::sql::<diesel::sql_types::Integer>("pg_backend_pid()");
+        let conn = pool.get().await.unwrap();
+        let pid: i32 = conn
+            .interact(move |c| diesel::select(backend).get_result(c))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(conn);
+
+        let mut other = PgConnection::establish(&url).unwrap();
+        let ended: bool = diesel::select(diesel::dsl::sql::<diesel::sql_types::Bool>(&format!(
+            "pg_terminate_backend({pid}, 5000)"
+        )))
+        .get_result(&mut other)
+        .unwrap();
+        assert!(ended);
+        db.ping().await.unwrap();
     }
 
     /// Runs `20261219000001_oauth_signing_key_activation` down and up again on `$conn` with an

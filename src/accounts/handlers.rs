@@ -33,6 +33,9 @@ pub(crate) async fn switch(
 ) -> Response {
     let cookie = cookies::cookie_header(&headers);
     let secure = state.cfg.self_.is_https();
+    let identity_id = uuid::Uuid::parse_str(&form.identity_id)
+        .map(|id| id.to_string())
+        .unwrap_or_default();
 
     // Capture the actor's identity before teardown so the audit row records who
     // initiated the switch even after the session is gone.
@@ -82,16 +85,19 @@ pub(crate) async fn switch(
     // Session is confirmed gone; clear the active-org pin on the success path only.
     let clear_org = orgs::cookie::clear_active_org_cookie(secure);
 
-    let mut resp = build_login_redirect(&state, &form.identity_id, form.return_to.as_deref());
+    let mut resp = build_login_redirect(&state, &identity_id, form.return_to.as_deref());
     append_set_cookie(&mut resp, Some(clear_org));
 
-    let mut ev = AuditEvent::new(action::ACCOUNT_SWITCHED)
-        .target(target_kind::IDENTITY, &form.identity_id)
-        .with_ctx(&actx);
+    // Without a session there is nothing to attribute, and anonymous loops can't flood the log.
     if !actor_id.is_empty() {
-        ev = ev.actor_user(&actor_id, "");
+        let mut ev = AuditEvent::new(action::ACCOUNT_SWITCHED)
+            .actor_user(&actor_id, "")
+            .with_ctx(&actx);
+        if !identity_id.is_empty() {
+            ev = ev.target(target_kind::IDENTITY, &identity_id);
+        }
+        let _ = audit::log(&state.db, ev).await;
     }
-    let _ = audit::log(&state.db, ev).await;
 
     resp
 }
@@ -155,4 +161,107 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/accounts/switch", post(switch))
         .route("/accounts/forget", post(forget))
+}
+
+#[cfg(all(test, feature = "identity-native"))]
+mod tests {
+    use axum::http::header;
+
+    use super::*;
+    use crate::audit::{AuditFilter, AuditRow};
+    use crate::config::AppConfig;
+    use crate::identity_native::NativeBackend;
+
+    const SECRET: &[u8] = &[0x42; 32];
+    const TARGET: &str = "7f3a1c9e-1f0b-4c55-9a53-0d6f2a3b4c5d";
+
+    async fn app() -> AppState {
+        let cfg = AppConfig::test_fixture();
+        let db = crate::db::test_pool().await;
+        let secrets = crate::secrets::Secrets::single(SECRET);
+        let identity = NativeBackend::new(&cfg, &db, &secrets);
+        AppState::for_test(cfg, db, identity, SECRET)
+    }
+
+    /// The identity's id and the session cookie of a new sign-in.
+    async fn signed_in(state: &AppState) -> (String, String) {
+        let email = format!("{}@switch.test", uuid::Uuid::new_v4());
+        let identity = state
+            .identity
+            .admin_create_identity_verified("default", &email, "A", "B")
+            .await
+            .unwrap()
+            .unwrap();
+        let origin = crate::backend::identity::SessionOrigin {
+            method: "saml",
+            ip: None,
+            user_agent: None,
+        };
+        let session = state
+            .identity
+            .establish_browser_session(&identity.id, "/", origin)
+            .await
+            .unwrap();
+        let cookie = session.set_cookies[0]
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        (identity.id, cookie)
+    }
+
+    /// Posts a switch to `identity_id`: the redirect target and the audit rows so far.
+    async fn switch_to(
+        state: &AppState,
+        cookie: &str,
+        identity_id: &str,
+    ) -> (String, Vec<AuditRow>) {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, cookie.parse().unwrap());
+        let form = SwitchForm {
+            identity_id: identity_id.to_string(),
+            return_to: None,
+        };
+        let resp = switch(
+            State(state.clone()),
+            headers,
+            AuditCtx::default(),
+            CsrfForm(form),
+        )
+        .await;
+        let location = resp.headers()[header::LOCATION].to_str().unwrap();
+        let filter = AuditFilter {
+            action_exact: Some(action::ACCOUNT_SWITCHED.to_string()),
+            limit: 200,
+            ..Default::default()
+        };
+        let (rows, _) = audit::query(&state.db, filter).await.unwrap();
+        (location.to_string(), rows)
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_switch_writes_no_audit_row() {
+        let state = app().await;
+        let (location, rows) = switch_to(&state, "a=1", TARGET).await;
+        assert_eq!(location, format!("/login?login_hint={TARGET}"));
+        assert!(rows.is_empty(), "{rows:?}");
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_switch_is_audited_with_a_uuid_target_only() {
+        let state = app().await;
+        let (actor, cookie) = signed_in(&state).await;
+        let (location, rows) = switch_to(&state, &cookie, TARGET).await;
+        assert_eq!(location, format!("/login?login_hint={TARGET}"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].actor_id.as_deref(), Some(actor.as_str()));
+        assert_eq!(rows[0].target_id.as_deref(), Some(TARGET));
+
+        let state = app().await;
+        let (_, cookie) = signed_in(&state).await;
+        let (location, rows) = switch_to(&state, &cookie, &"x".repeat(5000)).await;
+        assert_eq!(location, "/login");
+        assert_eq!(rows.len(), 1);
+        assert_eq!((&rows[0].target_kind, &rows[0].target_id), (&None, &None));
+    }
 }

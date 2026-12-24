@@ -158,6 +158,10 @@ async fn consent_skip_needs_a_covering_remembered_unskipped_grant() {
     assert!(skip(&["openid"], &[], false).await);
     assert!(skip(&["openid", "email"], &[API], false).await);
     assert!(
+        skip(&["openid"], &["https://api.example/"], false).await,
+        "the granted resource with a trailing slash"
+    );
+    assert!(
         !skip(&["openid", "email"], &[API], true).await,
         "prompt=consent"
     );

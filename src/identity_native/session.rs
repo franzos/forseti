@@ -137,6 +137,16 @@ pub(super) fn has_method(row: &SessionRow, method: &str) -> bool {
     parse_methods(&row.methods).is_ok_and(|methods| methods.iter().any(|m| m.method == method))
 }
 
+/// Whether an organization's identity provider is all that vouches for the session: a `saml`
+/// entry and no other AAL1 entry. `true` for an unreadable method list.
+pub(super) fn saml_only(row: &SessionRow) -> bool {
+    let Ok(methods) = parse_methods(&row.methods) else {
+        return true;
+    };
+    let mut first = methods.iter().filter(|m| m.aal == "aal1").peekable();
+    first.peek().is_some() && first.all(|m| m.method == "saml")
+}
+
 fn methods_json(methods: &[StoredMethod]) -> String {
     serde_json::to_string(methods).expect("method list serialises")
 }
@@ -835,18 +845,13 @@ pub(super) async fn revoke_all(db: &DbPool, identity_id: &str, keep: Option<&str
     Ok(u64::try_from(revoked).unwrap_or(0))
 }
 
-/// Delete sessions revoked or expired more than [`RETENTION_DAYS`] ago; returns how many.
+/// Delete sessions expired more than [`RETENTION_DAYS`] ago; returns how many. `revoked_at` has no
+/// index, so a revoked session goes by its expiry too.
 pub(super) async fn delete_stale(db: &DbPool) -> Result<usize> {
     let cutoff = crate::db::rfc3339(chrono::Utc::now() - chrono::Duration::days(RETENTION_DAYS));
     Ok(db_interact!(db, |c| {
-        diesel::delete(
-            identity_sessions::table.filter(
-                identity_sessions::revoked_at
-                    .lt(&cutoff)
-                    .or(identity_sessions::expires_at.lt(&cutoff)),
-            ),
-        )
-        .execute(c)
+        diesel::delete(identity_sessions::table.filter(identity_sessions::expires_at.lt(&cutoff)))
+            .execute(c)
     })?)
 }
 
@@ -948,14 +953,51 @@ impl NativeBackend {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use crate::backend::IdentityBackend;
     use crate::backend::identity::IdentityState;
     use crate::db::test_pool;
     use crate::schema::identity_credentials;
     use diesel::sqlite::SqliteConnection;
+
+    #[test]
+    fn a_saml_session_is_saml_only_until_another_first_factor_joins_it() {
+        let row = |methods: &str| {
+            let device = Device::default();
+            let lifespan = chrono::Duration::hours(1);
+            let (row, _) = new_row("id", "x", None, Aal::Aal1, lifespan, device).unwrap();
+            SessionRow {
+                methods: methods.to_string(),
+                ..row
+            }
+        };
+        let list = |methods: &[(&str, &str)]| {
+            let methods: Vec<StoredMethod> = methods
+                .iter()
+                .map(|(method, aal)| StoredMethod {
+                    method: (*method).to_string(),
+                    provider: None,
+                    aal: (*aal).to_string(),
+                    completed_at: crate::db::now_rfc3339(),
+                })
+                .collect();
+            row(&methods_json(&methods))
+        };
+        let saml = ("saml", "aal1");
+        for (methods, only) in [
+            (vec![saml], true),
+            (vec![saml, ("totp", "aal2"), ("webauthn", "aal2")], true),
+            (vec![saml, ("password", "aal1")], false),
+            (vec![("oidc", "aal1"), saml, ("totp", "aal2")], false),
+            (vec![("password", "aal1")], false),
+            (vec![("code_recovery", "aal1")], false),
+        ] {
+            assert_eq!(saml_only(&list(&methods)), only, "{methods:?}");
+        }
+        assert!(saml_only(&row("not json")));
+    }
+
+    use std::sync::Arc;
 
     async fn sql<T: Send + 'static>(
         db: &DbPool,
@@ -2082,7 +2124,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_deletes_only_rows_dead_for_30_days() {
+    async fn cleanup_deletes_only_rows_expired_for_30_days() {
         let (db, backend) = setup().await;
         let id = identity(&db, "cl@x.test").await;
         let live = sign_in(&backend, &id).await;
@@ -2108,7 +2150,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(delete_stale(&db).await.unwrap(), 2);
+        assert_eq!(delete_stale(&db).await.unwrap(), 1);
         let mut left: Vec<String> = list_for_identity(&db, &id, None)
             .await
             .unwrap()
@@ -2116,7 +2158,12 @@ mod tests {
             .map(|s| s.id)
             .collect();
         left.sort();
-        let mut expected = vec![live.id, recently_revoked.id, recently_expired.id];
+        let mut expected = vec![
+            live.id,
+            recently_revoked.id,
+            old_revoked.id,
+            recently_expired.id,
+        ];
         expected.sort();
         assert_eq!(left, expected);
     }

@@ -19,16 +19,17 @@ use crate::cli::{AppleKeySourceArgs, OidcCmd, PathArgs, SecretSourceArgs, SmtpCm
 use super::check::{
     DEFAULT_FORSETI_TOML, DEFAULT_HYDRA, DEFAULT_KRATOS, ENV_HYDRA, ENV_KRATOS, Finding,
     PLACEHOLDER_TOKENS, Severity, check_hydra, check_kratos, check_oidc_providers,
-    extract_hook_token, redact_uri, resolve_config_path, resolve_forseti_toml_path,
-    webhook_token_entries,
+    collect_hook_tokens, effective_after_hooks, extract_hook_token, is_audit_hook,
+    resolve_config_path, resolve_forseti_toml_path, webhook_token_entries,
 };
 use super::io::{
-    SecretSource, Target, atomic_write, backup, fingerprint, is_git_tracked, list_backups,
-    lock_config_dir, read_secret, redacted_diff, resolve_target,
+    Attrs, SecretSource, Target, atomic_write, backup, check_replaceable, fingerprint,
+    is_git_tracked, list_backups, lock_config_dir, read_secret, resolve_target, write_with,
 };
+use super::redact::{Format, redact_uri, redacted_diff};
 use super::yamlutil::{
-    dig, dig_mut, dig_mut_or_insert, dig_str, load_yaml, random_secret, reject_control_chars,
-    secret_entries,
+    dig, dig_mut, dig_mut_or_insert, dig_str, load_yaml, parse_toml, random_secret,
+    reject_control_chars, secret_entries,
 };
 
 // ---------------------------------------------------------------------------
@@ -282,14 +283,14 @@ fn string_seq(items: &[&str]) -> Value {
     )
 }
 
-/// The first `{hook: web_hook, config: {...}}` node's `config` mapping,
+/// The first audit `{hook: web_hook, config: {...}}` node's `config` mapping,
 /// cloned. Init-generated configs may carry no audit web_hooks at all, so this
 /// is optional (callers fall back to a bare `session` hook).
 fn first_web_hook_config(v: &Value) -> Option<Value> {
     match v {
         Value::Object(map) => {
             if dig_str(v, &["hook"]) == Some("web_hook")
-                && let Some(cfg) = v.get("config")
+                && let Some(cfg) = v.get("config").filter(|c| is_audit_hook(c))
             {
                 return Some(cfg.clone());
             }
@@ -300,19 +301,22 @@ fn first_web_hook_config(v: &Value) -> Option<Value> {
     }
 }
 
-/// Clone an audit `web_hook` config and rewrite its `?action=` query so the
-/// url/body/auth stay identical to the existing hooks while pointing at the
-/// oidc flow's action.
+/// A copy of an audit `web_hook` whose URL names another `action`.
 fn web_hook_entry(config: &Value, action: &str) -> Value {
     let mut cfg = config.clone();
     if let Some(slot) = dig_mut(&mut cfg, &["url"])
-        && let Some(url) = slot.as_str()
+        && let Some(mut url) = slot.as_str().and_then(|u| url::Url::parse(u).ok())
     {
-        let new = match url.split_once("?action=") {
-            Some((base, _)) => format!("{base}?action={action}"),
-            None => format!("{url}?action={action}"),
-        };
-        *slot = Value::String(new);
+        let others: Vec<(String, String)> = url
+            .query_pairs()
+            .into_owned()
+            .filter(|(k, _)| k != "action")
+            .collect();
+        url.query_pairs_mut()
+            .clear()
+            .extend_pairs(others)
+            .append_pair("action", action);
+        *slot = Value::String(url.into());
     }
     mapping(vec![
         ("hook", Value::String("web_hook".into())),
@@ -397,30 +401,7 @@ fn validate_oidc_enable_input(input: &OidcEnableInput) -> Result<(), String> {
     Ok(())
 }
 
-/// Every value `write_yaml`'s diff must never print for this enable. The
-/// serializer renders a PEM as one double-quoted line with escaped newlines,
-/// so the whole-key string alone would never match: each base64 body line goes
-/// in separately, which does match both the on-disk and the escaped form.
-fn oidc_redaction_targets(input: &OidcEnableInput) -> Vec<String> {
-    let mut targets = Vec::new();
-    if !input.client_secret.is_empty() {
-        targets.push(input.client_secret.clone());
-    }
-    if let Some(apple) = &input.apple {
-        targets.push(apple.private_key.clone());
-        targets.extend(
-            apple
-                .private_key
-                .lines()
-                .map(str::trim)
-                .filter(|l| l.len() >= 16 && !l.starts_with("-----"))
-                .map(str::to_string),
-        );
-    }
-    targets
-}
-
-/// Applies the enable mutation to `root`. Returns whether the no-`web_hook`
+/// Applies the enable mutation to `root`. Returns whether the no-audit-hook
 /// fallback was used (the caller-visible signal to warn about the audit gap).
 fn apply_oidc_enable(
     root: &mut Value,
@@ -438,39 +419,25 @@ fn apply_oidc_enable(
 
     *dig_mut_or_insert(root, &["selfservice", "methods", "oidc", "enabled"]) = Value::Bool(true);
 
-    let scope = match provider {
-        "github" => string_seq(&["user:email"]),
-        // Apple only issues `email` and `name`, and only `email` reaches the
-        // id_token on repeat sign-ins; asking for openid/profile errors out.
-        "apple" => string_seq(&["email"]),
-        _ => string_seq(&["openid", "email", "profile"]),
-    };
-    let mut pairs = vec![
-        ("id", Value::String(provider.to_string())),
+    let mut fields = vec![
         ("provider", Value::String(provider.to_string())),
         ("client_id", Value::String(input.client_id.clone())),
     ];
     if provider != "apple" {
-        pairs.push(("client_secret", Value::String(input.client_secret.clone())));
+        fields.push(("client_secret", Value::String(input.client_secret.clone())));
     }
-    pairs.push(("mapper_url", Value::String(mapper_url.to_string())));
-    pairs.push(("scope", scope));
+    fields.push(("mapper_url", Value::String(mapper_url.to_string())));
     if let Some(t) = tenant {
-        pairs.push(("microsoft_tenant", Value::String(t)));
+        fields.push(("microsoft_tenant", Value::String(t)));
     }
     if let Some(apple) = &input.apple {
-        pairs.push(("apple_team_id", Value::String(apple.team_id.clone())));
-        pairs.push(("apple_private_key_id", Value::String(apple.key_id.clone())));
-        pairs.push((
+        fields.push(("apple_team_id", Value::String(apple.team_id.clone())));
+        fields.push(("apple_private_key_id", Value::String(apple.key_id.clone())));
+        fields.push((
             "apple_private_key",
             Value::String(apple.private_key.clone()),
         ));
-        pairs.push((
-            "issuer_url",
-            Value::String("https://appleid.apple.com".to_string()),
-        ));
     }
-    let entry = mapping(pairs);
 
     let providers = dig_mut_or_insert(
         root,
@@ -480,51 +447,65 @@ fn apply_oidc_enable(
         *providers = Value::Array(Vec::new());
     }
     let providers_seq = providers.as_array_mut().expect("just ensured a sequence");
-    providers_seq.retain(|p| dig_str(p, &["id"]) != Some(provider));
-    providers_seq.push(entry);
+    let existing = providers_seq
+        .iter_mut()
+        .find(|p| dig_str(p, &["id"]) == Some(provider))
+        .and_then(Value::as_object_mut);
+    if let Some(entry) = existing {
+        if provider == "apple" {
+            entry.shift_remove("client_secret");
+        }
+        for (key, value) in fields {
+            entry.insert(key.to_string(), value);
+        }
+    } else {
+        let scope = match provider {
+            "github" => string_seq(&["user:email"]),
+            // Apple only issues `email` and `name`, and only `email` reaches the
+            // id_token on repeat sign-ins; asking for openid/profile errors out.
+            "apple" => string_seq(&["email"]),
+            _ => string_seq(&["openid", "email", "profile"]),
+        };
+        fields.insert(0, ("id", Value::String(provider.to_string())));
+        fields.push(("scope", scope));
+        if provider == "apple" {
+            fields.push((
+                "issuer_url",
+                Value::String("https://appleid.apple.com".to_string()),
+            ));
+        }
+        providers_seq.push(mapping(fields));
+    }
 
     let template = first_web_hook_config(root);
-    let session = || mapping(vec![("hook", Value::String("session".into()))]);
     let used_fallback = template.is_none();
-    match &template {
-        Some(cfg) => {
-            *dig_mut_or_insert(
-                root,
-                &[
-                    "selfservice",
-                    "flows",
-                    "registration",
-                    "after",
-                    "oidc",
-                    "hooks",
-                ],
-            ) = Value::Array(vec![session(), web_hook_entry(cfg, "registration.oidc")]);
-            *dig_mut_or_insert(
-                root,
-                &["selfservice", "flows", "login", "after", "oidc", "hooks"],
-            ) = Value::Array(vec![web_hook_entry(cfg, "login.oidc")]);
-        }
-        None => {
-            // Kratos's login flow doesn't accept the `session` hook (registration-only;
-            // login accepts web_hook/revoke_active_sessions/require_verified_address), so
-            // without a web_hook template the login flow gets no `after.oidc` node at all.
-            *dig_mut_or_insert(
-                root,
-                &[
-                    "selfservice",
-                    "flows",
-                    "registration",
-                    "after",
-                    "oidc",
-                    "hooks",
-                ],
-            ) = Value::Array(vec![session()]);
-            if let Some(after) = dig_mut(root, &["selfservice", "flows", "login", "after"])
-                .and_then(Value::as_object_mut)
-            {
-                after.remove("oidc");
-            }
-        }
+    if effective_after_hooks(root, "registration", "oidc").is_empty() {
+        let mut hooks = vec![mapping(vec![("hook", Value::String("session".into()))])];
+        hooks.extend(
+            template
+                .as_ref()
+                .map(|cfg| web_hook_entry(cfg, "identity.created")),
+        );
+        *dig_mut_or_insert(
+            root,
+            &[
+                "selfservice",
+                "flows",
+                "registration",
+                "after",
+                "oidc",
+                "hooks",
+            ],
+        ) = Value::Array(hooks);
+    }
+    // Kratos refuses `session` on login, so without a template it gets no hooks.
+    if let Some(cfg) = &template
+        && effective_after_hooks(root, "login", "oidc").is_empty()
+    {
+        *dig_mut_or_insert(
+            root,
+            &["selfservice", "flows", "login", "after", "oidc", "hooks"],
+        ) = Value::Array(vec![web_hook_entry(cfg, "auth.login")]);
     }
 
     Ok(used_fallback)
@@ -570,11 +551,11 @@ fn apply_oidc_disable(root: &mut Value, id: &str) -> Result<bool, String> {
 // ---------------------------------------------------------------------------
 
 /// Rewrite every audit `web_hook` node's bearer token to `new_token`. Matches
-/// structurally — a mapping with `hook: web_hook` and a `config.auth` shaped
-/// `{type: api_key, config: {name: Authorization, value: ...}}` — so a plain
-/// string that happens to contain the old token elsewhere in the document
-/// (a comment-like note, an unrelated field) is never touched. Returns the
-/// number of nodes rewritten.
+/// structurally — a mapping with `hook: web_hook`, the audit receiver's URL and
+/// a `config.auth` shaped `{type: api_key, config: {name: Authorization, value:
+/// ...}}` — so another system's hook, or a plain string that happens to contain
+/// the old token elsewhere in the document (a comment-like note, an unrelated
+/// field), is never touched. Returns the number of nodes rewritten.
 pub(crate) fn rewrite_hook_tokens(root: &mut Value, new_token: &str) -> usize {
     let mut count = 0;
     walk_rewrite_hook_tokens(root, new_token, &mut count);
@@ -584,6 +565,7 @@ pub(crate) fn rewrite_hook_tokens(root: &mut Value, new_token: &str) -> usize {
 fn walk_rewrite_hook_tokens(value: &mut Value, new_token: &str, count: &mut usize) {
     if value.is_object() {
         let is_hook_token_node = dig_str(value, &["hook"]) == Some("web_hook")
+            && value.get("config").is_some_and(is_audit_hook)
             && dig_str(value, &["config", "auth", "type"]) == Some("api_key")
             && dig_str(value, &["config", "auth", "config", "name"]) == Some("Authorization");
         if is_hook_token_node
@@ -693,58 +675,41 @@ fn marker(sev: Severity) -> &'static str {
     }
 }
 
-/// Every `client_secret` under `selfservice.methods.oidc.config.providers[*]`.
-fn harvest_client_secrets(root: &Value) -> Vec<String> {
-    dig(
-        root,
-        &["selfservice", "methods", "oidc", "config", "providers"],
-    )
-    .and_then(Value::as_array)
-    .into_iter()
-    .flatten()
-    .filter_map(|p| dig_str(p, &["client_secret"]))
-    .map(str::to_string)
-    .collect()
-}
-
 // ---------------------------------------------------------------------------
 // The guarded write pipeline.
 // ---------------------------------------------------------------------------
+
+/// Re-serializing drops every comment; ask before that happens.
+fn confirm_comment_drop(
+    ctx: &mut ModifyCtx,
+    target: &Target,
+    old_text: &str,
+) -> anyhow::Result<()> {
+    let has_comments = old_text.lines().any(|l| l.trim_start().starts_with('#'));
+    if !has_comments || ctx.yes || ctx.dry_run {
+        return Ok(());
+    }
+    let label = target.path.display();
+    writeln!(
+        ctx.out,
+        "note: {label} contains comments; rewriting it drops ALL comments."
+    )?;
+    if !prompt_yes_no(ctx, "Proceed and drop comments?")? {
+        anyhow::bail!("aborted: {label} left unchanged");
+    }
+    Ok(())
+}
 
 pub(crate) fn write_yaml(
     ctx: &mut ModifyCtx,
     target: &Target,
     old_text: &str,
     new_root: &Value,
-    secrets: &[&str],
 ) -> anyhow::Result<WriteOutcome> {
     let new_text = crate::yamlutil::to_yaml(new_root)?;
     let label = target.path.display().to_string();
 
-    // The diff must never leak a provider's client_secret, including ones the
-    // caller didn't explicitly pass in (e.g. a provider being removed, or the
-    // one being replaced on re-enable): harvest every client_secret from both
-    // documents and union it with whatever the caller already knows about.
-    let mut harvested: Vec<String> = secrets.iter().map(|s| (*s).to_string()).collect();
-    if let Ok(old_root) = crate::yamlutil::parse_yaml(old_text) {
-        harvested.extend(harvest_client_secrets(&old_root));
-    }
-    harvested.extend(harvest_client_secrets(new_root));
-    harvested.sort();
-    harvested.dedup();
-    let all_secrets: Vec<&str> = harvested.iter().map(String::as_str).collect();
-
-    // Re-serializing drops every comment; confirm before we do that.
-    let has_comments = old_text.lines().any(|l| l.trim_start().starts_with('#'));
-    if has_comments && !ctx.yes && !ctx.dry_run {
-        writeln!(
-            ctx.out,
-            "note: {label} contains comments; rewriting it drops ALL comments."
-        )?;
-        if !prompt_yes_no(ctx, "Proceed and drop comments?")? {
-            anyhow::bail!("aborted: {label} left unchanged");
-        }
-    }
+    confirm_comment_drop(ctx, target, old_text)?;
 
     if is_git_tracked(&target.path) {
         writeln!(
@@ -757,7 +722,7 @@ pub(crate) fn write_yaml(
     write!(
         ctx.out,
         "{}",
-        redacted_diff(&label, old_text, &new_text, &all_secrets)
+        redacted_diff(&label, old_text, &new_text, Format::Yaml)
     )?;
 
     if ctx.dry_run {
@@ -765,12 +730,7 @@ pub(crate) fn write_yaml(
         return Ok(WriteOutcome::DryRun);
     }
 
-    let dir = target
-        .path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let _lock = lock_config_dir(dir)?;
+    let _lock = lock_config_dir(target)?;
     if let Some(bak) = backup(target)? {
         writeln!(ctx.out, "backed up {label} to {}", bak.display())?;
     }
@@ -847,7 +807,6 @@ fn write_toml(
     target: &Target,
     old_text: &str,
     doc: &DocumentMut,
-    secrets: &[&str],
 ) -> anyhow::Result<WriteOutcome> {
     let new_text = doc.to_string();
     let label = target.path.display().to_string();
@@ -863,7 +822,7 @@ fn write_toml(
     write!(
         ctx.out,
         "{}",
-        redacted_diff(&label, old_text, &new_text, secrets)
+        redacted_diff(&label, old_text, &new_text, Format::Toml)
     )?;
 
     if ctx.dry_run {
@@ -871,12 +830,7 @@ fn write_toml(
         return Ok(WriteOutcome::DryRun);
     }
 
-    let dir = target
-        .path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let _lock = lock_config_dir(dir)?;
+    let _lock = lock_config_dir(target)?;
     if let Some(bak) = backup(target)? {
         writeln!(ctx.out, "backed up {label} to {}", bak.display())?;
     }
@@ -913,16 +867,23 @@ fn write_mapper(
         )?;
         return Ok(());
     }
-    atomic_write(
+    // Kratos has to be able to read a new mapper as it reads its config.
+    let attrs = match Attrs::of(mapper_file)? {
+        Some(own) => Some(own),
+        None => Attrs::of(&ctx.kratos.path)?,
+    };
+    write_with(
         &Target {
             path: mapper_file.to_path_buf(),
         },
         body.as_bytes(),
+        attrs,
     )?;
     writeln!(
         ctx.out,
-        "{verb} pinned mapper at {} (0600)",
-        mapper_file.display()
+        "{verb} pinned mapper at {} ({:04o})",
+        mapper_file.display(),
+        attrs.map_or(0o600, |a| a.mode)
     )?;
     Ok(())
 }
@@ -1097,9 +1058,7 @@ pub(crate) fn oidc_enable(ctx: &mut ModifyCtx, input: OidcEnableInput) -> anyhow
         let target = Target {
             path: ctx.kratos.path.clone(),
         };
-        let redact = oidc_redaction_targets(&input);
-        let redact_refs: Vec<&str> = redact.iter().map(String::as_str).collect();
-        let outcome = write_yaml(ctx, &target, &old_text, &root, &redact_refs)?;
+        let outcome = write_yaml(ctx, &target, &old_text, &root)?;
         match outcome {
             WriteOutcome::DryRun => Ok(0),
             WriteOutcome::Written { check_failed } => {
@@ -1170,7 +1129,7 @@ pub(crate) async fn oidc_disable(
     let target = Target {
         path: ctx.kratos.path.clone(),
     };
-    let outcome = write_yaml(ctx, &target, &old_text, &root, &[])?;
+    let outcome = write_yaml(ctx, &target, &old_text, &root)?;
     match outcome {
         WriteOutcome::DryRun => Ok(0),
         WriteOutcome::Written { check_failed } => {
@@ -1289,6 +1248,32 @@ fn bootstrap_config_toml(
     Ok(minimal_config_toml().to_string())
 }
 
+/// Name the hooks with an old audit token that `rewrite_hook_tokens` doesn't cover.
+fn warn_leftover_hooks(
+    ctx: &mut ModifyCtx,
+    kratos: &Value,
+    old_tokens: &[String],
+) -> anyhow::Result<()> {
+    let paths: Vec<String> = collect_hook_tokens(kratos)
+        .into_iter()
+        .filter(|hook| !hook.token.is_empty() && old_tokens.iter().any(|old| old == hook.token))
+        .map(|hook| hook.path)
+        .collect();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        ctx.out,
+        "warning: these hooks carry the old audit token and are left alone, because their URL \
+         doesn't end in /internal/audit/kratos or the token is set under `headers`. If they reach \
+         Forseti, set the new token from config.toml there by hand before you prune the old one:"
+    )?;
+    for path in paths {
+        writeln!(ctx.out, "  - {path}")?;
+    }
+    Ok(())
+}
+
 /// `config rotate webhook-token`. New token = `random_secret(48)`; the
 /// "current" token comes from kratos.yml's first `web_hook` when one exists,
 /// else (a kratos.yml with no audit hooks at all — every `forseti-config init`
@@ -1318,9 +1303,8 @@ pub(crate) fn rotate_webhook_token(ctx: &mut ModifyCtx, interactive: bool) -> an
         }
         Err(e) => return Err(anyhow::anyhow!("{}: {e}", toml_target.path.display())),
     };
-    let mut toml_doc: DocumentMut = toml_old_text
-        .parse()
-        .map_err(|e| anyhow::anyhow!("{}: invalid TOML: {e}", toml_target.path.display()))?;
+    let mut toml_doc = parse_toml(&toml_old_text)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", toml_target.path.display()))?;
 
     let kratos_hook_token = extract_hook_token(&kratos_root);
     let toml_entries = toml_get_webhook_tokens(&toml_doc);
@@ -1342,17 +1326,21 @@ pub(crate) fn rotate_webhook_token(ctx: &mut ModifyCtx, interactive: bool) -> an
         }
     };
 
-    let mut secret_pool: Vec<String> = vec![new_token.clone()];
-    secret_pool.extend(current.clone());
-    secret_pool.extend(toml_entries.iter().cloned());
-    let secrets: Vec<&str> = secret_pool.iter().map(String::as_str).collect();
+    let mut old_tokens = toml_entries;
+    old_tokens.extend(current.clone());
 
-    if kratos_hook_token.is_none() {
+    let kratos_target = Target {
+        path: ctx.kratos.path.clone(),
+    };
+    let rewritten = rewrite_hook_tokens(&mut kratos_root, &new_token);
+    if rewritten == 0 {
         writeln!(
             ctx.out,
-            "note: {} carries no audit web_hook nodes; nothing to rewrite there.",
+            "note: {} carries no audit web_hook nodes with a token under `auth`; nothing to \
+             rewrite there.",
             ctx.kratos.path.display()
         )?;
+        warn_leftover_hooks(ctx, &kratos_root, &old_tokens)?;
     }
 
     let new_accept_list: Vec<String> = if placeholder_or_unset {
@@ -1366,12 +1354,18 @@ pub(crate) fn rotate_webhook_token(ctx: &mut ModifyCtx, interactive: bool) -> an
         ]
     };
     toml_set_webhook_tokens(&mut toml_doc, &new_accept_list);
-    let toml_outcome = write_toml(ctx, &toml_target, &toml_old_text, &toml_doc, &secrets)?;
+    // A refusal after config.toml is written would leave the two files with different tokens.
+    if rewritten > 0 && !ctx.dry_run {
+        check_replaceable(&kratos_target)?;
+        confirm_comment_drop(ctx, &kratos_target, &kratos_old_text)?;
+        ctx.yes = true;
+    }
+    let toml_outcome = write_toml(ctx, &toml_target, &toml_old_text, &toml_doc)?;
 
     let mut kratos_written = false;
     let mut check_failed = false;
 
-    if kratos_hook_token.is_some() {
+    if rewritten > 0 {
         // A dry-run never writes and never prompts: staging text about a
         // restart that won't happen (and blocking on Enter for it) would
         // both contradict --dry-run's contract.
@@ -1396,21 +1390,26 @@ pub(crate) fn rotate_webhook_token(ctx: &mut ModifyCtx, interactive: bool) -> an
             }
         }
 
-        let n = rewrite_hook_tokens(&mut kratos_root, &new_token);
+        let outcome =
+            write_yaml(ctx, &kratos_target, &kratos_old_text, &kratos_root).map_err(|e| {
+                anyhow::anyhow!(
+                    "{e}\n{} has the new token, {} is unchanged. Fix the cause and run this \
+                     command again.",
+                    toml_target.path.display(),
+                    kratos_target.path.display()
+                )
+            })?;
         writeln!(
             ctx.out,
-            "rewrote {n} audit hook token(s) in {}",
-            ctx.kratos.path.display()
-        )?;
-        let outcome = write_yaml(
-            ctx,
-            &Target {
-                path: ctx.kratos.path.clone(),
+            "{} {rewritten} audit hook token(s) in {}",
+            if ctx.dry_run {
+                "would rewrite"
+            } else {
+                "rewrote"
             },
-            &kratos_old_text,
-            &kratos_root,
-            &secrets,
+            kratos_target.path.display()
         )?;
+        warn_leftover_hooks(ctx, &kratos_root, &old_tokens)?;
         if let WriteOutcome::Written { check_failed: f } = outcome {
             kratos_written = true;
             check_failed = f;
@@ -1470,9 +1469,8 @@ pub(crate) fn prune_webhook_token(ctx: &mut ModifyCtx) -> anyhow::Result<i32> {
     warn_env_shadow(ctx, &toml_target.path)?;
     let toml_old_text = std::fs::read_to_string(&toml_target.path)
         .map_err(|e| anyhow::anyhow!("{}: {e}", toml_target.path.display()))?;
-    let mut toml_doc: DocumentMut = toml_old_text
-        .parse()
-        .map_err(|e| anyhow::anyhow!("{}: invalid TOML: {e}", toml_target.path.display()))?;
+    let mut toml_doc = parse_toml(&toml_old_text)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", toml_target.path.display()))?;
 
     let entries = toml_get_webhook_tokens(&toml_doc);
     let kratos_token = extract_hook_token(&kratos_root);
@@ -1515,12 +1513,8 @@ pub(crate) fn prune_webhook_token(ctx: &mut ModifyCtx) -> anyhow::Result<i32> {
         );
     }
 
-    let mut secret_pool = entries.clone();
-    secret_pool.push(kratos_token.clone());
-    let secrets: Vec<&str> = secret_pool.iter().map(String::as_str).collect();
-
     toml_set_webhook_tokens(&mut toml_doc, std::slice::from_ref(&kratos_token));
-    let outcome = write_toml(ctx, &toml_target, &toml_old_text, &toml_doc, &secrets)?;
+    let outcome = write_toml(ctx, &toml_target, &toml_old_text, &toml_doc)?;
     match outcome {
         WriteOutcome::DryRun => Ok(0),
         WriteOutcome::Written { .. } => {
@@ -1538,7 +1532,7 @@ pub(crate) fn prune_webhook_token(ctx: &mut ModifyCtx) -> anyhow::Result<i32> {
 }
 
 // ---------------------------------------------------------------------------
-// config rotate/prune kratos-secrets, hydra-system, pairwise-salt.
+// config rotate/prune kratos-secrets, rotate hydra-system, pairwise-salt.
 // ---------------------------------------------------------------------------
 
 /// Prepends `new_secret` to the list at `path`, turning a bare scalar into a
@@ -1581,9 +1575,7 @@ pub(crate) fn prune_secret_list(root: &mut Value, path: &[&str]) -> Result<(), S
 }
 
 /// `config rotate kratos-secrets [--cookie] [--cipher]`. Neither flag rotates
-/// both. Every existing cookie/cipher value is pulled into the redaction set
-/// regardless of which list is rotated, since both remain live secrets in the
-/// diff either way.
+/// both.
 pub(crate) fn rotate_kratos_secrets(
     ctx: &mut ModifyCtx,
     cookie: bool,
@@ -1600,25 +1592,25 @@ pub(crate) fn rotate_kratos_secrets(
     let mut root: Value = crate::yamlutil::parse_yaml(&old_text)
         .map_err(|e| anyhow::anyhow!("{}: invalid YAML: {e}", ctx.kratos.path.display()))?;
 
-    let mut secret_pool: Vec<String> = secret_entries(&root, &["secrets", "cookie"])
-        .into_iter()
-        .chain(secret_entries(&root, &["secrets", "cipher"]))
-        .chain(secret_entries(&root, &["secrets", "pagination"]))
-        .map(str::to_string)
-        .collect();
-
     let mut changed = Vec::new();
     if do_cookie {
-        let new_secret = random_secret(32);
-        secret_pool.push(new_secret.clone());
-        rotate_secret_list(&mut root, &["secrets", "cookie"], new_secret)
-            .map_err(|e| anyhow::anyhow!(e))?;
+        // Kratos signs cookies with `secrets.default` while `secrets.cookie` is empty.
+        if secret_entries(&root, &["secrets", "cookie"]).is_empty()
+            && let Some(default) = dig(&root, &["secrets", "default"]).cloned()
+        {
+            *dig_mut_or_insert(&mut root, &["secrets", "cookie"]) = default;
+        }
+        // Kratos's continuity cookie takes the list as (hash key, AES key) pairs.
+        let old = secret_entries(&root, &["secrets", "cookie"]);
+        let old_is_aes_key = old.first().is_none_or(|s| matches!(s.len(), 16 | 24 | 32));
+        for _ in 0..if old_is_aes_key { 1 } else { 2 } {
+            rotate_secret_list(&mut root, &["secrets", "cookie"], random_secret(32))
+                .map_err(|e| anyhow::anyhow!(e))?;
+        }
         changed.push("secrets.cookie");
     }
     if do_cipher {
-        let new_secret = random_secret(32);
-        secret_pool.push(new_secret.clone());
-        rotate_secret_list(&mut root, &["secrets", "cipher"], new_secret)
+        rotate_secret_list(&mut root, &["secrets", "cipher"], random_secret(32))
             .map_err(|e| anyhow::anyhow!(e))?;
         changed.push("secrets.cipher");
     }
@@ -1640,8 +1632,7 @@ pub(crate) fn rotate_kratos_secrets(
     let target = Target {
         path: ctx.kratos.path.clone(),
     };
-    let secrets: Vec<&str> = secret_pool.iter().map(String::as_str).collect();
-    let outcome = write_yaml(ctx, &target, &old_text, &root, &secrets)?;
+    let outcome = write_yaml(ctx, &target, &old_text, &root)?;
     match outcome {
         WriteOutcome::DryRun => Ok(0),
         WriteOutcome::Written { check_failed } => {
@@ -1677,13 +1668,6 @@ pub(crate) fn prune_kratos_secrets(
         .map_err(|e| anyhow::anyhow!("{}: {e}", ctx.kratos.path.display()))?;
     let mut root: Value = crate::yamlutil::parse_yaml(&old_text)
         .map_err(|e| anyhow::anyhow!("{}: invalid YAML: {e}", ctx.kratos.path.display()))?;
-
-    let secret_pool: Vec<String> = secret_entries(&root, &["secrets", "cookie"])
-        .into_iter()
-        .chain(secret_entries(&root, &["secrets", "cipher"]))
-        .chain(secret_entries(&root, &["secrets", "pagination"]))
-        .map(str::to_string)
-        .collect();
 
     let mut pruned: Vec<&str> = Vec::new();
     for (want, path, label) in [
@@ -1732,8 +1716,7 @@ pub(crate) fn prune_kratos_secrets(
     let target = Target {
         path: ctx.kratos.path.clone(),
     };
-    let secrets: Vec<&str> = secret_pool.iter().map(String::as_str).collect();
-    let outcome = write_yaml(ctx, &target, &old_text, &root, &secrets)?;
+    let outcome = write_yaml(ctx, &target, &old_text, &root)?;
     match outcome {
         WriteOutcome::DryRun => Ok(0),
         WriteOutcome::Written { check_failed } => {
@@ -1758,20 +1741,23 @@ pub(crate) fn rotate_hydra_system(ctx: &mut ModifyCtx) -> anyhow::Result<i32> {
     let mut root: Value = crate::yamlutil::parse_yaml(&old_text)
         .map_err(|e| anyhow::anyhow!("{}: invalid YAML: {e}", ctx.hydra.path.display()))?;
 
-    let mut secret_pool: Vec<String> = secret_entries(&root, &["secrets", "system"])
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    let new_secret = random_secret(32);
-    secret_pool.push(new_secret.clone());
-
-    rotate_secret_list(&mut root, &["secrets", "system"], new_secret)
+    rotate_secret_list(&mut root, &["secrets", "system"], random_secret(32))
         .map_err(|e| anyhow::anyhow!(e))?;
+
+    // Hydra hashes the system secret into the cookie key, so `secrets.cookie` can't carry it over.
+    if secret_entries(&root, &["secrets", "cookie"]).is_empty() {
+        writeln!(
+            ctx.out,
+            "warning: secrets.cookie is unset, so Hydra derives its cookie key from the first \
+             secrets.system entry: remembered logins end when Hydra restarts, and users sign in \
+             again."
+        )?;
+    }
 
     if !ctx.yes && !ctx.dry_run {
         let question = format!(
-            "Rotate secrets.system in {}? The old value stays valid for decryption until pruned; \
-             Hydra must be restarted for the new value to take effect.",
+            "Rotate secrets.system in {}? The old value stays in the list, because Hydra needs it \
+             to read what it stored; Hydra must be restarted for the new value to take effect.",
             ctx.hydra.path.display()
         );
         if !prompt_yes_no(ctx, &question)? {
@@ -1784,8 +1770,7 @@ pub(crate) fn rotate_hydra_system(ctx: &mut ModifyCtx) -> anyhow::Result<i32> {
     let target = Target {
         path: ctx.hydra.path.clone(),
     };
-    let secrets: Vec<&str> = secret_pool.iter().map(String::as_str).collect();
-    let outcome = write_yaml(ctx, &target, &old_text, &root, &secrets)?;
+    let outcome = write_yaml(ctx, &target, &old_text, &root)?;
     match outcome {
         WriteOutcome::DryRun => Ok(0),
         WriteOutcome::Written { check_failed } => {
@@ -1794,54 +1779,6 @@ pub(crate) fn rotate_hydra_system(ctx: &mut ModifyCtx) -> anyhow::Result<i32> {
                 Ok(1)
             } else {
                 let l1 = "Hydra does NOT hot-reload its config; the new secret takes effect only \
-                          once Hydra is restarted.";
-                let l2 = format!("changed: {}", target.path.display());
-                print_runbook(&mut *ctx.out, &["Hydra"], &[l1, &l2]);
-                Ok(0)
-            }
-        }
-    }
-}
-
-/// `config prune hydra-system`.
-pub(crate) fn prune_hydra_system(ctx: &mut ModifyCtx) -> anyhow::Result<i32> {
-    let old_text = std::fs::read_to_string(&ctx.hydra.path)
-        .map_err(|e| anyhow::anyhow!("{}: {e}", ctx.hydra.path.display()))?;
-    let mut root: Value = crate::yamlutil::parse_yaml(&old_text)
-        .map_err(|e| anyhow::anyhow!("{}: invalid YAML: {e}", ctx.hydra.path.display()))?;
-
-    let secret_pool: Vec<String> = secret_entries(&root, &["secrets", "system"])
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-
-    prune_secret_list(&mut root, &["secrets", "system"]).map_err(|e| anyhow::anyhow!(e))?;
-
-    if !ctx.yes && !ctx.dry_run {
-        let question = format!(
-            "Prune secrets.system in {}? The removed value stops decrypting immediately.",
-            ctx.hydra.path.display()
-        );
-        if !prompt_yes_no(ctx, &question)? {
-            writeln!(ctx.out, "aborted; no changes made.")?;
-            return Ok(1);
-        }
-        ctx.yes = true;
-    }
-
-    let target = Target {
-        path: ctx.hydra.path.clone(),
-    };
-    let secrets: Vec<&str> = secret_pool.iter().map(String::as_str).collect();
-    let outcome = write_yaml(ctx, &target, &old_text, &root, &secrets)?;
-    match outcome {
-        WriteOutcome::DryRun => Ok(0),
-        WriteOutcome::Written { check_failed } => {
-            if check_failed {
-                writeln!(ctx.out, "fix the FAIL above before restarting Hydra.")?;
-                Ok(1)
-            } else {
-                let l1 = "Hydra does NOT hot-reload its config; the pruned list takes effect only \
                           once Hydra is restarted.";
                 let l2 = format!("changed: {}", target.path.display());
                 print_runbook(&mut *ctx.out, &["Hydra"], &[l1, &l2]);
@@ -1905,9 +1842,6 @@ pub(crate) async fn rotate_pairwise_salt(
     let mut root: Value = crate::yamlutil::parse_yaml(&old_text)
         .map_err(|e| anyhow::anyhow!("{}: invalid YAML: {e}", ctx.hydra.path.display()))?;
 
-    let old_salt =
-        dig_str(&root, &["oidc", "subject_identifiers", "pairwise", "salt"]).map(str::to_string);
-
     writeln!(
         ctx.out,
         "warning: the pairwise salt derives every pairwise subject identifier Hydra has ever \
@@ -1949,20 +1883,15 @@ pub(crate) async fn rotate_pairwise_salt(
         ctx.yes = true;
     }
 
-    let new_salt = random_secret(32);
     *dig_mut_or_insert(
         &mut root,
         &["oidc", "subject_identifiers", "pairwise", "salt"],
-    ) = Value::String(new_salt.clone());
-
-    let mut secret_pool = vec![new_salt];
-    secret_pool.extend(old_salt);
-    let secrets: Vec<&str> = secret_pool.iter().map(String::as_str).collect();
+    ) = Value::String(random_secret(32));
 
     let target = Target {
         path: ctx.hydra.path.clone(),
     };
-    let outcome = write_yaml(ctx, &target, &old_text, &root, &secrets)?;
+    let outcome = write_yaml(ctx, &target, &old_text, &root)?;
     match outcome {
         WriteOutcome::DryRun => Ok(0),
         WriteOutcome::Written { check_failed } => {
@@ -1985,10 +1914,8 @@ pub(crate) async fn rotate_pairwise_salt(
 // ---------------------------------------------------------------------------
 
 /// `config smtp set`. `uri`/`from_address`/`from_name` are each optional, but
-/// at least one must be given. `uri` is treated as a secret (it embeds
-/// `user:pass`), so it's fed into `write_yaml`'s redaction set and echoed back
-/// only through [`redact_uri`] — the raw value never lands in this function's
-/// output.
+/// at least one must be given. `uri` embeds `user:pass`, so it is echoed back
+/// only through [`redact_uri`].
 pub(crate) fn smtp_set(
     ctx: &mut ModifyCtx,
     uri: Option<String>,
@@ -2006,10 +1933,7 @@ pub(crate) fn smtp_set(
         reject_control_chars("SMTP URI", u).map_err(|e| anyhow::anyhow!(e))?;
         let parsed = url::Url::parse(u).map_err(|e| anyhow::anyhow!("invalid SMTP URI: {e}"))?;
         if !matches!(parsed.scheme(), "smtp" | "smtps") {
-            anyhow::bail!(
-                "invalid SMTP URI: scheme must be smtp:// or smtps:// (got `{}`)",
-                parsed.scheme()
-            );
+            anyhow::bail!("invalid SMTP URI: scheme must be smtp:// or smtps://");
         }
     }
     if let Some(addr) = &from_address {
@@ -2045,8 +1969,7 @@ pub(crate) fn smtp_set(
     let target = Target {
         path: ctx.kratos.path.clone(),
     };
-    let secrets: Vec<&str> = uri.as_deref().into_iter().collect();
-    let outcome = write_yaml(ctx, &target, &old_text, &root, &secrets)?;
+    let outcome = write_yaml(ctx, &target, &old_text, &root)?;
     match outcome {
         WriteOutcome::DryRun => Ok(0),
         WriteOutcome::Written { check_failed } => {
@@ -2077,51 +2000,6 @@ fn backup_timestamp(path: &Path) -> Option<u64> {
         .ok()
 }
 
-/// Every `client_secret`/rotation-list/hook-token/SMTP-URI value in a parsed
-/// YAML doc, best-effort. Mirrors the secret shapes the various `rotate_*`
-/// actions already treat as sensitive, so a restore diff redacts them the same
-/// way a normal write would.
-fn harvest_yaml_secrets(text: &str) -> Vec<String> {
-    let Ok(root) = crate::yamlutil::parse_yaml(text) else {
-        return Vec::new();
-    };
-    let mut out = harvest_client_secrets(&root);
-    for path in [
-        &["secrets", "cookie"][..],
-        &["secrets", "cipher"][..],
-        &["secrets", "pagination"][..],
-        &["secrets", "system"][..],
-    ] {
-        out.extend(secret_entries(&root, path).into_iter().map(str::to_string));
-    }
-    out.extend(extract_hook_token(&root));
-    if let Some(uri) = dig_str(&root, &["courier", "smtp", "connection_uri"]) {
-        out.push(uri.to_string());
-    }
-    out
-}
-
-/// `[audit].webhook_token` entries from a parsed TOML doc, best-effort.
-fn harvest_toml_secrets(text: &str) -> Vec<String> {
-    text.parse::<DocumentMut>()
-        .map(|doc| toml_get_webhook_tokens(&doc))
-        .unwrap_or_default()
-}
-
-/// The union of every secret shape restore knows how to find in either the
-/// current file or the backup being restored, from both sides of the diff —
-/// a value present only in one (e.g. a since-removed provider) still needs
-/// redacting.
-fn harvest_restore_secrets(old_text: &str, new_text: &str) -> Vec<String> {
-    let mut out = harvest_yaml_secrets(old_text);
-    out.extend(harvest_yaml_secrets(new_text));
-    out.extend(harvest_toml_secrets(old_text));
-    out.extend(harvest_toml_secrets(new_text));
-    out.sort();
-    out.dedup();
-    out
-}
-
 /// Restore a single target from `backup_path`, verbatim: the backup's raw
 /// bytes are copied byte-for-byte, never re-serialized through
 /// `serde-saphyr`/`toml_edit`, so any comments or formatting the backup
@@ -2141,13 +2019,13 @@ fn restore_file(
     let old_text = String::from_utf8_lossy(&old_bytes).into_owned();
     let new_text = String::from_utf8_lossy(&new_bytes).into_owned();
 
-    let secrets = harvest_restore_secrets(&old_text, &new_text);
-    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let is_toml = ctx.forseti.as_ref().is_some_and(|t| t.path == target.path);
+    let format = if is_toml { Format::Toml } else { Format::Yaml };
 
     write!(
         ctx.out,
         "{}",
-        redacted_diff(&label, &old_text, &new_text, &secret_refs)
+        redacted_diff(&label, &old_text, &new_text, format)
     )?;
 
     if ctx.dry_run {
@@ -2155,12 +2033,7 @@ fn restore_file(
         return Ok(WriteOutcome::DryRun);
     }
 
-    let dir = target
-        .path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let _lock = lock_config_dir(dir)?;
+    let _lock = lock_config_dir(target)?;
     if let Some(bak) = backup(target)? {
         writeln!(ctx.out, "backed up current {label} to {}", bak.display())?;
     }
@@ -2620,23 +2493,6 @@ pub(crate) fn run_rotate_hydra_system(paths: &PathArgs) -> i32 {
     }
 }
 
-pub(crate) fn run_prune_hydra_system(paths: &PathArgs) -> i32 {
-    let mut ctx = match build_ctx(paths) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
-        }
-    };
-    match prune_hydra_system(&mut ctx) {
-        Ok(code) => code,
-        Err(e) => {
-            eprintln!("error: {e}");
-            1
-        }
-    }
-}
-
 /// `interactive` is derived from stdin's own TTY state, not `ctx.yes`: the
 /// pairwise-salt gate is deliberately immune to `--yes` (see
 /// `rotate_pairwise_salt`).
@@ -2964,10 +2820,8 @@ mod tests {
         .unwrap();
         let new_text = crate::yamlutil::to_yaml(&root).unwrap();
 
-        let input = apple_input(TEST_P8);
-        let targets = oidc_redaction_targets(&input);
-        let refs: Vec<&str> = targets.iter().map(String::as_str).collect();
-        let diff = redacted_diff("kratos.yml", "", &new_text, &refs);
+        let diff = redacted_diff("kratos.yml", "", &new_text, Format::Yaml);
+        assert!(diff.contains("apple_private_key"), "{diff}");
 
         for line in TEST_P8
             .lines()
@@ -3071,6 +2925,49 @@ mod tests {
         ));
     }
 
+    fn after_hooks<'a>(root: &'a Value, flow: &str) -> &'a [Value] {
+        dig(
+            root,
+            &["selfservice", "flows", flow, "after", "oidc", "hooks"],
+        )
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+    }
+
+    fn with_crm_hook_first(kratos: &str) -> Value {
+        let mut root = crate::yamlutil::parse_yaml(kratos).unwrap();
+        let crm = crate::yamlutil::parse_yaml(
+            r#"
+hook: web_hook
+config:
+  url: https://crm.example.com/hook
+  method: POST
+  auth:
+    type: api_key
+    config:
+      name: Authorization
+      value: Bearer crm-token
+      in: header
+"#,
+        )
+        .unwrap();
+        dig_mut(
+            &mut root,
+            &[
+                "selfservice",
+                "flows",
+                "settings",
+                "after",
+                "password",
+                "hooks",
+            ],
+        )
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .insert(0, crm);
+        root
+    }
+
     #[test]
     fn enable_clones_web_hook_on_playground_config() {
         let mut root = playground_kratos();
@@ -3082,26 +2979,176 @@ mod tests {
         .unwrap();
         assert!(!used_fallback, "playground kratos.yml ships a web_hook");
 
-        let reg = dig(
-            &root,
-            &[
-                "selfservice",
-                "flows",
-                "registration",
-                "after",
-                "oidc",
-                "hooks",
-            ],
-        )
-        .and_then(Value::as_array)
-        .unwrap();
-        // session + a cloned web_hook.
+        let reg = after_hooks(&root, "registration");
         assert_eq!(reg.len(), 2);
-        let url = dig(&reg[1], &["config", "url"])
-            .and_then(Value::as_str)
-            .unwrap();
-        assert!(url.ends_with("?action=registration.oidc"), "url: {url}");
-        assert!(url.contains("/internal/audit/kratos"), "url: {url}");
+        assert_eq!(dig_str(&reg[0], &["hook"]), Some("session"));
+        assert_eq!(
+            dig_str(&reg[1], &["config", "url"]),
+            Some("http://host.docker.internal:8081/internal/audit/kratos?action=identity.created")
+        );
+        let login = after_hooks(&root, "login");
+        assert_eq!(login.len(), 1);
+        assert_eq!(
+            dig_str(&login[0], &["config", "url"]),
+            Some("http://host.docker.internal:8081/internal/audit/kratos?action=auth.login")
+        );
+    }
+
+    #[test]
+    fn enable_clones_the_audit_hook_not_a_crm_hook_before_it() {
+        let mut root = with_crm_hook_first(&kratos_with_token("audit-token"));
+        apply_oidc_enable(
+            &mut root,
+            &enable_input("google", None),
+            "file:///etc/config/kratos/oidc.google.jsonnet",
+        )
+        .unwrap();
+        let login = after_hooks(&root, "login");
+        assert_eq!(
+            dig_str(&login[0], &["config", "url"]),
+            Some("http://host.docker.internal:8081/internal/audit/kratos?action=auth.login")
+        );
+        assert_eq!(
+            dig_str(&login[0], &["config", "auth", "config", "value"]),
+            Some("Bearer audit-token")
+        );
+    }
+
+    #[test]
+    fn enable_adds_no_hooks_over_flow_wide_ones() {
+        let mut root = playground_kratos();
+        for flow in ["login", "registration"] {
+            *dig_mut_or_insert(&mut root, &["selfservice", "flows", flow, "after", "hooks"]) =
+                crate::yamlutil::parse_yaml(
+                    "[{hook: web_hook, config: {url: 'https://crm.example.com/hook'}}]",
+                )
+                .unwrap();
+        }
+        apply_oidc_enable(
+            &mut root,
+            &enable_input("google", None),
+            "file:///etc/config/kratos/oidc.google.jsonnet",
+        )
+        .unwrap();
+        assert!(after_hooks(&root, "login").is_empty());
+        assert!(after_hooks(&root, "registration").is_empty());
+    }
+
+    #[test]
+    fn re_enabling_keeps_what_the_operator_added() {
+        let mut root = playground_kratos();
+        let mapper = "file:///etc/config/kratos/oidc.google.jsonnet";
+        apply_oidc_enable(&mut root, &enable_input("google", None), mapper).unwrap();
+        let additions: Value = crate::yamlutil::parse_yaml(
+            r#"
+requested_claims:
+  id_token:
+    hd:
+      essential: true
+organization_id: 5b1e6c1e-6a5f-4d7b-9d0c-0d3c1f6f9a11
+scope: [openid, email]
+"#,
+        )
+        .unwrap();
+        let provider = dig_mut(
+            &mut root,
+            &["selfservice", "methods", "oidc", "config", "providers"],
+        )
+        .and_then(|p| p.get_mut(0))
+        .and_then(Value::as_object_mut)
+        .unwrap();
+        provider.extend(additions.as_object().unwrap().clone());
+        for flow in ["login", "registration"] {
+            dig_mut(
+                &mut root,
+                &["selfservice", "flows", flow, "after", "oidc", "hooks"],
+            )
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .push(
+                crate::yamlutil::parse_yaml(
+                    "{hook: web_hook, config: {url: 'https://crm.example.com/hook'}}",
+                )
+                .unwrap(),
+            );
+        }
+
+        let mut expected = root.clone();
+        let mut second = enable_input("google", None);
+        second.client_id = "cid2".into();
+        second.client_secret = "sec2".into();
+        apply_oidc_enable(&mut root, &second, mapper).unwrap();
+
+        let provider = dig_mut(
+            &mut expected,
+            &["selfservice", "methods", "oidc", "config", "providers"],
+        )
+        .and_then(|p| p.get_mut(0))
+        .unwrap();
+        provider["client_id"] = "cid2".into();
+        provider["client_secret"] = "sec2".into();
+        assert_eq!(root, expected);
+    }
+
+    #[test]
+    fn enable_apple_in_place_drops_a_stale_client_secret() {
+        let mut root: Value = crate::yamlutil::parse_yaml(
+            "selfservice:\n  methods:\n    oidc:\n      config:\n        providers:\n          - {id: apple, provider: apple, client_id: old, client_secret: stale, label: Apple}\n",
+        )
+        .unwrap();
+        apply_oidc_enable(
+            &mut root,
+            &apple_input(TEST_P8),
+            "file:///etc/config/kratos/oidc.apple.jsonnet",
+        )
+        .unwrap();
+        let provider = first_provider(&root);
+        assert_eq!(dig_str(provider, &["apple_private_key"]), Some(TEST_P8));
+        assert_eq!(dig_str(provider, &["label"]), Some("Apple"));
+        assert!(dig(provider, &["client_secret"]).is_none());
+    }
+
+    #[test]
+    fn init_then_oidc_enable_passes_check() {
+        let dir = unique_tmp_dir("init-then-enable");
+        std::fs::create_dir_all(&dir).unwrap();
+        let kratos = dir.join("kratos.yml");
+        let hydra = dir.join("hydra.yml");
+        let some = |s: &str| Some(s.to_string());
+        let code = crate::init::init(&crate::cli::InitArgs {
+            forseti_url: some("https://accounts.example.com"),
+            kratos_public_url: some("https://accounts.example.com/kratos"),
+            kratos_admin_url: some("http://kratos:4434"),
+            hydra_public_url: some("https://accounts.example.com/hydra"),
+            hydra_admin_url: some("http://hydra:4445"),
+            kratos_db_dsn: some("postgres://k:secret@db:5432/kratos"),
+            hydra_db_dsn: some("postgres://h:secret@db:5432/hydra"),
+            smtp_uri: some("smtps://user:pass@smtp.example.com:465"),
+            smtp_from_address: None,
+            smtp_from_name: None,
+            kratos_out: kratos.to_str().unwrap().to_string(),
+            hydra_out: hydra.to_str().unwrap().to_string(),
+            force: true,
+        });
+        assert_eq!(code, 0);
+
+        let (mut ctx, buf) = captured_ctx(kratos.clone(), hydra.clone(), false, true);
+        let code = oidc_enable(&mut ctx, enable_input("google", None)).unwrap();
+        assert_eq!(code, 0, "{}", captured_text(&buf));
+        let code = crate::check::check(&crate::cli::CheckArgs {
+            paths: PathArgs {
+                kratos: Some(kratos),
+                hydra: Some(hydra),
+                forseti_config: None,
+                dry_run: false,
+                yes: false,
+                follow_symlink: false,
+            },
+            strict: false,
+        });
+        assert_eq!(code, 0);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -4269,6 +4316,30 @@ extra:
         assert!(out.contains("nothing to prune"), "out: {out}");
     }
 
+    #[test]
+    fn a_crm_hook_before_the_audit_hook_survives_a_rotation() {
+        let dir = unique_tmp_dir("rotate-crm-hook");
+        std::fs::create_dir_all(&dir).unwrap();
+        let kratos_path = dir.join("kratos.yml");
+        let toml_path = dir.join("config.toml");
+        let old = with_crm_hook_first(&kratos_with_token("real-prod-token-xyz"));
+        std::fs::write(&kratos_path, crate::yamlutil::to_yaml(&old).unwrap()).unwrap();
+        std::fs::write(&toml_path, config_toml_with("\"real-prod-token-xyz\"")).unwrap();
+
+        let (mut ctx, _) = rotate_ctx(kratos_path.clone(), toml_path.clone(), true);
+        rotate_webhook_token(&mut ctx, false).expect("rotate succeeds");
+
+        let accepted = toml_webhook_array(&std::fs::read_to_string(&toml_path).unwrap());
+        assert_eq!(accepted.len(), 2);
+        assert_eq!(accepted[1], "real-prod-token-xyz");
+        let new = std::fs::read_to_string(&kratos_path).unwrap();
+        assert_eq!(new.matches("Bearer crm-token").count(), 1, "{new}");
+        assert_eq!(new.matches(accepted[0].as_str()).count(), 1, "{new}");
+        assert!(!new.contains("real-prod-token-xyz"), "{new}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     // -- env shadow warnings ----------------------------------------------------
 
     #[test]
@@ -4314,7 +4385,7 @@ extra:
     }
 
     // -----------------------------------------------------------------------
-    // rotate/prune kratos-secrets + hydra-system + pairwise-salt.
+    // rotate/prune kratos-secrets, rotate hydra-system + pairwise-salt.
     // -----------------------------------------------------------------------
 
     const COOKIE_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -4601,7 +4672,7 @@ oidc:
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    // -- rotate_hydra_system / prune_hydra_system --------------------------
+    // -- rotate_hydra_system -------------------------------------------------
 
     #[test]
     fn rotate_hydra_system_grows_system_list_new_first() {
@@ -4629,46 +4700,6 @@ oidc:
         assert!(
             out.contains("does NOT hot-reload"),
             "runbook must warn Hydra needs a restart: {out}"
-        );
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn prune_hydra_system_errors_on_single_entry() {
-        let dir = unique_tmp_dir("prune-hydra-single");
-        std::fs::create_dir_all(&dir).unwrap();
-        let (kratos_path, hydra_path) = kratos_hydra_fixture(&dir);
-
-        let (mut ctx, _buf) = captured_ctx(kratos_path, hydra_path, false, true);
-        let err = prune_hydra_system(&mut ctx).unwrap_err();
-        assert!(err.to_string().contains("nothing to prune"), "err: {err}");
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn prune_hydra_system_after_rotation_keeps_only_first_entry() {
-        // Starts from an already-rotated (2-entry) state directly; see the
-        // comment on the kratos-secrets equivalent above for why.
-        let dir = unique_tmp_dir("prune-hydra-after-rotate");
-        std::fs::create_dir_all(&dir).unwrap();
-        let (kratos_path, hydra_path) = kratos_hydra_fixture(&dir);
-        let rotated = hydra_good_fixture().replace(
-            &format!("system:\n    - {SYSTEM_A}"),
-            &format!("system:\n    - new-system-3333333333333333333\n    - {SYSTEM_A}"),
-        );
-        std::fs::write(&hydra_path, &rotated).unwrap();
-
-        let (mut ctx, _buf) = captured_ctx(kratos_path, hydra_path.clone(), false, true);
-        let code = prune_hydra_system(&mut ctx).expect("prune succeeds");
-        assert_eq!(code, 0);
-
-        let after_prune: Value =
-            crate::yamlutil::parse_yaml(&std::fs::read_to_string(&hydra_path).unwrap()).unwrap();
-        assert_eq!(
-            secret_entries(&after_prune, &["secrets", "system"]),
-            vec!["new-system-3333333333333333333"]
         );
 
         std::fs::remove_dir_all(&dir).ok();
@@ -5176,6 +5207,489 @@ oidc:
             "[audit]\nwebhook_token = \"old\"\n"
         );
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // -----------------------------------------------------------------------
+    // No secret in any output, whatever its key or quoting.
+    // -----------------------------------------------------------------------
+
+    const LEAKY_KRATOS: &str = r#"# before the rotation: pl4nted-full-line-comment
+dsn: postgres://kratos:pl4nted%2Fdsn%40pw@postgres:5432/kratos
+secrets:
+  default: [pl4nted-default-0123456789]
+  cookie:
+    - pl4nted-cookie-0123456789 # was pl4nted-trailing-comment
+  cipher:
+    - "pl4nted-cipher-0123456789abcdefg"
+  pagination:
+    - 'pl4nted-pagination-0123456789'
+courier:
+  smtp:
+    connection_uri: 'smtps://mailer:pl4nted''smtp@pw@smtp.example.com:465'
+  http:
+    request_config:
+      url: https://mail.example.com/send?token=pl4nted-query
+      auth:
+        type: basic_auth
+        config:
+          user: courier
+          password: hunter2
+selfservice:
+  methods:
+    password:
+      enabled: true
+    oidc:
+      enabled: true
+      config:
+        providers:
+          - id: github
+            provider: github
+            client_id: cid
+            client_secret: "pl4nted\"quoted\\secret"
+            mapper_url: file:///etc/config/kratos/oidc.github.jsonnet
+          - id: apple
+            provider: apple
+            client_id: com.example.accounts.service
+            apple_team_id: ABCDE12345
+            apple_private_key_id: XYZ9876543
+            apple_private_key: |
+              -----BEGIN PRIVATE KEY-----
+              MIGTpl4ntedMBMGByqGSM49AgEGCCqGSM49AwEHBHkwdwIBAQQgVeryABCDEFghi
+              pl4nt==
+              -----END PRIVATE KEY-----
+            mapper_url: file:///etc/config/kratos/oidc.apple.jsonnet
+  flows:
+    login:
+      after:
+        password:
+          hooks:
+            - hook: web_hook
+              config:
+                url: http://forseti:8081/internal/audit/kratos?action=auth.login
+                auth:
+                  type: api_key
+                  config:
+                    name: Authorization
+                    value: Bearer pl4nted-audit-hook-token
+            - hook: web_hook
+              config:
+                url: https://crm.example.com/hook
+                headers:
+                  X-Api-Key: pl4nted-header-key
+                auth:
+                  type: api_key
+                  config:
+                    name: X-Crm
+                    value: pl4nted-crm-hook-token
+"#;
+
+    const LEAKY_HYDRA: &str = r#"dsn: postgres://hydra:pl4nted-hydra-dsn@postgres:5432/hydra
+secrets:
+  system:
+    - pl4nted-system-0123456789
+  pagination:
+    - pl4nted-hydra-pagination
+oidc:
+  subject_identifiers:
+    pairwise:
+      salt: pl4nted-salt-0123456789
+oauth2:
+  token_hook:
+    url: https://hook.example.com
+    auth:
+      type: api_key
+      config:
+        in: header
+        name: Authorization
+        value: Bearer pl4nted-token-hook
+"#;
+
+    const LEAKY_TOML: &str = r#"# cookie_secret = "pl4nted-toml-comment"
+[database]
+url = "postgres://forseti:pl4nted-db@localhost/forseti"
+
+[security]
+cookie_secret = ["pl4nted-cookie-new", 'pl4nted"cookie\old']
+
+[email]
+provider = "smtp"
+pass = "hunter2"
+token = "pl4nted-mail-token"
+api_key = "pl4nted-mail-api-key"
+secret_access_key = "pl4nted-ses-key"
+
+[audit]
+webhook_token = "pl4nted-audit-hook-token"
+ip_salt = "pl4nted-ip-salt"
+
+[metrics]
+scrape_token = "pl4nted-scrape"
+
+[posix]
+pam_client_secret = "pl4nted-pam"
+
+[saml]
+jackson_api_key = "pl4nted-jackson"
+client_secret_verifier = "pl4nted-verifier"
+
+[[identity.oidc_providers]]
+id = "google"
+client_secret = "pl4nted-google"
+
+[[identity.hooks]]
+url = "https://crm.example.com/signup"
+headers = { "X-Auth-Token" = "pl4nted-toml-header" }
+auth = { type = "basic_auth", config = { user = "crm", password = "pl4nted-basic" } }
+"#;
+
+    const PLANTED: &[&str] = &["pl4nt", "hunter2", "cookie\\old", "quoted\\"];
+
+    fn assert_no_planted_secret(what: &str, out: &str) {
+        for needle in PLANTED {
+            assert!(!out.contains(needle), "{what} printed `{needle}`:\n{out}");
+        }
+    }
+
+    fn leaky_dir(label: &str) -> PathBuf {
+        let dir = unique_tmp_dir(label);
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("kratos.yml"), LEAKY_KRATOS).unwrap();
+        std::fs::write(dir.join("hydra.yml"), LEAKY_HYDRA).unwrap();
+        std::fs::write(dir.join("config.toml"), LEAKY_TOML).unwrap();
+        dir
+    }
+
+    fn leaky_ctx(
+        dir: &Path,
+        dry_run: bool,
+    ) -> (ModifyCtx, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        let (mut ctx, buf) =
+            captured_ctx(dir.join("kratos.yml"), dir.join("hydra.yml"), dry_run, true);
+        ctx.forseti = Some(Target {
+            path: dir.join("config.toml"),
+        });
+        (ctx, buf)
+    }
+
+    #[test]
+    fn smtp_set_prints_no_secret() {
+        for dry_run in [true, false] {
+            let dir = leaky_dir("leak-smtp");
+            let (mut ctx, buf) = leaky_ctx(&dir, dry_run);
+            smtp_set(
+                &mut ctx,
+                Some("smtps://mailer:pl4nted@new/pw@smtp.example.com:465".to_string()),
+                Some("no-reply@example.com".to_string()),
+                None,
+            )
+            .unwrap();
+            let out = captured_text(&buf);
+            assert!(out.contains("from_address: no-reply@example.com"), "{out}");
+            assert_no_planted_secret("smtp set", &out);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn rotate_hydra_system_prints_no_secret() {
+        for dry_run in [true, false] {
+            let dir = leaky_dir("leak-hydra-system");
+            let (mut ctx, buf) = leaky_ctx(&dir, dry_run);
+            rotate_hydra_system(&mut ctx).unwrap();
+            assert_no_planted_secret("rotate hydra-system", &captured_text(&buf));
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc_disable_prints_no_secret() {
+        for id in ["github", "apple"] {
+            let dir = leaky_dir("leak-oidc-disable");
+            let (mut ctx, buf) = leaky_ctx(&dir, false);
+            oidc_disable(&mut ctx, id, None).await.unwrap();
+            assert_no_planted_secret("oidc disable", &captured_text(&buf));
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn rotate_webhook_token_prints_no_secret() {
+        let dir = leaky_dir("leak-webhook-token");
+        let (mut ctx, buf) = leaky_ctx(&dir, false);
+        rotate_webhook_token(&mut ctx, false).unwrap();
+        assert_no_planted_secret("rotate webhook-token", &captured_text(&buf));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restore_prints_no_secret() {
+        for dry_run in [true, false] {
+            let dir = leaky_dir("leak-restore");
+            write_backup(&dir, "kratos.yml", 1_000, "version: v1\n");
+            write_backup(&dir, "hydra.yml", 1_000, "version: v1\n");
+            write_backup(&dir, "config.toml", 1_000, "[self]\nurl = \"x\"\n");
+            let (mut ctx, buf) = leaky_ctx(&dir, dry_run);
+            restore(&mut ctx, Some("1000")).unwrap();
+            let out = captured_text(&buf);
+            assert!(out.contains("-  smtp:"), "the diff is missing: {out}");
+            assert_no_planted_secret("restore", &out);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn restore_withholds_the_diff_of_an_unparseable_file() {
+        let dir = leaky_dir("leak-restore-broken");
+        std::fs::write(
+            dir.join("kratos.yml"),
+            format!("{LEAKY_KRATOS}\nbroken: [\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            format!("{LEAKY_TOML}\nbroken = [\n"),
+        )
+        .unwrap();
+        write_backup(&dir, "kratos.yml", 1_000, "version: v1\n");
+        write_backup(&dir, "hydra.yml", 1_000, LEAKY_HYDRA);
+        write_backup(&dir, "config.toml", 1_000, LEAKY_TOML);
+        let (mut ctx, buf) = leaky_ctx(&dir, false);
+        restore(&mut ctx, Some("1000")).unwrap();
+        let out = captured_text(&buf);
+        assert_eq!(out.matches("withheld").count(), 2, "{out}");
+        assert_no_planted_secret("restore", &out);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("kratos.yml")).unwrap(),
+            "version: v1\n"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parse_errors_quote_no_file_content() {
+        let dir = leaky_dir("leak-parse-error");
+        std::fs::write(
+            dir.join("kratos.yml"),
+            LEAKY_KRATOS.replace("cipher:\n    - \"", "cipher:\n    - \"x\" \""),
+        )
+        .unwrap();
+        let (mut ctx, _buf) = leaky_ctx(&dir, true);
+        let err = rotate_kratos_secrets(&mut ctx, true, false).unwrap_err();
+        assert!(err.to_string().contains("line"), "err: {err}");
+        assert_no_planted_secret("the YAML error", &format!("{err:#}"));
+
+        std::fs::write(dir.join("kratos.yml"), LEAKY_KRATOS).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[audit]\nwebhook_token = \"pl4nted-token\" x\n",
+        )
+        .unwrap();
+        let err = rotate_webhook_token(&mut ctx, false).unwrap_err();
+        assert!(err.to_string().contains("line 2"), "err: {err}");
+        assert_no_planted_secret("the TOML error", &format!("{err:#}"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // -----------------------------------------------------------------------
+    // Ownership, cookie fallback, unrecognised hooks.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_new_mapper_takes_mode_and_group_of_kratos_yml() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = leaky_dir("mapper-attrs");
+        let kratos = dir.join("kratos.yml");
+        std::fs::set_permissions(&kratos, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let Some(gid) = crate::io::second_group(&kratos) else {
+            return;
+        };
+        std::os::unix::fs::chown(&kratos, None, Some(gid)).unwrap();
+
+        let (mut ctx, _buf) = leaky_ctx(&dir, false);
+        oidc_enable(&mut ctx, enable_input("google", None)).unwrap();
+
+        let meta = std::fs::metadata(dir.join("oidc.google.jsonnet")).unwrap();
+        assert_eq!((meta.mode() & 0o777, meta.gid()), (0o640, gid));
+        assert_eq!(std::fs::metadata(&kratos).unwrap().gid(), gid);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cookie_rotation_keeps_the_default_secret_as_fallback() {
+        let dir = unique_tmp_dir("cookie-default");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (kratos_path, hydra_path) = kratos_hydra_fixture(&dir);
+        let text = kratos_good_fixture().replace(
+            &format!("  cookie:\n    - {COOKIE_A}\n"),
+            &format!("  default:\n    - {COOKIE_A}\n    - {SALT_A}\n"),
+        );
+        std::fs::write(&kratos_path, text).unwrap();
+
+        let (mut ctx, _buf) = captured_ctx(kratos_path.clone(), hydra_path, false, true);
+        rotate_kratos_secrets(&mut ctx, true, false).unwrap();
+
+        let root = load_yaml(&kratos_path).unwrap();
+        let cookie = secret_entries(&root, &["secrets", "cookie"]);
+        assert_eq!(cookie.len(), 3, "{cookie:?}");
+        assert_eq!(cookie[1..], [COOKIE_A, SALT_A]);
+        assert_eq!(secret_entries(&root, &["secrets", "default"]).len(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn hydra_rotation_warns_when_the_cookie_secret_is_unset() {
+        let dir = unique_tmp_dir("hydra-cookie-warning");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (kratos_path, hydra_path) = kratos_hydra_fixture(&dir);
+
+        let (mut ctx, buf) = captured_ctx(kratos_path.clone(), hydra_path.clone(), false, true);
+        rotate_hydra_system(&mut ctx).unwrap();
+        let out = captured_text(&buf);
+        assert!(out.contains("remembered logins end"), "{out}");
+        let root = load_yaml(&hydra_path).unwrap();
+        assert!(secret_entries(&root, &["secrets", "cookie"]).is_empty());
+
+        std::fs::write(
+            &hydra_path,
+            hydra_good_fixture()
+                .replace("secrets:\n", &format!("secrets:\n  cookie: [{COOKIE_A}]\n")),
+        )
+        .unwrap();
+        let (mut ctx, buf) = captured_ctx(kratos_path, hydra_path, true, true);
+        rotate_hydra_system(&mut ctx).unwrap();
+        let out = captured_text(&buf);
+        assert!(!out.contains("remembered logins"), "{out}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn webhook_rotation_lists_unrecognised_hooks_with_the_old_token() {
+        const OLD: &str = "old-token-0123456789abcdef0123456789";
+        const PATH: &str = "selfservice.flows.registration.after.hooks[0].config.auth.config.value";
+        let proxied = format!(
+            "selfservice:\n  flows:\n    registration:\n      after:\n        hooks:\n          - hook: web_hook\n            config:\n              url: https://gw.example.com/audit\n              auth: {{type: api_key, config: {{name: Authorization, value: Bearer {OLD}}}}}\n"
+        );
+        let audit = format!(
+            "    login:\n      after:\n        hooks:\n          - hook: web_hook\n            config:\n              url: http://f:8081/internal/audit/kratos\n              auth: {{type: api_key, config: {{name: Authorization, value: Bearer {OLD}}}}}\n"
+        );
+        for kratos in [format!("{proxied}{audit}"), proxied] {
+            let dir = unique_tmp_dir("unrecognised-hook");
+            std::fs::create_dir_all(&dir).unwrap();
+            let (kratos_path, toml_path) = (dir.join("kratos.yml"), dir.join("config.toml"));
+            std::fs::write(&kratos_path, &kratos).unwrap();
+            std::fs::write(&toml_path, config_toml_with(&format!("\"{OLD}\""))).unwrap();
+            let (mut ctx, buf) = rotate_ctx(kratos_path, toml_path, true);
+            rotate_webhook_token(&mut ctx, false).unwrap();
+            let out = captured_text(&buf);
+            assert_eq!(out.matches(PATH).count(), 1, "{out}");
+            assert!(!out.contains("flows.login.after.hooks[0]"), "{out}");
+            assert!(!out.contains(OLD), "{out}");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn cookie_rotation_keeps_a_valid_first_key_pair() {
+        for (len, added) in [(16, 1), (24, 1), (32, 1), (36, 2), (44, 2), (64, 2)] {
+            let dir = unique_tmp_dir("cookie-pairs");
+            std::fs::remove_dir_all(&dir).ok();
+            std::fs::create_dir_all(&dir).unwrap();
+            let (kratos_path, hydra_path) = kratos_hydra_fixture(&dir);
+            let old = "k".repeat(len);
+            std::fs::write(&kratos_path, kratos_good_fixture().replace(COOKIE_A, &old)).unwrap();
+
+            let (mut ctx, _buf) = captured_ctx(kratos_path.clone(), hydra_path, false, true);
+            rotate_kratos_secrets(&mut ctx, true, false).unwrap();
+
+            let root = load_yaml(&kratos_path).unwrap();
+            let cookie = secret_entries(&root, &["secrets", "cookie"]);
+            assert_eq!(cookie.len(), added + 1, "{len}: {cookie:?}");
+            assert!([16, 24, 32].contains(&cookie[1].len()), "{len}: {cookie:?}");
+            assert_eq!(cookie[added], old);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    struct Refuse;
+
+    impl LineSource for Refuse {
+        fn read_line(&mut self, buf: &mut String) -> std::io::Result<usize> {
+            buf.push_str("n\n");
+            Ok(2)
+        }
+        fn is_terminal(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_refused_webhook_rotation_changes_neither_file() {
+        let dir = leaky_dir("webhook-refused");
+        let (mut ctx, buf) = leaky_ctx(&dir, false);
+        ctx.yes = false;
+        ctx.input = Box::new(Refuse);
+        rotate_webhook_token(&mut ctx, true).unwrap_err();
+
+        assert!(!captured_text(&buf).contains("rewrote"));
+        for (file, text) in [("config.toml", LEAKY_TOML), ("kratos.yml", LEAKY_KRATOS)] {
+            assert_eq!(std::fs::read_to_string(dir.join(file)).unwrap(), text);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_webhook_rotation_that_stops_halfway_says_so() {
+        let dir = leaky_dir("webhook-halfway");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // The backup of kratos.yml fails on a name that is taken.
+        for secs in now..now + 30 {
+            write_backup(&dir, "kratos.yml", secs, "x: 1\n");
+        }
+        let (mut ctx, buf) = leaky_ctx(&dir, false);
+        let err = rotate_webhook_token(&mut ctx, false)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("config.toml has the new token"), "{err}");
+        assert!(err.contains("kratos.yml is unchanged"), "{err}");
+        assert!(err.contains("again"), "{err}");
+        assert!(!captured_text(&buf).contains("rewrote"));
+        assert_ne!(
+            std::fs::read_to_string(dir.join("config.toml")).unwrap(),
+            LEAKY_TOML
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("kratos.yml")).unwrap(),
+            LEAKY_KRATOS
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn webhook_rotation_lists_a_token_sent_as_a_header() {
+        const OLD: &str = "old-token-0123456789abcdef0123456789";
+        let dir = unique_tmp_dir("header-hook");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (kratos_path, toml_path) = (dir.join("kratos.yml"), dir.join("config.toml"));
+        std::fs::write(
+            &kratos_path,
+            format!("a:\n  hook: web_hook\n  config:\n    url: http://f:8081/internal/audit/kratos\n    headers:\n      authorization: Bearer {OLD}\n"),
+        )
+        .unwrap();
+        std::fs::write(&toml_path, config_toml_with(&format!("\"{OLD}\""))).unwrap();
+        let (mut ctx, buf) = rotate_ctx(kratos_path, toml_path, true);
+        rotate_webhook_token(&mut ctx, false).unwrap();
+        let out = captured_text(&buf);
+        assert!(
+            out.contains("  - a.config.headers.authorization\n"),
+            "{out}"
+        );
+        assert!(!out.contains(OLD), "{out}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

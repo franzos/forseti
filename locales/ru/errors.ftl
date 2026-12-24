@@ -73,6 +73,7 @@ error-page-security-title = Проверка безопасности не пр�
 error-page-already-signed-in-title = Вход уже выполнен
 error-page-default-message = Не удалось выполнить этот запрос.
 error-page-oauth-title = Запрос на вход не выполнен
+error-page-request-expired-body = Срок действия этого запроса на вход истёк. Вернитесь в приложение и начните заново.
 
 # Страница запрета доступа администратора (admin/forbidden.html), задаётся в Rust.
 error-admin-access-denied-title = Доступ запрещён

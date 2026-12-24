@@ -340,11 +340,13 @@ pub async fn issue(
                 .await
         {
             tracing::error!(error = ?e, "admin: team gid allocation (issue) failed");
+            discard_host(&state, &host_id).await;
             return rerender(format!("Failed to scope host: {e}"), &form.team_ids);
         }
     }
     if let Err(e) = posix_db::set_host_allowed_team_ids(&state.db, &host_id, &form.team_ids).await {
         tracing::error!(error = ?e, "admin: host allowed teams write failed");
+        discard_host(&state, &host_id).await;
         return rerender(format!("Failed to scope host: {e}"), &form.team_ids);
     }
 
@@ -358,6 +360,13 @@ pub async fn issue(
 
     let reveal = SecretReveal::HostSecret { host_id, secret };
     reveal_and_redirect(&state, reveal).await
+}
+
+/// Without its team scope, the row of a failed enrolment stands for the whole org.
+async fn discard_host(state: &AppState, host_id: &str) {
+    if let Err(e) = posix_db::delete_host(&state.db, host_id).await {
+        tracing::error!(error = ?e, host_id, "admin: removing a half-enrolled host failed");
+    }
 }
 
 pub async fn edit(
@@ -807,5 +816,57 @@ mod tests {
         );
         assert_eq!(obj.get("team_count").and_then(|v| v.as_str()), Some("0"));
         assert!(!obj.contains_key("secret"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_enrolment_leaves_no_host() {
+        use crate::orgs::test_harness::{Actor, OrgHarness};
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.admin.allowed_emails = vec!["admin@forseti.test".into()];
+        let h = OrgHarness::with_config(cfg).await;
+        let mut admin = Actor::new("ident-admin", "admin@forseti.test");
+        admin.aal2 = true;
+        crate::orgs::db::create_org(h.db(), "org-acme", "acme", "Acme", None)
+            .await
+            .unwrap();
+        let team = crate::orgs::teams::create_team(h.db(), "org-acme", "Platform", None)
+            .await
+            .unwrap();
+        let form = [
+            ("hostname", "web-01"),
+            ("org_id", "org-acme"),
+            ("team_ids", team.id.as_str()),
+        ];
+
+        for (block, unblock) in [
+            (
+                "CREATE TRIGGER no_gid BEFORE UPDATE ON org_teams \
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+                "DROP TRIGGER no_gid",
+            ),
+            (
+                "CREATE TRIGGER no_scope BEFORE INSERT ON host_allowed_groups \
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+                "DROP TRIGGER no_scope",
+            ),
+        ] {
+            h.sql(block).await;
+            let resp = h.post_form("/admin/hosts/new", &admin, &form).await;
+            assert!(
+                resp.body.contains("Failed to scope host"),
+                "{block}: {}",
+                resp.body
+            );
+            assert!(
+                posix_db::list_hosts(h.db()).await.unwrap().is_empty(),
+                "{block}"
+            );
+            assert!(h.audit(action::HOST_ENROLLED).await.is_empty());
+            h.sql(unblock).await;
+        }
+
+        let resp = h.post_form("/admin/hosts/new", &admin, &form).await;
+        assert_eq!(resp.status, axum::http::StatusCode::SEE_OTHER);
+        assert_eq!(posix_db::list_hosts(h.db()).await.unwrap().len(), 1);
     }
 }

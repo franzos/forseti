@@ -38,11 +38,11 @@
     </div>
     <div class="flex items-center gap-stack-sm">
       {% if row.verified %}
-        <a href="/admin/clients/{{ row.id|urlencode_strict }}/unverify"
+        <a href="/admin/clients/{{ row.id|urlencode_strict }}/unverify{{ chrome.org_param("?") }}"
            class="font-label-md text-label-md text-error border border-error rounded-lg px-4 py-2 hover:bg-error-container hover:text-on-error-container transition-colors">{{ chrome.t("admin-client-action-revoke-verification") }}</a>
       {% else %}
         <form method="POST"
-              action="/admin/clients/{{ row.id|urlencode_strict }}/verify"
+              action="/admin/clients/{{ row.id|urlencode_strict }}/verify{{ chrome.org_param("?") }}"
               class="inline">
           <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
           <button type="submit"
@@ -51,9 +51,9 @@
           </button>
         </form>
       {% endif %}
-      <a href="/admin/clients/{{ row.id|urlencode_strict }}/rotate-secret"
+      <a href="/admin/clients/{{ row.id|urlencode_strict }}/rotate-secret{{ chrome.org_param("?") }}"
          class="font-label-md text-label-md text-primary border border-outline-variant rounded-lg px-4 py-2 hover:bg-surface-container-high transition-colors">{{ chrome.t("admin-client-action-rotate-secret") }}</a>
-      <a href="/admin/clients/{{ row.id|urlencode_strict }}/delete"
+      <a href="/admin/clients/{{ row.id|urlencode_strict }}/delete{{ chrome.org_param("?") }}"
          class="font-label-md text-label-md text-error border border-error rounded-lg px-4 py-2 hover:bg-error-container hover:text-on-error-container transition-colors">{{ chrome.t("admin-client-action-delete") }}</a>
     </div>
   </div>
@@ -114,7 +114,7 @@
   </p>
   <form method="POST"
         enctype="multipart/form-data"
-        action="/admin/clients/{{ row.id|urlencode_strict }}/logo"
+        action="/admin/clients/{{ row.id|urlencode_strict }}/logo{{ chrome.org_param("?") }}"
         class="bg-surface-container-lowest border border-outline-variant rounded-xl p-4 flex flex-col gap-stack-md">
     <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
     {% if has_logo %}
@@ -385,7 +385,7 @@
     {% endif %}
   </p>
   <form method="POST"
-        action="/admin/clients/{{ row.id|urlencode_strict }}"
+        action="/admin/clients/{{ row.id|urlencode_strict }}{{ chrome.org_param("?") }}"
         class="flex flex-col gap-stack-md max-w-2xl">
     <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
     <input type="hidden" name="client_type" value="{{ row.client_type }}">
@@ -598,7 +598,7 @@
               class="bg-primary text-on-primary font-label-md text-label-md font-bold px-4 py-2 rounded-lg hover:opacity-90 transition-opacity">
         {{ chrome.t("admin-client-action-save") }}
       </button>
-      <a href="/admin/clients"
+      <a href="/admin/clients{{ chrome.org_param("?") }}"
          class="font-label-md text-label-md text-on-surface-variant border border-outline-variant rounded-lg px-4 py-2 hover:bg-surface-container-high transition-colors">{{ chrome.t("admin-client-action-back") }}</a>
     </div>
   </form>

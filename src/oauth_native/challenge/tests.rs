@@ -4,7 +4,9 @@ use serde_json::json;
 
 use super::*;
 use crate::backend::OAuthBackend;
-use crate::backend::oauth::{ChallengeGone, ConsentRequest, LoginRequest, OAuthClient};
+use crate::backend::oauth::{
+    ChallengeExpired, ChallengeGone, ConsentRequest, LoginRequest, OAuthClient,
+};
 use crate::oauth_native::challenge;
 use crate::oauth_native::test_support::*;
 use crate::oauth_native::test_support::{accept_consent, accept_login, resume, to_consent};
@@ -132,38 +134,29 @@ async fn accept_after_reject_is_refused() {
 }
 
 #[tokio::test]
-async fn an_expired_request_reads_as_unknown_and_takes_no_transition() {
+async fn an_expired_request_reads_as_expired_and_takes_no_transition() {
     let o = backend().await;
     register(&o, "app").await;
     let s = start(&o, "app", "").await;
     expire_flow(&o.db, &s.id).await;
-    let unknown = Some(ChallengeError::Unknown);
-    assert_eq!(
-        refusal(&o.get_login_request(&s.challenge).await.unwrap_err()),
-        unknown
-    );
-    assert_eq!(
-        refusal(&accept_login(&o, &s, "alice", true).await.unwrap_err()),
-        unknown
-    );
+    let assert_expired = |e: anyhow::Error| assert!(e.is::<ChallengeExpired>(), "{e}");
+    assert_expired(o.get_login_request(&s.challenge).await.unwrap_err());
+    assert_expired(accept_login(&o, &s, "alice", true).await.unwrap_err());
     let e = o
         .reject_login_request(&s.challenge, "x", "y")
         .await
         .unwrap_err();
-    assert_eq!(refusal(&e), unknown);
+    assert_expired(e);
     assert_eq!(flow_state(&o.db, &s.id).await.0, "login");
 
     let s = start(&o, "app", "").await;
     let consent = to_consent(&o, &s, "alice", true).await;
     expire_flow(&o.db, &s.id).await;
-    assert_eq!(
-        refusal(&o.get_consent_request(&consent).await.unwrap_err()),
-        unknown
-    );
+    assert_expired(o.get_consent_request(&consent).await.unwrap_err());
     let e = accept_consent(&o, &consent, &["openid"], &[], true)
         .await
         .unwrap_err();
-    assert_eq!(refusal(&e), unknown);
+    assert_expired(e);
     assert_eq!(flow_state(&o.db, &s.id).await.0, "consent");
 }
 
@@ -1823,6 +1816,168 @@ async fn a_revoked_grant_denies_the_device_code() {
     ));
     assert_eq!(device_row(&o.db, &device_code).await.0, "denied");
     assert!(device_code_row(&o.db, &device_code).await.is_none());
+}
+
+#[tokio::test]
+async fn a_device_approval_whose_session_ended_leaves_the_code_pending() {
+    let o = device_backend().await;
+    let a = start_device(&o, DEV, &["openid"]).await;
+    let (s, r) = consented_device(&o, &a.user_code, "alice").await;
+    o.revoke_login_session_by_sid(&sid_of(&o.db, &s.id).await)
+        .await
+        .unwrap();
+    assert!(matches!(
+        resume(&o, &s, &r).await.unwrap(),
+        Resumed::Device(DeviceEnd::Failed)
+    ));
+    assert_eq!(device_row(&o.db, &a.device_code).await.0, "pending");
+    assert!(device_code_row(&o.db, &a.device_code).await.is_none());
+    assert_eq!(grant_count(&o.db, "alice").await, 0);
+
+    let (s, r) = consented_device(&o, &a.user_code, "alice").await;
+    assert!(matches!(
+        resume(&o, &s, &r).await.unwrap(),
+        Resumed::Device(DeviceEnd::Approved)
+    ));
+}
+
+mod postgres_races {
+    use super::*;
+    use crate::db::PostgresGate;
+
+    /// Two single-connection backends on one database, a client of both flows, and its subject.
+    async fn setup() -> (Arc<NativeOAuth>, Arc<NativeOAuth>, String, String) {
+        let one = backend_on(&crate::db::test_postgres_pool().await).await;
+        let two = backend_on(&crate::db::test_postgres_pool().await).await;
+        let id = uuid::Uuid::new_v4().simple();
+        let client_id = format!("revoke-{id}");
+        one.create_client(OAuthClient {
+            grant_types: Some(strings(&[
+                "authorization_code",
+                crate::oauth_native::device::DEVICE_CODE_GRANT,
+            ])),
+            ..client(&client_id)
+        })
+        .await
+        .unwrap();
+        (one, two, client_id, format!("subject-{id}"))
+    }
+
+    /// A request with its consent accepted, of a device code or `remembered`'s next one.
+    async fn consented(
+        o: &NativeOAuth,
+        client_id: &str,
+        subject: &str,
+        device: bool,
+        remembered: Option<&sessions::LoginSession>,
+    ) -> (Started, RedirectTo) {
+        if device {
+            let a = start_device(o, client_id, &["openid"]).await;
+            return consented_device(o, &a.user_code, subject).await;
+        }
+        let s = start_raw(o, &raw_query(client_id, ""), remembered).await;
+        let consent = to_consent(o, &s, subject, true).await;
+        let r = accept_consent(o, &consent, &["openid"], &[], true)
+            .await
+            .unwrap();
+        (s, r)
+    }
+
+    fn revoke(
+        o: &Arc<NativeOAuth>,
+        sid: &str,
+        subject: &str,
+        by_sid: bool,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        let (o, sid, subject) = (o.clone(), sid.to_string(), subject.to_string());
+        tokio::spawn(async move {
+            if by_sid {
+                o.revoke_login_session_by_sid(&sid).await
+            } else {
+                o.revoke_login_sessions_for_subject(&subject).await
+            }
+        })
+    }
+
+    fn issue(
+        o: &Arc<NativeOAuth>,
+        s: Started,
+        r: RedirectTo,
+    ) -> tokio::task::JoinHandle<Result<Resumed>> {
+        let o = o.clone();
+        tokio::spawn(async move { resume(&o, &s, &r).await })
+    }
+
+    async fn codes_under(db: &DbPool, sid: &str) -> i64 {
+        let sid = sid.to_string();
+        let count = async {
+            Ok::<_, anyhow::Error>(db_interact!(db, |c| {
+                oauth_authorization_codes::table
+                    .filter(oauth_authorization_codes::session_id.eq(sid))
+                    .count()
+                    .get_result(c)
+            })?)
+        };
+        count.await.unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    async fn revoking_a_session_while_its_code_is_issued_leaves_no_code() {
+        let (one, two, client_id, subject) = setup().await;
+        let mut left = Vec::new();
+        for (device, by_sid) in [(false, true), (false, false), (true, true), (true, false)] {
+            let (s, r) = consented(&one, &client_id, &subject, device, None).await;
+            let sid = sid_of(&one.db, &s.id).await;
+            // The code's foreign key waits for the locked grant.
+            let mut gate = PostgresGate::hold(&format!(
+                "SELECT 1 FROM oauth_consent_grants WHERE id = '{}' FOR UPDATE",
+                s.id
+            ));
+            let issued = issue(&one, s, r);
+            gate.until_blocked(1, || false).await;
+            let revoked = revoke(&two, &sid, &subject, by_sid);
+            gate.until_blocked(2, || revoked.is_finished()).await;
+            gate.release();
+            assert!(matches!(
+                issued.await.unwrap().unwrap(),
+                Resumed::Code { .. } | Resumed::Device(DeviceEnd::Approved)
+            ));
+            revoked.await.unwrap().unwrap();
+            assert!(sessions::find(&one.db, &sid).await.unwrap().is_none());
+            left.push((device, by_sid, codes_under(&one.db, &sid).await));
+        }
+        one.delete_client(&client_id).await.unwrap();
+        assert!(left.iter().all(|(_, _, codes)| *codes == 0), "{left:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    async fn a_code_asked_for_while_its_session_is_revoked_is_refused() {
+        let (one, two, client_id, subject) = setup().await;
+        let mut left = Vec::new();
+        for by_sid in [true, false] {
+            let (first, r) = consented(&one, &client_id, &subject, false, None).await;
+            let sid = sid_of(&one.db, &first.id).await;
+            resume(&one, &first, &r).await.unwrap();
+            let session = sessions::find(&one.db, &sid).await.unwrap();
+            let (s, r) = consented(&one, &client_id, &subject, false, session.as_ref()).await;
+            // The locked first code stops the revoke after it deleted the session.
+            let mut gate = PostgresGate::hold(&format!(
+                "SELECT 1 FROM oauth_authorization_codes WHERE session_id = '{sid}' FOR UPDATE"
+            ));
+            let revoked = revoke(&two, &sid, &subject, by_sid);
+            gate.until_blocked(1, || false).await;
+            let issued = issue(&one, s, r);
+            gate.until_blocked(2, || issued.is_finished()).await;
+            gate.release();
+            revoked.await.unwrap().unwrap();
+            let refused = matches!(issued.await.unwrap().unwrap(), Resumed::Error { .. });
+            left.push((by_sid, refused, codes_under(&one.db, &sid).await));
+        }
+        one.delete_client(&client_id).await.unwrap();
+        assert_eq!(left, [(true, true, 0), (false, true, 0)]);
+    }
 }
 
 #[tokio::test]

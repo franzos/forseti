@@ -10,7 +10,9 @@ use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use axum::response::Response;
 
-use crate::admin::{AdminCtx, render_admin_error};
+use crate::admin::{AdminCtx, render_scoped_error};
+use crate::audit::{self, AuditCtx, action, target_kind};
+use crate::audit_metadata;
 use crate::backend::oauth::OAuthClient;
 use crate::extractors::RequireAdminScoped;
 use crate::oauth_client_metadata;
@@ -36,8 +38,9 @@ pub(super) async fn ensure_client_in_scope(
         Ok(row) => row,
         Err(e) => {
             tracing::error!(error = ?e, client_id, "admin: org-scope check failed to fetch metadata");
-            return Err(render_admin_error(
+            return Err(render_scoped_error(
                 state,
+                scope,
                 "Client unavailable",
                 "We couldn't verify access to that client. Please try again in a moment.",
             ));
@@ -47,8 +50,9 @@ pub(super) async fn ensure_client_in_scope(
         .map(|r| r.org_id)
         .unwrap_or_else(|| crate::orgs::DEFAULT_ORG_ID.to_string());
     if &client_org != scope_org {
-        return Err(render_admin_error(
+        return Err(render_scoped_error(
             state,
+            scope,
             "Not found",
             "We couldn't find that client in this organization.",
         ));
@@ -89,6 +93,73 @@ where
     }
 }
 
+/// A named org's owner may not be an operator; whoever passes the gate for the Default org is one.
+pub(super) fn is_named_org(scope: &AdminScope) -> bool {
+    scope
+        .org_id()
+        .is_some_and(|id| id != crate::orgs::DEFAULT_ORG_ID)
+}
+
+/// The metadata row when an operator created the client and a named org's scope acts on it.
+async fn operator_row(
+    state: &AppState,
+    scope: &AdminScope,
+    client_id: &str,
+) -> anyhow::Result<Option<oauth_client_metadata::Row>> {
+    if !is_named_org(scope) {
+        return Ok(None);
+    }
+    let row = oauth_client_metadata::get(&state.db, client_id).await?;
+    Ok(row.filter(|r| r.source == oauth_client_metadata::source::ADMIN))
+}
+
+/// Takes an operator's verification off a client an org owner is about to edit.
+pub(super) async fn drop_operator_mark(
+    state: &AppState,
+    scope: &AdminScope,
+    ctx: &AdminCtx,
+    actx: &AuditCtx,
+    client_id: &str,
+) -> Result<(), Response> {
+    let dropped = async {
+        let row = operator_row(state, scope, client_id).await?;
+        if !row.is_some_and(|r| r.is_admin_vouched()) {
+            return Ok(None);
+        }
+        oauth_client_metadata::mark_unverified(
+            &state.db,
+            client_id,
+            &ctx.email,
+            oauth_client_metadata::source::ADMIN,
+        )
+        .await
+        .map(Some)
+    }
+    .await;
+    let prior = match dropped {
+        Ok(Some(prior)) => prior,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            tracing::error!(error = ?e, client_id, "admin: dropping the operator's verification failed");
+            return Err(render_scoped_error(
+                state,
+                scope,
+                "Client not saved",
+                "We couldn't update the client's verification. Please try again in a moment.",
+            ));
+        }
+    };
+    let _ = audit::log(
+        &state.db,
+        ctx.audit_event(action::ADMIN_CLIENT_UNVERIFIED, actx)
+            .target(target_kind::OAUTH_CLIENT, client_id.to_string())
+            .metadata(audit_metadata!("previous_state" => prior))
+            .critical(),
+    )
+    .await;
+    Ok(())
+}
+
 /// Constrain a client payload to what an org owner may ask for; Forseti-wide
 /// scope is a no-op. An org owner is not an operator, so two things are theirs
 /// to keep and Forseti's to refuse:
@@ -97,18 +168,19 @@ where
 ///     who follows an authorize link, without a consent screen.
 ///   * `audience` - an entry is only allowed when it is an enabled resource
 ///     registered to this same org, so a client can't be pointed at another
-///     tenant's resource server.
+///     tenant's resource server. An unchanged list passes.
 ///   * `grant_types`/`response_types`/`scope` - the code flow only, and only
 ///     scopes the operator describes; `orgs`/`groups` stay operator-only.
 ///
-/// `existing_grant_types` is the pre-edit client's, so a device-grant client
-/// keeps that grant on update without an owner being able to introduce it.
+/// `existing` is the pre-edit client and its id: a device-grant client keeps
+/// that grant without an owner being able to introduce it, and the audience of
+/// an operator-created client, which consent reads as policy, can't change.
 /// The Err variant is the message to show on the re-rendered form.
 pub(super) async fn constrain_org_scoped_client(
     state: &AppState,
     scope: &AdminScope,
     payload: &mut OAuthClient,
-    existing_grant_types: Option<&[String]>,
+    existing: Option<(&str, &OAuthClient)>,
 ) -> Result<(), String> {
     let AdminScope::Org { id: org_id, .. } = scope else {
         return Ok(());
@@ -116,11 +188,33 @@ pub(super) async fn constrain_org_scoped_client(
     payload.skip_consent = Some(false);
     check_org_client_protocol(
         payload,
-        existing_grant_types,
+        existing.and_then(|(_, c)| c.grant_types.as_deref()),
         &state.cfg.oauth.scope_descriptions,
     )?;
 
-    for raw in payload.audience.as_deref().unwrap_or_default() {
+    // Consent adds audiences to the client on its own, so an unchanged list is saved as it is.
+    let changed = existing.is_none_or(|(_, before)| {
+        payload.audience.as_deref().unwrap_or_default()
+            != before.audience.as_deref().unwrap_or_default()
+    });
+    if changed && let Some((client_id, _)) = existing {
+        let operators = operator_row(state, scope, client_id).await.map_err(|e| {
+            tracing::error!(error = ?e, client_id, "admin/clients: audience owner lookup failed");
+            "We couldn't check who set the audience. Please try again in a moment.".to_string()
+        })?;
+        if operators.is_some() {
+            return Err(
+                "Only a Forseti operator can change the audience of this client.".to_string(),
+            );
+        }
+    }
+
+    let added = if changed {
+        payload.audience.as_deref().unwrap_or_default()
+    } else {
+        &[]
+    };
+    for raw in added {
         let entry = raw.trim();
         if entry.is_empty() {
             continue;
@@ -145,9 +239,7 @@ pub(super) async fn constrain_org_scoped_client(
             }
         }
     }
-    // Hydra fetches these itself on logout, from inside the deployment, so an
-    // org owner supplying an internal URL turns Hydra into an SSRF proxy they
-    // do not otherwise reach. Same guard the webhook targets get.
+    // Save-time check only: Hydra resolves the back-channel host again when it calls it on logout.
     for (field, raw) in [
         (
             "Back-channel logout URI",
@@ -169,7 +261,7 @@ pub(super) async fn constrain_org_scoped_client(
     Ok(())
 }
 
-const DEVICE_CODE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+pub(super) const DEVICE_CODE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// Scopes an org owner may never request, whatever the operator describes.
 const OPERATOR_ONLY_SCOPES: &[&str] = &["orgs", "groups"];

@@ -10,7 +10,8 @@ use crate::db::{DbPool, lower};
 use crate::db_interact;
 use crate::schema::{
     host_allowed_groups, org_allowed_domains, org_logos, org_team_members, org_teams,
-    organization_invites, organization_members, organizations, saml_connections, saml_links,
+    organization_invites, organization_members, organizations, resource_registry, saml_connections,
+    saml_links,
 };
 
 /// `support_email` + `logo_url` override the global `[brand]` config when set.
@@ -391,6 +392,82 @@ impl std::fmt::Display for SlugTaken {
 
 impl std::error::Error for SlugTaken {}
 
+/// Zero rows mean the org is gone. Lock a tenant org before Default, and never with an identity lock.
+#[diesel::dsl::auto_type]
+fn org_lock(org_id: String) -> _ {
+    diesel::dsl::update(organizations::table.filter(organizations::id.eq(org_id)))
+        .set(organizations::created_at.eq(organizations::created_at))
+}
+
+/// Locks the org a person joins, then Default; evaluates to whether the org exists.
+macro_rules! lock_for_join {
+    ($c:expr, $org:expr) => {{
+        let found = org_lock($org.to_string()).execute($c)? > 0;
+        if found && $org != super::DEFAULT_ORG_ID {
+            org_lock(super::DEFAULT_ORG_ID.to_string()).execute($c)?;
+        }
+        found
+    }};
+}
+
+/// Creates an org together with its owner row, so none exists without an owner.
+pub async fn create_org_with_owner(
+    db: &DbPool,
+    id: &str,
+    slug: &str,
+    name: &str,
+    owner: &str,
+    drop_default: bool,
+) -> anyhow::Result<()> {
+    let id = id.to_string();
+    let slug = slug.to_string();
+    let name = name.to_string();
+    let owner = owner.to_string();
+    let now = crate::db::now_rfc3339();
+    let result = crate::serialized_txn!(db, (), diesel::result::Error, |c| {
+        diesel::insert_into(organizations::table)
+            .values(NewOrg {
+                id: &id,
+                slug: &slug,
+                name: &name,
+                created_at: now.clone(),
+                created_by: Some(&owner),
+            })
+            .execute(c)?;
+        lock_for_join!(c, id);
+        diesel::insert_into(organization_members::table)
+            .values(NewMember {
+                org_id: &id,
+                identity_id: &owner,
+                role: super::Role::Owner.as_str(),
+                added_at: now.clone(),
+                added_by: None,
+            })
+            .execute(c)?;
+        if drop_default {
+            diesel::delete(
+                organization_members::table
+                    .filter(organization_members::identity_id.eq(&owner))
+                    .filter(organization_members::org_id.eq(super::DEFAULT_ORG_ID)),
+            )
+            .execute(c)?;
+        }
+        Ok(())
+    });
+    slug_taken_or(result)
+}
+
+fn slug_taken_or(result: Result<(), diesel::result::Error>) -> anyhow::Result<()> {
+    match result {
+        Err(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::UniqueViolation,
+            _,
+        )) => Err(SlugTaken.into()),
+        other => Ok(other?),
+    }
+}
+
+#[cfg(test)]
 pub async fn create_org(
     db: &DbPool,
     id: &str,
@@ -413,15 +490,9 @@ pub async fn create_org(
                 created_by: created_by.as_deref(),
             })
             .execute(conn)
+            .map(|_| ())
     });
-    match result {
-        Ok(_) => Ok(()),
-        Err(diesel::result::Error::DatabaseError(
-            diesel::result::DatabaseErrorKind::UniqueViolation,
-            _,
-        )) => Err(SlugTaken.into()),
-        Err(e) => Err(e.into()),
-    }
+    slug_taken_or(result)
 }
 
 pub async fn update_branding(
@@ -481,18 +552,29 @@ pub async fn update_theme(
     Ok(())
 }
 
+/// Internal keeps `member_visibility`, so switching back never opens the directory.
 pub async fn set_access_mode(
     db: &DbPool,
     org_id: &str,
     mode: crate::orgs::AccessMode,
 ) -> anyhow::Result<()> {
     let id = org_id.to_string();
-    let mode = mode.as_str().to_string();
     db_interact!(db, |conn| {
-        diesel::update(organizations::table.filter(organizations::id.eq(&id)))
-            .set(organizations::access_mode.eq(&mode))
-            .execute(conn)
-            .map(|_| ())
+        let org = diesel::update(organizations::table.filter(organizations::id.eq(&id)));
+        let access_mode = organizations::access_mode.eq(mode.as_str());
+        match mode {
+            crate::orgs::AccessMode::External => org
+                .set((
+                    access_mode,
+                    organizations::member_visibility
+                        .eq(crate::orgs::visibility::MemberVisibility::AdminsOnly.as_str()),
+                    organizations::public_login_enabled.eq(1),
+                ))
+                .execute(conn),
+            crate::orgs::AccessMode::Internal => org
+                .set((access_mode, organizations::public_login_enabled.eq(0)))
+                .execute(conn),
+        }
     })?;
     Ok(())
 }
@@ -529,42 +611,6 @@ pub(crate) async fn set_domain_join_policy_raw(
     db_interact!(db, |conn| {
         diesel::update(organizations::table.filter(organizations::id.eq(&id)))
             .set(organizations::domain_join_policy.eq(&v))
-            .execute(conn)
-            .map(|_| ())
-    })?;
-    Ok(())
-}
-
-/// Sets the external-mode defaults (§4) at org creation and at the
-/// Internal->External switch: admins-only directory + public login on.
-/// Admins-only is subsequently hard-enforced in the member-visibility
-/// handler; public login stays togglable so an owner can pause signups.
-pub async fn apply_external_defaults(db: &DbPool, org_id: &str) -> anyhow::Result<()> {
-    let id = org_id.to_string();
-    let visibility = crate::orgs::visibility::MemberVisibility::AdminsOnly
-        .as_str()
-        .to_string();
-    db_interact!(db, |conn| {
-        diesel::update(organizations::table.filter(organizations::id.eq(&id)))
-            .set((
-                organizations::member_visibility.eq(&visibility),
-                organizations::public_login_enabled.eq(1),
-            ))
-            .execute(conn)
-            .map(|_| ())
-    })?;
-    Ok(())
-}
-
-pub async fn set_public_login_enabled(
-    db: &DbPool,
-    org_id: &str,
-    enabled: i32,
-) -> anyhow::Result<()> {
-    let id = org_id.to_string();
-    db_interact!(db, |conn| {
-        diesel::update(organizations::table.filter(organizations::id.eq(&id)))
-            .set(organizations::public_login_enabled.eq(enabled))
             .execute(conn)
             .map(|_| ())
     })?;
@@ -637,55 +683,51 @@ pub async fn public_branding_by_slug(
     Ok(row)
 }
 
-/// Bulk-deletes an org and its membership rows. Members whose only non-default
-/// org was this one are re-homed to the Default floor lazily on their next
-/// authenticated request (M1: this path relies on the lazy floor, not an inline
-/// re-add).
-pub async fn delete_org(db: &DbPool, org_id: &str) -> anyhow::Result<()> {
+/// Deletes an org with everything that belongs to it; `false` when it was already gone. Members
+/// whose only non-default org was this one are re-homed to the Default floor lazily on their next
+/// authenticated request (M1: this path relies on the lazy floor, not an inline re-add).
+pub async fn delete_org(db: &DbPool, org_id: &str) -> anyhow::Result<bool> {
     let id = org_id.to_string();
-    db_interact!(db, |conn| {
-        conn.transaction::<_, diesel::result::Error, _>(|c| {
+    let deleted = crate::serialized_txn!(db, bool, diesel::result::Error, |c| {
+        if org_lock(id.clone()).execute(c)? == 0 {
+            return Ok(false);
+        }
+        diesel::delete(organization_members::table.filter(organization_members::org_id.eq(&id)))
+            .execute(c)?;
+        diesel::delete(organization_invites::table.filter(organization_invites::org_id.eq(&id)))
+            .execute(c)?;
+        // App-level cascade (no FK): purge SAML email links + the
+        // connection before the org row so neither is orphaned.
+        diesel::delete(saml_links::table.filter(saml_links::org_id.eq(&id))).execute(c)?;
+        diesel::delete(saml_connections::table.filter(saml_connections::org_id.eq(&id)))
+            .execute(c)?;
+        let team_ids: Vec<String> = org_teams::table
+            .filter(org_teams::org_id.eq(&id))
+            .select(org_teams::id)
+            .load(c)?;
+        if !team_ids.is_empty() {
             diesel::delete(
-                organization_members::table.filter(organization_members::org_id.eq(&id)),
+                org_team_members::table.filter(org_team_members::team_id.eq_any(&team_ids)),
             )
             .execute(c)?;
             diesel::delete(
-                organization_invites::table.filter(organization_invites::org_id.eq(&id)),
+                host_allowed_groups::table.filter(host_allowed_groups::team_id.eq_any(&team_ids)),
             )
             .execute(c)?;
-            // App-level cascade (no FK): purge SAML email links + the
-            // connection before the org row so neither is orphaned.
-            diesel::delete(saml_links::table.filter(saml_links::org_id.eq(&id))).execute(c)?;
-            diesel::delete(saml_connections::table.filter(saml_connections::org_id.eq(&id)))
-                .execute(c)?;
-            let team_ids: Vec<String> = org_teams::table
-                .filter(org_teams::org_id.eq(&id))
-                .select(org_teams::id)
-                .load(c)?;
-            if !team_ids.is_empty() {
-                diesel::delete(
-                    org_team_members::table.filter(org_team_members::team_id.eq_any(&team_ids)),
-                )
-                .execute(c)?;
-                diesel::delete(
-                    host_allowed_groups::table
-                        .filter(host_allowed_groups::team_id.eq_any(&team_ids)),
-                )
-                .execute(c)?;
-                diesel::delete(org_teams::table.filter(org_teams::id.eq_any(&team_ids)))
-                    .execute(c)?;
-            }
-            diesel::delete(org_logos::table.filter(org_logos::org_id.eq(&id))).execute(c)?;
-            // A surviving verified row would permanently occupy the global
-            // partial-unique index, blocking re-verification of that domain
-            // by any org.
-            diesel::delete(org_allowed_domains::table.filter(org_allowed_domains::org_id.eq(&id)))
-                .execute(c)?;
-            diesel::delete(organizations::table.filter(organizations::id.eq(&id))).execute(c)?;
-            Ok(())
-        })
+            diesel::delete(org_teams::table.filter(org_teams::id.eq_any(&team_ids))).execute(c)?;
+        }
+        diesel::delete(org_logos::table.filter(org_logos::org_id.eq(&id))).execute(c)?;
+        // A surviving verified row would permanently occupy the global
+        // partial-unique index, blocking re-verification of that domain
+        // by any org.
+        diesel::delete(org_allowed_domains::table.filter(org_allowed_domains::org_id.eq(&id)))
+            .execute(c)?;
+        diesel::delete(resource_registry::table.filter(resource_registry::org_id.eq(&id)))
+            .execute(c)?;
+        diesel::delete(organizations::table.filter(organizations::id.eq(&id))).execute(c)?;
+        Ok(true)
     })?;
-    Ok(())
+    Ok(deleted)
 }
 
 #[derive(Insertable)]
@@ -699,8 +741,8 @@ struct NewMember<'a> {
 }
 
 /// Atomically add the non-allowlisted Default floor row: insert Default as
-/// `Member` iff the identity holds zero non-default memberships, checked inside
-/// the same serialized txn (H4 — the count and the insert must not interleave
+/// `Member` iff the identity holds zero non-default memberships, checked under
+/// the Default org's lock (H4 — the count and the insert must not interleave
 /// with a concurrent tenant join). Idempotent on a duplicate Default insert, so
 /// an allowlisted operator's existing Default `Owner` row survives unchanged.
 /// Also serves the leave path's re-add: a genuine last-leave leaves zero
@@ -709,6 +751,7 @@ pub async fn add_default_floor_member_txn(db: &DbPool, identity_id: &str) -> any
     let ident = identity_id.to_string();
     let now = crate::db::now_rfc3339();
     crate::serialized_txn!(db, (), diesel::result::Error, |c| {
+        org_lock(super::DEFAULT_ORG_ID.to_string()).execute(c)?;
         let non_default: i64 = organization_members::table
             .filter(organization_members::identity_id.eq(&ident))
             .filter(organization_members::org_id.ne(super::DEFAULT_ORG_ID))
@@ -740,19 +783,51 @@ pub async fn add_default_floor_member_txn(db: &DbPool, identity_id: &str) -> any
 /// identities: `drop_default = true`) delete the Default row, in that order
 /// (H4). Allowlisted operators pass `drop_default = false` and keep Default.
 /// Idempotent on a duplicate tenant insert. The delete is a no-op for a Default
-/// `org_id`, so this can never remove the very row it just inserted.
+/// `org_id`, so this can never remove the very row it just inserted. `false`
+/// when the org is gone; nothing is written then.
 pub async fn join_org_race_safe(
     db: &DbPool,
     identity_id: &str,
     org_id: &str,
     role: super::Role,
     drop_default: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
+    join_org(db, identity_id, org_id, role, drop_default, None).await
+}
+
+/// [`join_org_race_safe`] as a member, with the identity's SAML link in the same transaction.
+pub async fn join_org_with_saml_link(
+    db: &DbPool,
+    identity_id: &str,
+    org_id: &str,
+    drop_default: bool,
+    email: &str,
+    idp_subject: Option<&str>,
+) -> anyhow::Result<bool> {
+    let link = (email.to_lowercase(), idp_subject.map(str::to_string));
+    let role = super::Role::Member;
+    join_org(db, identity_id, org_id, role, drop_default, Some(link)).await
+}
+
+async fn join_org(
+    db: &DbPool,
+    identity_id: &str,
+    org_id: &str,
+    role: super::Role,
+    drop_default: bool,
+    saml_link: Option<(String, Option<String>)>,
+) -> anyhow::Result<bool> {
     let ident = identity_id.to_string();
     let org = org_id.to_string();
     let role_s = role.as_str();
     let now = crate::db::now_rfc3339();
-    crate::serialized_txn!(db, (), diesel::result::Error, |c| {
+    let joined = crate::serialized_txn!(db, bool, diesel::result::Error, |c| {
+        if !lock_for_join!(c, org) {
+            return Ok(false);
+        }
+        if let Some((email, subject)) = &saml_link {
+            crate::saml::db::upsert_link_row!(c, &org, email, subject.as_deref(), &ident)?;
+        }
         diesel::insert_into(organization_members::table)
             .values(NewMember {
                 org_id: &org,
@@ -775,9 +850,9 @@ pub async fn join_org_race_safe(
             )
             .execute(c)?;
         }
-        Ok(())
+        Ok(true)
     })?;
-    Ok(())
+    Ok(joined)
 }
 
 /// Race-safe membership insert for any org (self-serve external join, and
@@ -815,28 +890,92 @@ pub async fn add_member_race_safe(
     Ok(())
 }
 
-pub async fn remove_member(db: &DbPool, org_id: &str, identity_id: &str) -> anyhow::Result<()> {
+/// Outcome of a membership write; everything but `Done` wrote nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberWrite {
+    Done,
+    NotMember,
+    LastOwner,
+    OrgGone,
+}
+
+/// Locks the org, then evaluates to why `$ident` can't be changed; `None` admits the write.
+macro_rules! member_write_refusal {
+    ($c:expr, $org:expr, $ident:expr, $stays_owner:expr) => {{
+        if org_lock($org.clone()).execute($c)? == 0 {
+            Some(MemberWrite::OrgGone)
+        } else {
+            let owner = super::Role::Owner.as_str();
+            let current: Option<String> = organization_members::table
+                .filter(organization_members::org_id.eq(&$org))
+                .filter(organization_members::identity_id.eq(&$ident))
+                .select(organization_members::role)
+                .first($c)
+                .optional()?;
+            let other_owners: i64 = organization_members::table
+                .filter(organization_members::org_id.eq(&$org))
+                .filter(organization_members::identity_id.ne(&$ident))
+                .filter(organization_members::role.eq(owner))
+                .count()
+                .get_result($c)?;
+            match current {
+                None => Some(MemberWrite::NotMember),
+                Some(role) if role == owner && !$stays_owner && other_owners == 0 => {
+                    Some(MemberWrite::LastOwner)
+                }
+                Some(_) => None,
+            }
+        }
+    }};
+}
+
+/// Removes the member with their SAML link, team rows and sent pending invites, in this org only.
+pub async fn remove_member(
+    db: &DbPool,
+    org_id: &str,
+    identity_id: &str,
+) -> anyhow::Result<MemberWrite> {
     let org = org_id.to_string();
     let ident = identity_id.to_string();
-    db_interact!(db, |conn| {
-        conn.transaction::<_, diesel::result::Error, _>(|c| {
-            diesel::delete(
-                organization_members::table
-                    .filter(organization_members::org_id.eq(&org))
-                    .filter(organization_members::identity_id.eq(&ident)),
-            )
-            .execute(c)?;
-            // A surviving SAML link would let the next SSO silently re-join.
-            diesel::delete(
-                saml_links::table
-                    .filter(saml_links::org_id.eq(&org))
-                    .filter(saml_links::identity_id.eq(&ident)),
-            )
-            .execute(c)?;
-            Ok(())
-        })
+    let outcome = crate::serialized_txn!(db, MemberWrite, diesel::result::Error, |c| {
+        if let Some(refusal) = member_write_refusal!(c, org, ident, false) {
+            return Ok(refusal);
+        }
+        diesel::delete(
+            organization_members::table
+                .filter(organization_members::org_id.eq(&org))
+                .filter(organization_members::identity_id.eq(&ident)),
+        )
+        .execute(c)?;
+        // A surviving SAML link would let the next SSO silently re-join.
+        diesel::delete(
+            saml_links::table
+                .filter(saml_links::org_id.eq(&org))
+                .filter(saml_links::identity_id.eq(&ident)),
+        )
+        .execute(c)?;
+        diesel::delete(
+            org_team_members::table
+                .filter(org_team_members::identity_id.eq(&ident))
+                .filter(
+                    org_team_members::team_id.eq_any(
+                        org_teams::table
+                            .filter(org_teams::org_id.eq(&org))
+                            .select(org_teams::id),
+                    ),
+                ),
+        )
+        .execute(c)?;
+        diesel::delete(
+            organization_invites::table
+                .filter(organization_invites::org_id.eq(&org))
+                .filter(organization_invites::invited_by.eq(&ident))
+                .filter(organization_invites::accepted_at.is_null()),
+        )
+        .execute(c)?;
+        Ok(MemberWrite::Done)
     })?;
-    Ok(())
+    Ok(outcome)
 }
 
 /// Drop every membership row for `identity_id` across all orgs, so a deleted
@@ -933,26 +1072,40 @@ pub async fn orgs_where_sole_owner_with_other_members(
     .map_err(Into::into)
 }
 
+/// A demotion also deletes the pending owner invites the person sent.
 pub async fn update_role(
     db: &DbPool,
     org_id: &str,
     identity_id: &str,
     role: super::Role,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<MemberWrite> {
     let org = org_id.to_string();
     let ident = identity_id.to_string();
-    let role_s = role.as_str().to_string();
-    db_interact!(db, |conn| {
+    let outcome = crate::serialized_txn!(db, MemberWrite, diesel::result::Error, |c| {
+        let stays_owner = role == super::Role::Owner;
+        if let Some(refusal) = member_write_refusal!(c, org, ident, stays_owner) {
+            return Ok(refusal);
+        }
         diesel::update(
             organization_members::table
                 .filter(organization_members::org_id.eq(&org))
                 .filter(organization_members::identity_id.eq(&ident)),
         )
-        .set(organization_members::role.eq(&role_s))
-        .execute(conn)
-        .map(|_| ())
+        .set(organization_members::role.eq(role.as_str()))
+        .execute(c)?;
+        if !stays_owner {
+            diesel::delete(
+                organization_invites::table
+                    .filter(organization_invites::org_id.eq(&org))
+                    .filter(organization_invites::invited_by.eq(&ident))
+                    .filter(organization_invites::role.eq(super::Role::Owner.as_str()))
+                    .filter(organization_invites::accepted_at.is_null()),
+            )
+            .execute(c)?;
+        }
+        Ok(MemberWrite::Done)
     })?;
-    Ok(())
+    Ok(outcome)
 }
 
 pub async fn set_member_visibility(
@@ -1152,6 +1305,8 @@ pub enum InviteFinalizeOutcome {
     Accepted(MembershipChange),
     /// Invite already accepted before this txn ran; no write happened.
     AlreadyAccepted,
+    /// The org was deleted; no write happened.
+    OrgGone,
 }
 
 /// Membership effect of an accepted invite.
@@ -1169,7 +1324,7 @@ pub enum MembershipChange {
 /// Returns [`InviteFinalizeOutcome::AlreadyAccepted`] (no state change) when
 /// the invite was already used.
 ///
-/// The `UPDATE ... WHERE accepted_at IS NULL` runs first and is the
+/// After the org locks, the `UPDATE ... WHERE accepted_at IS NULL` is the
 /// concurrency guard: zero rows affected means a concurrent caller already
 /// accepted, and nothing else is written. An existing membership is never
 /// downgraded; an owner invite raises an existing member to owner.
@@ -1190,67 +1345,68 @@ pub async fn finalize_invite_txn(
     let ident = identity_id.to_string();
     let role_s = role.as_str();
     let now = crate::db::now_rfc3339();
-    let outcome = db_interact!(db, |conn| {
-        conn.transaction::<InviteFinalizeOutcome, diesel::result::Error, _>(|c| {
-            let affected = diesel::update(
-                organization_invites::table
-                    .filter(organization_invites::token.eq(&token))
-                    .filter(organization_invites::accepted_at.is_null()),
-            )
-            .set((
-                organization_invites::accepted_at.eq(Some(now.clone())),
-                organization_invites::accepted_by.eq(Some(ident.clone())),
+    let outcome = crate::serialized_txn!(db, InviteFinalizeOutcome, diesel::result::Error, |c| {
+        if !lock_for_join!(c, org) {
+            return Ok(InviteFinalizeOutcome::OrgGone);
+        }
+        let affected = diesel::update(
+            organization_invites::table
+                .filter(organization_invites::token.eq(&token))
+                .filter(organization_invites::accepted_at.is_null()),
+        )
+        .set((
+            organization_invites::accepted_at.eq(Some(now.clone())),
+            organization_invites::accepted_by.eq(Some(ident.clone())),
+        ))
+        .execute(c)?;
+        if affected == 0 {
+            return Ok(InviteFinalizeOutcome::AlreadyAccepted);
+        }
+
+        let inserted = diesel::insert_into(organization_members::table)
+            .values(NewMember {
+                org_id: &org,
+                identity_id: &ident,
+                role: role_s,
+                added_at: now.clone(),
+                added_by: None,
+            })
+            .on_conflict((
+                organization_members::org_id,
+                organization_members::identity_id,
             ))
+            .do_nothing()
             .execute(c)?;
-            if affected == 0 {
-                return Ok(InviteFinalizeOutcome::AlreadyAccepted);
+        let mut change = if inserted > 0 {
+            MembershipChange::Added
+        } else {
+            MembershipChange::Unchanged
+        };
+        if change == MembershipChange::Unchanged && role == super::Role::Owner {
+            let upgraded = diesel::update(
+                organization_members::table
+                    .filter(organization_members::org_id.eq(&org))
+                    .filter(organization_members::identity_id.eq(&ident))
+                    .filter(organization_members::role.ne(role_s)),
+            )
+            .set(organization_members::role.eq(role_s))
+            .execute(c)?;
+            if upgraded > 0 {
+                change = MembershipChange::Upgraded;
             }
+        }
 
-            let inserted = diesel::insert_into(organization_members::table)
-                .values(NewMember {
-                    org_id: &org,
-                    identity_id: &ident,
-                    role: role_s,
-                    added_at: now.clone(),
-                    added_by: None,
-                })
-                .on_conflict((
-                    organization_members::org_id,
-                    organization_members::identity_id,
-                ))
-                .do_nothing()
-                .execute(c)?;
-            let mut change = if inserted > 0 {
-                MembershipChange::Added
-            } else {
-                MembershipChange::Unchanged
-            };
-            if change == MembershipChange::Unchanged && role == super::Role::Owner {
-                let upgraded = diesel::update(
-                    organization_members::table
-                        .filter(organization_members::org_id.eq(&org))
-                        .filter(organization_members::identity_id.eq(&ident))
-                        .filter(organization_members::role.ne(role_s)),
-                )
-                .set(organization_members::role.eq(role_s))
-                .execute(c)?;
-                if upgraded > 0 {
-                    change = MembershipChange::Upgraded;
-                }
-            }
-
-            // Maintain the Default floor: a non-allowlisted invitee joining a
-            // tenant org drops Default in the same txn (insert-then-delete).
-            if drop_default && org != super::DEFAULT_ORG_ID {
-                diesel::delete(
-                    organization_members::table
-                        .filter(organization_members::identity_id.eq(&ident))
-                        .filter(organization_members::org_id.eq(super::DEFAULT_ORG_ID)),
-                )
-                .execute(c)?;
-            }
-            Ok(InviteFinalizeOutcome::Accepted(change))
-        })
+        // Maintain the Default floor: a non-allowlisted invitee joining a
+        // tenant org drops Default in the same txn (insert-then-delete).
+        if drop_default && org != super::DEFAULT_ORG_ID {
+            diesel::delete(
+                organization_members::table
+                    .filter(organization_members::identity_id.eq(&ident))
+                    .filter(organization_members::org_id.eq(super::DEFAULT_ORG_ID)),
+            )
+            .execute(c)?;
+        }
+        Ok(InviteFinalizeOutcome::Accepted(change))
     })?;
     Ok(outcome)
 }
@@ -1390,58 +1546,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_access_mode_persists_external() {
-        let db = test_pool().await;
-        create_org(&db, "o1", "acme", "Acme", None).await.unwrap();
-        set_access_mode(&db, "o1", crate::orgs::AccessMode::External)
-            .await
-            .unwrap();
-        let row = org_by_id(&db, "o1").await.unwrap().unwrap();
-        assert_eq!(row.access_mode, "external");
-    }
-
-    #[tokio::test]
-    async fn apply_external_defaults_enforces_admins_only_and_public_login() {
-        let db = test_pool().await;
-        create_org(&db, "o2", "acme2", "Acme2", None).await.unwrap();
-        apply_external_defaults(&db, "o2").await.unwrap();
-        let row = org_by_id(&db, "o2").await.unwrap().unwrap();
-        assert_eq!(row.member_visibility, "admins_only");
-        assert_eq!(row.public_login_enabled, 1);
-    }
-
-    #[tokio::test]
-    async fn set_public_login_enabled_toggles_flag() {
-        let db = test_pool().await;
-        create_org(&db, "o3", "acme3", "Acme3", None).await.unwrap();
-        set_public_login_enabled(&db, "o3", 1).await.unwrap();
-        assert_eq!(
-            org_by_id(&db, "o3")
-                .await
-                .unwrap()
-                .unwrap()
-                .public_login_enabled,
-            1
-        );
-        set_public_login_enabled(&db, "o3", 0).await.unwrap();
-        assert_eq!(
-            org_by_id(&db, "o3")
-                .await
-                .unwrap()
-                .unwrap()
-                .public_login_enabled,
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn internal_to_external_transition_applies_all_guardrails() {
+    async fn external_mode_comes_with_admins_only_and_public_login() {
         let db = test_pool().await;
         create_org(&db, "o4", "acme4", "Acme4", None).await.unwrap();
         set_access_mode(&db, "o4", crate::orgs::AccessMode::External)
             .await
             .unwrap();
-        apply_external_defaults(&db, "o4").await.unwrap();
         let row = org_by_id(&db, "o4").await.unwrap().unwrap();
         assert_eq!(row.access_mode, "external");
         assert_eq!(row.member_visibility, "admins_only");
@@ -1455,11 +1565,9 @@ mod tests {
         set_access_mode(&db, "o5", crate::orgs::AccessMode::External)
             .await
             .unwrap();
-        apply_external_defaults(&db, "o5").await.unwrap();
         set_access_mode(&db, "o5", crate::orgs::AccessMode::Internal)
             .await
             .unwrap();
-        set_public_login_enabled(&db, "o5", 0).await.unwrap();
         let row = org_by_id(&db, "o5").await.unwrap().unwrap();
         assert_eq!(row.access_mode, "internal");
         assert_eq!(row.public_login_enabled, 0);
@@ -1837,9 +1945,15 @@ mod tests {
         finalize_invite_txn(&db, &stored, "acme-id", "ident-1", Role::Owner, true)
             .await
             .unwrap();
-        update_role(&db, "acme-id", "ident-1", Role::Member)
+        add_member_race_safe(&db, "ident-owner", "acme-id", Role::Owner)
             .await
             .unwrap();
+        assert_eq!(
+            update_role(&db, "acme-id", "ident-1", Role::Member)
+                .await
+                .unwrap(),
+            MemberWrite::Done
+        );
         add_member_race_safe(&db, "ident-2", "acme-id", Role::Member)
             .await
             .unwrap();
@@ -2222,5 +2336,386 @@ mod tests {
         assert!(revoke_invite(&db, "org-a", &hash).await.unwrap());
         assert!(fetch_invite(&db, "raw-a").await.unwrap().is_none());
         assert!(!revoke_invite(&db, "org-a", &hash).await.unwrap());
+    }
+
+    async fn acme_with(db: &DbPool, members: &[(&str, Role)]) {
+        create_org(db, "acme-id", "acme", "Acme", None)
+            .await
+            .unwrap();
+        for (ident, role) in members {
+            add_member_race_safe(db, ident, "acme-id", *role)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_last_owner_can_be_neither_demoted_nor_removed() {
+        let db = test_pool().await;
+        acme_with(&db, &[("a", Role::Owner), ("m", Role::Member)]).await;
+        let role = async |who: &str, to: Role| update_role(&db, "acme-id", who, to).await.unwrap();
+        let remove = async |who: &str| remove_member(&db, "acme-id", who).await.unwrap();
+
+        assert_eq!(role("a", Role::Member).await, MemberWrite::LastOwner);
+        assert_eq!(remove("a").await, MemberWrite::LastOwner);
+        assert_eq!(role("a", Role::Owner).await, MemberWrite::Done);
+        assert_eq!(
+            crate::orgs::org_role(&db, "a", "acme-id").await,
+            Some(Role::Owner)
+        );
+
+        assert_eq!(role("m", Role::Owner).await, MemberWrite::Done);
+        assert_eq!(role("a", Role::Member).await, MemberWrite::Done);
+        assert_eq!(remove("a").await, MemberWrite::Done);
+        assert_eq!(remove("m").await, MemberWrite::LastOwner);
+    }
+
+    #[tokio::test]
+    async fn a_membership_write_names_what_is_missing() {
+        let db = test_pool().await;
+        acme_with(&db, &[("a", Role::Owner)]).await;
+        for (org, who, want) in [
+            ("acme-id", "stranger", MemberWrite::NotMember),
+            ("gone", "a", MemberWrite::OrgGone),
+        ] {
+            assert_eq!(update_role(&db, org, who, Role::Owner).await.unwrap(), want);
+            assert_eq!(remove_member(&db, org, who).await.unwrap(), want);
+        }
+    }
+
+    async fn pending(db: &DbPool, org: &str) -> Vec<String> {
+        let mut emails: Vec<String> = list_org_invites(db, org)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| i.email)
+            .collect();
+        emails.sort();
+        emails
+    }
+
+    #[tokio::test]
+    async fn invites_go_with_the_role_that_sent_them() {
+        let db = test_pool().await;
+        acme_with(&db, &[("a", Role::Owner), ("b", Role::Owner)]).await;
+        create_org(&db, "other-id", "other", "Other", None)
+            .await
+            .unwrap();
+        for (org, email, role, by) in [
+            ("acme-id", "a-member", Role::Member, "a"),
+            ("acme-id", "a-owner", Role::Owner, "a"),
+            ("acme-id", "a-used", Role::Owner, "a"),
+            ("acme-id", "b-owner", Role::Owner, "b"),
+            ("other-id", "a-other", Role::Owner, "a"),
+        ] {
+            insert_invite(&db, email, org, email, role, Some(by), 7)
+                .await
+                .unwrap();
+        }
+        let used = invite_token_hash("a-used");
+        finalize_invite_txn(&db, &used, "acme-id", "c", Role::Owner, true)
+            .await
+            .unwrap();
+
+        update_role(&db, "acme-id", "a", Role::Owner).await.unwrap();
+        assert_eq!(
+            pending(&db, "acme-id").await,
+            ["a-member", "a-owner", "b-owner"]
+        );
+        update_role(&db, "acme-id", "a", Role::Member)
+            .await
+            .unwrap();
+        assert_eq!(pending(&db, "acme-id").await, ["a-member", "b-owner"]);
+        remove_member(&db, "acme-id", "a").await.unwrap();
+        assert_eq!(pending(&db, "acme-id").await, ["b-owner"]);
+        assert_eq!(pending(&db, "other-id").await, ["a-other"]);
+        assert!(fetch_invite(&db, "a-used").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn removing_a_member_drops_their_teams_in_that_org_only() {
+        use crate::orgs::teams;
+        let db = test_pool().await;
+        for org in ["oa", "ob"] {
+            create_org(&db, org, org, org, None).await.unwrap();
+            add_member_race_safe(&db, "m", org, Role::Member)
+                .await
+                .unwrap();
+            let team = teams::create_team(&db, org, "Ops", None).await.unwrap();
+            for who in ["m", "n"] {
+                teams::add_member(&db, org, &team.id, who).await.unwrap();
+            }
+        }
+        remove_member(&db, "oa", "m").await.unwrap();
+        let orgs_of = async |who: &str| -> Vec<String> {
+            let teams = teams::teams_for_identity_any_org(&db, who).await.unwrap();
+            teams.into_iter().map(|t| t.org_id).collect()
+        };
+        assert_eq!(orgs_of("m").await, ["ob"]);
+        assert_eq!(orgs_of("n").await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn joining_a_deleted_org_writes_nothing() {
+        let db = test_pool().await;
+        add_default_floor_member_txn(&db, "ident-1").await.unwrap();
+        insert_invite(&db, "tok", "gone", "u@acme.com", Role::Owner, None, 7)
+            .await
+            .unwrap();
+
+        assert!(
+            !join_org_race_safe(&db, "ident-1", "gone", Role::Member, true)
+                .await
+                .unwrap()
+        );
+        let stored = invite_token_hash("tok");
+        assert_eq!(
+            finalize_invite_txn(&db, &stored, "gone", "ident-1", Role::Owner, true)
+                .await
+                .unwrap(),
+            InviteFinalizeOutcome::OrgGone
+        );
+
+        assert_eq!(crate::orgs::org_role(&db, "ident-1", "gone").await, None);
+        assert!(in_default(&db, "ident-1").await);
+        let invite = fetch_invite(&db, "tok").await.unwrap().unwrap();
+        assert!(!invite.is_accepted());
+    }
+
+    #[tokio::test]
+    async fn a_saml_join_stores_link_and_membership_together_or_neither() {
+        let db = test_pool().await;
+        create_org(&db, "acme-id", "acme", "Acme", None)
+            .await
+            .unwrap();
+        for (org, joins) in [("gone", false), ("acme-id", true)] {
+            let ident = "ident-1";
+            add_default_floor_member_txn(&db, ident).await.unwrap();
+            let joined = join_org_with_saml_link(&db, ident, org, true, "U@x.test", Some("s1"))
+                .await
+                .unwrap();
+            assert_eq!(joined, joins);
+            let role = crate::orgs::org_role(&db, ident, org).await;
+            assert_eq!(role, joins.then_some(Role::Member));
+            assert_eq!(in_default(&db, ident).await, !joins);
+            let link = crate::saml::db::link_for(&db, org, "u@x.test").await;
+            let stored = joins.then(|| (ident.to_string(), Some("s1".to_string())));
+            assert_eq!(link.unwrap(), stored);
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_org_takes_its_registry_resources() {
+        use crate::resource_registry::{NewResource, insert, list_all};
+        let db = test_pool().await;
+        create_org(&db, "o1", "acme", "Acme", None).await.unwrap();
+        for org in ["o1", DEFAULT_ORG_ID] {
+            insert(
+                &db,
+                NewResource {
+                    resource: format!("https://{org}.example/mcp"),
+                    display_name: org.to_string(),
+                    org_id: org.to_string(),
+                    created_by: "op".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert!(delete_org(&db, "o1").await.unwrap());
+        let left: Vec<String> = list_all(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.org_id)
+            .collect();
+        assert_eq!(left, [DEFAULT_ORG_ID]);
+        assert!(!delete_org(&db, "o1").await.unwrap());
+    }
+
+    mod postgres_races {
+        use super::*;
+        use crate::db::PostgresGate as Gate;
+
+        async fn two_pools_and_an_org() -> (DbPool, DbPool, String, String) {
+            let (one, two) = (
+                crate::db::test_postgres_pool().await,
+                crate::db::test_postgres_pool().await,
+            );
+            let id = uuid::Uuid::new_v4();
+            let (org, ident) = (format!("org-{id}"), format!("ident-{id}"));
+            create_org(&one, &org, &org, "Acme", None).await.unwrap();
+            (one, two, org, ident)
+        }
+
+        #[tokio::test]
+        #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+        async fn two_owners_demoting_each_other_leave_one() {
+            let (one, two, org, ident) = two_pools_and_an_org().await;
+            let (a, b) = (format!("{ident}-a"), format!("{ident}-b"));
+            for who in [&a, &b] {
+                add_member_race_safe(&one, who, &org, Role::Owner)
+                    .await
+                    .unwrap();
+            }
+            let mut gate = Gate::hold(&format!(
+                "SELECT 1 FROM organization_members WHERE org_id = '{org}' FOR UPDATE"
+            ));
+            let demote = |db: &DbPool, who: &str| {
+                let (db, org, who) = (db.clone(), org.clone(), who.to_string());
+                tokio::spawn(async move { update_role(&db, &org, &who, Role::Member).await })
+            };
+            let first = demote(&one, &a);
+            let second = demote(&two, &b);
+            gate.until_blocked(2, || false).await;
+            gate.release();
+            let outcomes = [
+                first.await.unwrap().unwrap(),
+                second.await.unwrap().unwrap(),
+            ];
+            let owners = list_owners(&one, &org).await.unwrap().len();
+            delete_org(&one, &org).await.unwrap();
+
+            assert_eq!(owners, 1);
+            assert!(outcomes.contains(&MemberWrite::Done), "{outcomes:?}");
+            assert!(outcomes.contains(&MemberWrite::LastOwner), "{outcomes:?}");
+        }
+
+        #[tokio::test]
+        #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+        async fn a_floor_insert_during_a_join_leaves_one_membership() {
+            let (one, two, org, ident) = two_pools_and_an_org().await;
+            // The uncommitted row stops the floor between its count and its insert.
+            let mut gate = Gate::hold(&format!(
+                "INSERT INTO organization_members (org_id, identity_id, role, added_at) \
+                 VALUES ('{DEFAULT_ORG_ID}', '{ident}', 'member', '')"
+            ));
+            let floor = {
+                let (db, ident) = (one.clone(), ident.clone());
+                tokio::spawn(async move { add_default_floor_member_txn(&db, &ident).await })
+            };
+            gate.until_blocked(1, || false).await;
+            let join = {
+                let (db, org, ident) = (two.clone(), org.clone(), ident.clone());
+                tokio::spawn(async move {
+                    join_org_race_safe(&db, &ident, &org, Role::Member, true).await
+                })
+            };
+            gate.until_blocked(2, || join.is_finished()).await;
+            gate.release();
+            floor.await.unwrap().unwrap();
+            let joined = join.await.unwrap().unwrap();
+            let rows: Vec<String> = list_memberships(&one, &ident)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|m| m.org_id)
+                .collect();
+            remove_member_everywhere(&one, &ident).await.unwrap();
+            delete_org(&one, &org).await.unwrap();
+
+            assert!(joined);
+            assert_eq!(rows, [org]);
+        }
+
+        #[tokio::test]
+        #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+        async fn deleting_an_org_during_a_join_leaves_no_member() {
+            let (one, two, org, ident) = two_pools_and_an_org().await;
+            add_default_floor_member_txn(&one, &ident).await.unwrap();
+            // The locked Default row stops the join after its insert.
+            let mut gate = Gate::hold(&format!(
+                "SELECT 1 FROM organization_members WHERE identity_id = '{ident}' FOR UPDATE"
+            ));
+            let join = {
+                let (db, org, ident) = (one.clone(), org.clone(), ident.clone());
+                tokio::spawn(async move {
+                    join_org_race_safe(&db, &ident, &org, Role::Member, true).await
+                })
+            };
+            gate.until_blocked(1, || false).await;
+            let delete = {
+                let (db, org) = (two.clone(), org.clone());
+                tokio::spawn(async move { delete_org(&db, &org).await })
+            };
+            gate.until_blocked(2, || delete.is_finished()).await;
+            gate.release();
+            join.await.unwrap().unwrap();
+            let deleted = delete.await.unwrap().unwrap();
+            let members = count_members(&one, &org).await.unwrap();
+            remove_member_everywhere(&one, &ident).await.unwrap();
+
+            assert!(deleted);
+            assert_eq!(members, 0);
+        }
+
+        #[tokio::test]
+        #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+        async fn joining_an_org_during_its_deletion_is_refused() {
+            let (one, two, org, ident) = two_pools_and_an_org().await;
+            insert_invite(&one, &org, &org, "u@acme.test", Role::Member, None, 7)
+                .await
+                .unwrap();
+            // The locked invite stops the delete after it took the org row.
+            let mut gate = Gate::hold(&format!(
+                "SELECT 1 FROM organization_invites WHERE org_id = '{org}' FOR UPDATE"
+            ));
+            let delete = {
+                let (db, org) = (one.clone(), org.clone());
+                tokio::spawn(async move { delete_org(&db, &org).await })
+            };
+            gate.until_blocked(1, || false).await;
+            let join = {
+                let (db, org, ident) = (two.clone(), org.clone(), ident.clone());
+                tokio::spawn(async move {
+                    join_org_race_safe(&db, &ident, &org, Role::Member, true).await
+                })
+            };
+            gate.until_blocked(2, || join.is_finished()).await;
+            gate.release();
+            delete.await.unwrap().unwrap();
+            let joined = join.await.unwrap().unwrap();
+            let members = count_members(&one, &org).await.unwrap();
+            remove_member_everywhere(&one, &ident).await.unwrap();
+
+            assert!(!joined);
+            assert_eq!(members, 0);
+        }
+
+        #[tokio::test]
+        #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+        async fn a_logo_change_during_a_deletion_does_not_deadlock() {
+            use crate::orgs::logo;
+            let (one, two, org, ident) = two_pools_and_an_org().await;
+            add_member_race_safe(&one, &ident, &org, Role::Owner)
+                .await
+                .unwrap();
+            logo::upsert(&one, &org, vec![1], "image/png", "a")
+                .await
+                .unwrap();
+            // The locked member row stops the delete between the org row and the logo.
+            let mut gate = Gate::hold(&format!(
+                "SELECT 1 FROM organization_members WHERE org_id = '{org}' FOR UPDATE"
+            ));
+            let delete = {
+                let (db, org) = (one.clone(), org.clone());
+                tokio::spawn(async move { delete_org(&db, &org).await })
+            };
+            gate.until_blocked(1, || false).await;
+            let upload = {
+                let (db, org) = (two.clone(), org.clone());
+                tokio::spawn(
+                    async move { logo::upsert(&db, &org, vec![2], "image/png", "b").await },
+                )
+            };
+            gate.until_blocked(2, || false).await;
+            gate.release();
+            let (deleted, uploaded) = (delete.await.unwrap(), upload.await.unwrap());
+            logo::delete(&one, &org).await.unwrap();
+            delete_org(&one, &org).await.unwrap();
+
+            assert!(deleted.unwrap());
+            uploaded.unwrap();
+        }
     }
 }

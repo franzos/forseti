@@ -150,6 +150,34 @@ pub(crate) enum PageError {
     DuplicateParameter(&'static str),
 }
 
+impl PageError {
+    /// The `error` and `error_description` of the page; never echoes request input.
+    pub(crate) fn describe(self) -> (&'static str, String) {
+        let (error, description) = match self {
+            Self::UnknownClient => (
+                "invalid_client",
+                "The client_id is missing or not registered.",
+            ),
+            Self::MissingRedirectUri => ("invalid_request", "The redirect_uri is missing."),
+            Self::InvalidRedirectUri => (
+                "invalid_request",
+                "The redirect_uri is not an absolute URI without fragment and userinfo.",
+            ),
+            Self::UnregisteredRedirectUri => (
+                "invalid_request",
+                "The redirect_uri is not registered for the client.",
+            ),
+            Self::DuplicateParameter(name) => {
+                return (
+                    "invalid_request",
+                    format!("The {name} parameter was sent more than once."),
+                );
+            }
+        };
+        (error, description.to_string())
+    }
+}
+
 /// A failure answered at the client's `redirect_uri` (RFC 6749 section 4.1.2.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RedirectError {

@@ -1125,38 +1125,101 @@ async fn a_consent_410_without_a_body_stays_a_plain_error() {
     );
 }
 
-/// Status and `Location` of a signed-out `GET uri` against the login and consent handlers.
-async fn handler_redirect(stub: &Stub, uri: &str) -> (u16, String) {
-    use tower::ServiceExt as _;
-
+async fn handler_state(stub: &Stub) -> crate::state::AppState {
     let mut cfg = crate::config::AppConfig::test_fixture();
     cfg.hydra.admin_url.clone_from(&stub.admin);
     let db = crate::db::test_pool().await;
     let identity =
         crate::backend::build_identity(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
+    crate::state::AppState::for_test(cfg, db, identity, &[0x42; 32])
+}
+
+/// Status and `Location` of a signed-out `GET uri` against the login and consent handlers.
+async fn handler_redirect(stub: &Stub, uri: &str) -> (u16, String) {
+    use tower::ServiceExt as _;
+
     let router = axum::Router::new()
         .route(
             "/oauth/login",
             axum::routing::get(crate::oauth::login::oauth_login),
         )
         .route(
+            "/oauth/register",
+            axum::routing::get(crate::oauth::login::oauth_register),
+        )
+        .route(
             "/oauth/consent",
             axum::routing::get(crate::oauth::consent::oauth_consent),
         )
-        .with_state(crate::state::AppState::for_test(
-            cfg,
-            db,
-            identity,
-            &[0x42; 32],
-        ));
+        .with_state(handler_state(stub).await);
     let req = axum::http::Request::get(uri).body(Body::empty()).unwrap();
-    let resp = router.oneshot(req).await.unwrap();
+    redirect_of(&router.oneshot(req).await.unwrap())
+}
+
+fn redirect_of(resp: &axum::response::Response) -> (u16, String) {
     let location = resp
         .headers()
         .get(axum::http::header::LOCATION)
         .map(|v| v.to_str().unwrap().to_string())
         .unwrap_or_default();
     (resp.status().as_u16(), location)
+}
+
+/// Status and `Location` of a consent form POST by `alice`.
+async fn consent_post(stub: &Stub, decision: &str) -> (u16, String) {
+    use axum::extract::State;
+
+    let form = json!({ "consent_challenge": "ch", "decision": decision });
+    let resp = crate::oauth::consent::oauth_consent_submit(
+        State(handler_state(stub).await),
+        axum::http::Uri::from_static("/oauth/consent"),
+        axum::http::HeaderMap::new(),
+        crate::extractors::OptionalSession::Ok {
+            session: Box::default(),
+            identity_id: "alice".to_string(),
+            email: "alice@example.com".to_string(),
+        },
+        crate::audit::AuditCtx::default(),
+        crate::page_chrome::ReqLocale(crate::locale::default_locale()),
+        crate::csrf::CsrfForm(serde_json::from_value(form).unwrap()),
+    )
+    .await;
+    redirect_of(&resp)
+}
+
+#[tokio::test]
+async fn an_expired_challenge_ends_on_the_expired_page() {
+    let expired = || {
+        reply(
+            401,
+            r#"{"error":"request_unauthorized","error_description":"The login request has expired."}"#,
+        )
+    };
+    let want = (303, "/error?error=request_expired".to_string());
+    for uri in [
+        "/oauth/login?login_challenge=old",
+        "/oauth/register?login_challenge=old",
+        "/oauth/consent?consent_challenge=old",
+    ] {
+        let stub = Stub::new(vec![expired()]).await;
+        assert_eq!(handler_redirect(&stub, uri).await, want, "{uri}");
+    }
+    for decision in ["allow", "deny", "switch_account"] {
+        let stub = Stub::new(vec![expired()]).await;
+        assert_eq!(consent_post(&stub, decision).await, want, "{decision}");
+        let stub = Stub::new(vec![gone()]).await;
+        assert_eq!(
+            consent_post(&stub, decision).await,
+            want,
+            "{decision}, handled"
+        );
+        let stub = Stub::new(vec![reply(404, ERROR_NOT_FOUND)]).await;
+        assert_eq!(
+            consent_post(&stub, decision).await,
+            (303, "/error".to_string()),
+            "{decision}, unknown"
+        );
+    }
 }
 
 #[tokio::test]

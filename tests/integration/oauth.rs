@@ -1273,6 +1273,90 @@ async fn an_auto_granted_registry_resource_is_written_onto_the_client() {
     user.cleanup().await;
 }
 
+/// Consents to `auth_url` with "remember my decision" ticked.
+async fn approve_and_remember(user: &RegisteredUser, auth_url: &str) {
+    let (challenge, csrf, _) = drive_to_consent(&user.client, auth_url).await;
+    consent_accept_chase_code(&user.manual_client, &csrf, &challenge, &["openid"], true)
+        .await
+        .expect("authorization code");
+}
+
+/// Whether `auth_url` ends at the client with a code and no page on the way.
+async fn is_silent(user: &RegisteredUser, auth_url: &str) -> bool {
+    authorize_chase_callback(&user.manual_client, auth_url)
+        .await
+        .is_some_and(|cb| extract_query_param(&cb, "code").is_some())
+}
+
+/// A remembered consent covers the audiences its own user approved: another user's approval of a
+/// resource, which Hydra keeps on the client, doesn't count.
+#[tokio::test]
+async fn a_remembered_consent_covers_only_the_audiences_this_user_approved() {
+    assert!(portal_reachable().await);
+
+    let resource = "https://per-user-approval.example.com/mcp";
+    seed_registry_resource(resource);
+    set_registry_resource_enabled(resource, true);
+
+    let alice = register_test_user("consent-aud-a").await;
+    let bob = register_test_user("consent-aud-b").await;
+    let (client_id, _secret, redirect_uri) = oauth_create_test_client(&["openid"]).await;
+    mark_client_verified(&client_id);
+    let plain = oauth_auth_url(&client_id, &redirect_uri, "openid", "");
+    let with_resource = format!("{plain}&resource={}", form_urlencode(resource));
+
+    approve_and_remember(&alice, &with_resource).await;
+    if !is_native_oauth() {
+        assert_eq!(oauth_client_audience(&client_id).await, [resource]);
+    }
+    assert!(is_silent(&alice, &with_resource).await);
+    assert!(is_silent(&alice, &format!("{with_resource}%2F")).await);
+
+    approve_and_remember(&bob, &plain).await;
+    assert!(is_silent(&bob, &plain).await);
+    let silent = format!("{with_resource}&prompt=none");
+    crate::sso_spec::assert_rp_error(
+        authorize_chase_callback(&bob.manual_client, &silent).await,
+        "consent_required",
+    );
+    // Allowed once without the tick, so the next request asks again.
+    let (challenge, csrf, body) = drive_to_consent(&bob.client, &with_resource).await;
+    assert!(body.contains(resource), "the page names the audience");
+    consent_accept_chase_code(&bob.manual_client, &csrf, &challenge, &["openid"], false)
+        .await
+        .expect("authorization code");
+    approve_and_remember(&bob, &with_resource).await;
+    assert!(is_silent(&bob, &with_resource).await);
+    assert!(is_silent(&bob, &silent).await);
+
+    oauth_delete_client(&client_id).await;
+    delete_client_metadata(&client_id);
+    delete_registry_resource(resource);
+    alice.cleanup().await;
+    bob.cleanup().await;
+}
+
+/// An audience the operator wrote on the client, with no registry row, needs no approval of its
+/// own on top of a remembered consent.
+#[cfg(feature = "oauth-ory")]
+#[tokio::test]
+async fn an_operator_written_audience_stays_silent_on_a_remembered_consent() {
+    assert!(portal_reachable().await);
+
+    let audience = "operator-written.example.com";
+    let user = register_test_user("consent-aud-op").await;
+    let (client_id, _secret, redirect_uri) =
+        oauth_create_test_client_with_audience(&["openid"], &[audience]).await;
+    mark_client_verified(&client_id);
+    let plain = oauth_auth_url(&client_id, &redirect_uri, "openid", "");
+    approve_and_remember(&user, &plain).await;
+    assert!(is_silent(&user, &format!("{plain}&audience={audience}")).await);
+
+    oauth_delete_client(&client_id).await;
+    delete_client_metadata(&client_id);
+    user.cleanup().await;
+}
+
 /// An approved registry resource is registered on the client, or a refresh
 /// grant fails; `cimd::cimd_golden_path_end_to_end` depends on the same.
 #[tokio::test]

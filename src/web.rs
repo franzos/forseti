@@ -2,8 +2,13 @@
 //! (version constant, return-to validation, `FlowQuery`, error-boundary template, cookie helpers).
 
 use askama::Template;
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use tracing::Instrument as _;
 
 use crate::config::AppConfig;
 use crate::page_chrome::PageChrome;
@@ -193,10 +198,235 @@ pub fn safe_external_uri(raw: &str, allow_private: bool) -> Option<String> {
     Some(raw.to_string())
 }
 
+/// Runs `fut` in its own task, so dropping the caller (request timeout, client disconnect) does
+/// not cancel it midway.
+pub(crate) async fn run_detached<F>(fut: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match tokio::spawn(fut).await {
+        Ok(out) => out,
+        Err(e) => match e.try_into_panic() {
+            Ok(payload) => std::panic::resume_unwind(payload),
+            // Only a runtime shutdown cancels the task, and nobody is left to answer.
+            Err(_) => std::future::pending().await,
+        },
+    }
+}
+
+/// axum's default body limit; no route behind [`detached`] raises it.
+const DETACHED_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Middleware: the request runs to its end when the client is gone or the request timed out.
+pub(crate) async fn detached(req: Request, next: Next) -> Response {
+    let (parts, body) = req.into_parts();
+    // Read before the spawn, so the request timeout still ends a stalled upload.
+    let Ok(body) = axum::body::to_bytes(body, DETACHED_BODY_LIMIT_BYTES).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let req = Request::from_parts(parts, Body::from(body));
+    run_detached(next.run(req).in_current_span()).await
+}
+
+/// [`detached`] for the methods that aren't safe (RFC 9110 9.2.1).
+pub(crate) async fn detached_writes(req: Request, next: Next) -> Response {
+    if req.method().is_safe() {
+        return next.run(req).await;
+    }
+    detached(req, next).await
+}
+
 #[cfg(test)]
 mod tests {
+    use axum::Router;
+    use axum::http::Method;
+    use axum::middleware::from_fn;
+    use axum::routing::any;
+    use futures_util::FutureExt as _;
+    use tower::ServiceExt as _;
+
     use super::*;
     use crate::config::AppConfig;
+
+    #[tokio::test]
+    async fn detached_future_survives_dropped_caller() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let caller = tokio::spawn(run_detached(async move {
+            let _ = started_tx.send(());
+            let _ = release_rx.await;
+            let _ = done_tx.send(());
+        }));
+        started_rx.await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), done_rx)
+            .await
+            .expect("detached task did not finish")
+            .expect("detached task dropped before completing");
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "boom")]
+    async fn detached_panic_is_resumed() {
+        run_detached(async { panic!("boom") }).await;
+    }
+
+    #[test]
+    fn a_detached_task_cut_by_the_runtime_never_answers() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut caller = Box::pin(run_detached(std::future::pending::<()>()));
+        let entered = rt.enter();
+        assert!((&mut caller).now_or_never().is_none());
+        drop(entered);
+        drop(rt);
+        assert!((&mut caller).now_or_never().is_none());
+    }
+
+    fn request(method: Method) -> Request {
+        Request::builder()
+            .method(method)
+            .uri("/")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    /// Drops the request while its handler runs; `true` when the handler still gets to its end.
+    async fn finishes_without_its_caller(method: Method) -> bool {
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let released = release.clone();
+        let app = Router::new()
+            .route(
+                "/",
+                any(move || {
+                    let (started, done) = (started_tx.clone(), done_tx.clone());
+                    let released = released.clone();
+                    async move {
+                        started.send(()).await.unwrap();
+                        released.notified().await;
+                        done.send(()).await.unwrap();
+                    }
+                }),
+            )
+            .route_layer(from_fn(detached_writes));
+        let caller = tokio::spawn(app.oneshot(request(method)));
+        started_rx.recv().await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        release.notify_one();
+        done_rx.recv().await.is_some()
+    }
+
+    #[tokio::test]
+    async fn a_write_finishes_without_its_caller() {
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            assert!(
+                finishes_without_its_caller(method.clone()).await,
+                "{method}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_stops_with_its_caller() {
+        for method in [Method::GET, Method::HEAD] {
+            assert!(
+                !finishes_without_its_caller(method.clone()).await,
+                "{method}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_upload_ends_with_its_caller() {
+        let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Result<&str, std::io::Error>>(1);
+        chunk_tx.send(Ok("half")).await.unwrap();
+        let body = futures_util::stream::unfold(chunk_rx, |mut rx| async move {
+            rx.recv().await.map(|chunk| (chunk, rx))
+        });
+        let app = Router::new()
+            .route("/", any(|_: String| async {}))
+            .route_layer(from_fn(detached_writes));
+        let req = Request::post("/").body(Body::from_stream(body)).unwrap();
+        let caller = tokio::spawn(app.oneshot(req));
+        // The second send returns once the first chunk was read.
+        chunk_tx.send(Ok("more")).await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(5), chunk_tx.closed())
+            .await
+            .expect("the body is still being read");
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_limit_is_refused() {
+        let app = Router::new()
+            .route("/", any(|| async {}))
+            .route_layer(from_fn(detached_writes));
+        let body = vec![0; DETACHED_BODY_LIMIT_BYTES + 1];
+        let req = Request::post("/").body(Body::from(body)).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn a_detached_handler_runs_in_the_request_span() {
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry());
+        let app = Router::new()
+            .route(
+                "/",
+                any(|| async {
+                    let span = tracing::Span::current();
+                    assert_eq!(span.metadata().map(|m| m.name()), Some("request"));
+                }),
+            )
+            .route_layer(from_fn(detached));
+        let resp = app
+            .oneshot(request(Method::GET))
+            .instrument(tracing::info_span!("request"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_a_detached_handler_is_a_500() {
+        async fn boom() {
+            panic!("boom");
+        }
+        let app = Router::new()
+            .route("/", any(boom))
+            .route_layer(from_fn(detached_writes))
+            .layer(tower_http::catch_panic::CatchPanicLayer::new());
+        let resp = app.oneshot(request(Method::POST)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn the_gets_that_write_are_detached() {
+        let native = include_str!("identity_native/routes.rs");
+        let settings = include_str!("settings/mod.rs");
+        for (file, handler) in [
+            (native, "callback"),
+            (native, "provider_link"),
+            (
+                settings,
+                "resource_claims::settings_resource_claims_callback",
+            ),
+        ] {
+            let file: String = file.split_whitespace().collect();
+            let mount = format!("get({handler}).layer(from_fn(crate::web::detached))");
+            assert!(file.contains(&mount), "{handler}");
+        }
+        let saml = include_str!("saml/mod.rs");
+        let router = &saml[..saml.find("fn state_cookie").unwrap()];
+        assert!(router.contains(".route_layer(from_fn(crate::web::detached))"));
+    }
 
     fn safe(raw: &str) -> Option<String> {
         safe_external_uri(raw, false)

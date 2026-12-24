@@ -8,8 +8,8 @@ use super::{NativeBackend, errors, mail, session, store};
 use crate::backend::IdentityBackend;
 use crate::backend::identity::{
     Aal, BrowserSession, CourierStatus, FlowFetch, FlowHooks, FlowHooksOutcome, FlowInit, FlowKind,
-    Identity, IdentityState, PrivilegedReason, RecoveryCode, SecondFactorsReset, SelfServiceError,
-    Session, SessionOrigin, WhoamiOutcome, browser_init_url,
+    Identity, IdentityState, PasswordRemoved, PrivilegedReason, RecoveryCode, SecondFactorsReset,
+    SelfServiceError, Session, SessionOrigin, WhoamiOutcome, browser_init_url,
 };
 use crate::flow_view::Flow;
 
@@ -286,13 +286,23 @@ impl IdentityBackend for NativeBackend {
     }
 
     /// The identity's address gets a notice when the password went.
-    async fn admin_remove_password(&self, id: &str) -> Result<bool> {
-        let removed = store::remove_password(&self.db, id).await?;
-        if removed && let Some(row) = store::row_by_id(&self.db, id).await? {
-            self.queue_notice(&row, mail::Notice::PasswordChanged, None)
-                .await;
+    async fn admin_remove_password(&self, id: &str) -> Result<Option<PasswordRemoved>> {
+        if !store::remove_password(&self.db, id).await? {
+            return Ok(None);
         }
-        Ok(removed)
+        match store::row_by_id(&self.db, id).await {
+            Ok(Some(row)) => {
+                self.queue_notice(&row, mail::Notice::PasswordChanged, None)
+                    .await;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!(error = %e, id, "password removed, but its notice was not queued");
+            }
+        }
+        Ok(Some(PasswordRemoved {
+            sessions_revoked: true,
+        }))
     }
 
     async fn admin_create_recovery_code(&self, identity_id: &str) -> Result<RecoveryCode> {
@@ -324,6 +334,12 @@ impl IdentityBackend for NativeBackend {
             location: return_to.to_string(),
             set_cookies: vec![self.session_set_cookie(&issued.token)],
         })
+    }
+
+    /// `true` for a session that is no longer live.
+    async fn vouched_by_saml_only(&self, session_id: &str) -> Result<bool> {
+        let live = session::find_live(&self.db, session_id).await?;
+        Ok(live.is_none_or(|s| session::saml_only(&s)))
     }
 
     async fn list_identity_schemas(&self) -> Result<Vec<String>> {

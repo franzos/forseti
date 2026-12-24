@@ -12,7 +12,7 @@ use crate::audit_metadata;
 use crate::commercial::license::Feature;
 use crate::commercial::upsell::render_upsell;
 use crate::extractors::{Csrf, RequireSession, gate_orgs_feature_or_upsell};
-use crate::orgs::{self, Membership, Role};
+use crate::orgs::{self, Membership};
 use crate::page_chrome::{PageChrome, ThemedChrome};
 use crate::render::render;
 use crate::state::AppState;
@@ -164,14 +164,6 @@ pub(super) async fn orgs_create(
         return (StatusCode::CONFLICT, "slug already in use").into_response();
     }
     let id = uuid::Uuid::new_v4().to_string();
-    if let Err(e) = orgs::create_org(&state.db, &id, &slug, name, Some(&identity_id)).await {
-        // The pre-check above loses to a concurrent create; the unique index is the real guard.
-        if e.downcast_ref::<orgs::SlugTaken>().is_some() {
-            return (StatusCode::CONFLICT, "slug already in use").into_response();
-        }
-        tracing::error!(error = ?e, "create_org failed");
-        return (StatusCode::INTERNAL_SERVER_ERROR, "create failed").into_response();
-    }
     // Creator becomes owner of the new tenant org; drop their Default floor row
     // in the same txn unless they are an allowlisted operator (who keep Default).
     let drop_default = !state
@@ -179,27 +171,31 @@ pub(super) async fn orgs_create(
         .admin
         .is_admin_actor(&email, sess.session.addresses());
     if let Err(e) =
-        orgs::db::join_org_race_safe(&state.db, &identity_id, &id, Role::Owner, drop_default).await
+        orgs::create_org_with_owner(&state.db, &id, &slug, name, &identity_id, drop_default).await
     {
-        tracing::warn!(error = ?e, "add_member owner failed");
-    } else {
-        // Audit the owner self-add so the create path matches the other
-        // membership mutations' audit trail.
-        let _ = audit::log(
-            &state.db,
-            AuditEvent::new(action::ORG_MEMBER_ADDED)
-                .actor_user(identity_id.as_str(), actor_email.as_str())
-                .target(target_kind::IDENTITY, identity_id.clone())
-                .with_ctx(&actx)
-                .metadata(audit_metadata!(
-                    "org_id" => id.as_str(),
-                    "org_slug" => slug.as_str(),
-                    "role" => "owner",
-                    "source" => "org_create",
-                )),
-        )
-        .await;
+        // The pre-check above loses to a concurrent create; the unique index is the real guard.
+        if e.downcast_ref::<orgs::SlugTaken>().is_some() {
+            return (StatusCode::CONFLICT, "slug already in use").into_response();
+        }
+        tracing::error!(error = ?e, "create_org_with_owner failed");
+        return (StatusCode::INTERNAL_SERVER_ERROR, "create failed").into_response();
     }
+    // Audit the owner self-add so the create path matches the other
+    // membership mutations' audit trail.
+    let _ = audit::log(
+        &state.db,
+        AuditEvent::new(action::ORG_MEMBER_ADDED)
+            .actor_user(identity_id.as_str(), actor_email.as_str())
+            .target(target_kind::IDENTITY, identity_id.clone())
+            .with_ctx(&actx)
+            .metadata(audit_metadata!(
+                "org_id" => id.as_str(),
+                "org_slug" => slug.as_str(),
+                "role" => "owner",
+                "source" => "org_create",
+            )),
+    )
+    .await;
     let requested_mode = parse_create_mode_choice(form.access_mode.as_deref());
     if requested_mode.is_external() {
         if require_external_mode_writable(&state, &csrf.0, &identity_id, &email, &id)
@@ -210,8 +206,6 @@ pub(super) async fn orgs_create(
                 orgs::db::set_access_mode(&state.db, &id, orgs::AccessMode::External).await
             {
                 tracing::error!(error = ?e, "orgs_create: set_access_mode failed");
-            } else if let Err(e) = orgs::db::apply_external_defaults(&state.db, &id).await {
-                tracing::error!(error = ?e, "orgs_create: apply_external_defaults failed");
             } else {
                 let _ = audit::log(
                     &state.db,
@@ -253,11 +247,20 @@ pub(super) async fn named_delete(
     if let Err(r) = require_org_owner(&state, &identity_id, &org.id).await {
         return r;
     }
+    let counted = async {
+        let clients = crate::oauth_client_metadata::count_for_org(&state.db, &org.id).await?;
+        let hosts = crate::posix::db::count_hosts_in_org(&state.db, &org.id).await?;
+        anyhow::Ok((clients, hosts))
+    };
+    let (pending, hosts) = match counted.await {
+        Ok(counts) => counts,
+        Err(e) => {
+            tracing::error!(error = ?e, org_id = %org.id, "named_delete: client or host count failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "delete failed").into_response();
+        }
+    };
     // Refuse delete while any oauth_client_metadata row references this org;
     // deleting it without migrating the clients would orphan the rows.
-    let pending = crate::oauth_client_metadata::count_for_org(&state.db, &org.id)
-        .await
-        .unwrap_or(0);
     if pending > 0 {
         return (
             StatusCode::CONFLICT,
@@ -267,11 +270,7 @@ pub(super) async fn named_delete(
         )
             .into_response();
     }
-    if crate::posix::db::count_hosts_in_org(&state.db, &org.id)
-        .await
-        .unwrap_or(0)
-        > 0
-    {
+    if hosts > 0 {
         // Hosts are operator-tier; an owner can't destroy them by deleting the org.
         return (
             StatusCode::CONFLICT,
@@ -290,9 +289,13 @@ pub(super) async fn named_delete(
     {
         tracing::warn!(error = ?e, org_id = %org.id, "named_delete: jackson delete_connection failed");
     }
-    if let Err(e) = orgs::delete_org(&state.db, &org.id).await {
-        tracing::error!(error = ?e, "delete_org failed");
-        return (StatusCode::INTERNAL_SERVER_ERROR, "delete failed").into_response();
+    match orgs::delete_org(&state.db, &org.id).await {
+        Ok(true) => {}
+        Ok(false) => return (StatusCode::NOT_FOUND, "unknown organization").into_response(),
+        Err(e) => {
+            tracing::error!(error = ?e, "delete_org failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "delete failed").into_response();
+        }
     }
     let _ = audit::log(
         &state.db,
@@ -312,6 +315,7 @@ pub(super) async fn named_delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orgs::Role;
 
     #[test]
     fn create_mode_choice_defaults_internal() {
@@ -348,6 +352,118 @@ mod tests {
         assert_eq!(rows[0].target_id.as_deref(), Some("org-del"));
         let meta: serde_json::Value = serde_json::from_str(&rows[0].metadata).unwrap();
         assert_eq!(meta["org_slug"], "del");
+    }
+
+    #[tokio::test]
+    async fn a_failed_owner_insert_leaves_no_org() {
+        use crate::orgs::test_harness::{Actor, OrgHarness};
+        let h = OrgHarness::new().await;
+        let actor = Actor::new("ident-new", "new@acme.test");
+        orgs::db::add_default_floor_member_txn(h.db(), &actor.identity_id)
+            .await
+            .unwrap();
+        h.sql(
+            "CREATE TRIGGER no_owner BEFORE INSERT ON organization_members \
+             BEGIN SELECT RAISE(ABORT, 'no'); END",
+        )
+        .await;
+
+        let resp = h
+            .post_form(
+                "/settings/organizations/create",
+                &actor,
+                &[("name", "Acme"), ("slug", "acme")],
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            orgs::org_by_slug(h.db(), "acme").await.unwrap().is_none(),
+            "an org without an owner"
+        );
+        assert_eq!(
+            orgs::org_role(h.db(), &actor.identity_id, orgs::DEFAULT_ORG_ID).await,
+            Some(Role::Member)
+        );
+        assert!(h.audit(action::ORG_MEMBER_ADDED).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn creating_an_org_makes_the_creator_its_owner() {
+        use crate::orgs::test_harness::{Actor, OrgHarness};
+        let h = OrgHarness::new().await;
+        let actor = Actor::new("ident-new", "new@acme.test");
+        orgs::db::add_default_floor_member_txn(h.db(), &actor.identity_id)
+            .await
+            .unwrap();
+        let fields = [
+            ("name", "Acme"),
+            ("slug", "acme"),
+            ("access_mode", "external"),
+        ];
+        let uri = "/settings/organizations/create";
+
+        let resp = h.post_form(uri, &actor, &fields).await;
+        assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+        let org = orgs::org_by_slug(h.db(), "acme").await.unwrap().unwrap();
+        assert_eq!(org.created_by.as_deref(), Some("ident-new"));
+        assert_eq!(org.access_mode, "external");
+        assert_eq!(org.member_visibility, "admins_only");
+        assert_eq!(org.public_login_enabled, 1);
+        assert_eq!(
+            orgs::org_role(h.db(), "ident-new", &org.id).await,
+            Some(Role::Owner)
+        );
+        assert_eq!(
+            orgs::org_role(h.db(), "ident-new", orgs::DEFAULT_ORG_ID).await,
+            None
+        );
+        assert_eq!(h.audit(action::ORG_MEMBER_ADDED).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_safety_count_refuses_the_delete() {
+        use crate::orgs::test_harness::{Actor, OrgHarness};
+        for hide in [
+            "ALTER TABLE oauth_client_metadata RENAME TO hidden",
+            "ALTER TABLE host_enrollments RENAME TO hidden",
+        ] {
+            let h = OrgHarness::new().await;
+            orgs::create_org(h.db(), "org-del", "del", "Del", None)
+                .await
+                .unwrap();
+            let owner = Actor::new("ident-owner", "owner@del.test");
+            orgs::db::add_member_race_safe(h.db(), &owner.identity_id, "org-del", Role::Owner)
+                .await
+                .unwrap();
+            h.sql(hide).await;
+
+            let resp = h
+                .post_form("/settings/organizations/del/delete", &owner, &[])
+                .await;
+            assert_eq!(resp.status, StatusCode::INTERNAL_SERVER_ERROR, "{hide}");
+            assert!(orgs::org_by_id(h.db(), "org-del").await.unwrap().is_some());
+            assert!(h.audit(action::ORG_DELETED).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_an_org_that_is_gone_is_a_404() {
+        use crate::orgs::test_harness::{Actor, OrgHarness};
+        let h = OrgHarness::new().await;
+        orgs::create_org(h.db(), "org-del", "del", "Del", None)
+            .await
+            .unwrap();
+        let owner = Actor::new("ident-owner", "owner@del.test");
+        orgs::db::add_member_race_safe(h.db(), &owner.identity_id, "org-del", Role::Owner)
+            .await
+            .unwrap();
+        h.lose_orgs_at_the_lock().await;
+
+        let resp = h
+            .post_form("/settings/organizations/del/delete", &owner, &[])
+            .await;
+        assert_eq!(resp.status, StatusCode::NOT_FOUND, "{}", resp.body);
+        assert!(h.audit(action::ORG_DELETED).await.is_empty());
     }
 
     #[tokio::test]

@@ -121,7 +121,8 @@
                   <div class="inline-flex items-center gap-3">
                     <form method="POST"
                           action="{% if is_default %}/settings/organization/domains/{{ d.domain }}/remove{% else %}/settings/organizations/{{ org.slug }}/domains/{{ d.domain }}/remove{% endif %}"
-                          onsubmit="return confirm('{{ chrome.tv1("orgs-confirm-remove-domain", "domain", &d.domain) }}');"
+                          data-confirm="{{ chrome.tv1("orgs-confirm-remove-domain", "domain", &d.domain) }}"
+                          onsubmit="return confirm(this.dataset.confirm)"
                           class="inline">
                       <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
                       <button type="submit" class="text-error font-label-sm">{{ chrome.t("orgs-domains-action-remove") }}</button>

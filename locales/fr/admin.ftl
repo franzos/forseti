@@ -54,9 +54,9 @@ dialog-reset-second-factors-body-native = Cette action supprime l'application d'
 dialog-reset-second-factors-body-kratos = Cette action supprime l'application d'authentification, les clés de sécurité et les codes de récupération de l'identité. Les clés d'accès sont conservées. Toutes les sessions de navigateur de l'identité sont déconnectées. L'utilisateur se connecte sans second facteur jusqu'à ce qu'il configure à nouveau la 2FA.
 admin-identity-action-remove-password = Supprimer le mot de passe
 dialog-remove-password-failed-title = Échec de la suppression du mot de passe
-dialog-remove-password-body-native = Cette action supprime le mot de passe de l'identité. Toutes les sessions de navigateur de l'identité sont déconnectées et l'utilisateur reçoit un e-mail l'informant du changement. Si le mot de passe était la seule méthode de connexion, l'utilisateur en définit un nouveau via la récupération du compte.
-dialog-remove-password-body-kratos = Cette action supprime le mot de passe de l'identité. Toutes les sessions de navigateur de l'identité sont déconnectées. Kratos refuse lorsque le mot de passe est la seule méthode de connexion ; les sessions sont déconnectées dans tous les cas.
-dialog-identity-disable-body = L'identité ne pourra plus se connecter. Sa connexion OAuth, ses autorisations d'applications et ses sessions de navigateur Forseti sont révoquées. La réactiver n'en rétablit aucune.
+dialog-remove-password-body-native = Cette action supprime le mot de passe de l'identité. Toutes les sessions de navigateur de l'identité sont déconnectées, sa connexion OAuth et ses autorisations d'applications sont révoquées, et l'utilisateur reçoit un e-mail l'informant du changement. Si le mot de passe était la seule méthode de connexion, l'utilisateur en définit un nouveau via la récupération du compte.
+dialog-remove-password-body-kratos = Cette action supprime le mot de passe de l'identité. Toutes les sessions de navigateur de l'identité sont déconnectées, et sa connexion OAuth et ses autorisations d'applications sont révoquées. Kratos refuse lorsque le mot de passe est la seule méthode de connexion ; les sessions de navigateur sont déconnectées dans tous les cas.
+dialog-identity-disable-body = L'identité ne pourra plus se connecter. Sa connexion OAuth, ses autorisations d'applications et ses sessions de navigateur Forseti sont révoquées. Si elle a un compte Linux, ce compte est désactivé ; une session SSH ouverte reste ouverte. Réactiver l'identité ne rétablit rien de tout cela.
 admin-identity-section-traits = Traits
 admin-identity-section-addresses = Adresses vérifiables
 admin-identity-addresses-empty = Aucune adresse vérifiable pour cette identité.
@@ -705,7 +705,10 @@ admin-saml-not-configured-part4 = .
 
 # Messages flash admin (affichés en bannière après une redirection)
 flash-identity-disabled = Identité désactivée.
+flash-identity-disabled-linux = Identité désactivée. Son compte Linux est également désactivé.
+flash-identity-disabled-linux-failed = Identité désactivée. Son compte Linux n'a pas pu être désactivé. Désactivez-le dans Comptes POSIX.
 flash-identity-enabled = Identité activée.
+flash-identity-enabled-linux = Identité activée. Son compte Linux reste désactivé, car l'activer occupe un siège. Activez-le dans Comptes POSIX.
 flash-identity-second-factors-reset = 2FA réinitialisée.
 flash-identity-second-factors-none = Cette identité n'a pas de 2FA à réinitialiser.
 flash-identity-password-removed = Mot de passe supprimé.

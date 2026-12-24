@@ -73,6 +73,7 @@ error-page-security-title = การตรวจสอบความปลอ�
 error-page-already-signed-in-title = เข้าสู่ระบบอยู่แล้ว
 error-page-default-message = เราไม่สามารถดำเนินการตามคำขอนั้นได้
 error-page-oauth-title = คำขอเข้าสู่ระบบไม่สำเร็จ
+error-page-request-expired-body = คำขอเข้าสู่ระบบนี้หมดอายุแล้ว กลับไปที่แอปแล้วเริ่มใหม่อีกครั้ง
 
 # หน้าปฏิเสธการเข้าถึงของด่านผู้ดูแลระบบ (admin/forbidden.html) กำหนดใน Rust
 error-admin-access-denied-title = ปฏิเสธการเข้าถึง

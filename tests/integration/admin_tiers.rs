@@ -358,6 +358,149 @@ async fn org_client_protocol_body() {
     owner.user.cleanup().await;
 }
 
+fn unescape(html: &str) -> String {
+    html.replace("&#38;", "&").replace("&amp;", "&")
+}
+
+/// GETs the first link on `page` that starts with `prefix`.
+async fn click(client: &reqwest::Client, page: &str, prefix: &str) -> (reqwest::Url, String) {
+    let re = regex::Regex::new(r#"href="([^"]+)""#).expect("href regex");
+    let href = re
+        .captures_iter(page)
+        .map(|c| unescape(&c[1]))
+        .find(|h| h.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no link to {prefix}"));
+    read(client.get(format!("{PORTAL}{href}")), &href).await
+}
+
+async fn read(req: reqwest::RequestBuilder, what: &str) -> (reqwest::Url, String) {
+    let res = req.send().await.unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert_eq!(res.status().as_u16(), 200, "{what}");
+    let url = res.url().clone();
+    (url, res.text().await.expect("page body"))
+}
+
+/// The action and hidden inputs of the form on `page` that sends `method` to `path`.
+fn form(page: &str, method: &str, path: &str) -> (String, Vec<(String, String)>) {
+    let form_re =
+        regex::Regex::new(r#"(?s)<form\s+method="([A-Z]+)"(.*?)</form>"#).expect("form regex");
+    let action_re = regex::Regex::new(r#"action="([^"]*)""#).expect("action regex");
+    let hidden_re = regex::Regex::new(r#"<input type="hidden" name="([^"]*)" value="([^"]*)">"#)
+        .expect("hidden regex");
+    form_re
+        .captures_iter(page)
+        .filter(|c| &c[1] == method)
+        .find_map(|c| {
+            let action = unescape(&action_re.captures(&c[2])?[1]);
+            (action.split('?').next() == Some(path)).then(|| {
+                let hidden = hidden_re
+                    .captures_iter(&c[2])
+                    .map(|h| (h[1].to_string(), unescape(&h[2])))
+                    .collect();
+                (action, hidden)
+            })
+        })
+        .unwrap_or_else(|| panic!("no {method} form to {path}"))
+}
+
+/// POSTs that form with its hidden inputs and `fields`.
+async fn submit(
+    client: &reqwest::Client,
+    page: &str,
+    path: &str,
+    fields: &[(&str, &str)],
+) -> (reqwest::Url, String) {
+    let (action, mut inputs) = form(page, "POST", path);
+    inputs.extend(fields.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    read(client.post(format!("{PORTAL}{action}")).form(&inputs), path).await
+}
+
+/// An org owner gets from the client list to a new client, a search and a saved
+/// edit by links and forms alone, and the edit takes an operator's mark off.
+#[tokio::test]
+async fn org_owner_reaches_a_saved_edit_by_following_links() {
+    assert!(portal_reachable().await);
+    if !with_orgs_license(org_owner_click_path_body).await {
+        eprintln!("skipping: needs the admin fixture and tests/fixtures/license/active.blob");
+    }
+}
+
+async fn org_owner_click_path_body() {
+    let org_id = uuid::Uuid::new_v4().to_string();
+    let slug = format!("click-{}", &org_id[..8]);
+    seed_organization(&org_id, &slug, "Click", "all");
+    let owner = OrgOwner::build_in("tier-click", &org_id).await;
+    let browser = &owner.user.client;
+    let in_scope = |url: &reqwest::Url| {
+        assert!(
+            url.query_pairs().any(|(k, v)| k == "org" && v == slug),
+            "{url} lost the scope"
+        );
+    };
+    let name = format!("click-client-{}", &org_id[..8]);
+    let renamed = format!("{name}-renamed");
+    let fields = |name| {
+        [
+            ("name", name),
+            ("grant_types", "authorization_code"),
+            ("response_types", "code"),
+            ("scope", "openid email"),
+            ("redirect_uris", "http://127.0.0.1:5556/callback"),
+            ("post_logout_redirect_uris", ""),
+            ("token_endpoint_auth_method", "client_secret_post"),
+        ]
+    };
+
+    let list = format!("{PORTAL}/admin/clients?org={slug}");
+    let (_, page) = read(browser.get(&list), "client list").await;
+    let (_, page) = click(browser, &page, "/admin/clients/new").await;
+    let (_, page) = click(browser, &page, "/admin/clients/new?type=web_app").await;
+    let (url, page) = submit(browser, &page, "/admin/clients", &fields(&name)).await;
+    in_scope(&url);
+    let client_id = url
+        .path()
+        .strip_prefix("/admin/clients/")
+        .expect("client_id in show URL path")
+        .to_string();
+    let show = format!("/admin/clients/{client_id}");
+
+    let (url, page) = click(browser, &page, "/admin/clients?").await;
+    in_scope(&url);
+    let (action, mut query) = form(&page, "GET", "/admin/clients");
+    query.push(("q".to_string(), name.clone()));
+    let search =
+        reqwest::Url::parse_with_params(&format!("{PORTAL}{action}"), &query).expect("search URL");
+    let (url, page) = read(browser.get(search), "client search").await;
+    in_scope(&url);
+    let (url, page) = click(browser, &page, &show).await;
+    in_scope(&url);
+
+    mark_client_verified(&client_id);
+    let (url, page) = submit(browser, &page, &show, &fields(&renamed)).await;
+    in_scope(&url);
+    assert_eq!(url.path(), show);
+    assert_eq!(
+        oauth_client_field(&client_id, "client_name").await,
+        Some(serde_json::Value::String(renamed)),
+        "the edit must be saved"
+    );
+    let state = || {
+        read_client_metadata_row(&client_id).map(|(verification, source, _)| (verification, source))
+    };
+    let unverified = Some(("unverified".to_string(), "admin".to_string()));
+    assert_eq!(state(), unverified, "an org owner's edit drops the mark");
+
+    let (_, body) = submit(browser, &page, &format!("{show}/verify"), &[]).await;
+    assert!(body.contains("Only a Forseti operator"), "{body}");
+    assert_eq!(state(), unverified, "an org owner can't verify it again");
+
+    oauth_delete_client(&client_id).await;
+    delete_client_metadata(&client_id);
+    delete_org_membership(&org_id, &owner.user.identity_id);
+    delete_organization(&org_id);
+    owner.user.cleanup().await;
+}
+
 /// Finding C3 (round-3 review): the Default org holds the operator's own
 /// clients, and a non-allowlisted identity that owned it got the org-scoped
 /// client admin over all of them.

@@ -28,12 +28,14 @@ use std::str::FromStr;
 
 use axum::http::HeaderMap;
 
+#[cfg(test)]
+pub use db::create_org;
 pub use db::{
-    Membership, Org, OrgInvite, SlugTaken, count_members, count_orgs, create_org, delete_org,
-    fetch_invite, find_member, insert_invite, is_reserved_slug, list_member_profiles,
-    list_memberships, list_memberships_limited, list_org_invites, list_owners, org_by_id,
-    org_by_slug, remove_member, set_member_hidden, set_member_visibility, slugify, suggest_slug,
-    update_branding, update_role,
+    MemberWrite, Membership, Org, OrgInvite, SlugTaken, count_members, count_orgs,
+    create_org_with_owner, delete_org, fetch_invite, find_member, insert_invite, is_reserved_slug,
+    list_member_profiles, list_memberships, list_memberships_limited, list_org_invites,
+    list_owners, org_by_id, org_by_slug, remove_member, set_member_hidden, set_member_visibility,
+    slugify, suggest_slug, update_branding, update_role,
 };
 
 /// Stable PK of the seeded "Default" org. Matches the migration's INSERT.
@@ -41,7 +43,7 @@ pub const DEFAULT_ORG_ID: &str = "default";
 
 pub const MAX_ORG_NAME_LEN: usize = 64;
 
-/// Validate an org display name, returning it trimmed. The error is the
+/// Validate an org or team display name, returning it trimmed. The error is the
 /// plain-text response body the create and rename handlers send back.
 pub(crate) fn validate_org_name(raw: &str) -> Result<&str, &'static str> {
     let name = raw.trim();

@@ -71,14 +71,18 @@ operating-system
    │   ├─ nscd-service-type        ← adds forseti-unix pkg to name-services
    │   │                             (THIS makes nscd dlopen the .so)
    │   ├─ account-service-type     ← forseti:forseti (unprivileged)
-   │   ├─ etc-service-type         ← /etc/forseti/unixd.toml (0600)
+   │   ├─ etc-service-type         ← /etc/forseti/unixd.toml (link into
+   │   │                             the store, world-readable)
    │   ├─ activation-service-type  ← /run/forseti 0755, /var/cache/forseti 0700
    │   │                             owned forseti:forseti
    │   ├─ pam-root-service-type    ← account control map (fails CLOSED on
-   │   │                             daemon-down) + auth device-grant +
+   │   │                             daemon-down) + auth device and offline
+   │   │                             sign-in, both before pam_unix.so +
    │   │                             optional pam_mkhomedir.so on session stack
+   │   │                             (homes are created 0700)
    │   └─ shepherd-root-service-type ← forseti-unixd as forseti:forseti
-   ├─ openssh-service-type (use-pam? #t + AuthorizedKeysCommand)
+   ├─ openssh-service-type (use-pam? #t + AuthorizedKeysCommand +
+   │                          challenge-response-authentication? #t)
    └─ nscd-service-type override (caches = %forseti-nscd-caches, TTL 60s)
 ```
 
@@ -86,6 +90,34 @@ operating-system
 resolution. The daemon also refuses every name present in `/etc/passwd`: no
 passwd entry, no group membership, no SSH keys, no device or offline login, so
 a central account that shares a local name is never served on that host.
+
+## Auth stack (device and offline sign-in)
+
+On `login` and `sshd` the service puts `pam_forseti.so` in front of the
+inherited `auth` modules:
+
+```
+auth [success=done new_authtok_reqd=done default=ignore] pam_forseti.so
+auth required pam_unix.so   # inherited tail
+```
+
+It has to come before `pam_unix.so`. A Forseti user has no `/etc/shadow` entry,
+so `pam_unix` always fails for them, and a failed `required` module can't be
+overridden by a later success. Anything but a successful sign-in is ignored and
+falls through to `pam_unix.so`, so a local user gets the normal password prompt.
+
+sshd only shows a PAM conversation (the code, the prompt to press Enter, the
+offline passphrase prompt) for keyboard-interactive authentication. Set
+`(challenge-response-authentication? #t)` in the `openssh-configuration`: the
+default is `#f`. Without it browser sign-in can't complete over ssh, and offline
+sign-in only works through password authentication, if that is on. Key logins
+don't need it.
+
+On a console, `login` gives the whole sign-in 60 seconds, so a browser approval
+has to arrive within that.
+
+A successful Forseti sign-in ends the auth stack. A module after it, such as a
+`required` TOTP or U2F entry of your own, doesn't run for Forseti users.
 
 ## Account-stack invariant (fail-closed on daemon outage)
 
@@ -101,9 +133,12 @@ account required pam_unix.so   # inherited tail
 - **Denied** Forseti user → `PAM_PERM_DENIED` → `die` (hard deny).
 - **Daemon unreachable** → `PAM_AUTHINFO_UNAVAIL` → `die` (**fails closed** — a
   Forseti user cannot log in while `forseti-unixd` is down).
-- **Not a Forseti user** (daemon up) → `PAM_IGNORE` → falls through to
-  `pam_unix.so`, so **local accounts are unaffected**. A name present in the
-  host's `/etc/passwd` always gets this answer.
+- **Local user** (a name in the host's `/etc/passwd`) → `PAM_IGNORE` → falls
+  through to `pam_unix.so`. The module reads the file before it asks the daemon,
+  so **local accounts log in as usual during an outage**, with or without a
+  password set. If it can't read the file, it treats every name as a Forseti one.
+- **Unknown to the daemon** (daemon up) → `PAM_IGNORE` → falls through to
+  `pam_unix.so`.
 
 The fail-closed decision on a daemon outage is made by `pam_forseti.so`, not
 left to the inherited `required pam_unix.so`. `pam_unix` still denies a central
@@ -115,17 +150,27 @@ no `/etc/shadow` entry gives `PAM_AUTHINFO_UNAVAIL`. The stack must not set
 success, so a removed central account would pass the account phase. You do
 **not** need to add any trailing deny module of your own.
 
-## Layer-5 VM smoke test (deferred — needs `guix system vm`)
+## VM test
 
-Runtime verification — that `getent`, `id`, and a key-based `ssh` actually
-resolve through Forseti and land in a `pam_mkhomedir`-created home — cannot run
-in CI or the dev sandbox. It needs a booted Guix System VM and a live Forseti
-server with an enrolled host. This is the deferred Layer-5 test.
+`run-system-test.scm` boots a Guix System VM with this checkout and a mock
+resolver. It checks `getent`, `id`, key-based `ssh` into a new home, device and
+offline sign-in, and with the daemon stopped local logins and the refusal of a
+Forseti user. The real console `login` is only driven for a local user. It needs
+KVM and a panther checkout, and doesn't run in CI:
+
+```sh
+guix repl -L <panther> -L infra/guix infra/guix/run-system-test.scm
+```
+
+## Smoke test against a live server
+
+This one needs a Forseti server with an enrolled host.
 
 ### 1. A minimal `operating-system`
 
 ```scheme
 (use-modules (gnu) (gnu services base) (gnu services ssh)
+             (px packages authentication)
              (forseti-unix-service))
 (use-service-modules base networking ssh)
 
@@ -154,6 +199,7 @@ server with an enrolled host. This is the deferred Layer-5 test.
               (host-secret-file "/var/lib/forseti/host-secret")
               (cache-ttl 300)))
 
+    (service dhcpcd-service-type)
     (service openssh-service-type
              (openssh-configuration
               ;; HARD PRECONDITION: pam_mkhomedir runs only under PAM. With
@@ -161,12 +207,16 @@ server with an enrolled host. This is the deferred Layer-5 test.
               ;; stack and NO home directory is created — the user logs into a
               ;; missing $HOME. This must be #t.
               (use-pam? #t)
+              ;; Off by default. Browser and offline sign-in need it.
+              (challenge-response-authentication? #t)
               (password-authentication? #f)
-              (authorized-keys-command
-               (file-append forseti-unix "/bin/forseti_ssh_authorizedkeys"))
-              ;; The daemon's own user (or root): forseti-unixd returns no
-              ;; keys to any other uid.
-              (authorized-keys-command-user "forseti")))
+              ;; The command user is the daemon's own (or root): forseti-unixd
+              ;; returns no keys to any other uid.
+              (extra-content
+               #~(string-append
+                  "AuthorizedKeysCommand "
+                  #$(file-append forseti-unix "/bin/forseti_ssh_authorizedkeys")
+                  "\nAuthorizedKeysCommandUser forseti\n"))))
 
     ;; (E2 point 1, TTL) Lower nscd passwd/group positive TTL to 60s so nscd
     ;; doesn't shadow the daemon's TTL with a long stale window.
@@ -204,10 +254,11 @@ id <user>                     # Forseti-supplied group membership
 
 # sshd: key comes from AuthorizedKeysCommand; session creates the home dir.
 ssh -p 10022 -i <user-key> <user>@localhost
-#   → first login lands in a pam_mkhomedir-created $HOME (from /etc/skel)
+#   → first login lands in a pam_mkhomedir-created $HOME (from /etc/skel, 0700)
 
-# PAM precondition assertion:
-sshd -T | grep -i usepam      # MUST print: usepam yes
+# PAM precondition assertions (Guix has no /etc/ssh/sshd_config, so name the file):
+sshd -T -f "$(herd configuration sshd)" | grep -iE 'usepam|kbdinteractive'
+#   MUST print: usepam yes, kbdinteractiveauthentication yes
 ```
 
 ### 4. Teardown / negative check
@@ -226,7 +277,9 @@ getent passwd <user>          # → no result; resolution has stopped
   (`%forseti-name-service-switch`) AND that nscd has the module
   (`herd status nscd`; the package must be in nscd's `name-services`).
 - `ssh` accepts the key but `$HOME` missing → `use-pam?` is not `#t`, so
-  `pam_mkhomedir` never ran. `sshd -T | grep usepam` confirms.
+  `pam_mkhomedir` never ran. The `sshd -T` check above confirms.
+- `ssh` without a key is refused and shows no code or passphrase prompt →
+  `challenge-response-authentication?` is not `#t`.
 - a central user resolves to a local uid and gets no keys or login → the name
   is in `/etc/passwd`; the daemon serves nothing for it. Keys and logins
   refused for every user → the daemon can't read `/etc/passwd` (log line

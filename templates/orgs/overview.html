@@ -89,7 +89,8 @@
         </p>
         {% if !is_default %}
           <form method="POST" action="/settings/organizations/{{ org.slug }}/access-mode" class="mt-stack-md"
-                onsubmit="return confirm('{% if is_external %}{{ chrome.t("orgs-confirm-switch-internal") }}{% else %}{{ chrome.t("orgs-confirm-switch-external") }}{% endif %}');">
+                data-confirm="{% if is_external %}{{ chrome.t("orgs-confirm-switch-internal") }}{% else %}{{ chrome.t("orgs-confirm-switch-external") }}{% endif %}"
+                onsubmit="return confirm(this.dataset.confirm)">
             <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
             <input type="hidden" name="access_mode" value="{% if is_external %}internal{% else %}external{% endif %}">
             <button type="submit" class="border border-outline-variant rounded-lg px-4 py-2 font-label-md text-label-md">
@@ -147,7 +148,8 @@
           <p class="font-body-md text-body-md text-on-surface-variant mb-stack-md">{{ chrome.t("orgs-danger-delete-body") }}</p>
           <form method="POST"
                 action="/settings/organizations/{{ org.slug }}/delete"
-                onsubmit="return confirm('{{ chrome.tv1("orgs-confirm-delete-org", "name", &org.name) }}');">
+                data-confirm="{{ chrome.tv1("orgs-confirm-delete-org", "name", &org.name) }}"
+                onsubmit="return confirm(this.dataset.confirm)">
             <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
             <button type="submit"
                     class="bg-error text-on-error rounded-lg px-4 py-2 font-label-md text-label-md">

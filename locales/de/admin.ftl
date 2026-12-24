@@ -54,9 +54,9 @@ dialog-reset-second-factors-body-native = Dadurch werden die Authenticator-App, 
 dialog-reset-second-factors-body-kratos = Dadurch werden die Authenticator-App, die Sicherheitsschlüssel und die Wiederherstellungscodes der Identität entfernt. Passkeys bleiben erhalten. Alle Browsersitzungen der Identität werden abgemeldet. Bis zur erneuten Einrichtung der 2FA meldet sich der Benutzer ohne zweiten Faktor an.
 admin-identity-action-remove-password = Passwort entfernen
 dialog-remove-password-failed-title = Entfernen des Passworts fehlgeschlagen
-dialog-remove-password-body-native = Dadurch wird das Passwort der Identität entfernt. Alle Browsersitzungen der Identität werden abgemeldet, und der Benutzer erhält eine E-Mail über die Änderung. War das Passwort die einzige Anmeldemethode, legt der Benutzer über die Kontowiederherstellung ein neues fest.
-dialog-remove-password-body-kratos = Dadurch wird das Passwort der Identität entfernt. Alle Browsersitzungen der Identität werden abgemeldet. Kratos lehnt das Entfernen ab, wenn das Passwort die einzige Anmeldemethode ist; die Sitzungen werden in jedem Fall abgemeldet.
-dialog-identity-disable-body = Die Identität kann sich danach nicht mehr anmelden. Ihre OAuth-Anmeldung, App-Freigaben und Forseti-Browsersitzungen werden widerrufen. Erneutes Aktivieren stellt keines davon wieder her.
+dialog-remove-password-body-native = Dadurch wird das Passwort der Identität entfernt. Alle Browsersitzungen der Identität werden abgemeldet, ihre OAuth-Anmeldung und App-Freigaben werden widerrufen, und der Benutzer erhält eine E-Mail über die Änderung. War das Passwort die einzige Anmeldemethode, legt der Benutzer über die Kontowiederherstellung ein neues fest.
+dialog-remove-password-body-kratos = Dadurch wird das Passwort der Identität entfernt. Alle Browsersitzungen der Identität werden abgemeldet, ihre OAuth-Anmeldung und App-Freigaben werden widerrufen. Kratos lehnt das Entfernen ab, wenn das Passwort die einzige Anmeldemethode ist; die Browsersitzungen werden in jedem Fall abgemeldet.
+dialog-identity-disable-body = Die Identität kann sich danach nicht mehr anmelden. Ihre OAuth-Anmeldung, App-Freigaben und Forseti-Browsersitzungen werden widerrufen. Hat sie ein Linux-Konto, wird es deaktiviert; eine offene SSH-Sitzung bleibt offen. Erneutes Aktivieren der Identität stellt nichts davon wieder her.
 admin-identity-section-traits = Traits
 admin-identity-section-addresses = Verifizierbare Adressen
 admin-identity-addresses-empty = Keine verifizierbaren Adressen für diese Identität.
@@ -705,7 +705,10 @@ admin-saml-not-configured-part4 = .
 
 # Admin-Flash-Meldungen (als Banner nach einer Weiterleitung angezeigt)
 flash-identity-disabled = Identität deaktiviert.
+flash-identity-disabled-linux = Identität deaktiviert. Ihr Linux-Konto ist ebenfalls deaktiviert.
+flash-identity-disabled-linux-failed = Identität deaktiviert. Ihr Linux-Konto konnte nicht deaktiviert werden. Deaktivieren Sie es unter POSIX-Konten.
 flash-identity-enabled = Identität aktiviert.
+flash-identity-enabled-linux = Identität aktiviert. Ihr Linux-Konto bleibt deaktiviert, weil das Aktivieren einen Platz belegt. Aktivieren Sie es unter POSIX-Konten.
 flash-identity-second-factors-reset = 2FA zurückgesetzt.
 flash-identity-second-factors-none = Diese Identität hat keine 2FA zum Zurücksetzen.
 flash-identity-password-removed = Passwort entfernt.

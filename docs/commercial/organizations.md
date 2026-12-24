@@ -36,7 +36,7 @@ Placement is never silent. There are three explicit ways into an org, plus one a
 
 - **Invite** — into any org; the invitee must have a **verified** email (see [Invites](#invites)).
 - **Domain auto-join** — an internal org that has proven it owns an email domain and opted into auto-join will offer anyone with a **verified** address at that domain a one-click prompt to join. No invite needed, but it is a prompt, not a silent join. A verified domain stays verified until it is removed from the org; Forseti doesn't check the proof again.
-- **Public self-serve** — an external org's public page (`/o/<slug>`) lets anyone register and join it directly (see [Access modes](#access-modes)).
+- **Public self-serve** — an external org's public page (`/o/<slug>`) lets anyone register and, once their email is **verified**, join it directly (see [Access modes](#access-modes)).
 
 The **Default org is the home floor**: a user who belongs to no other org is automatically a member of it, and is moved out of it once they join a real org (and back in if they later leave their last one). Anyone whose email is on the operator's admin allowlist is always an **owner** of Default; everyone else is a **member**. If the allowlist is empty, Default has no owner (the same state in which the operator admin panel is inaccessible).
 
@@ -44,25 +44,25 @@ A user can belong to several orgs at once and switch between them from the org d
 
 ### When is a verified email required?
 
-Only where membership is **derived from the email itself**. Domain auto-join trusts your email's domain, so it requires that specific address to be verified. Invite acceptance also requires verification (a deliberate belt-and-braces control, since an invite link is a secret that could leak). Public self-serve and the Default home floor do **not** require verification — you registered for that specific org explicitly, or it is just your catch-all home, so the email is not the credential. Operators who want stricter public onboarding can force email verification at the identity layer.
+For every way into an org that a person takes themselves: domain auto-join (it trusts your email's domain, so that specific address has to be verified), accepting an invite (an invite link is a secret that could leak) and public self-serve. Sending is covered too: an owner needs a verified address to invite someone or to prove a domain by email, because that mail names them as the sender. Creating an org doesn't need one, and neither does the Default home floor, which is just your catch-all home.
 
 ## Invites
 
 Owners add people to a named org by inviting them:
 
-1. The owner opens the org's members page and invites an email address, choosing the role (owner or member) the invite grants.
+1. The owner opens the org's members page and invites an email address, choosing the role (owner or member) the invite grants. The owner's own address has to be verified; otherwise Forseti sends them to the verification page first and no invite is created.
 2. Forseti emails the invitee a link. Invites expire after a configurable window (7 days by default). Invites need outbound mail configured: when the email can't be sent, no invite is created and the owner sees "Invite email could not be sent".
 3. The invitee opens the link. If they're not signed in, they're walked through registration first; if they're signed in with the wrong email, they're told to sign out and retry. Otherwise they confirm and join. If they're already a member, an owner invite makes them an owner; a member invite never demotes an existing owner.
 
 Only **verified** email addresses can accept an invite — the invitee must have confirmed their email with Forseti before they can join. A leaked or forwarded invite link can't be replayed once it's expired or already been accepted.
 
-Owners see pending invites, with the role each grants, on the members page and can revoke any of them before it's accepted.
+Owners see pending invites, with the role each grants, on the members page and can revoke any of them before it's accepted. Removing a person from the org also cancels the pending invites they sent; making an owner a member cancels the pending owner invites they sent.
 
 ## Teams
 
 A team is a named subset of an org's members. Teams are a commercial feature everywhere, including the Default org: managing them requires a license with the Organizations capability.
 
-Owners manage teams from the org's **Teams** page (`/settings/organization/teams`, or `/settings/organizations/<slug>/teams` for a named org). From there an owner can create a team, rename or delete it, and add or remove org members. Only people who already belong to the org can be added to its teams.
+Owners manage teams from the org's **Teams** page (`/settings/organization/teams`, or `/settings/organizations/<slug>/teams` for a named org). From there an owner can create a team, rename or delete it, and add or remove org members. A team name has at most 64 characters, like an org name. Only people who already belong to the org can be added to its teams.
 
 Teams do two things:
 
@@ -87,7 +87,7 @@ Each org can carry its own **theme, logo, and support email**. When set, these o
 Every non-Default org is **internal** by default: invite-only, no public presence. An owner can switch a named org to **external** (a licensed, Orgs-feature capability — the Default org can never be external), which unlocks self-serve public signup:
 
 - A public landing page at `/o/<slug>`, themed with the org's branding, with a "Create an account" CTA.
-- A `/join/confirm` flow: a visitor registers (or signs in) and explicitly confirms joining as a **member** — no invite needed.
+- A `/join/confirm` flow: a visitor registers (or signs in) and explicitly confirms joining as a **member** — no invite needed. An unverified email is sent to verification first.
 
 The `/o/<slug>` landing page also carries a "Sign in" link for any org with branding enabled, including internal ones (signing in doesn't carry the self-serve signup restriction, it just takes a returning member straight to a login pre-selected for their org). The "Create an account" CTA stays gated to external orgs with public login on; an unresolvable, internal, or disabled slug falls back to the plain, unbranded landing page either way, so the page never confirms that a given slug exists.
 
@@ -106,9 +106,9 @@ This is what lets an app like Stackpit brand its login for one tenant and have n
 
 ## Org-scoped admin
 
-An org owner gets a scoped slice of the admin surface for **their own org** without being a Forseti-wide operator. That lets a tenant owner manage their org's OAuth clients, identities, sessions, and audit trail — filtered to that org, never anyone else's — while the global operator surface stays gated behind the operator's admin allowlist.
+An org owner gets a scoped slice of the admin surface for **their own org** without being a Forseti-wide operator. That lets a tenant owner manage their org's OAuth clients, resources, webhooks, and audit trail — filtered to that org, never anyone else's — while the global operator surface stays gated behind the operator's admin allowlist.
 
-Owners reach their org's admin view from the org settings; the Forseti operator continues to see the full, unfiltered surface.
+Owners open it at `/admin/clients?org=<slug>`; the org settings don't link to it, so hand them the address. Identities and sessions are operator-only, because an account can belong to several orgs; owners manage people on their org's members page. The Forseti operator continues to see the full, unfiltered surface.
 
 ## OIDC claims
 
@@ -119,7 +119,7 @@ Two OIDC scopes surface org membership to your apps:
 
 Both also appear at the `userinfo` endpoint. Apps that don't request either scope get nothing extra, so plain `openid email` logins are unaffected. The full app-facing reference — including how to pin the active org at login and example tokens — is in the [integration guide's scope reference](../integration-guide.md#scope-reference).
 
-**A membership claim is not identity proof.** A user can be in the Default home org or in an open external org without a verified email, so relying apps must never treat an `org` claim (least of all `org.id = "default"`) as evidence of who the user is, and must never authorize on `email` without checking `email_verified`. See the [integration guide](../integration-guide.md#membership-and-verification-are-not-the-same).
+**A membership claim is not identity proof.** A user can be in the Default home org without a verified email, and on the Kratos build a member who changes their address stays a member while the new one is unverified, so relying apps must never treat an `org` claim (least of all `org.id = "default"`) as evidence of who the user is, and must never authorize on `email` without checking `email_verified`. See the [integration guide](../integration-guide.md#membership-and-verification-are-not-the-same).
 
 ## Enterprise SSO
 

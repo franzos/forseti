@@ -15,8 +15,8 @@ use super::kratos_wire as wire;
 use super::*;
 
 use crate::backend::identity::{
-    CourierStatus, Credential, FlowFetch, FlowKind, Identity, IdentityState, PrivilegedReason,
-    RecoveryCode, SecondFactorsReset, SelfServiceError, Session, WhoamiOutcome,
+    CourierStatus, Credential, FlowFetch, FlowKind, Identity, IdentityState, PasswordRemoved,
+    PrivilegedReason, RecoveryCode, SecondFactorsReset, SelfServiceError, Session, WhoamiOutcome,
 };
 use crate::flow_view::Flow;
 use crate::web::urlencode;
@@ -259,15 +259,46 @@ async fn fetch_identity(
     id: &str,
     include_credential: &[&str],
 ) -> Result<wire::Identity, CallError> {
+    send_json(identity_request(clients, id, include_credential)).await
+}
+
+fn identity_request(
+    clients: &KratosClients,
+    id: &str,
+    include_credential: &[&str],
+) -> reqwest::RequestBuilder {
     let query: Vec<(&str, &str)> = include_credential
         .iter()
         .map(|c| ("include_credential", *c))
         .collect();
-    let req = clients
+    clients
         .kratos_admin
         .request(Method::GET, &identity_path(id))
-        .query(&query);
-    send_json(req).await
+        .query(&query)
+}
+
+/// [`fetch_identity`], `None` when Kratos says there is none. Callers delete rows on `None`, so a
+/// 404 without Kratos's error body, such as a proxy's, is an error.
+async fn find_identity(
+    clients: &KratosClients,
+    id: &str,
+    include_credential: &[&str],
+) -> Result<Option<wire::Identity>, CallError> {
+    let req = identity_request(clients, id, include_credential);
+    let resp = req.send().await.map_err(CallError::Transport)?;
+    if resp.status() != StatusCode::NOT_FOUND {
+        return json_body(check_status(resp).await?).await.map(Some);
+    }
+    let body = resp.text().await.map_err(CallError::Transport)?;
+    let from_kratos = serde_json::from_str::<serde_json::Value>(&body)
+        .is_ok_and(|v| v["error"]["code"].as_u64() == Some(404));
+    if from_kratos {
+        return Ok(None);
+    }
+    Err(CallError::Status(
+        StatusCode::NOT_FOUND,
+        truncate_chars(&body, STATUS_BODY_MAX_CHARS),
+    ))
 }
 
 /// Admin lookup by identity ID.
@@ -282,18 +313,16 @@ async fn read_identity(clients: &KratosClients, id: &str) -> Result<wire::Identi
         .map_err(|e| anyhow::anyhow!("kratos admin get_identity failed: {e}"))
 }
 
-/// Like [`admin_get_identity`] but maps a typed 404 to `Ok(None)` instead
-/// of an error. Used by the webhook reconciler so transport failures
-/// can't be mistaken for "identity gone" via stringified-error matching.
+/// Like [`admin_get_identity`] but maps Kratos's own 404 to `Ok(None)` instead
+/// of an error, so a failed lookup can't be mistaken for "identity gone".
 pub async fn admin_get_identity_optional(
     clients: &KratosClients,
     id: &str,
 ) -> Result<Option<Identity>> {
-    match fetch_identity(clients, id, &[]).await {
-        Ok(identity) => Ok(Some(identity.into())),
-        Err(e) if e.is_not_found() => Ok(None),
-        Err(e) => Err(anyhow::anyhow!("kratos admin get_identity failed: {e}")),
-    }
+    find_identity(clients, id, &[])
+        .await
+        .map(|found| found.map(Identity::from))
+        .map_err(|e| anyhow::anyhow!("kratos admin get_identity failed: {e}"))
 }
 
 /// Build the public-API logout-initiation URL. Hitting this with the
@@ -625,13 +654,10 @@ pub async fn admin_get_identity_full_optional(
     clients: &KratosClients,
     id: &str,
 ) -> Result<Option<Identity>> {
-    match fetch_identity(clients, id, FULL_CREDENTIAL_TYPES).await {
-        Ok(identity) => Ok(Some(full_identity(identity))),
-        Err(e) if e.is_not_found() => Ok(None),
-        Err(e) => Err(anyhow::anyhow!(
-            "kratos admin get_identity_full failed: {e}"
-        )),
-    }
+    find_identity(clients, id, FULL_CREDENTIAL_TYPES)
+        .await
+        .map(|found| found.map(full_identity))
+        .map_err(|e| anyhow::anyhow!("kratos admin get_identity_full failed: {e}"))
 }
 
 /// `PUT /admin/identities/{id}`: Kratos replaces the identity with `body`.
@@ -851,17 +877,24 @@ pub async fn admin_reset_second_factors(
 /// Kratos's reason for a 400 on the delete; `send` drops the body, so it is matched on the status.
 const LAST_FIRST_FACTOR: &str = "You cannot remove the last first factor credential.";
 
+async fn has_password(clients: &KratosClients, id: &str) -> Result<bool> {
+    let identity = Identity::from(read_identity(clients, id).await?);
+    Ok(identity
+        .credentials
+        .is_some_and(|c| c.contains_key("password")))
+}
+
 /// Revoke all of the identity's sessions, delete its `password` credential, then revoke the
 /// sessions again. Nothing is called past the fetch without a password. Kratos refuses the last
-/// first factor after the first revoke, which leaves the identity signed out.
-pub async fn admin_remove_password(clients: &KratosClients, id: &str) -> Result<bool> {
-    let identity = Identity::from(read_identity(clients, id).await?);
-    if !identity
-        .credentials
-        .as_ref()
-        .is_some_and(|c| c.contains_key("password"))
-    {
-        return Ok(false);
+/// first factor after the first revoke, which leaves the identity signed out. After any other
+/// failed delete the identity is read again, and without a password the removal carries on. A
+/// failed second revoke is logged and reported, because the password is gone by then.
+pub async fn admin_remove_password(
+    clients: &KratosClients,
+    id: &str,
+) -> Result<Option<PasswordRemoved>> {
+    if !has_password(clients, id).await? {
+        return Ok(None);
     }
     admin_revoke_identity_sessions(clients, id).await?;
     let req = clients.kratos_admin.request(
@@ -870,16 +903,24 @@ pub async fn admin_remove_password(clients: &KratosClients, id: &str) -> Result<
     );
     match send(req).await {
         Ok(_) => {}
-        Err(e) if e.is_not_found() => return Ok(false),
+        Err(e) if e.is_not_found() => return Ok(None),
         Err(CallError::Status(StatusCode::BAD_REQUEST, _)) => anyhow::bail!(
             "kratos admin delete_identity_credentials (password) refused: {LAST_FIRST_FACTOR}"
         ),
-        Err(e) => anyhow::bail!("kratos admin delete_identity_credentials (password) failed: {e}"),
+        Err(e) => {
+            if !matches!(has_password(clients, id).await, Ok(false)) {
+                anyhow::bail!("kratos admin delete_identity_credentials (password) failed: {e}");
+            }
+            tracing::warn!(error = %e, id, "password delete failed, but the password is gone; continuing");
+        }
     }
-    admin_revoke_identity_sessions(clients, id)
-        .await
-        .context("removed [password]")?;
-    Ok(true)
+    let revoked = admin_revoke_identity_sessions(clients, id).await;
+    if let Err(e) = &revoked {
+        tracing::error!(error = %e, id, "password removed, but the sessions were not revoked again");
+    }
+    Ok(Some(PasswordRemoved {
+        sessions_revoked: revoked.is_ok(),
+    }))
 }
 
 /// List the ids of every identity schema registered with Kratos. The admin

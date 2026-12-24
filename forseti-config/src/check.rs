@@ -10,7 +10,10 @@ use forseti_common::{WEBHOOK_TOKEN_MIN_LEN, looks_like_production};
 use super::catalog;
 use super::init::is_dev_smtp;
 use super::io::fingerprint;
-use super::yamlutil::{dig, dig_bool, dig_str, is_placeholder, load_yaml, secret_entries};
+use super::redact::{is_secret, redact_uri};
+use super::yamlutil::{
+    dig, dig_bool, dig_str, is_placeholder, load_yaml, parse_toml, secret_entries,
+};
 
 pub(crate) const DEFAULT_KRATOS: &str = "infra/kratos/kratos.yml";
 pub(crate) const DEFAULT_HYDRA: &str = "infra/hydra/hydra.yml";
@@ -48,12 +51,20 @@ pub(crate) struct Finding {
     pub(crate) impact: String,
 }
 
+fn shown(current: String) -> String {
+    if current.contains("://") {
+        redact_uri(&current)
+    } else {
+        current
+    }
+}
+
 impl Finding {
     pub(crate) fn ok(key: &str, current: impl Into<String>) -> Self {
         Finding {
             severity: Severity::Ok,
             key: key.to_string(),
-            current: current.into(),
+            current: shown(current.into()),
             recommended: String::new(),
             impact: String::new(),
         }
@@ -68,7 +79,7 @@ impl Finding {
         Finding {
             severity: Severity::Warn,
             key: key.to_string(),
-            current: current.into(),
+            current: shown(current.into()),
             recommended: recommended.to_string(),
             impact: impact.to_string(),
         }
@@ -83,7 +94,7 @@ impl Finding {
         Finding {
             severity: Severity::Fail,
             key: key.to_string(),
-            current: current.into(),
+            current: shown(current.into()),
             recommended: recommended.to_string(),
             impact: impact.to_string(),
         }
@@ -99,20 +110,44 @@ impl Finding {
 /// on the AAL2 step-up methods would strand a user mid-step-up.
 const LOGIN_PRIMARY_METHODS: &[&str] = &["password", "passkey"];
 
-/// True when the login flow runs `hook` for `method`, either from the
-/// method's own `after` hooks or the flow-wide `after.hooks` list.
-fn login_after_has_hook(root: &Value, method: &str, hook: &str) -> bool {
-    let has = |path: &[&str]| {
+/// True for a `web_hook` config that posts to Forseti's audit receiver.
+pub(crate) fn is_audit_hook(config: &Value) -> bool {
+    audit_hook_url(config).is_some()
+}
+
+fn audit_hook_url(config: &Value) -> Option<url::Url> {
+    let url = url::Url::parse(dig_str(config, &["url"])?).ok()?;
+    url.path()
+        .ends_with("/internal/audit/kratos")
+        .then_some(url)
+}
+
+/// Kratos runs the flow-wide list only when the method has no hooks of its own.
+pub(crate) fn effective_after_hooks<'a>(root: &'a Value, flow: &str, method: &str) -> &'a [Value] {
+    let list = |path: &[&str]| {
         dig(root, path)
             .and_then(Value::as_array)
-            .is_some_and(|hooks| {
-                hooks
-                    .iter()
-                    .any(|h| h.get("hook").and_then(Value::as_str) == Some(hook))
-            })
+            .filter(|hooks| !hooks.is_empty())
     };
-    has(&["selfservice", "flows", "login", "after", method, "hooks"])
-        || has(&["selfservice", "flows", "login", "after", "hooks"])
+    list(&["selfservice", "flows", flow, "after", method, "hooks"])
+        .or_else(|| list(&["selfservice", "flows", flow, "after", "hooks"]))
+        .map_or(&[], Vec::as_slice)
+}
+
+fn has_hook(hooks: &[Value], name: &str) -> bool {
+    hooks.iter().any(|h| dig_str(h, &["hook"]) == Some(name))
+}
+
+fn has_audit_hook(hooks: &[Value], action: &str) -> bool {
+    hooks
+        .iter()
+        .filter(|h| dig_str(h, &["hook"]) == Some("web_hook"))
+        .filter_map(|h| audit_hook_url(h.get("config")?))
+        .any(|url| url.query_pairs().any(|(k, v)| k == "action" && v == action))
+}
+
+fn login_after_has_hook(root: &Value, method: &str, hook: &str) -> bool {
+    has_hook(effective_after_hooks(root, "login", method), hook)
 }
 
 pub(crate) fn check_kratos(root: &Value) -> Vec<Finding> {
@@ -233,6 +268,7 @@ pub(crate) fn check_kratos(root: &Value) -> Vec<Finding> {
     }
 
     findings.extend(check_recovery_hooks(root));
+    findings.extend(check_password_change_hooks(root));
     findings.extend(check_secret_lists(root, false));
     findings.extend(check_flow_hooks(root));
     findings.extend(check_hook_tokens(root));
@@ -360,7 +396,7 @@ pub(crate) fn check_hydra(root: &Value) -> Vec<Finding> {
         None => {}
         Some(salt) if is_placeholder(salt) => findings.push(Finding::fail(
             PAIRWISE_SALT,
-            salt,
+            "<placeholder>",
             "a random secret (`forseti-config rotate pairwise-salt`)",
             "placeholder pairwise salt; pairwise subjects are reversible by anyone who knows it.",
         )),
@@ -397,7 +433,7 @@ const OIDC_PROVIDER_FIELDS: &[&str] = &[
 /// checked generically (e.g. issuer_url).
 pub(crate) fn placeholder_findings(root: &Value, already: &[Finding]) -> Vec<Finding> {
     let mut out = Vec::new();
-    walk_placeholders(root, &mut String::new(), &mut |path, value| {
+    walk_yaml(root, &mut String::new(), &mut |path, value| {
         // Skip only OIDC provider fields that check_oidc_providers handles.
         if path.starts_with(&format!("{OIDC_PROVIDERS_PATH}["))
             && let Some(last_field) = path.rsplit('.').next()
@@ -413,7 +449,11 @@ pub(crate) fn placeholder_findings(root: &Value, already: &[Finding]) -> Vec<Fin
         if (is_changeme || is_dev_token) && !covered {
             out.push(Finding::fail(
                 path,
-                value,
+                if is_secret(path, value) {
+                    "<placeholder>"
+                } else {
+                    value
+                },
                 "a real value",
                 "unfilled placeholder left by `forseti-config init` — supply a real value.",
             ));
@@ -422,9 +462,11 @@ pub(crate) fn placeholder_findings(root: &Value, already: &[Finding]) -> Vec<Fin
     out
 }
 
-fn walk_placeholders(value: &Value, path: &mut String, emit: &mut impl FnMut(&str, &str)) {
+/// Walk every string and number in a YAML document, building dotted paths.
+pub(crate) fn walk_yaml(value: &Value, path: &mut String, emit: &mut impl FnMut(&str, &str)) {
     match value {
         Value::String(s) => emit(path, s),
+        Value::Number(n) => emit(path, &n.to_string()),
         Value::Object(map) => {
             for (k, v) in map {
                 let base = path.len();
@@ -432,7 +474,7 @@ fn walk_placeholders(value: &Value, path: &mut String, emit: &mut impl FnMut(&st
                     path.push('.');
                 }
                 path.push_str(k);
-                walk_placeholders(v, path, emit);
+                walk_yaml(v, path, emit);
                 path.truncate(base);
             }
         }
@@ -441,7 +483,7 @@ fn walk_placeholders(value: &Value, path: &mut String, emit: &mut impl FnMut(&st
                 let base = path.len();
                 use std::fmt::Write as _;
                 let _ = write!(path, "[{i}]");
-                walk_placeholders(v, path, emit);
+                walk_yaml(v, path, emit);
                 path.truncate(base);
             }
         }
@@ -479,7 +521,7 @@ impl SecretRule {
 /// WARN rather than FAIL); Hydra ships `secrets.system`
 /// (>=16). Every entry is checked, not just the first, since a stale or
 /// short entry anywhere in the rotation list is still a live weakness. A
-/// list longer than 3 gets a WARN nudging the operator to prune it.
+/// Kratos list longer than 3 gets a WARN nudging the operator to prune it.
 pub(crate) fn check_secret_lists(root: &Value, hydra: bool) -> Vec<Finding> {
     let mut findings = Vec::new();
     if hydra {
@@ -577,7 +619,8 @@ fn check_secret_list(
         }
     }
 
-    if entries.len() > 3 {
+    // Hydra never re-encrypts what it stored, so its old system secrets have to stay.
+    if entries.len() > 3 && base_key != "secrets.system" {
         findings.push(Finding::warn(
             &format!("{base_key}.count"),
             format!("<{} entries>", entries.len()),
@@ -647,7 +690,10 @@ pub(crate) fn check_oidc_providers(root: &Value, config_dir: &Path) -> Vec<Findi
                 Some(v) if !is_placeholder(v) => findings.push(Finding::ok(&key, "<set>")),
                 other => findings.push(Finding::fail(
                     &key,
-                    other.unwrap_or("<unset>"),
+                    match other {
+                        Some(v) if is_secret(&key, v) => "<placeholder>",
+                        other => other.unwrap_or("<unset>"),
+                    },
                     "a real value from the provider's OAuth app",
                     &format!(
                         "provider `{id}` has no usable `{field}` — sign-in with {id} will fail at the OAuth handshake."
@@ -664,15 +710,13 @@ pub(crate) fn check_oidc_providers(root: &Value, config_dir: &Path) -> Vec<Findi
                 }
                 Some(pem) if !is_placeholder(pem) => findings.push(Finding::fail(
                     &key,
-                    // A path to the .p8 rather than its contents is the likely
-                    // mistake, and is short enough to echo back usefully.
-                    if pem.len() > 64 { "<malformed>" } else { pem },
+                    "<malformed>",
                     "the unmodified contents of Apple's .p8 (a PKCS#8 PEM)",
                     "this isn't a PKCS#8 PEM, so Kratos can't sign Apple's client-secret JWT — every Apple sign-in fails at the token exchange.",
                 )),
                 other => findings.push(Finding::fail(
                     &key,
-                    other.unwrap_or("<unset>"),
+                    other.map_or("<unset>", |_| "<placeholder>"),
                     "the unmodified contents of Apple's .p8 (a PKCS#8 PEM)",
                     &format!(
                         "provider `{id}` has no usable `apple_private_key` — Kratos can't mint Apple's client secret, so sign-in fails at the token exchange."
@@ -793,7 +837,7 @@ fn check_mapper_url(provider: &Value, id: &str, base: &str, config_dir: &Path) -
 }
 
 // ---------------------------------------------------------------------------
-// Recovery and post-oidc-login hooks.
+// Recovery, password change and OIDC hooks.
 // ---------------------------------------------------------------------------
 
 /// Kratos runs `recovery.after` hooks for the admin recovery link the SAML
@@ -818,42 +862,63 @@ pub(crate) fn check_recovery_hooks(root: &Value) -> Vec<Finding> {
             key,
             "present",
             "<absent>",
-            "Kratos also runs this hook for the SAML bridge's recovery link, so every SAML sign-in ends the user's other sessions; the password.changed audit webhook, when configured, revokes them once the new password is set.",
+            "Kratos also runs this hook for the SAML bridge's recovery link, so every SAML sign-in ends the user's other sessions; the same hook under `settings.after.password` or the password.changed audit webhook revokes them once the new password is set.",
         )]
     } else {
         Vec::new()
     }
 }
 
-/// When `oidc` is enabled, both `login` and `registration` need an
-/// `after.oidc` hook (at minimum `session`) or a successful upstream
-/// sign-in never establishes a Kratos session.
+pub(crate) fn check_password_change_hooks(root: &Value) -> Vec<Finding> {
+    // Kratos enables the password method when the key is absent.
+    if dig_bool(root, &["selfservice", "methods", "password", "enabled"]) == Some(false) {
+        return Vec::new();
+    }
+    let key = "selfservice.flows.settings.after.password.hooks";
+    let hooks = effective_after_hooks(root, "settings", "password");
+    if has_hook(hooks, "revoke_active_sessions") || has_audit_hook(hooks, "password.changed") {
+        vec![Finding::ok(key, "<ends other sessions>")]
+    } else {
+        vec![Finding::warn(
+            key,
+            "<no hook ends other sessions>",
+            "`revoke_active_sessions` or a `password.changed` audit web_hook",
+            "a password change leaves the user's other sessions signed in, including those of whoever knew the old password. A method's own list replaces the flow-wide one, so repeat the flow-wide hooks there.",
+        )]
+    }
+}
+
 pub(crate) fn check_flow_hooks(root: &Value) -> Vec<Finding> {
-    let mut findings = Vec::new();
     if dig_bool(root, &["selfservice", "methods", "oidc", "enabled"]) != Some(true) {
-        return findings;
+        return Vec::new();
     }
 
-    for flow in ["login", "registration"] {
-        let key = format!("selfservice.flows.{flow}.after.oidc.hooks");
-        let has_hooks = dig(
-            root,
-            &["selfservice", "flows", flow, "after", "oidc", "hooks"],
-        )
-        .and_then(Value::as_array)
-        .is_some_and(|seq| !seq.is_empty());
-        if has_hooks {
-            findings.push(Finding::ok(&key, "<configured>"));
-        } else {
-            findings.push(Finding::fail(
-                &key,
-                "<unset>",
-                "at least one hook (e.g. `session`)",
-                &format!(
-                    "oidc is enabled but the {flow} flow has no `after.oidc` hooks — a successful upstream sign-in won't establish (or complete) a Kratos session."
-                ),
-            ));
-        }
+    let mut findings = Vec::new();
+    let key = "selfservice.flows.registration.after.oidc.hooks";
+    if has_hook(
+        effective_after_hooks(root, "registration", "oidc"),
+        "session",
+    ) {
+        findings.push(Finding::ok(key, "<configured>"));
+    } else if dig_bool(root, &["selfservice", "flows", "registration", "enabled"]) != Some(false) {
+        findings.push(Finding::warn(
+            key,
+            "<no `session` hook>",
+            "a `session` hook",
+            "a user who signs up through an upstream provider gets no session and has to sign in again. A method's own list replaces the flow-wide one, so repeat the flow-wide hooks there.",
+        ));
+    }
+
+    let key = "selfservice.flows.login.after.oidc.hooks";
+    if has_audit_hook(effective_after_hooks(root, "login", "oidc"), "auth.login") {
+        findings.push(Finding::ok(key, "<configured>"));
+    } else {
+        findings.push(Finding::warn(
+            key,
+            "<no `auth.login` audit web_hook>",
+            "a web_hook to Forseti's /internal/audit/kratos?action=auth.login",
+            "sign-ins through an upstream provider don't reach Forseti's audit log. A method's own list replaces the flow-wide one, so repeat the flow-wide hooks there.",
+        ));
     }
 
     findings
@@ -863,32 +928,47 @@ pub(crate) fn check_flow_hooks(root: &Value) -> Vec<Finding> {
 // web_hook auth tokens.
 // ---------------------------------------------------------------------------
 
-/// Every `web_hook`'s `api_key` / `Authorization` bearer value, paired with
-/// its dotted/bracketed path, in document order. Path strings match
-/// `walk_placeholders`'s convention exactly so a FAIL emitted here suppresses
-/// the generic placeholder scan's duplicate at the same scalar.
-fn collect_hook_tokens(root: &Value) -> Vec<(String, String)> {
+pub(crate) struct HookToken<'a> {
+    pub path: String,
+    pub token: &'a str,
+    config: &'a Value,
+}
+
+/// Every hook config that sends an `Authorization` value, through `api_key`
+/// auth or `headers`, in document order. Path strings match `walk_yaml`'s
+/// convention exactly so a FAIL emitted here suppresses the generic
+/// placeholder scan's duplicate at the same scalar.
+pub(crate) fn collect_hook_tokens(root: &Value) -> Vec<HookToken<'_>> {
     let mut out = Vec::new();
     let mut path = String::new();
     walk_hook_tokens(root, &mut path, &mut out);
     out
 }
 
-fn walk_hook_tokens(value: &Value, path: &mut String, out: &mut Vec<(String, String)>) {
+fn walk_hook_tokens<'a>(value: &'a Value, path: &mut String, out: &mut Vec<HookToken<'a>>) {
     match value {
         Value::Object(map) => {
+            let mut found = Vec::new();
             if dig_str(value, &["auth", "type"]) == Some("api_key")
                 && dig_str(value, &["auth", "config", "name"]) == Some("Authorization")
                 && let Some(v) = dig_str(value, &["auth", "config", "value"])
             {
-                let base = path.len();
-                if !path.is_empty() {
-                    path.push('.');
-                }
-                path.push_str("auth.config.value");
-                out.push((path.clone(), v.to_string()));
-                path.truncate(base);
+                found.push(("auth.config.value".to_string(), v));
             }
+            let headers = value.get("headers").and_then(Value::as_object);
+            for (name, v) in headers.into_iter().flatten() {
+                if name.eq_ignore_ascii_case("authorization")
+                    && let Some(v) = v.as_str()
+                {
+                    found.push((format!("headers.{name}"), v));
+                }
+            }
+            let dot = if path.is_empty() { "" } else { "." };
+            out.extend(found.into_iter().map(|(key, v)| HookToken {
+                path: format!("{path}{dot}{key}"),
+                token: v.strip_prefix("Bearer ").unwrap_or(v),
+                config: value,
+            }));
             for (k, v) in map {
                 let base = path.len();
                 if !path.is_empty() {
@@ -912,17 +992,13 @@ fn walk_hook_tokens(value: &Value, path: &mut String, out: &mut Vec<(String, Str
     }
 }
 
-fn strip_bearer(v: &str) -> String {
-    v.strip_prefix("Bearer ").unwrap_or(v).to_string()
-}
-
-/// The first `web_hook`'s `api_key`/`Authorization` bearer value in document
-/// order, with the `Bearer ` scheme prefix stripped.
+/// The first audit hook's bearer token in document order, with the `Bearer `
+/// scheme prefix stripped.
 pub(crate) fn extract_hook_token(root: &Value) -> Option<String> {
     collect_hook_tokens(root)
         .into_iter()
-        .next()
-        .map(|(_, v)| strip_bearer(&v))
+        .find(|hook| is_audit_hook(hook.config))
+        .map(|hook| hook.token.to_string())
 }
 
 /// FAILs every `web_hook` whose bearer token is still the public
@@ -930,11 +1006,10 @@ pub(crate) fn extract_hook_token(root: &Value) -> Option<String> {
 pub(crate) fn check_hook_tokens(root: &Value) -> Vec<Finding> {
     collect_hook_tokens(root)
         .into_iter()
-        .filter_map(|(path, raw)| {
-            let token = strip_bearer(&raw);
-            PLACEHOLDER_TOKENS.contains(&token.as_str()).then(|| {
+        .filter_map(|hook| {
+            PLACEHOLDER_TOKENS.contains(&hook.token).then(|| {
                 Finding::fail(
-                    &path,
+                    &hook.path,
                     "<dev-playground-token-change-me>",
                     "a real per-deployment secret",
                     "this hook still carries the public dev-playground bearer token from the repo; anyone can forge audit webhook calls to Forseti's /internal/audit/kratos receiver.",
@@ -972,15 +1047,14 @@ pub(crate) fn webhook_token_entries(doc: &DocumentMut) -> Vec<String> {
 pub(crate) fn load_forseti_toml(path: &Path) -> anyhow::Result<DocumentMut> {
     let display = path.display();
     let text = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("{display}: {e}"))?;
-    text.parse::<DocumentMut>()
-        .map_err(|e| anyhow::anyhow!("{display}: invalid TOML: {e}"))
+    parse_toml(&text).map_err(|e| anyhow::anyhow!("{display}: {e}"))
 }
 
-/// Cross-checks kratos.yml's `web_hook` bearer token against `config.toml`'s
+/// Cross-checks kratos.yml's audit `web_hook` bearer token against `config.toml`'s
 /// `[audit].webhook_token` accept list. FAILs on a mismatch (the receiver
 /// will 401 every Kratos event), WARNs when the accept list has more than
 /// one entry (a rotation left mid-flight). No findings when kratos.yml has
-/// no `web_hook` to compare against — nothing to cross-check.
+/// no audit `web_hook` to compare against — nothing to cross-check.
 pub(crate) fn check_forseti_crosslink(kratos: &Value, doc: &DocumentMut) -> Vec<Finding> {
     let mut findings = Vec::new();
     let entries = webhook_token_entries(doc);
@@ -1138,8 +1212,12 @@ pub(crate) fn check_forseti_cimd_private_targets(doc: &DocumentMut) -> Vec<Findi
     )]
 }
 
-/// Walk every scalar in a TOML document, building dotted paths.
-fn walk_toml(item: &toml_edit::Item, path: &mut String, emit: &mut impl FnMut(&str, &str)) {
+/// Walk every string and integer in a TOML document, building dotted paths.
+pub(crate) fn walk_toml(
+    item: &toml_edit::Item,
+    path: &mut String,
+    emit: &mut impl FnMut(&str, &str),
+) {
     match item {
         toml_edit::Item::Value(v) => walk_toml_value(v, path, emit),
         toml_edit::Item::Table(t) => {
@@ -1174,6 +1252,7 @@ fn walk_toml(item: &toml_edit::Item, path: &mut String, emit: &mut impl FnMut(&s
 fn walk_toml_value(value: &toml_edit::Value, path: &mut String, emit: &mut impl FnMut(&str, &str)) {
     match value {
         toml_edit::Value::String(s) => emit(path, s.value()),
+        toml_edit::Value::Integer(i) => emit(path, &i.value().to_string()),
         toml_edit::Value::Array(a) => {
             for (i, v) in a.iter().enumerate() {
                 let len = path.len();
@@ -1195,16 +1274,6 @@ fn walk_toml_value(value: &toml_edit::Value, path: &mut String, emit: &mut impl 
         }
         _ => {}
     }
-}
-
-/// Strip any `user:pass@` userinfo so credentials never hit stdout/CI logs.
-pub(crate) fn redact_uri(uri: &str) -> String {
-    if let Some((scheme, rest)) = uri.split_once("://")
-        && let Some((_userinfo, host)) = rest.split_once('@')
-    {
-        return format!("{scheme}://***@{host}");
-    }
-    uri.to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -1331,6 +1400,7 @@ fn run_check(
 ) -> std::io::Result<i32> {
     let mut total_warn = 0usize;
     let mut total_fail = 0usize;
+    let no_files = forseti_toml.is_none() && kratos.is_err() && hydra.is_err();
 
     let forseti_doc = match forseti_toml {
         Some(p) => {
@@ -1399,6 +1469,15 @@ fn run_check(
             }
         }
         writeln!(out)?;
+    }
+
+    if no_files {
+        writeln!(
+            out,
+            "No config file found, nothing was checked. For Forseti's own config.toml pass \
+             --forseti-config <path> or set $FORSETI_CONFIG_PATH."
+        )?;
+        return Ok(2);
     }
 
     writeln!(out, "Summary: {total_fail} FAIL, {total_warn} WARN")?;
@@ -1632,6 +1711,75 @@ selfservice:
         let findings = check_kratos(&v);
         assert_eq!(severity_of(&findings, PW_HOOK_KEY), Some(Severity::Ok));
         assert_eq!(severity_of(&findings, PK_HOOK_KEY), Some(Severity::Ok));
+    }
+
+    #[test]
+    fn flow_wide_require_verified_address_next_to_a_method_hook_is_fail() {
+        let v = parse(
+            r#"
+selfservice:
+  flows:
+    login:
+      after:
+        hooks:
+          - hook: require_verified_address
+        password:
+          hooks:
+            - hook: web_hook
+              config:
+                url: http://forseti:8081/internal/audit/kratos?action=auth.login
+        passkey:
+          hooks: []
+"#,
+        );
+        let findings = check_kratos(&v);
+        assert_eq!(severity_of(&findings, PW_HOOK_KEY), Some(Severity::Fail));
+        assert_eq!(severity_of(&findings, PK_HOOK_KEY), Some(Severity::Ok));
+    }
+
+    const PW_CHANGE_HOOK_KEY: &str = "selfservice.flows.settings.after.password.hooks";
+
+    #[test]
+    fn a_password_change_that_ends_no_sessions_is_warn() {
+        for (after, expected) in [
+            ("{}", Severity::Warn),
+            (
+                "{password: {hooks: [{hook: revoke_active_sessions}]}}",
+                Severity::Ok,
+            ),
+            (
+                "{password: {hooks: [{hook: web_hook, config: {url: 'http://forseti:8081/internal/audit/kratos?action=password.changed'}}]}}",
+                Severity::Ok,
+            ),
+            (
+                "{hooks: [{hook: web_hook, config: {url: 'http://forseti:8081/internal/audit/kratos?action=password.changed'}}]}",
+                Severity::Ok,
+            ),
+            (
+                "{password: {hooks: [{hook: web_hook, config: {url: 'http://forseti:8081/internal/audit/kratos?action=profile.updated'}}]}}",
+                Severity::Warn,
+            ),
+            (
+                "{password: {hooks: [{hook: web_hook, config: {url: 'https://crm.example.com/hook?action=password.changed'}}]}}",
+                Severity::Warn,
+            ),
+        ] {
+            let v = parse(&format!(
+                "selfservice:\n  flows:\n    settings:\n      after: {after}\n"
+            ));
+            let findings = check_kratos(&v);
+            assert_eq!(
+                severity_of(&findings, PW_CHANGE_HOOK_KEY),
+                Some(expected),
+                "{after}"
+            );
+        }
+    }
+
+    #[test]
+    fn password_change_hooks_are_not_checked_when_passwords_are_off() {
+        let v = parse("selfservice:\n  methods:\n    password:\n      enabled: false\n");
+        assert_eq!(severity_of(&check_kratos(&v), PW_CHANGE_HOOK_KEY), None);
     }
 
     #[test]
@@ -2140,6 +2288,10 @@ selfservice:
   flows:
     settings:
       required_aal: highest_available
+      after:
+        password:
+          hooks:
+            - hook: revoke_active_sessions
     recovery:
       enabled: true
     login:
@@ -2478,6 +2630,17 @@ secrets:
     }
 
     #[test]
+    fn check_without_any_config_file_exits_2() {
+        let (code, out) = run_check_captured(
+            absent("Kratos", "--kratos", ENV_KRATOS),
+            absent("Hydra", "--hydra", ENV_HYDRA),
+            None,
+        );
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains("nothing was checked"), "{out}");
+    }
+
+    #[test]
     fn status_without_ory_files_names_both_axes_as_not_in_use() {
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -2574,22 +2737,56 @@ secrets:
     }
 
     #[test]
-    fn more_than_three_secret_entries_warns() {
-        let v = parse(
-            r#"
-secrets:
-  system:
-    - aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-    - bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-    - cccccccccccccccccccccccccccccccc
-    - dddddddddddddddddddddddddddddddd
-"#,
-        );
-        let findings = check_secret_lists(&v, true);
+    fn a_long_list_warns_for_kratos_but_not_for_hydra() {
+        let list = "[aaaaaaaaaaaaaaaaaaaa, bbbbbbbbbbbbbbbbbbbb, cccccccccccccccccccc, dddddddddddddddddddd]";
+        let findings = check_secret_lists(&parse(&format!("secrets:\n  cookie: {list}\n")), false);
         assert_eq!(
-            severity_of(&findings, "secrets.system.count"),
+            severity_of(&findings, "secrets.cookie.count"),
             Some(Severity::Warn)
         );
+
+        let findings = check_secret_lists(&parse(&format!("secrets:\n  system: {list}\n")), true);
+        assert!(
+            findings.iter().all(|f| f.severity == Severity::Ok),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn findings_carry_no_secret_values() {
+        let kratos = parse(
+            r#"
+dsn: postgres://kratos:pl4nted-dsn@CHANGEME_HOST/kratos
+selfservice:
+  methods:
+    oidc:
+      enabled: true
+      config:
+        providers:
+          - id: github
+            provider: github
+            client_id: cid
+            client_secret: pl4nted-changeme
+          - id: apple
+            provider: apple
+            client_id: cid
+            apple_team_id: ABCDE12345
+            apple_private_key_id: XYZ9876543
+            apple_private_key: MIGTpl4ntedMBMGByqGSM49AgEGCCqGSM49AwEHBHkwdwIBAQQgVery
+courier:
+  smtp:
+    connection_uri: smtps://mailer:p@pl4nted-smtp@smtp.example.com:465
+"#,
+        );
+        let mut findings = check_kratos(&kratos);
+        findings.extend(check_oidc_providers(&kratos, Path::new("/nonexistent")));
+        findings.extend(check_hydra(&parse(
+            "oidc:\n  subject_identifiers:\n    pairwise:\n      salt: pl4nted-todo-salt\n",
+        )));
+        assert_eq!(severity_of(&findings, "dsn"), Some(Severity::Fail));
+        for f in &findings {
+            assert!(!f.current.contains("pl4nted"), "{f:?}");
+        }
     }
 
     // -----------------------------------------------------------------
@@ -3017,57 +3214,49 @@ selfservice:
     // check_flow_hooks.
     // -----------------------------------------------------------------
 
+    const OIDC_LOGIN_KEY: &str = "selfservice.flows.login.after.oidc.hooks";
+    const OIDC_REGISTRATION_KEY: &str = "selfservice.flows.registration.after.oidc.hooks";
+
+    fn oidc_flow_findings(login_after: &str, registration_after: &str) -> Vec<Finding> {
+        check_flow_hooks(&parse(&format!(
+            "selfservice:\n  methods:\n    oidc:\n      enabled: true\n  flows:\n    login:\n      after: {login_after}\n    registration:\n      after: {registration_after}\n"
+        )))
+    }
+
     #[test]
-    fn enabled_oidc_without_after_hooks_fails() {
-        let v = parse(
-            r#"
-selfservice:
-  methods:
-    oidc:
-      enabled: true
-  flows:
-    login:
-      after: {}
-    registration:
-      after: {}
-"#,
-        );
-        let findings = check_flow_hooks(&v);
+    fn enabled_oidc_without_after_hooks_warns() {
+        let findings = oidc_flow_findings("{}", "{}");
+        assert_eq!(severity_of(&findings, OIDC_LOGIN_KEY), Some(Severity::Warn));
         assert_eq!(
-            severity_of(&findings, "selfservice.flows.login.after.oidc.hooks"),
-            Some(Severity::Fail)
+            severity_of(&findings, OIDC_REGISTRATION_KEY),
+            Some(Severity::Warn)
         );
-        assert_eq!(
-            severity_of(&findings, "selfservice.flows.registration.after.oidc.hooks"),
-            Some(Severity::Fail)
+        let login = findings.iter().find(|f| f.key == OIDC_LOGIN_KEY).unwrap();
+        assert!(
+            !login.recommended.contains("`session`"),
+            "Kratos refuses `session` on login: {}",
+            login.recommended
         );
     }
 
     #[test]
-    fn enabled_oidc_with_after_hooks_is_ok() {
-        let v = parse(
-            r#"
-selfservice:
-  methods:
-    oidc:
-      enabled: true
-  flows:
-    login:
-      after:
-        oidc:
-          hooks:
-            - hook: session
-    registration:
-      after:
-        oidc:
-          hooks:
-            - hook: session
-"#,
+    fn enabled_oidc_needs_session_on_registration_and_the_audit_hook_on_login() {
+        let findings = oidc_flow_findings(
+            "{oidc: {hooks: [{hook: web_hook, config: {url: 'http://forseti:8081/internal/audit/kratos?action=auth.login'}}]}}",
+            "{oidc: {hooks: [{hook: session}]}}",
         );
-        let findings = check_flow_hooks(&v);
-        assert_eq!(
-            severity_of(&findings, "selfservice.flows.login.after.oidc.hooks"),
-            Some(Severity::Ok)
+        assert!(
+            findings.iter().all(|f| f.severity == Severity::Ok),
+            "{findings:?}"
+        );
+
+        let findings = oidc_flow_findings(
+            "{oidc: {hooks: [{hook: web_hook, config: {url: 'http://forseti:8081/internal/audit/kratos?action=login.oidc'}}]}}",
+            "{oidc: {hooks: [{hook: show_verification_ui}]}}",
+        );
+        assert!(
+            findings.iter().all(|f| f.severity == Severity::Warn),
+            "{findings:?}"
         );
     }
 
@@ -3130,6 +3319,27 @@ selfservice:
     #[test]
     fn extract_hook_token_strips_bearer_prefix() {
         let v = parse(HOOK_FIXTURE);
+        assert_eq!(
+            extract_hook_token(&v).as_deref(),
+            Some("dev-playground-token-change-me")
+        );
+    }
+
+    #[test]
+    fn extract_hook_token_skips_hooks_that_post_elsewhere() {
+        let v = parse(&format!(
+            r#"
+a_crm:
+  hook: web_hook
+  config:
+    url: https://crm.example.com/hook?next=/internal/audit/kratos
+    auth:
+      type: api_key
+      config:
+        name: Authorization
+        value: Bearer crm-token
+{HOOK_FIXTURE}"#
+        ));
         assert_eq!(
             extract_hook_token(&v).as_deref(),
             Some("dev-playground-token-change-me")
@@ -3251,5 +3461,22 @@ selfservice:
     fn load_forseti_toml_errors_on_missing_file() {
         let err = load_forseti_toml(Path::new("/does/not/exist/config.toml")).unwrap_err();
         assert!(err.to_string().contains("does/not/exist"));
+    }
+
+    #[test]
+    fn a_missing_session_hook_is_ignored_when_registration_is_off() {
+        let yaml = |enabled: bool| {
+            parse(&format!(
+                "selfservice:\n  methods:\n    oidc:\n      enabled: true\n  flows:\n    registration:\n      enabled: {enabled}\n"
+            ))
+        };
+        assert_eq!(
+            severity_of(&check_flow_hooks(&yaml(true)), OIDC_REGISTRATION_KEY),
+            Some(Severity::Warn)
+        );
+        assert_eq!(
+            severity_of(&check_flow_hooks(&yaml(false)), OIDC_REGISTRATION_KEY),
+            None
+        );
     }
 }

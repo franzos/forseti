@@ -23,7 +23,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use serde::Deserialize;
 
-use super::delete::{DeleteActor, DeleteReason, DeleteRequest, delete_identity_detached};
+use super::delete::{DeleteActor, DeleteEnv, DeleteReason, DeleteRequest, delete_identity};
 use crate::audit_metadata;
 use crate::backend::IdentityBackend;
 use crate::backend::identity::Identity;
@@ -31,7 +31,7 @@ use crate::config::{ClaimEmailConfig, ProxyConfig};
 use crate::csrf::CsrfForm;
 use crate::db::DbPool;
 use crate::extractors::Csrf;
-use crate::flash::{self, ClaimAttempt, SecretReveal};
+use crate::flash::{self, CLAIM_CODE_TTL_SECONDS, ClaimAttempt, SecretReveal};
 use crate::page_chrome::PageChrome;
 use crate::rate_limit;
 use crate::render::render;
@@ -126,7 +126,10 @@ async fn claim_post(
         .identity
         .list_identities(50, None, Some(&email))
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|e| {
+            tracing::error!(error = ?e, "claim-email: identity lookup failed; serving decoy");
+            Vec::new()
+        });
     let unverified = identities.iter().find(|i| {
         i.verifiable_addresses
             .as_ref()
@@ -158,8 +161,9 @@ async fn claim_post(
                 code: code.clone(),
                 identity_id: target.id.clone(),
             };
-            let reveal_ttl = state.cfg.flash.reveal_ttl_seconds;
-            match flash::store_secret_reveal(&state.db, reveal_ttl, reveal).await {
+            match flash::store_secret_reveal(&state.db, state.cfg.flash.reveal_ttl_seconds, reveal)
+                .await
+            {
                 Ok(t) => {
                     let cfg = state.cfg.clone();
                     let mailer = state.mailer.clone();
@@ -174,8 +178,12 @@ async fn claim_post(
                                 error = ?e,
                                 "claim-email: courier dispatch failed; consuming reveal",
                             );
-                            let _ =
-                                flash::take_secret_reveal(&db, reveal_ttl, &token_for_task).await;
+                            let _ = flash::take_secret_reveal(
+                                &db,
+                                CLAIM_CODE_TTL_SECONDS,
+                                &token_for_task,
+                            )
+                            .await;
                         }
                     });
                     tracing::info!(target_identity = %target.id, "claim-email: minted claim code");
@@ -289,9 +297,13 @@ async fn confirm_post(
     if let Some(closed) = registration_closed(&state) {
         return closed;
     }
-    let reveal_ttl = state.cfg.flash.reveal_ttl_seconds;
-    let attempt =
-        flash::claim_attempt(&state.db, reveal_ttl, &form.token, MAX_CLAIM_CODE_ATTEMPTS).await;
+    let attempt = flash::claim_attempt(
+        &state.db,
+        CLAIM_CODE_TTL_SECONDS,
+        &form.token,
+        MAX_CLAIM_CODE_ATTEMPTS,
+    )
+    .await;
     let (expected_code, target_identity) = match attempt {
         Ok(ClaimAttempt::Payload(SecretReveal::ClaimEmailCode { code, identity_id })) => {
             (code, identity_id)
@@ -327,7 +339,7 @@ async fn confirm_post(
     };
     if expected_code.is_empty() || target_identity.is_empty() {
         // Fully consume the broken row before bouncing the user.
-        let _ = flash::take_secret_reveal(&state.db, reveal_ttl, &form.token).await;
+        let _ = flash::take_secret_reveal(&state.db, CLAIM_CODE_TTL_SECONDS, &form.token).await;
         return render_claim_confirm_error(
             &state,
             &csrf.0,
@@ -362,7 +374,7 @@ async fn confirm_post(
             );
         }
         gate @ (ClaimGate::Gone | ClaimGate::Refuse) => {
-            let _ = flash::take_secret_reveal(&state.db, reveal_ttl, &form.token).await;
+            let _ = flash::take_secret_reveal(&state.db, CLAIM_CODE_TTL_SECONDS, &form.token).await;
             if matches!(gate, ClaimGate::Refuse) {
                 tracing::warn!(
                     target_identity = %target_identity,
@@ -378,7 +390,7 @@ async fn confirm_post(
             );
         }
         ClaimGate::Proceed { email } => {
-            if !take_claim(&state.db, reveal_ttl, &form.token).await {
+            if !take_claim(&state.db, &form.token).await {
                 return render_claim_confirm_error(
                     &state,
                     &csrf.0,
@@ -406,7 +418,7 @@ async fn confirm_post(
         ctx: None,
         metadata,
     };
-    if let Err(e) = delete_identity_detached(&state, req).await {
+    if let Err(e) = delete_identity(&DeleteEnv::from_state(&state), req).await {
         tracing::error!(error = ?e, "claim-email: delete identity failed");
         return render_claim_confirm_error(
             &state,
@@ -444,8 +456,8 @@ async fn confirm_post(
 }
 
 /// Consumes the claim; only the caller that removed the row may delete the identity.
-async fn take_claim(db: &DbPool, reveal_ttl_seconds: u64, token: &str) -> bool {
-    flash::take_secret_reveal(db, reveal_ttl_seconds, token)
+async fn take_claim(db: &DbPool, token: &str) -> bool {
+    flash::take_secret_reveal(db, CLAIM_CODE_TTL_SECONDS, token)
         .await
         .is_some()
 }
@@ -568,9 +580,9 @@ mod tests {
             identity_id: "id".to_string(),
         };
         let token = flash::store_secret_reveal(&db, 60, reveal).await.unwrap();
-        let (a, b) = tokio::join!(take_claim(&db, 60, &token), take_claim(&db, 60, &token));
+        let (a, b) = tokio::join!(take_claim(&db, &token), take_claim(&db, &token));
         assert!(a ^ b);
-        assert!(!take_claim(&db, 60, &token).await);
+        assert!(!take_claim(&db, &token).await);
     }
 
     #[test]
@@ -632,9 +644,12 @@ mod registration_closed_tests {
     use crate::state::AppState;
 
     async fn app(registration_enabled: bool) -> axum::Router {
+        app_on(crate::db::test_pool().await, registration_enabled)
+    }
+
+    fn app_on(db: crate::db::DbPool, registration_enabled: bool) -> axum::Router {
         let mut cfg = AppConfig::test_fixture();
         cfg.identity.registration_enabled = registration_enabled;
-        let db = crate::db::test_pool().await;
         let identity =
             crate::backend::build_identity(&cfg, &db, &crate::secrets::Secrets::single(&[7; 32]));
         let router = super::router(&cfg.proxy, &cfg.claim_email);
@@ -687,6 +702,46 @@ mod registration_closed_tests {
         for answer in answers(&app).await {
             assert_eq!(answer, (StatusCode::SEE_OTHER, Some("/login".to_string())));
         }
+    }
+
+    // On the Ory OAuth build the delete asks Hydra first.
+    #[cfg(feature = "oauth-native")]
+    #[tokio::test]
+    async fn a_mailed_code_releases_the_address_after_five_minutes() {
+        use crate::backend::IdentityBackend as _;
+        use crate::flash::{SecretReveal, store_secret_reveal, tests as reveals};
+        use crate::schema::identities;
+        use diesel::prelude::*;
+
+        let db = crate::db::test_pool().await;
+        let identity = crate::backend::IdentityImpl::for_test(&db)
+            .admin_create_identity_verified("default", "old@x.test", "A", "B")
+            .await
+            .unwrap()
+            .expect("the address is free");
+        let unverify = async {
+            Ok::<_, anyhow::Error>(crate::db_interact!(db, |c| {
+                diesel::update(identities::table)
+                    .set(identities::email_verified_at.eq(None::<String>))
+                    .execute(c)
+            })?)
+        };
+        assert_eq!(unverify.await.unwrap(), 1);
+        let reveal = SecretReveal::ClaimEmailCode {
+            code: "ABCDEFGH".into(),
+            identity_id: identity.id,
+        };
+        let token = store_secret_reveal(&db, 60, reveal).await.unwrap();
+        reveals::age(&db, &token, 5 * 60).await;
+
+        let answer = send(
+            &app_on(db, true),
+            Request::post("/claim-email/confirm"),
+            &format!("_csrf=tok&token={token}&code=ABCD-EFGH"),
+        )
+        .await;
+        let released = "/registration?prefill_email=old%40x.test";
+        assert_eq!(answer, (StatusCode::SEE_OTHER, Some(released.to_string())));
     }
 
     #[tokio::test]

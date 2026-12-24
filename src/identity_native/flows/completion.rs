@@ -34,7 +34,7 @@ impl Blocking {
     }
 
     /// The two halves of a split point share [`BLOCKING_BUDGET`].
-    fn budget(self) -> Duration {
+    pub(super) fn budget(self) -> Duration {
         match self {
             Self::All => BLOCKING_BUDGET,
             Self::Interrupting | Self::Others => BLOCKING_BUDGET / 2,
@@ -54,7 +54,7 @@ pub(super) enum Gate {
 }
 
 /// What all blocking hooks of one completion point may take, inside the router's 30 s timeout.
-const BLOCKING_BUDGET: Duration = Duration::from_secs(20);
+pub(in crate::identity_native) const BLOCKING_BUDGET: Duration = Duration::from_secs(20);
 
 /// Run the blocking `after` hooks of `kind` for `method` that `which` selects, holding no DB
 /// connection. An interrupt saves the hook's messages on `flow` and answers with its page; a
@@ -97,7 +97,10 @@ pub(super) async fn blocking(
 }
 
 /// `run`'s outcome, or `Failed` once `budget` is spent.
-async fn within(budget: Duration, run: impl Future<Output = HookOutcome>) -> HookOutcome {
+pub(super) async fn within(
+    budget: Duration,
+    run: impl Future<Output = HookOutcome>,
+) -> HookOutcome {
     tokio::time::timeout(budget, run)
         .await
         .unwrap_or_else(|_| HookOutcome::Failed(format!("hooks ran past {budget:?}")))

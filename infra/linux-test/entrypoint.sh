@@ -9,6 +9,7 @@
 #   TEST_USER    provisioned posix username to resolve
 #   TEST_UID     expected uid
 #   TEST_GID     expected gid
+#   TEAM_GID     gid of the seeded team TEST_USER is a member of
 #   TEST_HOME    expected home dir
 #   TEST_SHELL   expected login shell (must exist in the container)
 #   COLLIDE_USER second seeded posix username; appended to /etc/passwd here too
@@ -24,7 +25,7 @@ fail()  { printf 'FAIL: %s\n' "$*"; exit 1; }
 
 : "${SERVER_URL:?}" "${HOST_ID:?}" "${HOST_SECRET:?}"
 : "${TEST_USER:?}" "${TEST_UID:?}" "${TEST_GID:?}" "${TEST_HOME:?}" "${TEST_SHELL:?}"
-: "${COLLIDE_USER:?}" "${COLLIDE_UID:?}"
+: "${COLLIDE_USER:?}" "${COLLIDE_UID:?}" "${TEAM_GID:?}"
 
 # --- runtime dirs the daemon insists on (owned by forseti, not world-writable)
 step "Preparing runtime dirs"
@@ -120,13 +121,18 @@ IFS=: read -r g_name g_pw g_uid g_gid g_gecos g_home g_shell <<<"${ENT}"
 pass "getent resolved uid=${g_uid} gid=${g_gid} home=${g_home} shell=${g_shell}"
 
 #############################################################################
-# Assertion 2: id <user>
+# Assertion 2: id <user>, with the team's gid as a supplementary group
 #############################################################################
 step "Assertion 2: id ${TEST_USER}"
 ID_OUT="$(id "${TEST_USER}")" || fail "id ${TEST_USER} failed"
 echo "  ${ID_OUT}"
 echo "${ID_OUT}" | grep -q "uid=${TEST_UID}" || fail "id did not report uid=${TEST_UID}"
 pass "id resolved: ${ID_OUT}"
+GIDS="$(id -G "${TEST_USER}")" || fail "id -G ${TEST_USER} failed"
+case " ${GIDS} " in
+  *" ${TEAM_GID} "*) pass "supplementary groups hold the team gid ${TEAM_GID}: ${GIDS}" ;;
+  *) echo "--- unixd.log ---"; cat /tmp/unixd.log; fail "team gid ${TEAM_GID} missing from id -G: ${GIDS}" ;;
+esac
 
 #############################################################################
 # Assertion 3: key-based ssh via AuthorizedKeysCommand, landing in a
@@ -215,22 +221,67 @@ ssh "${SSH_OPTS[@]}" "${TEST_USER}@localhost" true 2>/tmp/ssh-control.log || {
 pass "control: ssh as ${TEST_USER} with the same key still logs in"
 
 #############################################################################
-# Assertion 5: fail-open. Stop the daemon, then:
+# Assertion 5: pam_forseti.so under the shipped control maps, daemon running.
+#   NOPASS_USER is local with a locked password, PASS_USER is local with one.
+#############################################################################
+step "Assertion 5: PAM stack with the daemon running"
+NOPASS_USER=linuxnopass
+PASS_USER=linuxpass
+PASS_SECRET=local-secret
+useradd --no-create-home --shell /bin/sh "${NOPASS_USER}"
+useradd --no-create-home --shell /bin/sh "${PASS_USER}"
+echo "${PASS_USER}:${PASS_SECRET}" | chpasswd
+nscd_invalidate
+
+# pam_run <user> <password> <operation>...: output lands in PAM_OUT.
+pam_run() {
+  local user="$1" password="$2"; shift 2
+  local rc=0
+  PAM_OUT="$(printf '%s\n' "${password}" \
+    | pamtester -I tty=pts/0 forseti-test "${user}" "$@" 2>&1)" || rc=$?
+  return "${rc}"
+}
+
+# The same for every daemon state: local accounts never depend on it.
+check_local_pam() {
+  pam_run "${NOPASS_USER}" '' acct_mgmt \
+    || fail "${NOPASS_USER} (no password) failed the account phase: ${PAM_OUT}"
+  pass "local ${NOPASS_USER} without a password passes the account phase"
+  pam_run "${PASS_USER}" "${PASS_SECRET}" authenticate acct_mgmt \
+    || fail "${PASS_USER} was refused with its password: ${PAM_OUT}"
+  pass "local ${PASS_USER} signs in with its password"
+  if pam_run "${PASS_USER}" wrong authenticate; then
+    fail "${PASS_USER} got in with a wrong password"
+  fi
+  if pam_run "${NOPASS_USER}" '' authenticate; then
+    fail "${NOPASS_USER} got in without a password"
+  fi
+  pass "a wrong or missing password is refused"
+}
+
+check_local_pam
+pam_run "${TEST_USER}" '' acct_mgmt \
+  || fail "${TEST_USER} failed the account phase with the daemon running: ${PAM_OUT}"
+pass "Forseti user ${TEST_USER} passes the account phase"
+
+#############################################################################
+# Assertion 6: daemon stopped:
 #   - local getent passwd root still works
 #   - getent passwd <user> returns empty (no hang)
 #   - ssh fails fast (no hang)
+#   - PAM: local accounts as before, the Forseti user is denied
 #############################################################################
-step "Assertion 5: fail-open with the daemon stopped"
+step "Assertion 6: daemon stopped"
 kill "${DAEMON_PID}" 2>/dev/null || true
 wait "${DAEMON_PID}" 2>/dev/null || true
 rm -f /run/forseti/unixd.sock
 nscd_invalidate
 
-# 5a: local account still resolves (NSS fell through to `files`)
+# 6a: local account still resolves (NSS fell through to `files`)
 getent passwd root | grep -q '^root:' || fail "local getent passwd root broke with daemon down"
 pass "local getent passwd root still works"
 
-# 5b: forseti user returns empty, bounded in time (must not hang)
+# 6b: forseti user returns empty, bounded in time (must not hang)
 START=$(date +%s)
 FORSETI_ENT="$(getent passwd "${TEST_USER}" || true)"
 ELAPSED=$(( $(date +%s) - START ))
@@ -238,7 +289,7 @@ ELAPSED=$(( $(date +%s) - START ))
 [ "${ELAPSED}" -le 8 ] || fail "getent passwd ${TEST_USER} hung ${ELAPSED}s with daemon down"
 pass "getent passwd ${TEST_USER} returned empty in ${ELAPSED}s (no hang)"
 
-# 5c: ssh fails fast (AuthorizedKeysCommand returns no keys → pubkey rejected)
+# 6c: ssh fails fast (AuthorizedKeysCommand returns no keys → pubkey rejected)
 START=$(date +%s)
 if ssh -i /tmp/id_key \
      -o StrictHostKeyChecking=no \
@@ -251,6 +302,19 @@ fi
 ELAPSED=$(( $(date +%s) - START ))
 [ "${ELAPSED}" -le 15 ] || fail "ssh hung ${ELAPSED}s with daemon down"
 pass "ssh failed fast in ${ELAPSED}s (no hang)"
+
+# 6d: pam_unix would say "user not known", so the message names the module that denied.
+check_local_pam
+if pam_run "${TEST_USER}" '' acct_mgmt; then
+  fail "${TEST_USER} passed the account phase with the daemon down"
+fi
+echo "  ${PAM_OUT}"
+printf '%s' "${PAM_OUT}" | grep -q 'cannot retrieve authentication info' \
+  || fail "${TEST_USER} was not denied by pam_forseti.so"
+if pam_run "${TEST_USER}" '' authenticate; then
+  fail "${TEST_USER} authenticated with the daemon down"
+fi
+pass "Forseti user ${TEST_USER} is denied"
 
 step "ALL ASSERTIONS PASSED"
 exit 0

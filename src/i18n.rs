@@ -65,6 +65,9 @@ pub(crate) fn try_lookup_args(
     LOADER.try_lookup_with_args(lang, id, args)
 }
 
+/// Kratos ids whose text is the payload: a validation reason and a schema field's title.
+const PASSTHROUGH_IDS: [u64; 2] = [4000001, 1070002];
+
 /// Translate a Kratos message by its stable numeric id, using `context` (the
 /// JSON object Kratos attaches to every message) to build Fluent variables.
 ///
@@ -72,16 +75,20 @@ pub(crate) fn try_lookup_args(
 /// `FluentValue`s (integers preferred), strings become string `FluentValue`s;
 /// nested objects and arrays are skipped.
 ///
-/// Falls back to `fallback_text` (Kratos's own English string) when the id
-/// has no entry in `kratos.ftl` OR when Fluent formatting fails (e.g. a
-/// required variable is absent from `context`). Emits a `tracing::warn` on
-/// the fallback path so runtime drift is observable.
+/// Returns `fallback_text` (Kratos's own English string) for
+/// [`PASSTHROUGH_IDS`], and falls back to it when the id has no entry in
+/// `kratos.ftl` OR when Fluent formatting fails (e.g. a required variable is
+/// absent from `context`). Emits a `tracing::warn` on the fallback path so
+/// runtime drift is observable.
 pub(crate) fn translate_ory(
     locale: &LanguageIdentifier,
     id: u64,
     context: &serde_json::Value,
     fallback_text: &str,
 ) -> String {
+    if PASSTHROUGH_IDS.contains(&id) {
+        return fallback_text.to_string();
+    }
     let mut args: HashMap<Cow<'static, str>, FluentValue<'_>> = HashMap::new();
     if let Some(obj) = context.as_object() {
         for (k, v) in obj {
@@ -177,6 +184,17 @@ mod tests {
     }
 
     #[test]
+    fn the_choose_a_credential_message_is_translated_in_every_locale() {
+        const KRATOS: &str = "Please choose a credential to authenticate yourself with.";
+        for tag in crate::locale::SUPPORTED {
+            let locale: LanguageIdentifier = tag.parse().unwrap();
+            let out = translate_ory(&locale, 1040009, &serde_json::json!({}), "fallback");
+            assert_ne!(out, "fallback", "{tag}");
+            assert_eq!(out == KRATOS, *tag == "en", "{tag}: {out}");
+        }
+    }
+
+    #[test]
     fn translate_ory_interpolation_missing_returns_fallback() {
         // kratos-1010002 requires $provider; passing empty context means the
         // Fluent formatter encounters a missing variable, which fluent-templates
@@ -235,6 +253,7 @@ mod tests {
                 serde_json::json!({ "min_length": 8, "actual_length": 3 }),
             ),
             (9000004, serde_json::json!({})),
+            (9000005, serde_json::json!({})),
         ];
         for locale_tag in ["en", "de"] {
             let locale: LanguageIdentifier = locale_tag.parse().unwrap();

@@ -33,6 +33,7 @@ kratos-1040005 = A code has been sent to the address(es) you provided. If you ha
 kratos-1040006 = Send sign up code
 kratos-1040007 = Sign up with passkey
 kratos-1040008 = Back
+kratos-1040009 = Please choose a credential to authenticate yourself with.
 
 # --- Settings (1050xxx) ---
 kratos-1050001 = Your changes have been saved!
@@ -123,3 +124,5 @@ kratos-9000002 = Signing in with the provider did not work. Please try again.
 kratos-9000003 = This sign-in method is disabled after too many failed attempts. Recover your account or ask an administrator to reset your second factor.
 # 9000004 is Forseti's own id; Kratos asks for no current password on a password change.
 kratos-9000004 = Current password
+# 9000005 is Forseti's own id; Kratos has none for a session only SAML vouches for.
+kratos-9000005 = You signed in through your organization. Sign in again with your own password, passkey or provider, or sign out and recover your account first.

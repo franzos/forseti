@@ -687,8 +687,12 @@ async fn an_interrupted_or_failed_recovery_issues_no_session_but_the_address_sta
                     "{label}"
                 );
             }
-            let audited = !audit_rows(&app.db).await.unwrap().is_empty();
-            assert_eq!(audited, !verified, "{label}: only a reset is audited");
+            let rows = audit_rows(&app.db).await.unwrap();
+            let recovered = rows.iter().any(|r| r.action == "password.recovered");
+            assert_eq!(
+                recovered, !verified,
+                "{label}: only a reset is a recovery here"
+            );
         }
     }
 }
@@ -963,7 +967,7 @@ async fn admin_actions_and_known_address_mail_fire_no_hook() {
         .unwrap();
     backend.admin_reset_second_factors(&id).await.unwrap();
     let pw = identity_with_password(&app.db, "pw@x.test", true).await;
-    assert!(backend.admin_remove_password(&pw).await.unwrap());
+    assert!(backend.admin_remove_password(&pw).await.unwrap().is_some());
     backend.admin_create_recovery_code(&id).await.unwrap();
     backend.admin_revoke_identity_sessions(&id).await.unwrap();
 

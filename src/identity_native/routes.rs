@@ -7,6 +7,7 @@ use axum::Extension;
 use axum::Router;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::middleware::from_fn;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
@@ -87,7 +88,10 @@ pub(crate) fn router(cfg: &AppConfig) -> Router<AppState> {
                 .route("/self-service/verification/browser", get(init))
                 .route("/self-service/settings/browser", get(init))
                 .route("/self-service/verification", get(link))
-                .route(LINK_PATH, get(provider_link)),
+                .route(
+                    LINK_PATH,
+                    get(provider_link).layer(from_fn(crate::web::detached)),
+                ),
             INIT_IP_RATE_PER_MINUTE,
             INIT_IP_RATE_PER_HOUR,
             "flow init",
@@ -96,7 +100,7 @@ pub(crate) fn router(cfg: &AppConfig) -> Router<AppState> {
             Router::new()
                 .route(
                     "/self-service/methods/oidc/callback/{provider}",
-                    get(callback),
+                    get(callback).layer(from_fn(crate::web::detached)),
                 )
                 .route_layer(Extension(creation)),
             INIT_IP_RATE_PER_MINUTE,
@@ -437,6 +441,7 @@ fn link_refused(
 ) -> Response {
     let body = match refusal {
         LinkRefusal::NotConfirmed => "error-boundary-provider-link-not-confirmed-body",
+        LinkRefusal::SamlOnly => "kratos-9000005",
         LinkRefusal::LinkedElsewhere => "error-boundary-provider-link-elsewhere-body",
         LinkRefusal::HasOther => "error-boundary-provider-link-has-other-body",
     };
@@ -486,18 +491,14 @@ async fn submit(
                 let _ = crate::audit::log(&state.db, event.with_ctx(&audit)).await;
             }
             match done.after {
-                Some(AfterEffect::PasswordChanged {
+                Some(AfterEffect::EndOpSessions {
                     identity_id,
-                    session_id,
+                    kept_session,
                 }) => {
-                    let (state, audit) = (state.clone(), audit.clone());
-                    crate::identity::delete::run_detached(async move {
-                        if !end_op_sessions(&state, &audit, &identity_id, Some(&session_id)).await
-                        {
-                            tracing::warn!(identity_id = %identity_id, "password changed, but the other browsers' OAuth sessions and grants were not all ended");
-                        }
-                    })
-                    .await;
+                    let kept = kept_session.as_deref();
+                    if !end_op_sessions(&state, &audit, &identity_id, kept).await {
+                        tracing::warn!(identity_id = %identity_id, "password changed or account recovered, but the OAuth sessions and grants were not all ended");
+                    }
                 }
                 Some(AfterEffect::AccountReset {
                     previous_id,
@@ -552,7 +553,9 @@ async fn delete_reset_identity(
     identity_id: String,
     email: String,
 ) {
-    use crate::identity::delete::{DeleteActor, DeleteReason, DeleteRequest};
+    use crate::identity::delete::{
+        DeleteActor, DeleteEnv, DeleteReason, DeleteRequest, delete_identity,
+    };
     let req = DeleteRequest {
         identity_id: previous_id.clone(),
         reason: DeleteReason::Reclaim,
@@ -567,7 +570,7 @@ async fn delete_reset_identity(
             "replacement_identity_id" => identity_id,
         ),
     };
-    let Err(e) = crate::identity::delete::delete_identity_detached(state, req).await else {
+    let Err(e) = delete_identity(&DeleteEnv::from_state(state), req).await else {
         return;
     };
     tracing::error!(error = %e, identity_id = %previous_id, "reset identity not deleted; left inactive for unverified-prune");
@@ -2491,8 +2494,7 @@ mod tests {
         );
         let sent = &known.writes[retired];
         assert!(
-            sent.starts_with("TRANSACTION DELETE FROM `identity_codes`")
-                && sent.contains("INSERT INTO `identity_codes`")
+            sent.starts_with("TRANSACTION INSERT INTO `identity_codes`")
                 && sent.contains("INSERT INTO `identity_mail_outbox`"),
             "{sent}"
         );
@@ -2697,6 +2699,184 @@ mod tests {
         .await;
         let amr: Vec<String> = serde_json::from_str(&amr).unwrap();
         assert_eq!(amr, ["pwd", "otp", "mfa"]);
+    }
+
+    /// What happened to the app's session before or during the recovery.
+    #[cfg(feature = "oauth-native")]
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum AppSession {
+        Live,
+        SignedOut,
+        RecoveryStoppedByHook,
+    }
+
+    #[cfg(feature = "oauth-native")]
+    #[tokio::test]
+    async fn an_apps_refresh_token_is_dead_after_a_mailed_recovery() {
+        for case in [
+            AppSession::Live,
+            AppSession::SignedOut,
+            AppSession::RecoveryStoppedByHook,
+        ] {
+            refresh_after_recovery(case).await;
+        }
+    }
+
+    #[cfg(feature = "oauth-native")]
+    async fn refresh_after_recovery(case: AppSession) {
+        use crate::backend::OAuthBackend as _;
+        use crate::identity_native::test_support::identity_with_password;
+        use crate::webhook::test_receiver::{Receiver, Reply};
+        use base64::Engine as _;
+
+        let receiver = Receiver::start(vec![Reply::status(400)]).await;
+        let mut cfg = AppConfig::test_fixture();
+        if case == AppSession::RecoveryStoppedByHook {
+            cfg.identity.hooks = vec![crate::config::HookConfig {
+                flow: FlowKind::Recovery,
+                when: crate::config::HookWhen::After,
+                methods: vec!["code".to_string()],
+                url: receiver.url("/recovery"),
+                method: "POST".into(),
+                headers: std::collections::BTreeMap::new(),
+                body: None,
+                auth: None,
+                response: crate::config::HookResponseConfig::default(),
+                can_interrupt: false,
+            }];
+        }
+        let app = app_with(cfg.clone()).await;
+        let identity = identity_with_password(&app.db, "tok@x.test", true).await;
+        let (_, signed_in, _) = app.signed_in(&identity).await;
+        let state = AppState::for_test(cfg.clone(), app.db.clone(), app.backend.clone(), SECRET);
+        state.oauth.init().await.unwrap();
+        let redirect = "https://rp.example/cb";
+        let list = |v: &[&str]| Some(v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+        state
+            .oauth
+            .create_client(crate::backend::oauth::OAuthClient {
+                client_id: Some("rp".to_string()),
+                client_secret: Some("rp-secret".to_string()),
+                redirect_uris: list(&[redirect]),
+                grant_types: list(&["authorization_code", "refresh_token"]),
+                response_types: list(&["code"]),
+                scope: Some("openid offline_access".to_string()),
+                token_endpoint_auth_method: Some("client_secret_basic".to_string()),
+                skip_consent: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        use crate::oauth_client_metadata as ocm;
+        ocm::mark_verified(&app.db, "rp", "op@x.test", ocm::source::ADMIN)
+            .await
+            .unwrap();
+        let oauth = crate::oauth::router(&cfg.oauth, &cfg.proxy)
+            .merge(crate::oauth_native::routes::router(&cfg))
+            .with_state(state.clone());
+        let send = |mut req: Request<Body>| {
+            let addr: SocketAddr = format!("{PEER}:443").parse().unwrap();
+            req.extensions_mut().insert(ConnectInfo(addr));
+            oauth.clone().oneshot(req)
+        };
+
+        let mut jar: std::collections::BTreeMap<String, String> = signed_in
+            .split("; ")
+            .filter_map(|c| c.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let mut at = format!(
+            "/oauth2/authorize?client_id=rp&redirect_uri={}&response_type=code&scope=openid+offline_access&state=s",
+            crate::web::urlencode(redirect)
+        );
+        let base = url::Url::parse(&cfg.self_.url).unwrap();
+        for _ in 0..8 {
+            if at.starts_with(redirect) {
+                break;
+            }
+            let url = base.join(&at).unwrap();
+            let path = &url[url::Position::BeforePath..];
+            let cookies: Vec<String> = jar.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            let req = Request::get(path).header(header::COOKIE, cookies.join("; "));
+            let resp = send(req.body(Body::empty()).unwrap()).await.unwrap();
+            for cookie in set_cookies(&resp) {
+                let (name, rest) = cookie.split_once('=').unwrap();
+                let value = rest.split(';').next().unwrap();
+                jar.insert(name.to_string(), value.to_string());
+            }
+            at = if resp.status().is_redirection() {
+                location(&resp)
+            } else {
+                // The granted consent continues through a refresh.
+                let html = body(resp).await;
+                let (_, rest) = html.split_once("0; url=").expect("a continue page");
+                rest.split('"').next().unwrap().replace("&#38;", "&")
+            };
+        }
+        let code = param(&url::Url::parse(&at).unwrap(), "code").expect("a code");
+
+        let token = |form: String| {
+            let basic = base64::engine::general_purpose::STANDARD.encode("rp:rp-secret");
+            let req = Request::post("/oauth2/token")
+                .header(header::AUTHORIZATION, format!("Basic {basic}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(form))
+                .unwrap();
+            let answer = send(req);
+            async move {
+                let resp = answer.await.unwrap();
+                let status = resp.status();
+                let json: serde_json::Value = serde_json::from_str(&body(resp).await).unwrap();
+                (status, json)
+            }
+        };
+        let exchange = format!(
+            "grant_type=authorization_code&code={code}&redirect_uri={}",
+            crate::web::urlencode(redirect)
+        );
+        let refresh = |answer: &serde_json::Value| {
+            let held = answer["refresh_token"].as_str().expect("a refresh token");
+            format!("grant_type=refresh_token&refresh_token={held}")
+        };
+        let (status, first) = token(exchange).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let (status, mut second) = token(refresh(&first)).await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+
+        if case == AppSession::SignedOut {
+            use crate::oauth::op_sessions;
+            let rows = op_sessions::rows_for_subject(&app.db, &identity);
+            let sid = rows.await.unwrap().login_sessions.remove(0).sid;
+            let keep = op_sessions::GrantRevocation::Keep;
+            op_sessions::end_sid(&app.db, &state.oauth, &sid, keep)
+                .await
+                .unwrap();
+            let (status, third) = token(refresh(&second)).await;
+            assert_eq!(status, StatusCode::OK, "outlives the sign-out: {third}");
+            second = third;
+        }
+
+        let (id, cookie, csrf) = app.start("recovery", "").await;
+        let uri = format!("/self-service/recovery?flow={id}");
+        let ask = format!("csrf_token={csrf}&method=code&email=tok%40x.test");
+        app.post(&uri, &cookie, &ask).await;
+        let code = app.backend.mailed("tok@x.test").await[0].code.clone();
+        let enter = format!("csrf_token={csrf}&method=code&code={code}");
+        let resp = app.post(&uri, &cookie, &enter).await;
+        let new = session_cookie(&resp);
+        assert_eq!(new.is_none(), case == AppSession::RecoveryStoppedByHook);
+
+        let (status, dead) = token(refresh(&second)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case:?}: {dead}");
+        assert_eq!(dead["error"], "invalid_grant");
+        if let Some(new) = new {
+            let cookie = format!("forseti_session={new}");
+            let kept = app.backend.whoami(Some(&cookie)).await.unwrap();
+            assert!(
+                matches!(kept, WhoamiOutcome::Ok(_)),
+                "the new session stays"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3172,7 +3352,15 @@ mod tests {
     #[tokio::test]
     async fn a_recovery_over_http_signs_in_and_lands_on_the_password_page() {
         use crate::identity_native::test_support::identity_with_password;
-        let app = app().await;
+        #[cfg_attr(not(feature = "oauth-ory"), allow(unused_mut))]
+        let mut cfg = AppConfig::test_fixture();
+        #[cfg(feature = "oauth-ory")]
+        let (hydra, seen) = fake_hydra_admin().await;
+        #[cfg(feature = "oauth-ory")]
+        {
+            cfg.hydra.admin_url = hydra;
+        }
+        let app = app_with(cfg).await;
         identity_with_password(&app.db, "web-lost@x.test", true).await;
         let (id, cookie, token) = app.start("recovery", "").await;
         let uri = format!("/self-service/recovery?flow={id}");
@@ -3203,6 +3391,12 @@ mod tests {
         assert_eq!(rows[0].user_agent.as_deref(), Some("Mozilla/5.0 test"));
         let whole = format!("{:?}", rows[0]);
         assert!(!whole.contains(&code) && !whole.contains(&session));
+        #[cfg(feature = "oauth-ory")]
+        for kind in ["login", "consent"] {
+            let seen = seen.lock().unwrap();
+            let revoked = |r: &String| r.starts_with("DELETE") && r.contains(kind);
+            assert!(seen.iter().any(revoked), "{kind}: {seen:?}");
+        }
 
         let again = app.post(&uri, &cookie, &body).await;
         assert_eq!(location(&again), "/error?id=self_service_flow_expired");
@@ -6179,6 +6373,68 @@ mod tests {
         let html = body(resp).await;
         assert!(action(&html, "unlink", "stub"), "{html}");
         assert!(!action(&html, "link", "stub"));
+    }
+
+    /// Make SAML the only method the session signed in with.
+    async fn saml_vouched(app: &App, session_id: &str) {
+        let id = session_id.to_string();
+        let at = crate::db::now_rfc3339();
+        let methods = format!(r#"[{{"method":"saml","aal":"aal1","completed_at":"{at}"}}]"#);
+        crate::identity_native::test_support::sql(&app.db, move |c| {
+            use crate::schema::identity_sessions;
+            diesel::update(identity_sessions::table.find(&id))
+                .set(identity_sessions::methods.eq(methods))
+                .execute(c)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_saml_session_links_no_provider_and_unlinks_one() {
+        use crate::identity_native::test_support::identity_with_password;
+        const REFUSAL: &str = "You signed in through your organization.";
+        let stub = OidcStub::start().await;
+        let app = stub_app(&stub, true).await;
+        let identity = identity_with_password(&app.db, "sso-link@x.test", true).await;
+        store::insert_link(&app.db, &identity, "other", "s-other")
+            .await
+            .unwrap();
+        let (flow, cookie, token, session) = settings_browser(&app, &identity).await;
+        let link = format!("csrf_token={token}&link=stub");
+        let hop = press(&app, "settings", &flow, &cookie, &link, "stub").await;
+        saml_vouched(&app, &session).await;
+        let resp = stub_callback(&app, &stub, &hop, serde_json::json!({})).await;
+        assert_eq!(location(&resp), format!("/settings?flow={flow}"));
+        assert_eq!(flow_messages(&app, &flow).await, [9_000_005], "callback");
+
+        let resp = settings_post(&app, &flow, &cookie, &link).await;
+        assert_eq!(location(&resp), format!("/settings?flow={flow}"));
+        assert!(no_state_cookie(&resp), "no provider hop");
+        assert_eq!(flow_messages(&app, &flow).await, [9_000_005], "start");
+        assert_eq!(provider_links(&app, &identity).await.len(), 1);
+        let page = format!("/settings/linked-providers?flow={flow}");
+        let html = body(app.get(&page, &cookie).await).await;
+        assert!(html.contains(REFUSAL), "{html}");
+
+        let unlink = format!("csrf_token={token}&unlink=other");
+        let resp = settings_post(&app, &flow, &cookie, &unlink).await;
+        assert_eq!(location(&resp), LINKED_PAGE);
+        assert!(provider_links(&app, &identity).await.is_empty());
+
+        let claims = verified("sso-link@x.test");
+        let (_, pending, _) = link_started(&app, &stub, "login", "", claims).await;
+        let browser = format!("{cookie}; {}", pending_of(&pending));
+        saml_vouched(&app, &session).await;
+        let resp = app.get("/self-service/methods/oidc/link", &browser).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(clears_link_cookie(&resp));
+        let html = body(resp).await;
+        assert!(html.contains(REFUSAL), "{html}");
+        assert!(provider_links(&app, &identity).await.is_empty());
+        let rows = audit_rows(&app.db).await.unwrap();
+        let refused = oidc_link_rows(&rows);
+        assert_eq!(refused.len(), 1);
+        assert!(!refused[0].succeeded() && refused[0].metadata.contains("saml_session"));
     }
 
     #[tokio::test]

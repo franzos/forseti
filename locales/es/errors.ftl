@@ -73,6 +73,7 @@ error-page-security-title = Error en la comprobación de seguridad
 error-page-already-signed-in-title = Ya inició sesión
 error-page-default-message = No pudimos completar esa solicitud.
 error-page-oauth-title = La solicitud de inicio de sesión falló
+error-page-request-expired-body = Esta solicitud de inicio de sesión ha caducado. Vuelva a la aplicación y empiece de nuevo.
 
 # Página de acceso denegado del control de administración (admin/forbidden.html), establecida en Rust.
 error-admin-access-denied-title = Acceso denegado

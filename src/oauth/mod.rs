@@ -3,8 +3,10 @@
 //! into id_token claims, and accepts (or rejects) the Hydra challenge.
 
 use axum::Router;
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 
+use crate::backend::oauth::{ChallengeExpired, ChallengeGone};
 use crate::config::{OAuthConfig, ProxyConfig};
 use crate::rate_limit;
 use crate::state::AppState;
@@ -23,6 +25,16 @@ pub(crate) mod login;
 pub(crate) mod logout;
 pub(crate) mod op_sessions;
 pub(crate) mod reauth;
+
+/// The error page for a login or consent challenge that can't be read; `failure` is the log line.
+fn unreadable_challenge(e: &anyhow::Error, failure: &str) -> Response {
+    if e.is::<ChallengeExpired>() || e.is::<ChallengeGone>() {
+        tracing::info!(error = %e, "{failure}");
+        return Redirect::to("/error?error=request_expired").into_response();
+    }
+    tracing::error!(error = ?e, "{failure}");
+    Redirect::to("/error").into_response()
+}
 
 /// Consent-screen descriptions for built-in scopes (standard OIDC plus
 /// Forseti's `groups`), used when the operator hasn't supplied one in
@@ -57,6 +69,15 @@ pub(crate) fn canonical_resource(raw: &str) -> Option<String> {
     url.set_fragment(None);
     let canonical = url.as_str().trim_end_matches('/');
     (!canonical.is_empty()).then(|| canonical.to_string())
+}
+
+/// The entry of `held` that `wanted` names: verbatim, else by [`canonical_resource`].
+pub(crate) fn held_audience<'a>(held: &'a [String], wanted: &str) -> Option<&'a String> {
+    held.iter().find(|h| *h == wanted).or_else(|| {
+        let wanted = canonical_resource(wanted)?;
+        held.iter()
+            .find(|h| canonical_resource(h).as_deref() == Some(wanted.as_str()))
+    })
 }
 
 /// What a refused [`redirect_scheme_allowed`] says.

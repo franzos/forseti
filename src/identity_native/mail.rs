@@ -33,7 +33,10 @@ const CONCURRENCY: usize = 4;
 const LEASE_SECS: i64 = 120;
 /// A send still running after this counts as failed, well inside [`LEASE_SECS`].
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// Attempts of a mail with a code; a notice has [`NOTICE_RETRY_HOURS`] instead.
 const MAX_ATTEMPTS: i32 = 10;
+/// A notice is retried this long after it was queued.
+const NOTICE_RETRY_HOURS: i64 = 24;
 const BACKOFF_FIRST_SECS: i64 = 10;
 const BACKOFF_CAP_SECS: i64 = 300;
 /// `last_error` is shown to operators; transport errors can be long.
@@ -487,7 +490,7 @@ async fn deliver<S: Sender>(
 
 /// The mail `row` sends, or why it cannot go out. A notice carries no code, so it does not expire.
 fn compose(backend: &NativeBackend, row: &OutboxRow) -> Result<Message, Outcome> {
-    if row.kind != NOTICE && aged_out(&row.created_at, Utc::now()) {
+    if row.kind != NOTICE && aged_out(&row.created_at, Utc::now(), super::codes::code_lifespan()) {
         return Err(Outcome::Expired);
     }
     let rendered = backend.render(row)?;
@@ -528,6 +531,10 @@ async fn record(db: &DbPool, row: &OutboxRow, lease: &str, outcome: Outcome) -> 
                 tracing::info!(row_id = %row.id, kind = %row.kind, attempts, "identity mail sent");
             }
             return Ok(());
+        }
+        Outcome::Failed(e) if row.kind == NOTICE => {
+            let limit = chrono::Duration::hours(NOTICE_RETRY_HOURS);
+            (e, aged_out(&row.created_at, now, limit))
         }
         Outcome::Failed(e) => (e, attempts >= MAX_ATTEMPTS),
         Outcome::Unreadable => ("payload does not open".to_string(), true),
@@ -577,12 +584,10 @@ fn lease_lost(row: &OutboxRow, updated: usize) -> bool {
     updated == 0
 }
 
-/// Older than a code lives. An unparseable `created_at` counts as aged out, so a poison row
-/// cannot retry forever.
-fn aged_out(created_at: &str, now: DateTime<Utc>) -> bool {
-    DateTime::parse_from_rfc3339(created_at).map_or(true, |t| {
-        now - t.with_timezone(&Utc) >= super::codes::code_lifespan()
-    })
+/// `limit` or more after `created_at`. An unparseable `created_at` counts as aged out, so a poison
+/// row cannot retry forever.
+fn aged_out(created_at: &str, now: DateTime<Utc>, limit: chrono::Duration) -> bool {
+    DateTime::parse_from_rfc3339(created_at).map_or(true, |t| now - t.with_timezone(&Utc) >= limit)
 }
 
 /// 10 s after the first failure, doubling, at most 5 minutes.
@@ -1211,6 +1216,28 @@ mod tests {
         assert_eq!((sent.state.as_str(), sent.attempts), ("sent", 2));
         assert_eq!(sent.payload, "");
         assert_eq!(sender.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_notice_is_retried_for_a_day_whatever_its_attempts() {
+        let (db, backend, sender) = setup().await;
+        let row = verified_row(&backend, "day@x.test").await;
+        backend
+            .queue_notice(&row, Notice::PasswordChanged, None)
+            .await;
+        let id = only_row(&backend, "day@x.test").await.id;
+        sender.fail.store(true, Ordering::SeqCst);
+
+        set(&db, &id, 200, &ago(1), &ago(23 * 60 + 59)).await;
+        drain_once(&backend, &sender).await.unwrap();
+        let young = only_row(&backend, "day@x.test").await;
+        assert_eq!((young.state.as_str(), young.attempts), ("queued", 201));
+
+        set(&db, &id, 3, &ago(1), &ago(24 * 60)).await;
+        drain_once(&backend, &sender).await.unwrap();
+        let old = only_row(&backend, "day@x.test").await;
+        assert_eq!((old.state.as_str(), old.attempts), ("abandoned", 4));
+        assert_eq!(old.payload, "");
     }
 
     #[tokio::test]

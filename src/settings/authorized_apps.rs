@@ -36,7 +36,7 @@ pub(crate) struct AuthorizedAppView {
     pub(crate) granted_at: String,
     pub(crate) granted_at_pretty: String,
     pub(crate) verified: bool,
-    /// A CIMD client's self-asserted document name, shown under its host.
+    /// The self-asserted name of a client titled by its host, shown under it.
     pub(crate) cimd_client_name: String,
 }
 
@@ -88,10 +88,8 @@ pub(crate) async fn settings_authorized_apps(
 
     let mut apps = collapse_sessions_to_apps(&state, &locale, sessions);
     let client_ids: Vec<String> = apps.iter().map(|a| a.client_id.clone()).collect();
-    let rows = crate::oauth_client_metadata::get_many(&state.db, &client_ids)
-        .await
-        .unwrap_or_default();
-    apply_metadata(&mut apps, &rows);
+    let rows = crate::oauth_client_metadata::get_many(&state.db, &client_ids).await;
+    apply_metadata(&mut apps, rows);
 
     let (flash_msg, clear_flash) = state.take_flash(&headers, "/settings/authorized-apps");
     let body = render(&SettingsAuthorizedAppsTemplate {
@@ -103,17 +101,27 @@ pub(crate) async fn settings_authorized_apps(
     flash::attach_set_cookie(body, clear_flash)
 }
 
-/// Overlay Forseti's metadata rows: the badge, and for a CIMD client the
-/// client_id host as the title with the document's name demoted under it.
-/// Trust comes from this table, never Hydra's `metadata`, which an RFC 7592
-/// PUT can rewrite.
-fn apply_metadata(apps: &mut [AuthorizedAppView], rows: &[crate::oauth_client_metadata::Row]) {
+/// Overlay Forseti's metadata rows: the badge, and for a URL-shaped client_id
+/// its host as the title with the document's name demoted under it. A
+/// self-registered client's logo is dropped, since loading it would call the
+/// client's server; a client without a row may be one. Trust comes from
+/// this table, never Hydra's `metadata`, which an RFC 7592 PUT can rewrite.
+fn apply_metadata(
+    apps: &mut [AuthorizedAppView],
+    rows: anyhow::Result<Vec<crate::oauth_client_metadata::Row>>,
+) {
+    let rows = rows.unwrap_or_else(|e| {
+        tracing::error!(error = ?e, "authorized apps: client metadata lookup failed");
+        Vec::new()
+    });
     for app in apps {
-        let Some(row) = rows.iter().find(|r| r.client_id == app.client_id) else {
-            continue;
-        };
-        app.verified = row.is_admin_vouched() || row.is_reviewed_cimd();
-        if row.source != crate::oauth_client_metadata::source::CIMD {
+        let row = rows.iter().find(|r| r.client_id == app.client_id);
+        app.verified = row.is_some_and(|r| r.is_admin_vouched() || r.is_reviewed_cimd());
+        let url_shaped = crate::oauth::cimd::client_id_is_cimd(Some(&app.client_id), true);
+        if url_shaped || row.is_none_or(|r| r.is_self_registered()) {
+            app.logo_uri.clear();
+        }
+        if !url_shaped {
             continue;
         }
         let Some(host) = crate::oauth::cimd::cimd_host(&app.client_id) else {
@@ -419,7 +427,7 @@ mod tests {
     /// `(client_name, cimd_client_name, verified)` of each app after the overlay.
     fn overlay(apps: Vec<super::AuthorizedAppView>, rows: &[Row]) -> Vec<(String, String, bool)> {
         let mut apps = apps;
-        super::apply_metadata(&mut apps, rows);
+        super::apply_metadata(&mut apps, Ok(rows.to_vec()));
         apps.into_iter()
             .map(|a| (a.client_name, a.cimd_client_name, a.verified))
             .collect()
@@ -469,18 +477,62 @@ mod tests {
             (source::DCR, true, false),
         ] {
             assert_eq!(
-                overlay(
-                    vec![app("https://a.example/c", "App")],
-                    &[row("https://a.example/c", src, verified)]
-                ),
+                overlay(vec![app("c", "App")], &[row("c", src, verified)]),
                 [t(want)],
                 "{src} verified={verified}"
             );
         }
-        assert_eq!(
-            overlay(vec![app("https://a.example/c", "App")], &[]),
-            [t(false)]
-        );
+        assert_eq!(overlay(vec![app("c", "App")], &[]), [t(false)]);
+    }
+
+    #[test]
+    fn a_url_shaped_id_is_titled_by_its_host_without_its_row() {
+        let url = "https://mcp.example.com/client.json";
+        let want = || {
+            [(
+                "mcp.example.com".to_string(),
+                "Your Bank".to_string(),
+                false,
+            )]
+        };
+        assert_eq!(overlay(vec![app(url, "Your Bank")], &[]), want());
+
+        let mut apps = vec![app(url, "Your Bank")];
+        super::apply_metadata(&mut apps, Err(anyhow::anyhow!("db down")));
+        let a = apps.remove(0);
+        assert_eq!([(a.client_name, a.cimd_client_name, a.verified)], want());
+    }
+
+    #[test]
+    fn a_self_registered_clients_logo_is_not_loaded() {
+        let logo = |client_id: &str, rows: anyhow::Result<Vec<Row>>| {
+            let mut a = app(client_id, "App");
+            a.logo_uri = "https://track.example/logo.png".to_string();
+            let mut apps = vec![a];
+            super::apply_metadata(&mut apps, rows);
+            render(apps).contains("track.example")
+        };
+        let url = "https://mcp.example.com/client.json";
+        for (client_id, src, shown) in [
+            ("c", source::ADMIN, true),
+            ("c", source::ORG, true),
+            ("c", source::DCR, false),
+            (url, source::CIMD, false),
+            (url, source::ADMIN, false),
+        ] {
+            assert_eq!(
+                logo(client_id, Ok(vec![row(client_id, src, true)])),
+                shown,
+                "{client_id} {src}"
+            );
+        }
+        for client_id in ["c", url] {
+            assert!(!logo(client_id, Ok(Vec::new())), "{client_id}");
+            assert!(
+                !logo(client_id, Err(anyhow::anyhow!("db down"))),
+                "{client_id}"
+            );
+        }
     }
 
     #[test]

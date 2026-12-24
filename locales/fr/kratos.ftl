@@ -33,6 +33,7 @@ kratos-1040005 = Un code a été envoyé à la ou aux adresses indiquées. Si vo
 kratos-1040006 = Envoyer le code d'inscription
 kratos-1040007 = S'inscrire avec une clé d'accès
 kratos-1040008 = Retour
+kratos-1040009 = Veuillez choisir un moyen d'authentification.
 
 # --- Paramètres (1050xxx) ---
 kratos-1050001 = Vos modifications ont été enregistrées !
@@ -119,3 +120,4 @@ kratos-9000001 = Trop de tentatives de connexion pour le moment. Veuillez réess
 kratos-9000002 = La connexion via le fournisseur n'a pas abouti. Veuillez réessayer.
 kratos-9000003 = Cette méthode de connexion est désactivée après trop de tentatives échouées. Récupérez votre compte ou demandez à un administrateur de réinitialiser votre second facteur.
 kratos-9000004 = Mot de passe actuel
+kratos-9000005 = Vous vous êtes connecté via votre organisation. Reconnectez-vous avec votre propre mot de passe, clé d'accès ou fournisseur, ou déconnectez-vous et récupérez d'abord votre compte.

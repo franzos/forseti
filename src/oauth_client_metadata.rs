@@ -76,6 +76,7 @@ pub struct Row {
     pub template_slug: Option<String>,
     /// SHA-256 (hex) of the CIMD document as of the last Hydra client upsert;
     /// the shim's warm path skips the admin write while it still matches.
+    /// `None` on a CIMD row means no registration is known to have finished.
     pub cimd_doc_hash: Option<String>,
 }
 
@@ -133,7 +134,7 @@ struct InsertRow<'a> {
 }
 
 /// Fetch the row for `client_id`. `Ok(None)` when none exists; the caller
-/// decides the missing-row case (consent + admin list default to "verified").
+/// treats a missing row as untrusted.
 pub async fn get(db: &DbPool, client_id: &str) -> anyhow::Result<Option<Row>> {
     let id = client_id.to_string();
     let row: Option<Row> = db_interact!(db, |conn| {
@@ -266,12 +267,11 @@ pub async fn insert_form_created(
 /// insert `source = admin, verification = verified`. Returns `true` when a row
 /// was written, `false` when one already existed.
 ///
-/// This exists because the consent badge, the auto-grant gate and the handoff
-/// banner treat a missing row as UNVERIFIED. Before that inversion shipped a
-/// missing row read as verified, so every operator client predating this table
-/// has to be stamped or it would silently lose its badge. Forseti's database
-/// and Hydra's are separate servers, so this cannot be a SQL migration — it is
-/// a deploy step (`forseti reconcile-client-metadata`).
+/// A client without a row is untrusted: the consent badge, the auto-grant gate
+/// and the handoff banner treat it as unverified. `forseti
+/// reconcile-client-metadata` calls this for every client it finds, which is
+/// the operator vouching for all of them. Forseti's database and Hydra's are
+/// separate servers, so this cannot be a SQL migration.
 pub async fn backfill_legacy_admin(db: &DbPool, client_id: &str) -> anyhow::Result<bool> {
     let now_str = crate::db::now_rfc3339();
     let id = client_id.to_string();

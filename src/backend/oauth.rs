@@ -181,6 +181,18 @@ impl std::fmt::Display for ChallengeGone {
 
 impl std::error::Error for ChallengeGone {}
 
+/// A login or consent challenge whose request has expired.
+#[derive(Debug)]
+pub(crate) struct ChallengeExpired;
+
+impl std::fmt::Display for ChallengeExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("oauth challenge expired")
+    }
+}
+
+impl std::error::Error for ChallengeExpired {}
+
 /// A login the handler accepts for `subject`.
 #[derive(Debug, Clone)]
 pub(crate) struct LoginAccept {
@@ -272,6 +284,21 @@ pub struct IdTokenClaims {
     #[allow(dead_code)]
     pub auth_time: Option<i64>,
 }
+
+/// The OAuth server refused to create a client, so the attempt stored none.
+#[cfg(feature = "oauth-ory")]
+#[derive(Debug)]
+pub struct ClientRefused(pub String);
+
+#[cfg(feature = "oauth-ory")]
+impl std::fmt::Display for ClientRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[cfg(feature = "oauth-ory")]
+impl std::error::Error for ClientRefused {}
 
 /// One row of the configuration page's JWKS table: the public signing keys Hydra advertises at its `jwks_uri`.
 pub struct JwkSummary {

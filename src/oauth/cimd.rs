@@ -46,7 +46,7 @@ pub(super) const MAX_CLIENT_NAME_CHARS: usize = 128;
 
 /// Rate-limit defaults for `GET /oauth2/authorize`, mirroring the DCR proxy's:
 /// per-IP 10/min + 100/hour, global 40/min + 400/hour, both for client_ids
-/// without a metadata row only.
+/// not seen before only (see [`registered`]).
 pub(crate) const DEFAULT_CIMD_IP_RATE_PER_MINUTE: u32 = 10;
 pub(crate) const DEFAULT_CIMD_IP_RATE_PER_HOUR: u32 = 100;
 const DEFAULT_CIMD_GLOBAL_RATE_PER_MINUTE: u32 = 40;
@@ -60,7 +60,7 @@ const DEFAULT_CIMD_MAX_CLIENTS: u32 = 500;
 const DEFAULT_CIMD_MAX_CLIENTS_PER_HOST: u32 = 50;
 
 /// Global per-minute and per-hour limits on document fetches for client_ids
-/// with no metadata row yet. `0` disables a window.
+/// not seen before (see [`registered`]). `0` disables a window.
 pub(crate) struct CimdGlobalLimit {
     minute: rate_limit::KeyedQuota,
     hour: rate_limit::KeyedQuota,
@@ -177,7 +177,10 @@ fn requester_key(ip: Option<IpAddr>) -> String {
     )
 }
 
-/// Serialises the read-modify-write of one client's Hydra row within this process.
+/// Serialises the count against the ceilings and the insert of the row it lets in.
+static NEW_ROW_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Serialises the writes to one client and its metadata row within this process.
 static UPSERT_LOCKS: LazyLock<moka::sync::Cache<String, Arc<tokio::sync::Mutex<()>>>> =
     LazyLock::new(|| {
         moka::sync::Cache::builder()
@@ -185,6 +188,12 @@ static UPSERT_LOCKS: LazyLock<moka::sync::Cache<String, Arc<tokio::sync::Mutex<(
             .time_to_idle(Duration::from_secs(60))
             .build()
     });
+
+/// Held while a client and its metadata row are written or deleted.
+pub(crate) async fn lock_client(client_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = UPSERT_LOCKS.get_with(client_id.to_string(), Arc::default);
+    lock.lock_owned().await
+}
 
 /// Whether `client_id` is URL-shaped, so it names a CIMD document. `http://`
 /// counts only under `[oauth.cimd].allow_private_targets` (loopback fixture
@@ -206,7 +215,7 @@ pub(crate) fn cimd_host(client_id: &str) -> Option<String> {
 /// Resolve a CIMD client from the request's parameters: fetch and validate its
 /// document, then register or refresh the client. `Ok` without any work when
 /// `client_id` is not URL-shaped; `Err` carries the response to send instead.
-/// `ip` is charged per IP for a `client_id` without a metadata row, and for a known one when
+/// `ip` is charged per IP for a `client_id` that isn't [`registered`], and for one that is when
 /// rejected or when it would evict another requester's live `localhost` literal.
 pub(crate) async fn resolve(
     state: &AppState,
@@ -232,32 +241,10 @@ pub(crate) async fn resolve(
     let request_redirect_uri = param("redirect_uri").unwrap_or("").to_string();
     let requested_scope = param("scope").unwrap_or("").to_string();
 
-    // Guard before any Hydra write: a CIMD flow must never mutate an admin/DCR client.
-    let meta_row = match oauth_client_metadata::get(&state.db, &client_id).await {
-        Ok(Some(row)) if row.source != source::CIMD => {
-            return Err(reject(
-                state,
-                actx,
-                &client_id,
-                "client_id collides with an existing non-CIMD client",
-                ip,
-                true,
-            )
-            .await);
-        }
-        Ok(row) => row,
-        Err(e) => {
-            tracing::error!(error = ?e, "cimd: client metadata lookup failed");
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "cimd: metadata lookup unavailable",
-            )
-                .into_response());
-        }
-    };
+    let meta_row = cimd_row(state, actx, &client_id, ip, true).await?;
 
     // A known client pays only on rejection, so many users behind one NAT can sign in to it.
-    let known = meta_row.is_some();
+    let known = registered(meta_row.as_ref());
     if !known {
         state.limits.cimd_ip.admit(ip)?;
     }
@@ -278,13 +265,8 @@ pub(crate) async fn resolve(
     {
         return Err(reject(state, actx, &client_id, &reason, ip, known).await);
     }
-    if meta_row.is_none()
-        && let Err(wait) = state.limits.cimd_global.try_admit()
-    {
-        tracing::trace!(%client_id, "cimd: global first-sighting limit triggered");
-        return Err(rate_limit::too_many_requests(Some(
-            rate_limit::retry_after_secs(wait),
-        )));
+    if !known {
+        admit_globally(state, &client_id)?;
     }
     let doc = match cimd_fetch::fetch_document(state, &client_id, &doc_url).await {
         Ok(d) => d,
@@ -329,28 +311,10 @@ pub(crate) async fn resolve(
         );
     }
 
-    // One Hydra read per warm authorize; the Ory write path reads again under
+    // One Hydra read per warm authorize; the write path reads again under
     // its lock. Trade-off: the warm path could avoid it by also persisting the
     // known redirect set Forseti-side, but a second copy would drift.
     let mut existing = hydra_client(state, &client_id).await?;
-
-    // Known to Hydra but untracked by Forseti: refuse. The guard above catches
-    // a client with a non-CIMD metadata row, but a client with NO row at all
-    // is the more dangerous shape — it predates this table, or was created out
-    // of band, and a CIMD document fetch would otherwise silently rewrite its
-    // redirects and auth method. Mirrors `handoff::referrer_is_vouched`'s
-    // "known-but-untracked = refuse".
-    if existing.is_some() && meta_row.is_none() {
-        return Err(reject(
-            state,
-            actx,
-            &client_id,
-            "client_id is already registered in Hydra but not tracked as a CIMD client",
-            ip,
-            known,
-        )
-        .await);
-    }
 
     // Warm path: unchanged document + already-registered redirect_uri + no
     // allowlisted requested scope missing from the row means the Hydra row and
@@ -383,14 +347,6 @@ pub(crate) async fn resolve(
             .is_some_and(|uris| redirect_registered(&request_redirect_uri, uris))
         && (scope_covered || ceiling_full);
 
-    // A row already present means this client_id is registered; only a first
-    // sighting adds to the standing count, so only that is capped.
-    if meta_row.is_none()
-        && let Some(reason) = over_client_ceiling(state, &doc_url).await
-    {
-        return Err(reject(state, actx, &client_id, &reason, ip, known).await);
-    }
-
     // Native matches loopback ports at authorize, Hydra only on IP literals.
     let loopback_literal = (cfg!(feature = "oauth-ory")
         && matched == RedirectMatch::LoopbackPort
@@ -400,15 +356,31 @@ pub(crate) async fn resolve(
     let requester = requester_key(ip);
     let ages = &state.limits.cimd_loopback;
     if !warm {
-        // Native stores no literal, so only the Hydra row's read-modify-write is serialised.
-        let guard = if cfg!(feature = "oauth-ory") {
-            let lock = UPSERT_LOCKS.get_with(client_id.clone(), Arc::default);
-            let guard = lock.lock_owned().await;
-            existing = hydra_client(state, &client_id).await?;
-            Some(guard)
-        } else {
-            None
-        };
+        let _guard = lock_client(&client_id).await;
+        // Another request or an operator's delete may have finished since the first read.
+        let row = cimd_row(state, actx, &client_id, ip, known).await?;
+        existing = hydra_client(state, &client_id).await?;
+        if known && !registered(row.as_ref()) {
+            state.limits.cimd_ip.admit(ip)?;
+            admit_globally(state, &client_id)?;
+        }
+        if row.is_none() {
+            // Not created by a CIMD flow, which would silently rewrite its redirects.
+            if existing.is_some() {
+                return Err(reject(
+                    state,
+                    actx,
+                    &client_id,
+                    "client_id is registered but not tracked as a CIMD client; \
+                     an operator has to delete the client first",
+                    ip,
+                    false,
+                )
+                .await);
+            }
+            // Before the client: one left without a row by a cut request stays refused.
+            insert_new_row(state, actx, &client_id, &doc_url, ip).await?;
+        }
         let before = existing
             .as_ref()
             .and_then(|c| c.redirect_uris.clone())
@@ -423,6 +395,7 @@ pub(crate) async fn resolve(
             now,
         )?;
         let after = redirect_uris.clone();
+        let created = existing.is_none();
         if let Err(reason) = upsert_client(
             state,
             &client_id,
@@ -434,6 +407,9 @@ pub(crate) async fn resolve(
         .await
         {
             tracing::error!(client_id, error = %reason, "cimd: hydra client upsert failed");
+            if created && !registered(row.as_ref()) && create_refused(&reason) {
+                drop_refused_row(state, &client_id).await;
+            }
             return Err((
                 StatusCode::BAD_GATEWAY,
                 "cimd: client registration unavailable",
@@ -448,19 +424,6 @@ pub(crate) async fn resolve(
             &requester,
             now,
         );
-        drop(guard);
-
-        if let Err(e) =
-            oauth_client_metadata::insert_or_get_cimd(&state.db, &client_id, chrono::Utc::now())
-                .await
-        {
-            tracing::error!(error = ?e, "cimd: metadata row insert failed");
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "cimd: metadata write unavailable",
-            )
-                .into_response());
-        }
         if let Err(e) =
             oauth_client_metadata::set_cimd_doc_hash(&state.db, &client_id, &doc_hash).await
         {
@@ -478,6 +441,104 @@ pub(crate) async fn resolve(
     let _ = audit::log(&state.db, ev).await;
 
     Ok(())
+}
+
+/// Whether a failed create is known to have stored no client. A lost answer says nothing.
+fn create_refused(error: &anyhow::Error) -> bool {
+    #[cfg(feature = "oauth-ory")]
+    {
+        error.is::<crate::backend::oauth::ClientRefused>()
+    }
+    #[cfg(feature = "oauth-native")]
+    {
+        let _ = error;
+        true
+    }
+}
+
+/// Drops the row of a document the OAuth server refuses, or it would hold a ceiling slot that no
+/// admin page shows. Runs under the client's lock, and only when the client is confirmed absent.
+async fn drop_refused_row(state: &AppState, client_id: &str) {
+    match state.oauth.get_client_opt(client_id).await {
+        Ok(None) => {
+            if let Err(e) = oauth_client_metadata::delete(&state.db, client_id).await {
+                tracing::error!(error = ?e, client_id, "cimd: dropping a refused client's row failed");
+            }
+        }
+        Ok(Some(_)) => {}
+        Err(e) => {
+            tracing::warn!(error = ?e, client_id, "cimd: refused client's row kept, client lookup failed");
+        }
+    }
+}
+
+/// Whether the row's client was registered at least once: the hash is stored after the client,
+/// so a row without one is a first sighting that never finished.
+fn registered(row: Option<&oauth_client_metadata::Row>) -> bool {
+    row.is_some_and(|r| r.cimd_doc_hash.is_some())
+}
+
+/// The CIMD metadata row, or `None` when absent. A row of another source is refused, since a
+/// CIMD flow must never mutate an admin/DCR client, and charged to `ip` with `charge`.
+async fn cimd_row(
+    state: &AppState,
+    actx: &AuditCtx,
+    client_id: &str,
+    ip: Option<IpAddr>,
+    charge: bool,
+) -> Result<Option<oauth_client_metadata::Row>, Response> {
+    match oauth_client_metadata::get(&state.db, client_id).await {
+        Ok(Some(row)) if row.source != source::CIMD => Err(reject(
+            state,
+            actx,
+            client_id,
+            "client_id collides with an existing non-CIMD client",
+            ip,
+            charge,
+        )
+        .await),
+        Ok(row) => Ok(row),
+        Err(e) => {
+            tracing::error!(error = ?e, "cimd: client metadata lookup failed");
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cimd: metadata lookup unavailable",
+            )
+                .into_response())
+        }
+    }
+}
+
+/// Charge the global first-sighting windows; `Err` is the 429.
+fn admit_globally(state: &AppState, client_id: &str) -> Result<(), Response> {
+    state.limits.cimd_global.try_admit().map_err(|wait| {
+        tracing::trace!(%client_id, "cimd: global first-sighting limit triggered");
+        rate_limit::too_many_requests(Some(rate_limit::retry_after_secs(wait)))
+    })
+}
+
+/// Insert the metadata row of a new client while the ceilings have room.
+async fn insert_new_row(
+    state: &AppState,
+    actx: &AuditCtx,
+    client_id: &str,
+    doc_url: &url::Url,
+    ip: Option<IpAddr>,
+) -> Result<(), Response> {
+    let _guard = NEW_ROW_LOCK.lock().await;
+    if let Some(reason) = over_client_ceiling(state, doc_url).await {
+        return Err(reject(state, actx, client_id, &reason, ip, false).await);
+    }
+    oauth_client_metadata::insert_or_get_cimd(&state.db, client_id, chrono::Utc::now())
+        .await
+        .map_err(|e| {
+            tracing::error!(error = ?e, "cimd: metadata row insert failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cimd: metadata write unavailable",
+            )
+                .into_response()
+        })
 }
 
 /// The Hydra client, or `None` when absent; `Err` is the 502.
@@ -604,6 +665,12 @@ pub(super) fn validate_doc(doc: &CimdDocument, client_id: &str) -> Result<(), St
         if !is_acceptable_redirect_entry(u) {
             return Err(format!(
                 "redirect_uri entry not https or loopback http: {u}"
+            ));
+        }
+        // RFC 6749 section 3.1.2; the store would refuse it after the row took a ceiling slot.
+        if u.contains('#') || !store_accepts_web_uri(u) {
+            return Err(format!(
+                "redirect_uri entry with a fragment, userinfo or characters not allowed in a URI: {u}"
             ));
         }
     }
@@ -1008,7 +1075,7 @@ fn scope_union(
 /// Create or PUT-update the Hydra client for this CIMD URL. Updates start
 /// from the existing record so unrelated fields — notably the `audience`
 /// array the consent-time heal writes — survive Hydra's PUT-override.
-/// Whether the native store takes a URI `safe_external_uri` passed (it also refuses fragments).
+/// Whether the native store takes an http(s) URI; it refuses fragments, userinfo and non-ASCII.
 #[cfg(feature = "oauth-native")]
 fn store_accepts_web_uri(uri: &str) -> bool {
     crate::oauth_native::clients::acceptable_web_uri(uri)
@@ -1255,6 +1322,9 @@ mod tests {
         crate::oauth_client_metadata::insert_or_get_cimd(&state.db, known, chrono::Utc::now())
             .await
             .unwrap();
+        crate::oauth_client_metadata::set_cimd_doc_hash(&state.db, known, "h")
+            .await
+            .unwrap();
         crate::oauth_client_metadata::backfill_legacy_admin(&state.db, admin)
             .await
             .unwrap();
@@ -1365,6 +1435,34 @@ mod tests {
         let mut d = base_doc();
         d.token_endpoint_auth_method = "private_key_jwt".to_string();
         assert!(validate_doc(&d, DOC_URL).is_err());
+    }
+
+    #[test]
+    fn a_redirect_uri_with_a_fragment_is_rejected() {
+        for uri in [
+            "https://app.example/cb#frag",
+            "https://app.example/cb#",
+            "http://localhost/callback#frag",
+        ] {
+            let mut d = base_doc();
+            d.redirect_uris.push(uri.to_string());
+            assert!(validate_doc(&d, DOC_URL).is_err(), "{uri}");
+        }
+    }
+
+    #[cfg(feature = "oauth-native")]
+    #[test]
+    fn a_redirect_uri_the_native_store_refuses_is_rejected() {
+        for uri in [
+            "https://u@app.example/cb",
+            "https:app.example/cb",
+            "https://app.example/c\u{e9}",
+            "https://app.example/c b",
+        ] {
+            let mut d = base_doc();
+            d.redirect_uris.push(uri.to_string());
+            assert!(validate_doc(&d, DOC_URL).is_err(), "{uri}");
+        }
     }
 
     #[test]
@@ -2119,5 +2217,382 @@ mod tests {
         let (scope, truncated) = scope_union(Some(&row), "email", None, &[]);
         assert_eq!(scope, row, "a full row takes no new entry");
         assert!(truncated);
+    }
+}
+
+#[cfg(test)]
+mod first_contact_tests {
+    use std::net::IpAddr;
+    use std::sync::Arc;
+
+    use axum::http::{StatusCode, header};
+    use axum::response::Response;
+    use tokio::sync::Semaphore;
+
+    use super::{OAuthClient, resolve};
+    use crate::backend::OAuthBackend as _;
+    use crate::config::AppConfig;
+    use crate::oauth_client_metadata as ocm;
+    use crate::state::AppState;
+
+    const REDIRECT: &str = "http://127.0.0.1/callback";
+
+    /// Hydra's client admin API over a map; a create answers `refuse` while it is set.
+    #[cfg(feature = "oauth-ory")]
+    #[derive(Clone, Default)]
+    struct Hydra {
+        clients: Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>,
+        refuse: Arc<std::sync::atomic::AtomicU16>,
+    }
+
+    #[cfg(feature = "oauth-ory")]
+    impl Hydra {
+        async fn start(self) -> String {
+            use axum::Json;
+            use axum::extract::{Path, State};
+            use axum::response::IntoResponse as _;
+            use serde_json::Value;
+
+            async fn create(State(h): State<Hydra>, Json(c): Json<Value>) -> Response {
+                let refuse = h.refuse.load(std::sync::atomic::Ordering::SeqCst);
+                if refuse != 0 {
+                    return StatusCode::from_u16(refuse).unwrap().into_response();
+                }
+                let id = c["client_id"].as_str().unwrap().to_string();
+                let mut clients = h.clients.lock().unwrap();
+                if clients.contains_key(&id) {
+                    return StatusCode::CONFLICT.into_response();
+                }
+                clients.insert(id, c.clone());
+                (StatusCode::CREATED, Json(c)).into_response()
+            }
+            async fn read(State(h): State<Hydra>, Path(id): Path<String>) -> Response {
+                match h.clients.lock().unwrap().get(&id) {
+                    Some(c) => Json(c.clone()).into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+            async fn replace(
+                State(h): State<Hydra>,
+                Path(id): Path<String>,
+                Json(c): Json<Value>,
+            ) -> Response {
+                h.clients.lock().unwrap().insert(id, c.clone());
+                Json(c).into_response()
+            }
+            async fn remove(State(h): State<Hydra>, Path(id): Path<String>) -> StatusCode {
+                h.clients.lock().unwrap().remove(&id);
+                StatusCode::NO_CONTENT
+            }
+            let app = axum::Router::new()
+                .route("/admin/clients", axum::routing::post(create))
+                .route(
+                    "/admin/clients/{id}",
+                    axum::routing::get(read).put(replace).delete(remove),
+                )
+                .with_state(self);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            base
+        }
+    }
+
+    async fn state(edit: impl FnOnce(&mut AppConfig)) -> AppState {
+        let mut cfg = AppConfig::test_fixture();
+        cfg.oauth.cimd.allow_private_targets = true;
+        #[cfg(feature = "oauth-ory")]
+        {
+            cfg.hydra.admin_url = Hydra::default().start().await;
+        }
+        edit(&mut cfg);
+        let db = crate::db::test_pool().await;
+        let identity = crate::backend::build_identity(
+            &cfg,
+            &db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        );
+        AppState::for_test(cfg, db, identity, &[0x42; 32])
+    }
+
+    /// A client document whose fetch waits for a permit of `gate`.
+    struct Doc {
+        url: String,
+        gate: Arc<Semaphore>,
+        fetched: Arc<Semaphore>,
+    }
+
+    impl Doc {
+        async fn held(redirect_uri: &str) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/doc", listener.local_addr().unwrap());
+            let body = serde_json::json!({
+                "client_id": url,
+                "redirect_uris": [redirect_uri],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "token_endpoint_auth_method": "none",
+            })
+            .to_string();
+            let gate = Arc::new(Semaphore::new(0));
+            let fetched = Arc::new(Semaphore::new(0));
+            let (g, f) = (gate.clone(), fetched.clone());
+            let app = axum::Router::new().route(
+                "/doc",
+                axum::routing::get(move || {
+                    let (g, f, body) = (g.clone(), f.clone(), body.clone());
+                    async move {
+                        f.add_permits(1);
+                        let _permit = g.acquire().await.unwrap();
+                        ([(header::CONTENT_TYPE, "application/json")], body)
+                    }
+                }),
+            );
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self { url, gate, fetched }
+        }
+
+        async fn open(redirect_uri: &str) -> String {
+            let doc = Self::held(redirect_uri).await;
+            doc.gate.add_permits(1);
+            doc.url
+        }
+
+        async fn wait_for_fetch(&self) {
+            self.fetched.acquire().await.unwrap().forget();
+        }
+    }
+
+    async fn authorize(
+        state: &AppState,
+        client_id: &str,
+        redirect_uri: &str,
+        scope: &str,
+    ) -> Result<(), Response> {
+        let params = [
+            ("client_id", client_id),
+            ("redirect_uri", redirect_uri),
+            ("scope", scope),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+        resolve(state, &crate::audit::AuditCtx::default(), &params, Some(ip)).await
+    }
+
+    async fn status(state: &AppState, client_id: &str) -> StatusCode {
+        match authorize(state, client_id, REDIRECT, "openid").await {
+            Ok(()) => StatusCode::OK,
+            Err(resp) => resp.status(),
+        }
+    }
+
+    async fn insert_row(state: &AppState, client_id: &str) {
+        ocm::insert_or_get_cimd(&state.db, client_id, chrono::Utc::now())
+            .await
+            .unwrap();
+    }
+
+    async fn insert_client(state: &AppState, client_id: &str, scope: &str) {
+        let client = OAuthClient {
+            client_id: Some(client_id.to_string()),
+            redirect_uris: Some(vec![REDIRECT.to_string()]),
+            grant_types: Some(vec!["authorization_code".to_string()]),
+            response_types: Some(vec!["code".to_string()]),
+            token_endpoint_auth_method: Some("none".to_string()),
+            scope: Some(scope.to_string()),
+            ..OAuthClient::default()
+        };
+        state.oauth.create_client(client).await.unwrap();
+    }
+
+    async fn stored_hash(state: &AppState, client_id: &str) -> Option<String> {
+        ocm::get(&state.db, client_id)
+            .await
+            .unwrap()
+            .and_then(|r| r.cimd_doc_hash)
+    }
+
+    async fn scopes(state: &AppState, client_id: &str) -> Vec<String> {
+        let client = state.oauth.get_client(client_id).await.unwrap();
+        client
+            .scope
+            .unwrap()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_row_without_a_client_is_completed_and_charged_as_a_first_sighting() {
+        let per_ip = |cfg: &mut AppConfig| cfg.oauth.cimd.ip_rate_per_minute = Some(1);
+        let global = |cfg: &mut AppConfig| cfg.oauth.cimd.global_rate_per_minute = Some(1);
+        for state in [state(per_ip).await, state(global).await] {
+            let url = Doc::open(REDIRECT).await;
+            insert_row(&state, &url).await;
+            assert_eq!(status(&state, &url).await, StatusCode::OK);
+            assert!(state.oauth.get_client(&url).await.is_ok());
+            assert!(stored_hash(&state, &url).await.is_some());
+
+            let other = Doc::open(REDIRECT).await;
+            assert_eq!(status(&state, &other).await, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(status(&state, &url).await, StatusCode::OK, "seen by then");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_with_a_row_and_no_hash_keeps_working() {
+        let state = state(|cfg| {
+            cfg.oauth.cimd.ip_rate_per_minute = Some(1);
+            cfg.oauth.cimd.max_clients = Some(1);
+        })
+        .await;
+        let url = Doc::open(REDIRECT).await;
+        insert_row(&state, &url).await;
+        insert_client(&state, &url, "openid mcp:read").await;
+        for _ in 0..3 {
+            assert_eq!(status(&state, &url).await, StatusCode::OK);
+        }
+        assert!(scopes(&state, &url).await.contains(&"mcp:read".to_string()));
+    }
+
+    #[tokio::test]
+    async fn two_first_requests_at_once_both_succeed_and_keep_both_scopes() {
+        let state = state(|cfg| cfg.oauth.cimd.max_clients = Some(1)).await;
+        for _ in 0..5 {
+            let url = Doc::open(REDIRECT).await;
+            let (a, b) = tokio::join!(
+                authorize(&state, &url, REDIRECT, "openid email"),
+                authorize(&state, &url, REDIRECT, "openid profile"),
+            );
+            assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
+            let scopes = scopes(&state, &url).await;
+            for s in ["email", "profile"] {
+                assert!(scopes.contains(&s.to_string()), "{s} lost: {scopes:?}");
+            }
+            state.oauth.delete_client(&url).await.unwrap();
+            ocm::delete(&state.db, &url).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn first_requests_of_different_clients_at_once_stay_under_the_ceiling() {
+        let state = state(|cfg| {
+            cfg.oauth.cimd.max_clients = Some(1);
+            cfg.oauth.cimd.ip_rate_per_minute = Some(0);
+        })
+        .await;
+        let mut urls = Vec::new();
+        for _ in 0..8 {
+            urls.push(Doc::open(REDIRECT).await);
+        }
+        let done = futures_util::future::join_all(urls.iter().map(|u| status(&state, u))).await;
+        let admitted = done.iter().filter(|s| **s == StatusCode::OK).count();
+        assert_eq!(admitted, 1, "{done:?}");
+        let (total, _) = ocm::count_cimd(&state.db, "http://127.0.0.1")
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+    }
+
+    #[tokio::test]
+    async fn a_client_registered_while_the_document_is_fetched_is_not_refused() {
+        let state = state(|_| {}).await;
+        let doc = Doc::held(REDIRECT).await;
+        let (done, ()) = tokio::join!(status(&state, &doc.url), async {
+            doc.wait_for_fetch().await;
+            insert_row(&state, &doc.url).await;
+            insert_client(&state, &doc.url, "openid").await;
+            doc.gate.add_permits(1);
+        });
+        assert_eq!(done, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_client_deleted_while_the_document_is_fetched_registers_as_a_first_sighting() {
+        let state = state(|cfg| cfg.oauth.cimd.ip_rate_per_minute = Some(1)).await;
+        let doc = Doc::held(REDIRECT).await;
+        insert_client(&state, &doc.url, "openid").await;
+        insert_row(&state, &doc.url).await;
+        ocm::set_cimd_doc_hash(&state.db, &doc.url, "earlier")
+            .await
+            .unwrap();
+        let (done, ()) = tokio::join!(status(&state, &doc.url), async {
+            doc.wait_for_fetch().await;
+            state.oauth.delete_client(&doc.url).await.unwrap();
+            ocm::delete(&state.db, &doc.url).await.unwrap();
+            doc.gate.add_permits(1);
+        });
+        assert_eq!(done, StatusCode::OK);
+        assert!(stored_hash(&state, &doc.url).await.is_some());
+        let other = Doc::open(REDIRECT).await;
+        assert_eq!(status(&state, &other).await, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn a_client_without_a_row_is_refused_until_an_operator_deletes_it() {
+        let state = state(|_| {}).await;
+        let url = Doc::open(REDIRECT).await;
+        insert_client(&state, &url, "openid").await;
+        for _ in 0..2 {
+            let resp = authorize(&state, &url, REDIRECT, "openid")
+                .await
+                .unwrap_err();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&body).into_owned();
+            assert!(
+                body.contains("an operator has to delete the client"),
+                "{body}"
+            );
+            assert!(ocm::get(&state.db, &url).await.unwrap().is_none());
+        }
+        state.oauth.delete_client(&url).await.unwrap();
+        assert_eq!(status(&state, &url).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_document_with_a_fragment_redirect_uri_leaves_no_row() {
+        let state = state(|_| {}).await;
+        let redirect = "https://app.example/cb#frag";
+        let url = Doc::open(redirect).await;
+        let resp = authorize(&state, &url, redirect, "openid")
+            .await
+            .unwrap_err();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(ocm::get(&state.db, &url).await.unwrap().is_none());
+    }
+
+    #[cfg(feature = "oauth-ory")]
+    #[tokio::test]
+    async fn a_document_hydra_refuses_leaves_no_row() {
+        let hydra = Hydra::default();
+        let admin_url = hydra.clone().start().await;
+        let state = state(|cfg| cfg.hydra.admin_url = admin_url).await;
+        for refusal in [400, 500] {
+            let url = Doc::open(REDIRECT).await;
+            hydra
+                .refuse
+                .store(refusal, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(status(&state, &url).await, StatusCode::BAD_GATEWAY);
+            assert!(ocm::get(&state.db, &url).await.unwrap().is_none());
+        }
+    }
+
+    #[cfg(feature = "oauth-ory")]
+    #[tokio::test]
+    async fn a_failed_create_keeps_the_row_and_the_next_request_completes_it() {
+        let hydra = Hydra::default();
+        let admin_url = hydra.clone().start().await;
+        let state = state(|cfg| cfg.hydra.admin_url = admin_url).await;
+        let url = Doc::open(REDIRECT).await;
+        hydra.refuse.store(503, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(status(&state, &url).await, StatusCode::BAD_GATEWAY);
+        let row = ocm::get(&state.db, &url).await.unwrap().expect("row kept");
+        assert_eq!(row.cimd_doc_hash, None);
+
+        hydra.refuse.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(status(&state, &url).await, StatusCode::OK);
+        assert!(stored_hash(&state, &url).await.is_some());
     }
 }

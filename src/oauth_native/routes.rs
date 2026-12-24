@@ -320,7 +320,8 @@ fn refused(e: AuthorizeError, issuer: &str, locale: &LanguageIdentifier) -> Resp
     match e {
         AuthorizeError::Page(reason) => {
             tracing::info!(?reason, "authorization request refused");
-            error_page()
+            let (error, description) = reason.describe();
+            response::refusal_page(error, &description)
         }
         AuthorizeError::Redirect(e) => response::error(
             &e.delivery,
@@ -453,6 +454,10 @@ mod tests {
     use crate::backend::OAuthBackend;
     use crate::config::AppConfig;
     use crate::state::AppState;
+
+    const UNKNOWN_CLIENT: &str =
+        "/error?error=invalid_client&error_description=The+client_id+is+missing+or+not+registered.";
+    const UNREGISTERED_REDIRECT: &str = "/error?error=invalid_request&error_description=The+redirect_uri+is+not+registered+for+the+client.";
 
     async fn app() -> (axum::Router, AppState) {
         app_at("https://id.example.com/").await
@@ -975,9 +980,21 @@ mod tests {
             )
             .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        assert_eq!(location(&resp), "/error");
+        assert_eq!(location(&resp), UNKNOWN_CLIENT);
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
         assert!(binding_set(&resp).is_none());
+
+        let resp = browser
+            .get(
+                &app,
+                &authorize_query("").replace(
+                    &crate::web::urlencode(REDIRECT),
+                    &crate::web::urlencode("https://evil.example/cb"),
+                ),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), UNREGISTERED_REDIRECT);
 
         let resp = browser
             .get(
@@ -1008,6 +1025,65 @@ mod tests {
             location(&resp),
             "https://id.example.com/oauth2/authorize?client_id=app&scope=openid+email&state=a+b"
         );
+    }
+
+    #[tokio::test]
+    async fn an_expired_or_handled_challenge_ends_on_the_expired_page() {
+        const EXPIRED: &str = "/error?error=request_expired";
+        async fn consent_post(state: &AppState, challenge: &str, decision: &str) -> String {
+            let form = serde_json::json!({ "consent_challenge": challenge, "decision": decision });
+            let resp = crate::oauth::consent::oauth_consent_submit(
+                axum::extract::State(state.clone()),
+                axum::http::Uri::from_static("/oauth/consent"),
+                axum::http::HeaderMap::new(),
+                crate::extractors::OptionalSession::Ok {
+                    session: Box::default(),
+                    identity_id: "alice".to_string(),
+                    email: "alice@example.com".to_string(),
+                },
+                crate::audit::AuditCtx::default(),
+                crate::page_chrome::ReqLocale(crate::locale::default_locale()),
+                crate::csrf::CsrfForm(serde_json::from_value(form).unwrap()),
+            )
+            .await;
+            location(&resp)
+        }
+        let flow_id = |b: &Browser| only_binding(b).rsplit('/').next().unwrap().to_string();
+
+        let (app, state) = flow_app().await;
+        let handlers = axum::Router::new()
+            .merge(crate::oauth::router(&state.cfg.oauth, &state.cfg.proxy))
+            .with_state(state.clone());
+        let mut browser = Browser::default();
+        let login = authorize(&app, &mut browser, "").await;
+        crate::oauth_native::test_support::expire_flow(&state.oauth.db, &flow_id(&browser)).await;
+        for page in ["login", "register"] {
+            let uri = format!("/oauth/{page}?login_challenge={login}");
+            let resp = Browser::default().get(&handlers, &uri).await;
+            assert_eq!(location(&resp), EXPIRED, "{page}");
+        }
+
+        let mut browser = Browser::default();
+        let login = authorize(&app, &mut browser, "").await;
+        let consent = to_consent(&app, &state, &mut browser, &login).await;
+        crate::oauth_native::test_support::expire_flow(&state.oauth.db, &flow_id(&browser)).await;
+        let uri = format!("/oauth/consent?consent_challenge={consent}");
+        let resp = Browser::default().get(&handlers, &uri).await;
+        assert_eq!(location(&resp), EXPIRED);
+        for decision in ["allow", "deny", "switch_account"] {
+            assert_eq!(consent_post(&state, &consent, decision).await, EXPIRED);
+            assert_eq!(consent_post(&state, "unknown", decision).await, "/error");
+        }
+
+        let mut browser = Browser::default();
+        let login = authorize(&app, &mut browser, "").await;
+        let consent = to_consent(&app, &state, &mut browser, &login).await;
+        let rejected = state
+            .oauth
+            .reject_consent_request(&consent, "access_denied", "x")
+            .await;
+        assert!(rejected.is_ok());
+        assert_eq!(consent_post(&state, &consent, "allow").await, EXPIRED);
     }
 
     #[tokio::test]
@@ -2317,6 +2393,9 @@ mod tests {
         crate::oauth_client_metadata::insert_or_get_cimd(&state.db, &url, chrono::Utc::now())
             .await
             .unwrap();
+        crate::oauth_client_metadata::set_cimd_doc_hash(&state.db, &url, "earlier")
+            .await
+            .unwrap();
         let mut browser = Browser::default();
         let mismatch = cimd_query(&url, "https://elsewhere.example/cb", "");
         let resp = browser.get(&app, &mismatch).await;
@@ -2363,7 +2442,7 @@ mod tests {
             )
             .await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        assert_eq!(location(&resp), "/error");
+        assert_eq!(location(&resp), UNKNOWN_CLIENT);
 
         // The skipped request spent nothing from the CIMD limit.
         let resp = browser
@@ -2800,7 +2879,7 @@ mod tests {
             &object_claims(json!({ "redirect_uri": "https://evil.example/cb" })),
         );
         let resp = Browser::default().get(&app, &with_request(&object)).await;
-        assert_eq!(location(&resp), "/error");
+        assert_eq!(location(&resp), UNREGISTERED_REDIRECT);
 
         // Without iss, aud and exp, and with aud as an array and repeatable values as arrays.
         let object = sign_object(
@@ -2860,7 +2939,7 @@ mod tests {
                 &with_request_uri(&registered).replace("client_id=app", "client_id=ghost"),
             )
             .await;
-        assert_eq!(location(&resp), "/error");
+        assert_eq!(location(&resp), UNKNOWN_CLIENT);
         assert_eq!(stub.hits("obj"), 0);
 
         let resp = Browser::default()
@@ -2981,15 +3060,21 @@ mod tests {
             sign_object(&keys, Alg::Rs256, &object_claims(json!({}))),
         );
         let uri = with_request_uri(&stub.url("obj"));
-        for bad in [
-            uri.replace(
-                &crate::web::urlencode(REDIRECT),
-                &crate::web::urlencode("https://evil.example/cb"),
+        for (bad, page) in [
+            (
+                uri.replace(
+                    &crate::web::urlencode(REDIRECT),
+                    &crate::web::urlencode("https://evil.example/cb"),
+                ),
+                UNREGISTERED_REDIRECT,
             ),
-            uri.clone() + "&redirect_uri=https%3A%2F%2Fapp.example%2Fcb",
+            (
+                uri.clone() + "&redirect_uri=https%3A%2F%2Fapp.example%2Fcb",
+                "/error?error=invalid_request&error_description=The+redirect_uri+parameter+was+sent+more+than+once.",
+            ),
         ] {
             let resp = Browser::default().get(&app, &bad).await;
-            assert_eq!(location(&resp), "/error", "{bad}");
+            assert_eq!(location(&resp), page, "{bad}");
         }
 
         // A client without the code grant gets no fetch either.
@@ -3406,7 +3491,10 @@ mod tests {
                 &with_request(&sign_object(&keys, Alg::Rs256, &claims)),
             )
             .await;
-        assert_eq!(location(&resp), "/error");
+        assert_eq!(
+            location(&resp),
+            "/error?error=invalid_request&error_description=The+redirect_uri+is+missing."
+        );
     }
 
     #[tokio::test]

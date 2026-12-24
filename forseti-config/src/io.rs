@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{IsTerminal as _, Read as _, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, fchown};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -61,18 +61,29 @@ pub(crate) fn resolve_target(path: &Path, follow_symlink: bool) -> anyhow::Resul
 #[derive(Debug)]
 pub(crate) struct LockGuard(#[allow(dead_code)] File); // held only for its Drop (releases the lock)
 
-/// Advisory `flock(2)` on `<dir>/.forseti-config.lock`. Locks are per open
+/// Advisory `flock(2)` on `.forseti-config.lock` next to `target`. Locks are per open
 /// file description (unlike `fcntl` record locks, which are per-process and
 /// wouldn't conflict with a second open by the same process), so a second
 /// in-process acquisition correctly fails. Releases automatically when the
 /// guard (and its `File`) drops and the fd closes.
-pub(crate) fn lock_config_dir(dir: &Path) -> anyhow::Result<LockGuard> {
+pub(crate) fn lock_config_dir(target: &Target) -> anyhow::Result<LockGuard> {
+    let dir = target
+        .path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let lock_path = dir.join(".forseti-config.lock");
+    if !lock_path.exists() {
+        // Left to root, the lock would shut out the user who owns the config.
+        let attrs = Attrs::of(&target.path)?.map(|a| Attrs { mode: 0o600, ..a });
+        if let Err(e) = create_file(&lock_path, attrs, |_| Ok(()))
+            && !lock_path.exists()
+        {
+            return Err(e);
+        }
+    }
     let file = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(false) // the lock file carries no payload; never discard it on open
-        .mode(0o600)
         .open(&lock_path)
         .map_err(|e| anyhow::anyhow!("{}: {e}", lock_path.display()))?;
 
@@ -83,6 +94,75 @@ pub(crate) fn lock_config_dir(dir: &Path) -> anyhow::Result<LockGuard> {
         }
         Err(fs::TryLockError::Error(e)) => Err(anyhow::anyhow!("{}: {e}", lock_path.display())),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Ownership
+// ---------------------------------------------------------------------------
+
+/// Owner, group and mode a written file gets.
+#[derive(Clone, Copy)]
+pub(crate) struct Attrs {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+impl Attrs {
+    /// `None` when `path` doesn't exist.
+    pub(crate) fn of(path: &Path) -> anyhow::Result<Option<Self>> {
+        match fs::metadata(path) {
+            Ok(m) => Ok(Some(Attrs {
+                uid: m.uid(),
+                gid: m.gid(),
+                mode: m.mode() & 0o777,
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(anyhow::anyhow!("{}: {e}", path.display())),
+        }
+    }
+}
+
+/// Create `path`, 0600 until it is complete and has its owner and group; a failure removes it.
+fn create_file(
+    path: &Path,
+    attrs: Option<Attrs>,
+    fill: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true) // O_EXCL
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    let result = (|| {
+        if let Some(a) = attrs {
+            let meta = file.metadata()?;
+            if (meta.uid(), meta.gid()) != (a.uid, a.gid) {
+                fchown(&file, Some(a.uid), Some(a.gid)).map_err(|e| {
+                    anyhow::anyhow!(
+                        "{}: can't give it owner {} and group {} like the config file ({e}), \
+                         so nothing was written there. Run this as root, or as the owner if that \
+                         user is in group {}.",
+                        path.display(),
+                        a.uid,
+                        a.gid,
+                        a.gid
+                    )
+                })?;
+            }
+        }
+        fill(&mut file)?;
+        if let Some(a) = attrs {
+            file.set_permissions(fs::Permissions::from_mode(a.mode))?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        fs::remove_file(path).ok();
+    }
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -105,13 +185,13 @@ fn backup_prefix(target: &Target) -> anyhow::Result<(PathBuf, String)> {
     Ok((dir, file_name))
 }
 
-/// Copy `target` to `<file>.bak.<unix-secs>`, chmod 0600, then prune the ring
-/// to the newest `BACKUP_RING_SIZE`. No-op (`Ok(None)`) when `target` doesn't
+/// Copy `target` to `<file>.bak.<unix-secs>` with its owner and group and mode
+/// 0600, then prune the ring to the newest `BACKUP_RING_SIZE`. No-op (`Ok(None)`) when `target` doesn't
 /// exist yet.
 pub(crate) fn backup(target: &Target) -> anyhow::Result<Option<PathBuf>> {
-    if !target.path.exists() {
+    let Some(attrs) = Attrs::of(&target.path)? else {
         return Ok(None);
-    }
+    };
     let (dir, file_name) = backup_prefix(target)?;
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -119,15 +199,15 @@ pub(crate) fn backup(target: &Target) -> anyhow::Result<Option<PathBuf>> {
         .as_secs();
     let backup_path = dir.join(format!("{file_name}.bak.{secs}"));
 
-    // Create backup with 0o600 mode at open time to avoid transient wider exposure
-    let mut src = File::open(&target.path)?;
-    let mut dst = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&backup_path)
-        .map_err(|e| anyhow::anyhow!("{}: {e}", backup_path.display()))?;
-    std::io::copy(&mut src, &mut dst)?;
+    let mut src =
+        File::open(&target.path).map_err(|e| anyhow::anyhow!("{}: {e}", target.path.display()))?;
+    let attrs = Attrs {
+        mode: 0o600,
+        ..attrs
+    };
+    create_file(&backup_path, Some(attrs), |dst| {
+        std::io::copy(&mut src, dst).map(|_| ())
+    })?;
 
     let ring = list_backups(target)?; // newest first
     for stale in ring.into_iter().skip(BACKUP_RING_SIZE) {
@@ -170,13 +250,30 @@ fn random_hex_suffix() -> String {
     format!("{n:08x}")
 }
 
-/// Write `contents` to `target` via a randomized `O_EXCL` 0600 temp file in
-/// the same directory (so the final rename is same-filesystem/atomic),
-/// fsync, then rename over the target. The final mode matches the
-/// pre-existing target's mode, or 0600 if there was none. Stale
-/// `.<name>.tmp.*` files for this target (left by a prior crashed write) are
-/// removed first.
+/// Replace `target` with `contents`, keeping its owner, group and mode; a new
+/// file is 0600. Refuses when the owner or group can't be kept.
 pub(crate) fn atomic_write(target: &Target, contents: &[u8]) -> anyhow::Result<()> {
+    write_with(target, contents, Attrs::of(&target.path)?)
+}
+
+/// Fails when `atomic_write` couldn't keep the owner and group of `target`.
+pub(crate) fn check_replaceable(target: &Target) -> anyhow::Result<()> {
+    let probe = target
+        .path
+        .with_extension(format!("tmp.{}", random_hex_suffix()));
+    create_file(&probe, Attrs::of(&target.path)?, |_| Ok(()))?;
+    fs::remove_file(&probe).map_err(|e| anyhow::anyhow!("{}: {e}", probe.display()))
+}
+
+/// Write `contents` to `target` via a randomized `O_EXCL` temp file in the same
+/// directory (so the final rename is same-filesystem/atomic), fsync, then
+/// rename over the target. Stale `.<name>.tmp.*` files for this target (left by
+/// a prior crashed write) are removed first.
+pub(crate) fn write_with(
+    target: &Target,
+    contents: &[u8],
+    attrs: Option<Attrs>,
+) -> anyhow::Result<()> {
     let dir = target
         .path
         .parent()
@@ -202,30 +299,16 @@ pub(crate) fn atomic_write(target: &Target, contents: &[u8]) -> anyhow::Result<(
         }
     }
 
-    let final_mode = fs::metadata(&target.path)
-        .map(|m| m.permissions().mode() & 0o777)
-        .unwrap_or(0o600);
-
     let tmp_path = dir.join(format!(".{file_name}.tmp.{}", random_hex_suffix()));
-    let mut tmp = OpenOptions::new()
-        .write(true)
-        .create_new(true) // O_EXCL
-        .mode(0o600)
-        .open(&tmp_path)
-        .map_err(|e| anyhow::anyhow!("{}: {e}", tmp_path.display()))?;
-    tmp.write_all(contents)?;
-    tmp.sync_all()?;
-    drop(tmp);
-
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(final_mode))?;
+    create_file(&tmp_path, attrs, |tmp| tmp.write_all(contents))?;
     fs::rename(&tmp_path, &target.path).map_err(|e| {
+        fs::remove_file(&tmp_path).ok();
         anyhow::anyhow!(
             "renaming {} to {}: {e}",
             tmp_path.display(),
             target.path.display()
         )
-    })?;
-    Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -252,8 +335,17 @@ pub(crate) enum SecretSource {
 pub(crate) fn read_secret(src: SecretSource) -> anyhow::Result<String> {
     match src {
         SecretSource::Env(name) => {
-            let v = std::env::var(&name)
-                .map_err(|_| anyhow::anyhow!("environment variable {name} is not set"))?;
+            let v = std::env::var(&name).map_err(|_| {
+                // The secret itself passed in place of the name must not be echoed.
+                let is_name = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+                if name.chars().all(is_name) {
+                    anyhow::anyhow!("environment variable {name} is not set")
+                } else {
+                    anyhow::anyhow!(
+                        "the given environment variable is not set (pass its name, not the secret)"
+                    )
+                }
+            })?;
             Ok(v.trim_end().to_string())
         }
         SecretSource::File(path) => {
@@ -291,40 +383,12 @@ fn warn_if_readable_by_others(path: &Path) {
 }
 
 // ---------------------------------------------------------------------------
-// Fingerprinting & redaction
+// Fingerprinting
 // ---------------------------------------------------------------------------
 
 pub(crate) fn fingerprint(secret: &str) -> String {
     let digest = Sha256::digest(secret.as_bytes());
     hex::encode(digest)[..8].to_string()
-}
-
-fn redact_secrets(text: &str, secrets: &[&str]) -> String {
-    let mut out = text.to_string();
-    for secret in secrets {
-        if secret.is_empty() {
-            continue;
-        }
-        let marker = format!(
-            "<redacted sha256[:8]={}, len={}>",
-            fingerprint(secret),
-            secret.len()
-        );
-        out = out.replace(*secret, &marker);
-    }
-    out
-}
-
-/// Unified diff of `old` vs `new`, with every occurrence of each `secrets`
-/// value replaced by a fingerprint marker in BOTH sides before diffing, so
-/// no raw secret value ever reaches the diff (or a printed preview of it).
-pub(crate) fn redacted_diff(label: &str, old: &str, new: &str, secrets: &[&str]) -> String {
-    let redacted_old = redact_secrets(old, secrets);
-    let redacted_new = redact_secrets(new, secrets);
-    let diff = similar::TextDiff::from_lines(&redacted_old, &redacted_new);
-    let mut unified = diff.unified_diff();
-    unified.header(label, label);
-    unified.to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -354,10 +418,28 @@ pub(crate) fn is_git_tracked(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// A supplementary group of the test process that differs from `path`'s group.
+#[cfg(test)]
+pub(crate) fn second_group(path: &Path) -> Option<u32> {
+    let own = fs::metadata(path).unwrap().gid();
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let group = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Groups:"))?
+        .split_whitespace()
+        .filter_map(|g| g.parse().ok())
+        .find(|g| *g != own);
+    if group.is_none() {
+        eprintln!("skipped: the test user has a single group");
+    }
+    group
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::chown;
 
     fn unique_tmp_dir(label: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("forseti-io-{}-{label}", std::process::id()))
@@ -424,6 +506,60 @@ mod tests {
         );
         let mode = fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_and_backup_keep_the_group() {
+        let dir = unique_tmp_dir("keep-group");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.yml");
+        fs::write(&file, b"old").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        let Some(gid) = second_group(&file) else {
+            return;
+        };
+        chown(&file, None, Some(gid)).unwrap();
+
+        let target = Target { path: file.clone() };
+        let _lock = lock_config_dir(&target).unwrap();
+        let bak = backup(&target).unwrap().unwrap();
+        atomic_write(&target, b"new").unwrap();
+
+        let meta = fs::metadata(dir.join(".forseti-config.lock")).unwrap();
+        assert_eq!((meta.gid(), meta.mode() & 0o777), (gid, 0o600));
+
+        let meta = fs::metadata(&file).unwrap();
+        assert_eq!((meta.gid(), meta.mode() & 0o777), (gid, 0o640));
+        let meta = fs::metadata(&bak).unwrap();
+        assert_eq!((meta.gid(), meta.mode() & 0o777), (gid, 0o600));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_write_that_cannot_keep_the_owner_changes_nothing() {
+        let dir = unique_tmp_dir("refuse-owner");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.yml");
+        fs::write(&file, b"old").unwrap();
+        if fs::metadata(&file).unwrap().uid() == 0 {
+            return;
+        }
+        let root = Attrs {
+            uid: 0,
+            gid: 0,
+            mode: 0o644,
+        };
+
+        let target = Target { path: file.clone() };
+        let err = write_with(&target, b"new", Some(root)).unwrap_err();
+
+        assert!(err.to_string().contains("owner 0"), "{err}");
+        assert!(err.to_string().contains("in group 0"), "{err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "temp file left");
 
         fs::remove_dir_all(&dir).ok();
     }
@@ -530,16 +666,6 @@ mod tests {
     }
 
     #[test]
-    fn redacted_diff_hides_secret_value() {
-        let old = "token: abc123\nother: line\n";
-        let new = "token: xyz789\nother: line\n";
-        let diff = redacted_diff("kratos.yml", old, new, &["abc123", "xyz789"]);
-        assert!(diff.contains("<redacted"), "diff: {diff}");
-        assert!(!diff.contains("abc123"), "diff: {diff}");
-        assert!(!diff.contains("xyz789"), "diff: {diff}");
-    }
-
-    #[test]
     fn fingerprint_is_8_hex_chars() {
         let fp = fingerprint("x");
         assert_eq!(fp.len(), 8);
@@ -567,6 +693,9 @@ mod tests {
         ))
         .unwrap_err();
         assert!(err.to_string().contains("FORSETI_TEST_IO_SECRET_MISSING"));
+
+        let err = read_secret(SecretSource::Env("pl4nted-secret".to_string())).unwrap_err();
+        assert!(!err.to_string().contains("pl4nted"), "{err}");
     }
 
     #[test]
@@ -574,15 +703,18 @@ mod tests {
         let dir = unique_tmp_dir("lock");
         fs::create_dir_all(&dir).unwrap();
 
-        let _guard = lock_config_dir(&dir).unwrap();
-        let err = lock_config_dir(&dir).unwrap_err();
+        let target = Target {
+            path: dir.join("config.yml"),
+        };
+        let _guard = lock_config_dir(&target).unwrap();
+        let err = lock_config_dir(&target).unwrap_err();
         assert_eq!(err.to_string(), "another forseti-config modify is running");
 
         drop(_guard);
         // A sibling test forking a child holds a copy of the descriptor until its exec.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let _guard2 = loop {
-            match lock_config_dir(&dir) {
+            match lock_config_dir(&target) {
                 Ok(guard) => break guard,
                 Err(_) if std::time::Instant::now() < deadline => std::thread::yield_now(),
                 Err(e) => panic!("{e}"),

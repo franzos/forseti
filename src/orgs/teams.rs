@@ -5,7 +5,6 @@
 //! it. `team_id` arrives from a URL path, so without that a caller could name
 //! any tenant's team. `Ok(false)` means the team isn't in that org; callers
 //! turn it into a 404.
-#![allow(dead_code)] // wired incrementally by the settings surface / resolver.
 
 use chrono::Utc;
 use diesel::prelude::*;
@@ -85,6 +84,7 @@ pub async fn create_team(
     name: &str,
     created_by: Option<&str>,
 ) -> anyhow::Result<Team> {
+    let name = super::validate_org_name(name).map_err(anyhow::Error::msg)?;
     let id = Uuid::new_v4().to_string();
     let slug = slugify(name);
     anyhow::ensure!(
@@ -125,6 +125,7 @@ pub async fn rename_team(
     team_id: &str,
     name: &str,
 ) -> anyhow::Result<bool> {
+    let name = super::validate_org_name(name).map_err(anyhow::Error::msg)?;
     let (org, id, nm, sl) = (
         org_id.to_string(),
         team_id.to_string(),
@@ -174,28 +175,26 @@ pub enum DeleteTeam {
 pub async fn delete_team(db: &DbPool, org_id: &str, team_id: &str) -> anyhow::Result<DeleteTeam> {
     use crate::schema::{host_allowed_groups, host_enrollments};
     let (org, id) = (org_id.to_string(), team_id.to_string());
-    let outcome = db_interact!(db, |conn| {
-        conn.transaction::<DeleteTeam, diesel::result::Error, _>(|c| {
-            if !team_in_org!(c, &id, org.as_str()) {
-                return Ok(DeleteTeam::NotFound);
-            }
-            let host_ids: Vec<String> = host_allowed_groups::table
-                .filter(host_allowed_groups::team_id.eq(&id))
-                .select(host_allowed_groups::host_id)
-                .load(c)?;
-            let hosts: Vec<String> = host_enrollments::table
-                .filter(host_enrollments::id.eq_any(&host_ids))
-                .order(host_enrollments::hostname.asc())
-                .select(host_enrollments::hostname)
-                .load(c)?;
-            if !hosts.is_empty() {
-                return Ok(DeleteTeam::InUse(hosts));
-            }
-            diesel::delete(org_team_members::table.filter(org_team_members::team_id.eq(&id)))
-                .execute(c)?;
-            diesel::delete(org_teams::table.filter(org_teams::id.eq(&id))).execute(c)?;
-            Ok(DeleteTeam::Deleted)
-        })
+    let outcome = crate::serialized_txn!(db, DeleteTeam, diesel::result::Error, |c| {
+        if !team_in_org!(c, &id, org.as_str()) {
+            return Ok(DeleteTeam::NotFound);
+        }
+        let host_ids: Vec<String> = host_allowed_groups::table
+            .filter(host_allowed_groups::team_id.eq(&id))
+            .select(host_allowed_groups::host_id)
+            .load(c)?;
+        let hosts: Vec<String> = host_enrollments::table
+            .filter(host_enrollments::id.eq_any(&host_ids))
+            .order(host_enrollments::hostname.asc())
+            .select(host_enrollments::hostname)
+            .load(c)?;
+        if !hosts.is_empty() {
+            return Ok(DeleteTeam::InUse(hosts));
+        }
+        diesel::delete(org_team_members::table.filter(org_team_members::team_id.eq(&id)))
+            .execute(c)?;
+        diesel::delete(org_teams::table.filter(org_teams::id.eq(&id))).execute(c)?;
+        Ok(DeleteTeam::Deleted)
     })?;
     Ok(outcome)
 }
@@ -239,25 +238,6 @@ pub async fn team_member_ids(db: &DbPool, team_id: &str) -> anyhow::Result<Vec<S
             .select(org_team_members::identity_id)
             .load(conn)
     })?)
-}
-
-pub async fn teams_for_identity(
-    db: &DbPool,
-    org_id: &str,
-    identity_id: &str,
-) -> anyhow::Result<Vec<Team>> {
-    let (org, id) = (org_id.to_string(), identity_id.to_string());
-    let rows = db_interact!(db, |conn| {
-        org_teams::table
-            .inner_join(org_team_members::table.on(org_team_members::team_id.eq(org_teams::id)))
-            .filter(org_teams::org_id.eq(&org))
-            .filter(org_team_members::identity_id.eq(&id))
-            .order(org_teams::name.asc())
-            .limit(MAX_ROWS_PER_LIST)
-            .select(Team::as_select())
-            .load(conn)
-    })?;
-    Ok(rows)
 }
 
 /// The identity's teams across all their orgs, ordered by name. Each `Team`
@@ -335,23 +315,21 @@ pub async fn add_member(
         identity_id.to_string(),
         crate::db::rfc3339(Utc::now()),
     );
-    let added = db_interact!(db, |conn| {
-        conn.transaction::<bool, diesel::result::Error, _>(|c| {
-            if !team_in_org!(c, &tid, org.as_str()) {
-                return Ok(false);
-            }
-            diesel::insert_into(org_team_members::table)
-                .values((
-                    org_team_members::team_id.eq(&tid),
-                    org_team_members::identity_id.eq(&id),
-                    org_team_members::source.eq("manual"),
-                    org_team_members::added_at.eq(&now),
-                ))
-                .on_conflict((org_team_members::team_id, org_team_members::identity_id))
-                .do_nothing()
-                .execute(c)?;
-            Ok(true)
-        })
+    let added = crate::serialized_txn!(db, bool, diesel::result::Error, |c| {
+        if !team_in_org!(c, &tid, org.as_str()) {
+            return Ok(false);
+        }
+        diesel::insert_into(org_team_members::table)
+            .values((
+                org_team_members::team_id.eq(&tid),
+                org_team_members::identity_id.eq(&id),
+                org_team_members::source.eq("manual"),
+                org_team_members::added_at.eq(&now),
+            ))
+            .on_conflict((org_team_members::team_id, org_team_members::identity_id))
+            .do_nothing()
+            .execute(c)?;
+        Ok(true)
     })?;
     Ok(added)
 }
@@ -367,19 +345,17 @@ pub async fn remove_member(
         team_id.to_string(),
         identity_id.to_string(),
     );
-    let removed = db_interact!(db, |conn| {
-        conn.transaction::<bool, diesel::result::Error, _>(|c| {
-            if !team_in_org!(c, &tid, org.as_str()) {
-                return Ok(false);
-            }
-            diesel::delete(
-                org_team_members::table
-                    .filter(org_team_members::team_id.eq(&tid))
-                    .filter(org_team_members::identity_id.eq(&id)),
-            )
-            .execute(c)?;
-            Ok(true)
-        })
+    let removed = crate::serialized_txn!(db, bool, diesel::result::Error, |c| {
+        if !team_in_org!(c, &tid, org.as_str()) {
+            return Ok(false);
+        }
+        diesel::delete(
+            org_team_members::table
+                .filter(org_team_members::team_id.eq(&tid))
+                .filter(org_team_members::identity_id.eq(&id)),
+        )
+        .execute(c)?;
+        Ok(true)
     })?;
     Ok(removed)
 }
@@ -440,29 +416,6 @@ pub async fn co_team_member_ids(
     Ok(others)
 }
 
-/// Purge an identity's team memberships across an org's teams (member removal).
-pub async fn remove_identity_from_org_teams(
-    db: &DbPool,
-    org_id: &str,
-    identity_id: &str,
-) -> anyhow::Result<()> {
-    let (org, id) = (org_id.to_string(), identity_id.to_string());
-    db_interact!(db, |conn| {
-        let team_ids: Vec<String> = org_teams::table
-            .filter(org_teams::org_id.eq(&org))
-            .select(org_teams::id)
-            .load(conn)?;
-        diesel::delete(
-            org_team_members::table
-                .filter(org_team_members::identity_id.eq(&id))
-                .filter(org_team_members::team_id.eq_any(&team_ids)),
-        )
-        .execute(conn)
-        .map(|_| ())
-    })?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,7 +443,7 @@ mod tests {
         assert!(shared_team(&db, "org1", "alice", "bob").await.unwrap());
         remove_member(&db, "org1", &t.id, "bob").await.unwrap();
         assert!(!shared_team(&db, "org1", "alice", "bob").await.unwrap());
-        let mine = teams_for_identity(&db, "org1", "alice").await.unwrap();
+        let mine = teams_for_identity_any_org(&db, "alice").await.unwrap();
         assert_eq!(mine.len(), 1);
         assert_eq!(mine[0].name, "Platform");
     }
@@ -573,6 +526,27 @@ mod tests {
         let b = create_team(&db, "org1", "SRE", None).await.unwrap(); // slug "sre"
         // Renaming B to a name that slugifies to "platform" must be rejected.
         assert!(rename_team(&db, "org1", &b.id, "platform").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn team_names_follow_the_org_name_rule() {
+        let db = temp_pool().await;
+        let max = "a".repeat(crate::orgs::MAX_ORG_NAME_LEN);
+        let over = format!("{max}a");
+        let t = create_team(&db, "org1", " Platform ", None).await.unwrap();
+        assert_eq!(t.name, "Platform");
+        for bad in ["", "  ", over.as_str(), "Plat\nform"] {
+            assert!(
+                create_team(&db, "org1", bad, None).await.is_err(),
+                "{bad:?}"
+            );
+            assert!(
+                rename_team(&db, "org1", &t.id, bad).await.is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(rename_team(&db, "org1", &t.id, &max).await.unwrap());
+        assert_eq!(list_teams(&db, "org1").await.unwrap().len(), 1);
     }
 
     #[tokio::test]

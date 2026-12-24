@@ -19,10 +19,10 @@ use crate::pam::constants::{
 /// can't loop forever.
 pub const MAX_OFFLINE_ATTEMPTS: u32 = 3;
 
-/// Hard wall-clock ceiling on the approval poll loop. The loop never *starts* a
-/// poll+sleep cycle once the remaining budget can't cover one, so total real
-/// time stays below this bound and well under sshd's `LoginGraceTime` (default
-/// 120s; R8) — an abandoned session can't pin a daemon device flow.
+/// Above the daemon's `device_timeout_secs` (default 8), after which it offers offline login.
+pub const AUTH_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Ceiling on the auth phase, `AuthBegin` included, under sshd's `LoginGraceTime` (120s).
 pub const MAX_POLL_WALL_CLOCK: Duration = Duration::from_secs(90);
 
 /// Hard ceiling on poll iterations — a belt-and-braces bound paired with the
@@ -55,94 +55,31 @@ pub fn has_usable_tty(tty: Option<&str>) -> bool {
     matches!(tty, Some(t) if !t.is_empty())
 }
 
+/// Works on bytes because a GECOS field in `/etc/passwd` may hold any encoding.
+pub fn is_local_name(passwd: &[u8], username: &str) -> bool {
+    !username.is_empty()
+        && passwd.split(|&b| b == b'\n').any(|line| {
+            line.trim_ascii_start()
+                .strip_prefix(username.as_bytes())
+                .is_some_and(|rest| rest.first() == Some(&b':'))
+        })
+}
+
 /// Map the daemon's account-check response to a PAM code (R5/R6).
 ///
-/// - `Success`            → `PAM_SUCCESS`  (a known, allowed Forseti account)
-/// - `Denied`             → `PAM_PERM_DENIED` (known but not permitted here)
-/// - `Unknown` / other    → `PAM_IGNORE`   (daemon is up but this isn't a Forseti
+/// - `Success`          → `PAM_SUCCESS`  (a known, allowed Forseti account)
+/// - `Denied`           → `PAM_PERM_DENIED` (known but not permitted here)
+/// - no answer          → `PAM_AUTHINFO_UNAVAIL` (the control map's
+///   `authinfo_unavail=die` fails the login closed)
+/// - `Unknown` / other  → `PAM_IGNORE`   (daemon is up but this isn't a Forseti
 ///   account — fall through to `pam_unix`)
-///
-/// The daemon-unreachable (`None`) path is NOT handled here: it needs a local
-/// shadow lookup to fail closed safely — see [`decide_account_unreachable`].
-pub fn map_account_response(resp: &PamResponse) -> PamResultCode {
+pub fn map_account_response(resp: Option<&PamResponse>) -> PamResultCode {
     match resp {
-        PamResponse::Success => PamResultCode::PAM_SUCCESS,
-        PamResponse::Denied { .. } => PamResultCode::PAM_PERM_DENIED,
-        _ => PamResultCode::PAM_IGNORE,
+        Some(PamResponse::Success) => PamResultCode::PAM_SUCCESS,
+        Some(PamResponse::Denied { .. }) => PamResultCode::PAM_PERM_DENIED,
+        None => PamResultCode::PAM_AUTHINFO_UNAVAIL,
+        Some(_) => PamResultCode::PAM_IGNORE,
     }
-}
-
-/// Decide the account-check result when the daemon is unreachable (fail-closed).
-///
-/// A daemon outage must not lock out genuine local admins (root et al.) yet must
-/// not let an NSS-only Forseti account in unchecked. `is_local_user` classifies
-/// the caller by inspecting `/etc/shadow` (see [`has_local_shadow_entry`]):
-///
-/// - local account (real shadow hash) → `PAM_IGNORE` so `pam_unix` handles them.
-/// - NSS-only / unknown               → `PAM_AUTHINFO_UNAVAIL` so the control
-///   map's `authinfo_unavail=die` fails the login closed.
-pub fn decide_account_unreachable(
-    username: &str,
-    is_local_user: impl Fn(&str) -> bool,
-) -> PamResultCode {
-    if is_local_user(username) {
-        PamResultCode::PAM_IGNORE
-    } else {
-        PamResultCode::PAM_AUTHINFO_UNAVAIL
-    }
-}
-
-/// `true` if `username` has a real `/etc/shadow` entry with an actual password
-/// hash (a genuine local account, not an NSS-only Forseti user).
-///
-/// Locked/placeholder fields (empty, or only `*`/`!`/`x`) are NOT real hashes.
-/// Must run as root (the account phase does) for `getspnam_r` to see shadow.
-pub fn has_local_shadow_entry(username: &str) -> bool {
-    use std::ffi::{CStr, CString};
-
-    const INITIAL_BUF: usize = 1024;
-    const MAX_BUF: usize = 64 * 1024;
-
-    let Ok(name) = CString::new(username) else {
-        return false; // embedded NUL ⇒ treat as not-local ⇒ fail closed
-    };
-
-    let mut buf_len = INITIAL_BUF;
-    loop {
-        let mut buf = vec![0 as libc::c_char; buf_len];
-        // SAFETY: all-zero is a valid `spwd` (null pointers, zero integers).
-        let mut spwd: libc::spwd = unsafe { std::mem::zeroed() };
-        let mut result: *mut libc::spwd = std::ptr::null_mut();
-
-        // SAFETY: `name`, `spwd`, `buf` and `result` all outlive the call, and
-        // `buf_len` is the real length of `buf`.
-        let rc = unsafe {
-            libc::getspnam_r(
-                name.as_ptr(),
-                &raw mut spwd,
-                buf.as_mut_ptr(),
-                buf_len,
-                &raw mut result,
-            )
-        };
-
-        if rc == libc::ERANGE && buf_len < MAX_BUF {
-            buf_len *= 2;
-            continue;
-        }
-        if rc != 0 || result.is_null() || spwd.sp_pwdp.is_null() {
-            return false;
-        }
-        // SAFETY: on success `sp_pwdp` is a NUL-terminated string inside `buf`,
-        // which is still alive here.
-        let hash = unsafe { CStr::from_ptr(spwd.sp_pwdp) };
-        return is_real_hash(hash.to_bytes());
-    }
-}
-
-/// `true` unless the shadow password field is empty or only `*`/`!`/`x`.
-fn is_real_hash(pwd: &[u8]) -> bool {
-    !pwd.is_empty() && pwd.iter().any(|&b| b != b'*' && b != b'!' && b != b'x')
 }
 
 /// Human-facing copy for a denial reason from the daemon.
@@ -157,7 +94,7 @@ fn denial_text(reason: &str) -> String {
 /// Run `pam_sm_authenticate`'s device conversation + bounded poll-driver.
 ///
 /// Lockout-safety invariants (all enforced here):
-/// - no-tty → `PAM_IGNORE` (handled by the caller before this runs).
+/// - local name or no-tty → `PAM_IGNORE` (handled by the caller before this runs).
 /// - daemon unreachable at any step → `PAM_AUTHINFO_UNAVAIL` (fall to next module).
 /// - `Unknown` from `AuthBegin` → `PAM_IGNORE` (non-Forseti user, no delay).
 /// - the loop is bounded by both wall-clock and attempt count regardless of user
@@ -174,6 +111,7 @@ where
     C: Conversation,
     D: Daemon,
 {
+    let started = now();
     let begin = daemon.query(&PamRequest::AuthBegin {
         username: username.to_string(),
     });
@@ -213,7 +151,6 @@ where
     }
 
     let poll_interval = Duration::from_secs(u64::from(interval.max(1)));
-    let started = now();
     let mut attempts: u32 = 0;
 
     loop {
@@ -247,7 +184,7 @@ where
 
         // Don't start a poll+sleep cycle that could push past the hard ceiling.
         let remaining = MAX_POLL_WALL_CLOCK.saturating_sub(now().duration_since(started));
-        if attempts >= MAX_POLL_ATTEMPTS || remaining <= poll_interval {
+        if attempts >= MAX_POLL_ATTEMPTS || remaining < poll_interval + AUTH_CALL_TIMEOUT {
             let _ = conv.send(PAM_ERROR_MSG, "Timed out waiting for approval.");
             return PamResultCode::PAM_AUTH_ERR;
         }
@@ -333,64 +270,48 @@ mod tests {
     #[test]
     fn account_mapping() {
         assert_eq!(
-            map_account_response(&PamResponse::Success),
+            map_account_response(Some(&PamResponse::Success)),
             PamResultCode::PAM_SUCCESS
         );
         assert_eq!(
-            map_account_response(&PamResponse::Denied { reason: "x".into() }),
+            map_account_response(Some(&PamResponse::Denied { reason: "x".into() })),
             PamResultCode::PAM_PERM_DENIED
         );
         assert_eq!(
-            map_account_response(&PamResponse::Unknown),
+            map_account_response(Some(&PamResponse::Unknown)),
             PamResultCode::PAM_IGNORE
         );
-    }
-
-    #[test]
-    fn unreachable_local_user_ignored() {
-        // Real /etc/shadow entry ⇒ let pam_unix handle them ⇒ outage doesn't lock out.
         assert_eq!(
-            decide_account_unreachable("root", |_| true),
-            PamResultCode::PAM_IGNORE
-        );
-    }
-
-    #[test]
-    fn unreachable_nss_only_fails_closed() {
-        // No shadow entry ⇒ NSS-only Forseti user ⇒ authinfo_unavail=die.
-        assert_eq!(
-            decide_account_unreachable("alice", |_| false),
+            map_account_response(None),
             PamResultCode::PAM_AUTHINFO_UNAVAIL
         );
     }
 
     #[test]
-    fn real_hash_classification() {
-        let cases: &[(&[u8], bool)] = &[
-            (b"", false),
-            (b"*", false),
-            (b"!", false),
-            (b"x", false),
-            (b"!!", false),
-            (b"*!x", false),
-            (b"!$6$salt$hash", true),
-            (b"$6$salt$hash", true),
-            (b"$y$j9T$salt$hash", true),
-        ];
-        for &(pwd, want) in cases {
-            assert_eq!(
-                is_real_hash(pwd),
-                want,
-                "{:?}",
-                String::from_utf8_lossy(pwd)
-            );
+    fn local_names_come_from_the_passwd_bytes() {
+        let passwd: &[u8] = b"root::0:0::/root:/bin/sh\n\
+            j\xf6rg:x:1000:1000:J\xf6rg M\xfcller:/home/joerg:/bin/sh\n\
+            franz:x:1001:1001:Fran\xe7ois:/home/franz:/bin/sh\n\
+            malformed\n\
+            \x20\tcarol:x:1002:1002::/home/carol:/bin/sh";
+        for local in ["root", "franz", "carol"] {
+            assert!(is_local_name(passwd, local), "{local}");
         }
-    }
-
-    #[test]
-    fn nonexistent_user_is_not_local() {
-        assert!(!has_local_shadow_entry("forseti-no-such-user-7f3a"));
-        assert!(!has_local_shadow_entry("nul\0byte"));
+        for other in [
+            "",
+            "roo",
+            "rooter",
+            "fran",
+            "franzi",
+            "x",
+            "malformed",
+            "alice",
+            "ROOT",
+        ] {
+            assert!(!is_local_name(passwd, other), "{other:?}");
+        }
+        assert!(!is_local_name(b"", "root"));
+        assert!(!is_local_name(b"", ""));
     }
 
     #[test]
@@ -709,5 +630,51 @@ mod tests {
         };
         let code = run_device_auth(&conv, &daemon, "alice", now, sleep);
         assert_eq!(code, PamResultCode::PAM_AUTH_ERR);
+    }
+
+    #[test]
+    fn slow_calls_keep_the_whole_auth_phase_under_the_wall_clock() {
+        struct SlowDaemon<'a> {
+            elapsed: &'a RefCell<Duration>,
+            first: RefCell<Option<PamResponse>>,
+        }
+        impl Daemon for SlowDaemon<'_> {
+            fn query(&self, _req: &PamRequest) -> Option<PamResponse> {
+                *self.elapsed.borrow_mut() += Duration::from_secs(10);
+                Some(
+                    self.first
+                        .borrow_mut()
+                        .take()
+                        .unwrap_or(PamResponse::Pending),
+                )
+            }
+        }
+        for interval in 1..=60 {
+            let elapsed = RefCell::new(Duration::ZERO);
+            let daemon = SlowDaemon {
+                elapsed: &elapsed,
+                first: RefCell::new(Some(PamResponse::ShowDeviceCode {
+                    session_id: "s1".into(),
+                    verification_uri: "https://idp/device".into(),
+                    user_code: "ABCD-1234".into(),
+                    interval,
+                    expires_in: 600,
+                })),
+            };
+            let base = Instant::now();
+            let code = run_device_auth(
+                &MockConv::never_cancels(),
+                &daemon,
+                "alice",
+                || base + *elapsed.borrow(),
+                |d| *elapsed.borrow_mut() += d,
+            );
+            assert_eq!(code, PamResultCode::PAM_AUTH_ERR);
+            assert!(
+                *elapsed.borrow() <= MAX_POLL_WALL_CLOCK,
+                "interval {interval}: {:?}",
+                elapsed.borrow()
+            );
+        }
     }
 }

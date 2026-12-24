@@ -10,7 +10,7 @@ use crate::audit::{self, AuditCtx, AuditEvent, action, target_kind};
 use crate::audit_metadata;
 use crate::csrf::CsrfForm;
 use crate::extractors::{Csrf, RequireSession};
-use crate::orgs::{self, Org, Role};
+use crate::orgs::{self, MemberWrite, Org, Role};
 use crate::page_chrome::{PageChrome, ThemedChrome};
 use crate::render::render;
 use crate::state::AppState;
@@ -294,6 +294,23 @@ pub(super) struct MemberTarget {
     pub(super) identity_id: String,
 }
 
+/// `None` when the write happened.
+fn refused_member_write(
+    written: anyhow::Result<MemberWrite>,
+    last_owner: &'static str,
+) -> Option<Response> {
+    let refusal = match written {
+        Ok(MemberWrite::Done) => return None,
+        Ok(MemberWrite::LastOwner) => (StatusCode::CONFLICT, last_owner),
+        Ok(MemberWrite::NotMember | MemberWrite::OrgGone) => (StatusCode::NOT_FOUND, "not found"),
+        Err(e) => {
+            tracing::error!(error = ?e, "membership write failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "save failed")
+        }
+    };
+    Some(refusal.into_response())
+}
+
 pub(super) async fn members_role(
     State(state): State<AppState>,
     Path(MemberTarget {
@@ -320,33 +337,22 @@ pub(super) async fn members_role(
     let Ok(role) = form.role.parse::<Role>() else {
         return (StatusCode::BAD_REQUEST, "invalid role").into_response();
     };
-    // Refuse to demote the sole owner: the org would lose every privileged
-    // operation (rename, invite, manage roles) and become unrecoverable
-    // through the UI.
-    if role == Role::Member {
-        let owners = orgs::list_owners(&state.db, org_id)
-            .await
-            .unwrap_or_default();
-        if owners.len() == 1 && owners[0].identity_id == target_identity {
-            return (StatusCode::CONFLICT, "cannot demote the last owner").into_response();
-        }
+    let written = orgs::update_role(&state.db, org_id, &target_identity, role).await;
+    if let Some(refusal) = refused_member_write(written, "cannot demote the last owner") {
+        return refusal;
     }
-    if let Err(e) = orgs::update_role(&state.db, org_id, &target_identity, role).await {
-        tracing::error!(error = ?e, "update_role failed");
-    } else {
-        let _ = audit::log(
-            &state.db,
-            AuditEvent::new(action::ORG_MEMBER_ROLE_CHANGED)
-                .actor_user(actor.as_str(), actor_email.as_str())
-                .target(target_kind::IDENTITY, target_identity.clone())
-                .with_ctx(&actx)
-                .metadata(audit_metadata!(
-                    "org_id" => org_id.as_str(),
-                    "new_role" => role.as_str(),
-                )),
-        )
-        .await;
-    }
+    let _ = audit::log(
+        &state.db,
+        AuditEvent::new(action::ORG_MEMBER_ROLE_CHANGED)
+            .actor_user(actor.as_str(), actor_email.as_str())
+            .target(target_kind::IDENTITY, target_identity.clone())
+            .with_ctx(&actx)
+            .metadata(audit_metadata!(
+                "org_id" => org_id.as_str(),
+                "new_role" => role.as_str(),
+            )),
+    )
+    .await;
     Redirect::to(&format!("{}/members", target.base_path)).into_response()
 }
 
@@ -517,45 +523,30 @@ pub(super) async fn members_remove(
     {
         return r;
     }
-    // Refuse to remove the last owner: the org would become ungovernable.
-    let owners = orgs::list_owners(&state.db, org_id)
-        .await
-        .unwrap_or_default();
-    if owners.len() == 1 && owners[0].identity_id == target_identity {
-        return (StatusCode::CONFLICT, "cannot remove the last owner").into_response();
+    let written = orgs::remove_member(&state.db, org_id, &target_identity).await;
+    if let Some(refusal) = refused_member_write(written, "cannot remove the last owner") {
+        return refusal;
     }
-    if let Err(e) = orgs::remove_member(&state.db, org_id, &target_identity).await {
-        tracing::error!(error = ?e, "remove_member failed");
-    } else {
-        // Cascade: drop the ex-member from the org's teams so a team-scoped
-        // host stops resolving them. Best-effort; never abort.
-        if let Err(e) =
-            crate::orgs::teams::remove_identity_from_org_teams(&state.db, org_id, &target_identity)
-                .await
-        {
-            tracing::error!(error = ?e, org_id = %org_id, identity_id = %target_identity, "failed to revoke team membership on org member removal");
-        }
-        // Floor maintenance: leaving a genuine last non-default org re-homes the
-        // ex-member into Default (as Member). No-op for an operator who still
-        // holds a Default Owner row (the swallowed duplicate keeps Owner).
-        if org_id != orgs::DEFAULT_ORG_ID
-            && let Err(e) =
-                crate::orgs::db::add_default_floor_member_txn(&state.db, &target_identity).await
-        {
-            tracing::error!(error = ?e, identity_id = %target_identity, "failed to re-add Default floor on member removal");
-        }
-        let _ = audit::log(
-            &state.db,
-            AuditEvent::new(action::ORG_MEMBER_REMOVED)
-                .actor_user(actor.as_str(), actor_email.as_str())
-                .target(target_kind::IDENTITY, target_identity.clone())
-                .with_ctx(&actx)
-                .metadata(audit_metadata!(
-                    "org_id" => org_id.as_str(),
-                )),
-        )
-        .await;
+    // Floor maintenance: leaving a genuine last non-default org re-homes the
+    // ex-member into Default (as Member). No-op for an operator who still
+    // holds a Default Owner row (the swallowed duplicate keeps Owner).
+    if org_id != orgs::DEFAULT_ORG_ID
+        && let Err(e) =
+            crate::orgs::db::add_default_floor_member_txn(&state.db, &target_identity).await
+    {
+        tracing::error!(error = ?e, identity_id = %target_identity, "failed to re-add Default floor on member removal");
     }
+    let _ = audit::log(
+        &state.db,
+        AuditEvent::new(action::ORG_MEMBER_REMOVED)
+            .actor_user(actor.as_str(), actor_email.as_str())
+            .target(target_kind::IDENTITY, target_identity.clone())
+            .with_ctx(&actx)
+            .metadata(audit_metadata!(
+                "org_id" => org_id.as_str(),
+            )),
+    )
+    .await;
     Redirect::to(&format!("{}/members", target.base_path)).into_response()
 }
 
@@ -563,6 +554,7 @@ pub(super) async fn members_remove(
 mod members_page_tests {
     use axum::http::StatusCode;
 
+    use crate::audit::action;
     use crate::config::AppConfig;
     use crate::orgs::test_harness::{Actor, OrgHarness, insert_bulk_members};
     use crate::orgs::{self, Role};
@@ -603,6 +595,120 @@ mod members_page_tests {
         assert!(low.body.contains("Page 1 of 2"), "{}", low.body);
     }
 
+    async fn acme(h: &OrgHarness) -> Actor {
+        orgs::create_org(h.db(), "acme-id", "acme", "Acme", None)
+            .await
+            .unwrap();
+        let owner = Actor::new("ident-owner", "owner@acme.test");
+        orgs::db::add_member_race_safe(h.db(), &owner.identity_id, "acme-id", Role::Owner)
+            .await
+            .unwrap();
+        owner
+    }
+
+    async fn change(h: &OrgHarness, owner: &Actor, target: &str, verb: &str) -> StatusCode {
+        let uri = format!("/settings/organizations/acme/members/{target}/{verb}");
+        h.post_form(&uri, owner, &[("role", "member")]).await.status
+    }
+
+    async fn member_audit_rows(h: &OrgHarness) -> usize {
+        h.audit(action::ORG_MEMBER_ROLE_CHANGED).await.len()
+            + h.audit(action::ORG_MEMBER_REMOVED).await.len()
+    }
+
+    #[tokio::test]
+    async fn changing_a_non_member_is_a_404_that_leaves_no_trace() {
+        let h = OrgHarness::new().await;
+        let owner = acme(&h).await;
+        for verb in ["role", "remove"] {
+            assert_eq!(
+                change(&h, &owner, "stranger", verb).await,
+                StatusCode::NOT_FOUND,
+                "{verb}"
+            );
+        }
+        assert_eq!(member_audit_rows(&h).await, 0);
+        assert_eq!(
+            orgs::org_role(h.db(), "stranger", orgs::DEFAULT_ORG_ID).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn the_last_owner_stays_and_a_second_one_can_go() {
+        let h = OrgHarness::new().await;
+        let owner = acme(&h).await;
+        for verb in ["role", "remove"] {
+            assert_eq!(
+                change(&h, &owner, "ident-owner", verb).await,
+                StatusCode::CONFLICT,
+                "{verb}"
+            );
+        }
+        assert_eq!(member_audit_rows(&h).await, 0);
+
+        orgs::db::add_member_race_safe(h.db(), "ident-2", "acme-id", Role::Owner)
+            .await
+            .unwrap();
+        for verb in ["role", "remove"] {
+            assert_eq!(
+                change(&h, &owner, "ident-2", verb).await,
+                StatusCode::SEE_OTHER,
+                "{verb}"
+            );
+        }
+        assert_eq!(member_audit_rows(&h).await, 2);
+        assert_eq!(
+            orgs::org_role(h.db(), "ident-2", orgs::DEFAULT_ORG_ID).await,
+            Some(Role::Member)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_member_change_in_a_deleted_org_is_a_404() {
+        let h = OrgHarness::new().await;
+        let owner = acme(&h).await;
+        orgs::db::add_member_race_safe(h.db(), "ident-2", "acme-id", Role::Member)
+            .await
+            .unwrap();
+        h.lose_orgs_at_the_lock().await;
+        for verb in ["role", "remove"] {
+            assert_eq!(
+                change(&h, &owner, "ident-2", verb).await,
+                StatusCode::NOT_FOUND,
+                "{verb}"
+            );
+        }
+        assert_eq!(member_audit_rows(&h).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_member_change_is_a_500() {
+        let h = OrgHarness::new().await;
+        let owner = acme(&h).await;
+        orgs::db::add_member_race_safe(h.db(), "ident-2", "acme-id", Role::Member)
+            .await
+            .unwrap();
+        h.sql(
+            "CREATE TRIGGER no_update BEFORE UPDATE ON organization_members \
+             BEGIN SELECT RAISE(ABORT, 'no'); END",
+        )
+        .await;
+        h.sql(
+            "CREATE TRIGGER no_delete BEFORE DELETE ON organization_members \
+             BEGIN SELECT RAISE(ABORT, 'no'); END",
+        )
+        .await;
+        for verb in ["role", "remove"] {
+            assert_eq!(
+                change(&h, &owner, "ident-2", verb).await,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{verb}"
+            );
+        }
+        assert_eq!(member_audit_rows(&h).await, 0);
+    }
+
     #[tokio::test]
     async fn members_page_shows_an_error_when_the_query_fails() {
         let mut cfg = AppConfig::test_fixture();
@@ -625,6 +731,81 @@ mod members_page_tests {
             page.body.contains("Members could not be loaded"),
             "{}",
             page.body
+        );
+    }
+}
+
+#[cfg(test)]
+mod remove_confirm_tests {
+    use askama::Template as _;
+
+    use super::{MemberView, MembersTemplate};
+    use crate::orgs::{self, Org};
+    use crate::page_chrome::PageChrome;
+
+    #[test]
+    fn a_member_email_stays_out_of_the_onsubmit_handler() {
+        let html = MembersTemplate {
+            chrome: PageChrome::from_brand_with_admin(
+                crate::config::AppConfig::test_fixture().brand,
+                String::new(),
+                String::new(),
+                false,
+                "en".parse().unwrap(),
+            ),
+            org: Org {
+                id: "org-acme".into(),
+                slug: "acme".into(),
+                name: "Acme".into(),
+                logo_url: None,
+                support_email: None,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                created_by: None,
+                member_visibility: "all".into(),
+                theme_preset: None,
+                brand_primary: None,
+                brand_on_primary: None,
+                brand_secondary: None,
+                public_login_enabled: 0,
+                has_logo: 0,
+                access_mode: "internal".into(),
+                domain_join_policy: "invite_only".into(),
+            },
+            members: vec![MemberView {
+                identity_id: "ident-member".into(),
+                email: "o'-alert`1`-'@evil.test".into(),
+                display_name: String::new(),
+                role: "member".into(),
+                added_at: String::new(),
+                is_self: false,
+                avatar_url: String::new(),
+                identicon_svg: String::new(),
+                hidden: false,
+            }],
+            invites: Vec::new(),
+            is_default: false,
+            is_owner: true,
+            visibility: "all".into(),
+            profiles_enabled: false,
+            nav: orgs::nav::OrgNav::default(),
+            flash: String::new(),
+            page: 1,
+            pages: 1,
+            total: 1,
+            load_error: false,
+        }
+        .render()
+        .unwrap();
+
+        let handlers: Vec<&str> = html
+            .split("onsubmit=\"")
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap())
+            .collect();
+        assert_eq!(handlers, ["return confirm(this.dataset.confirm)"]);
+        assert!(
+            html.contains(r#"data-confirm="Remove o&#39;-alert`1`-&#39;@evil.test?""#),
+            "{html}"
         );
     }
 }

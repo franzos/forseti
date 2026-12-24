@@ -101,7 +101,10 @@ impl std::fmt::Display for CallError {
 
 /// Send `req`; anything but a 4xx/5xx counts as success. A 410 with a `redirect_to` body is `Gone`.
 async fn send(req: reqwest::RequestBuilder) -> Result<reqwest::Response, CallError> {
-    let resp = req.send().await.map_err(CallError::Transport)?;
+    check_status(req.send().await.map_err(CallError::Transport)?).await
+}
+
+async fn check_status(resp: reqwest::Response) -> Result<reqwest::Response, CallError> {
     let status = resp.status();
     if status.is_client_error() || status.is_server_error() {
         let body = resp.text().await.map_err(CallError::Transport)?;

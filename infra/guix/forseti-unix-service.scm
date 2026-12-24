@@ -39,12 +39,11 @@
 ;;; drops into their operating-system (see README-linux-auth.md / E3).
 ;;;
 ;;; ---------------------------------------------------------------------------
-;;; E3 -- DEFERRED LAYER-5 VM SMOKE TEST (cannot run in CI / sandbox)
+;;; E3 -- SMOKE TEST AGAINST A LIVE SERVER
 ;;; ---------------------------------------------------------------------------
-;;; End-to-end verification (getent / id / ssh landing in a pam_mkhomedir home)
-;;; needs a full Guix System VM and a live Forseti server with an enrolled
-;;; host.  The procedure is documented in infra/guix/README-linux-auth.md.  In
-;;; brief:
+;;; forseti-unix-system-test.scm covers the chain in a VM against a mock
+;;; resolver.  The smoke test needs a live Forseti server with an enrolled
+;;; host; infra/guix/README-linux-auth.md has the procedure.  In brief:
 ;;;
 ;;;   (operating-system
 ;;;     ...
@@ -65,10 +64,14 @@
 ;;;                 ;; Without `use-pam? #t' sshd never invokes the session
 ;;;                 ;; stack and no home directory is created.
 ;;;                 (use-pam? #t)
-;;;                 (authorized-keys-command
-;;;                  (file-append forseti-unix
-;;;                               "/bin/forseti_ssh_authorizedkeys"))
-;;;                 (authorized-keys-command-user "forseti")))
+;;;                 ;; Off by default; device and offline sign-in need it.
+;;;                 (challenge-response-authentication? #t)
+;;;                 (extra-content
+;;;                  #~(string-append
+;;;                     "AuthorizedKeysCommand "
+;;;                     #$(file-append forseti-unix
+;;;                                    "/bin/forseti_ssh_authorizedkeys")
+;;;                     "\nAuthorizedKeysCommandUser forseti\n"))))
 ;;;       ;; Lower nscd passwd/group positive TTL so it does not shadow the
 ;;;       ;; daemon's TTL with a long stale window (see %forseti-nscd-caches).
 ;;;       (modify-services %base-services
@@ -83,7 +86,8 @@
 ;;;   - id <user>              shows forseti-supplied groups
 ;;;   - ssh -i key <user>@vm   key comes from AuthorizedKeysCommand; login
 ;;;                            lands in a pam_mkhomedir-created $HOME
-;;;   - sshd -T | grep -i usepam   ==> "usepam yes"
+;;;   - sshd -T -f "$(herd configuration sshd)" | grep -i usepam
+;;;                            ==> "usepam yes"
 ;;;   Teardown: revoke the host / delete the identity in Forseti admin, then
 ;;;   `nscd -i passwd && nscd -i group' -- resolution stops.
 ;;; ---------------------------------------------------------------------------
@@ -266,13 +270,7 @@
                                ;; Offline-auth keystore dir: forseti:forseti 0700
                                ;; (448).  check_credentials_dir rejects anything
                                ;; group/world-writable or not owned by the daemon.
-                               (mkdir-p/perms #$creds-dir user 448)
-                               (when (file-exists? "/etc/forseti/unixd.toml")
-                                 ;; May hold an inline host_secret -- keep it off other users.
-                                 (chmod "/etc/forseti/unixd.toml" #o600)
-                                 (chown "/etc/forseti/unixd.toml"
-                                        (passwd:uid user)
-                                        (passwd:gid user)))))))
+                               (mkdir-p/perms #$creds-dir user 448)))))
 
 ;;;
 ;;; (3) Shepherd: run forseti-unixd as forseti:forseti.
@@ -329,10 +327,8 @@
 ;;; pam_forseti's acct_mgmt returns PAM_SUCCESS for a known+allowed Forseti
 ;;; account (-> done), PAM_PERM_DENIED for a known+denied account (-> die),
 ;;; PAM_AUTHINFO_UNAVAIL when the daemon is unreachable (-> die, FAIL CLOSED),
-;;; and PAM_IGNORE only when the daemon is up and the user is NOT a Forseti
-;;; account (-> ignore, falls through to pam_unix so local users are unaffected).
-;;; The daemon-down/local-login interaction is resolved module-side (the module
-;;; self-classifies a local user before failing closed), not in this stack.
+;;; and PAM_IGNORE for a name in /etc/passwd, read before the daemon is asked, or
+;;; for a name the daemon doesn't know (-> ignore, falls through to pam_unix).
 ;;;
 ;;; AUTH (new, R5/R6).  Control string is emitted VERBATIM by Guix, so it is the
 ;;; full action map, NOT a bare `sufficient':
@@ -340,20 +336,16 @@
 ;;;     auth [success=done new_authtok_reqd=done default=ignore] pam_forseti.so
 ;;;
 ;;; `default=ignore' is the lockout-critical bit: PAM_AUTHINFO_UNAVAIL (daemon
-;;; down), PAM_IGNORE (non-Forseti user / no tty) and PAM_AUTH_ERR all map to
-;;; `ignore', so the auth stack simply continues to the inherited modules --
+;;; down), PAM_IGNORE (local name, non-Forseti user or no tty) and PAM_AUTH_ERR
+;;; all map to `ignore', so the auth stack continues to the inherited modules --
 ;;; pam_forseti can never wedge or hard-deny the auth phase.  `success=done'
-;;; short-circuits the rest of the auth stack once device-auth approves.
+;;; short-circuits the rest of the auth stack once a sign-in is approved.
 ;;;
-;;; AFTER-ROOTOK PLACEMENT.  The entry is APPENDED to the auth list, never
-;;; prepended.  For `sudo'/`su' Guix puts `auth sufficient pam_rootok.so' first
-;;; (its no-auth root-recovery path); prepending pam_forseti would shadow it and
-;;; could lock root out.  Those targets are out of scope here anyway, but the
-;;; append discipline is kept so that if the target set ever grows to a
-;;; rootok-bearing service, pam_forseti stays strictly after pam_rootok.  For
-;;; sshd/login (no rootok in the base auth stack) appending also keeps
-;;; pam_forseti behind the normal password/key path, so a local user
-;;; authenticating normally is never delayed or intercepted.
+;;; PLACEMENT.  The entry comes first, ahead of `required pam_unix.so': pam_unix
+;;; always fails for a Forseti user (no shadow entry), and a failed `required'
+;;; module can't be overridden by a later `success=done'.  Local users get
+;;; PAM_IGNORE without a daemon call, so being second costs them nothing.  `sudo'
+;;; and `su' start with `sufficient pam_rootok.so' and are not in the target set.
 ;;;
 ;;; The daemon socket is /run/forseti/unixd.sock -- the pam module's compiled-in
 ;;; default (FORSETI_UNIXD_SOCKET), matching the service's socket-path -- so no
@@ -379,8 +371,7 @@
   (define pam-mkhomedir
     (pam-entry (control "optional")
                (module (file-append linux-pam "/lib/security/pam_mkhomedir.so"))
-               ;; Create $HOME from /etc/skel with a sane umask, quietly.
-               (arguments '("skel=/etc/skel" "umask=0022" "silent"))))
+               (arguments '("skel=/etc/skel" "umask=0077" "silent"))))
   (define pam-account
     ;; M2/M4: the real account module, as the SOLE arbiter for Forseti users.
     ;; The control map is emitted verbatim by Guix:
@@ -391,11 +382,8 @@
     ;;                          `required pam_unix.so' denies an NSS-only user
     ;;                          only while the base stack does not set
     ;;                          `broken_shadow')
-    ;;   default=ignore         PAM_IGNORE (daemon up, NOT a Forseti user) falls
-    ;;                          through to pam_unix so local users are unaffected
-    ;; Requires pam_forseti to emit PAM_AUTHINFO_UNAVAIL (not PAM_IGNORE) on a
-    ;; daemon-down AccountAllowed, and to self-classify local users so a local
-    ;; login during an outage is not caught by authinfo_unavail=die (M4 Rust).
+    ;;   default=ignore         PAM_IGNORE (a name in /etc/passwd, or one the
+    ;;                          daemon doesn't know) falls through to pam_unix
     (pam-entry (control
                 "[success=done perm_denied=die authinfo_unavail=die default=ignore]")
                (module (file-append package "/lib/security/pam_forseti.so"))))
@@ -420,10 +408,10 @@
                                     (cons pam-account
                                           (pam-service-account pam))
                                     (pam-service-account pam)))
-                       ;; APPEND after any pam_rootok; never prepend (R5).
+                       ;; Ahead of the inherited required pam_unix.so.
                        (auth (if (auth? name)
-                                 (append (pam-service-auth pam)
-                                         (list pam-auth))
+                                 (cons pam-auth
+                                       (pam-service-auth pam))
                                  (pam-service-auth pam)))
                        ;; pam_mkhomedir on session (append, optional).
                        (session (if (acct/sess? name)

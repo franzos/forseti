@@ -108,7 +108,8 @@ pub(crate) struct OAuthLogoutForm {
 }
 
 /// POST handler for the `/oauth/logout` confirmation page. Performs the
-/// Kratos session tear-down + Hydra accept-logout.
+/// Kratos session tear-down + Hydra accept-logout, then ends the other OP sessions this browser
+/// signed in.
 pub(crate) async fn oauth_logout_submit(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -149,7 +150,19 @@ pub(crate) async fn oauth_logout_submit(
     state.identity.tear_down_session(&cookie).await;
 
     match state.oauth.accept_logout_request(&challenge).await {
-        Ok(accepted) => crate::oauth::continue_nav::continue_after_logout(&accepted, &locale),
+        Ok(accepted) => {
+            if let (Some(subject), Some(browser)) = (session.identity_id(), session.ok()) {
+                super::op_sessions::end_other_op_sessions_for_browser(
+                    &state.db,
+                    &state.oauth,
+                    subject,
+                    &browser.id,
+                    req.sid.as_deref(),
+                )
+                .await;
+            }
+            crate::oauth::continue_nav::continue_after_logout(&accepted, &locale)
+        }
         Err(e) => {
             #[cfg(feature = "oauth-native")]
             if crate::oauth_native::challenge_used(&e) {
@@ -375,5 +388,74 @@ mod tests {
         })
         .await;
         assert!(failed.is_err());
+    }
+
+    /// `alice` confirms a logout of `sid-asked` in browser `ks-1`, which also signed in as
+    /// `sid-same`; the `sid`s revoked at Hydra by the end.
+    #[cfg(feature = "oauth-ory")]
+    async fn revoked_by_confirming(accepts: bool) -> Vec<String> {
+        use axum::http::{Method, StatusCode, Uri};
+        let revoked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = revoked.clone();
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+            let resp = match (method, uri.path()) {
+                (Method::GET, "/admin/oauth2/auth/requests/logout") => axum::Json(
+                    serde_json::json!({"subject": "alice", "sid": "sid-asked", "rp_initiated": true}),
+                )
+                .into_response(),
+                (Method::PUT, "/admin/oauth2/auth/requests/logout/accept") if accepts => {
+                    axum::Json(serde_json::json!({"redirect_to": "https://hydra.example.com/x"}))
+                        .into_response()
+                }
+                (Method::DELETE, "/admin/oauth2/auth/sessions/login") => {
+                    let query = uri.query().unwrap_or_default().to_string();
+                    seen.lock().unwrap().push(query);
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+            async move { resp }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.hydra.admin_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let db = crate::db::test_pool().await;
+        for (sid, subject, browser) in [
+            ("sid-asked", "alice", "ks-1"),
+            ("sid-same", "alice", "ks-1"),
+            ("sid-other", "alice", "ks-2"),
+        ] {
+            crate::oauth::op_sessions::record(&db, sid, subject, browser, 86_400)
+                .await
+                .unwrap();
+        }
+        let secrets = crate::secrets::Secrets::single(&[0x42; 32]);
+        let identity = crate::backend::build_identity(&cfg, &db, &secrets);
+        oauth_logout_submit(
+            State(AppState::for_test(cfg, db, identity, &[0x42; 32])),
+            HeaderMap::new(),
+            OptionalSession::Ok {
+                session: Box::new(crate::backend::identity::Session {
+                    id: "ks-1".to_string(),
+                    ..Default::default()
+                }),
+                identity_id: "alice".to_string(),
+                email: "alice@example.com".to_string(),
+            },
+            crate::page_chrome::ReqLocale(crate::locale::default_locale()),
+            CsrfForm(OAuthLogoutForm {
+                logout_challenge: "ch".to_string(),
+            }),
+        )
+        .await;
+        revoked.lock().unwrap().clone()
+    }
+
+    #[cfg(feature = "oauth-ory")]
+    #[tokio::test]
+    async fn an_accepted_logout_ends_the_browsers_other_sids() {
+        assert_eq!(revoked_by_confirming(true).await, ["sid=sid-same"]);
+        assert!(revoked_by_confirming(false).await.is_empty());
     }
 }

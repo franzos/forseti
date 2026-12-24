@@ -347,6 +347,9 @@ pub async fn prune_unverified(
                     });
                 }
             }
+            Err(DeleteError::Verified) => {
+                tracing::info!(id = %identity_id, "unverified-prune: verified since the listing; skipped");
+            }
             Err(e) => {
                 tracing::warn!(error = %e, id = %identity_id, "unverified-prune: delete failed");
                 outcome.failed += 1;
@@ -811,7 +814,10 @@ mod tests {
         id
     }
 
-    #[cfg(all(feature = "identity-native", feature = "oauth-native"))]
+    #[cfg(any(
+        all(feature = "identity-native", feature = "oauth-native"),
+        all(feature = "identity-ory", feature = "oauth-ory")
+    ))]
     async fn delete_with(
         db: &DbPool,
         identity: &IdentityImpl,
@@ -903,13 +909,12 @@ mod tests {
         );
     }
 
-    /// The `op_sessions_revoked` flag of the one `action` audit row targeting `id`.
-    #[cfg(all(feature = "identity-native", feature = "oauth-native"))]
-    async fn audited_op_sessions_flag(
-        db: &DbPool,
-        id: &str,
-        action: &'static str,
-    ) -> serde_json::Value {
+    /// The metadata of the one `action` audit row targeting `id`.
+    #[cfg(any(
+        all(feature = "identity-native", feature = "oauth-native"),
+        all(feature = "identity-ory", feature = "oauth-ory")
+    ))]
+    async fn audited_metadata(db: &DbPool, id: &str, action: &'static str) -> serde_json::Value {
         use crate::schema::audit_events;
         use diesel::prelude::*;
         let target = id.to_string();
@@ -925,22 +930,16 @@ mod tests {
         .await;
         let rows = rows.unwrap();
         assert_eq!(rows.len(), 1);
-        let meta: serde_json::Value = serde_json::from_str(&rows[0]).unwrap();
-        meta["op_sessions_revoked"].clone()
+        serde_json::from_str(&rows[0]).unwrap()
     }
 
-    /// Only the closing consent revoke failing does not abort: the consents may already be gone,
-    /// so the enqueued targets go out and the audit row records it.
+    /// The grants are revoked once the identity is gone, so a failure there is an orphan.
     #[cfg(all(feature = "identity-native", feature = "oauth-native"))]
     #[tokio::test]
-    async fn delete_proceeds_past_a_failed_closing_consent_revoke() {
+    async fn a_failed_grant_revoke_is_reported_as_an_orphan() {
         let db = crate::db::test_pool().await;
         let backend = IdentityImpl::for_test(&db);
-        let oauth = crate::backend::build_oauth(
-            &AppConfig::test_fixture(),
-            &db,
-            &crate::secrets::Secrets::single(&[0x42; 32]),
-        );
+        let oauth = native_oauth(&db);
         let id = identity_with_notified_app(&db, &oauth).await;
         exec_sql(
             &db,
@@ -953,6 +952,8 @@ mod tests {
             .await
             .expect("delete proceeds");
         assert_eq!(report.removed.webhook_targets, 1);
+        let steps: Vec<_> = report.orphans.iter().map(|o| o.step).collect();
+        assert_eq!(steps, ["oauth_grants"]);
         assert!(
             backend
                 .admin_get_identity_optional(&id)
@@ -960,10 +961,342 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(
-            audited_op_sessions_flag(&db, &id, crate::audit::action::IDENTITY_PRUNED).await,
-            serde_json::json!(false)
+        let meta = audited_metadata(&db, &id, crate::audit::action::IDENTITY_PRUNED).await;
+        assert_eq!(meta["orphans"], serde_json::json!(["oauth_grants"]));
+        assert_eq!(meta["op_sessions_revoked"], serde_json::Value::Null);
+    }
+
+    #[cfg(all(feature = "identity-native", feature = "oauth-native"))]
+    fn native_oauth(db: &DbPool) -> std::sync::Arc<OAuthImpl> {
+        crate::backend::build_oauth(
+            &AppConfig::test_fixture(),
+            db,
+            &crate::secrets::Secrets::single(&[0x42; 32]),
+        )
+    }
+
+    /// `(state, client_id)` of every outbox row, oldest first.
+    #[cfg(any(
+        all(feature = "identity-native", feature = "oauth-native"),
+        all(feature = "identity-ory", feature = "oauth-ory")
+    ))]
+    async fn outbox(db: &DbPool) -> Vec<(String, Option<String>)> {
+        use crate::schema::webhook_outbox;
+        use diesel::prelude::*;
+        let rows: anyhow::Result<Vec<(String, Option<String>)>> = async {
+            Ok(crate::db_interact!(db, |c| {
+                webhook_outbox::table
+                    .order(webhook_outbox::created_at.asc())
+                    .select((webhook_outbox::state, webhook_outbox::client_id))
+                    .load(c)
+            })?)
+        }
+        .await;
+        rows.unwrap()
+    }
+
+    #[cfg(all(feature = "identity-native", feature = "oauth-native"))]
+    #[tokio::test]
+    async fn deleting_a_missing_identity_cleans_its_leftovers() {
+        let db = crate::db::test_pool().await;
+        let backend = IdentityImpl::for_test(&db);
+        let oauth = native_oauth(&db);
+        let id = identity_with_notified_app(&db, &oauth).await;
+        crate::profiles::set_username(&db, &id, "leftover")
+            .await
+            .unwrap();
+        exec_sql(&db, "DELETE FROM identities").await;
+
+        let report = delete_with(&db, &backend, &oauth, &id, DeleteReason::Cli, false)
+            .await
+            .expect("a missing identity counts as deleted");
+        assert!(report.orphans.is_empty(), "{:?}", report.orphans);
+        assert!(report.removed.profile);
+        assert!(
+            delete::notified_clients(&oauth, &id)
+                .await
+                .unwrap()
+                .is_empty()
         );
+        assert_eq!(
+            outbox(&db).await,
+            [("CONFIRMED".to_string(), Some("notified".to_string()))]
+        );
+        audited_metadata(&db, &id, crate::audit::action::ADMIN_IDENTITY_DELETED).await;
+    }
+
+    #[cfg(all(feature = "identity-native", feature = "oauth-native"))]
+    #[tokio::test]
+    async fn the_cli_exits_0_for_an_unknown_id_with_yes() {
+        let db = crate::db::test_pool().await;
+        let backend = IdentityImpl::for_test(&db);
+        let oauth = native_oauth(&db);
+        let key_path =
+            std::env::temp_dir().join(format!("forseti-delete-{}.pem", uuid::Uuid::new_v4()));
+        let mut cfg = AppConfig::test_fixture();
+        cfg.webhook.signing_key_path = key_path.to_string_lossy().into_owned();
+
+        let code = delete_identity_cli(&cfg, &db, &backend, &oauth, "typo", true, false).await;
+        let _ = std::fs::remove_file(&key_path);
+        assert_eq!(code, 0);
+        audited_metadata(&db, "typo", crate::audit::action::ADMIN_IDENTITY_DELETED).await;
+    }
+
+    /// The trigger signs the user in and grants an app between the first revoke and the delete.
+    #[cfg(all(feature = "identity-native", feature = "oauth-native"))]
+    #[tokio::test]
+    async fn a_grant_made_during_the_delete_is_revoked() {
+        use crate::schema::{oauth_consent_grants, oauth_login_sessions};
+        use diesel::prelude::*;
+        let db = crate::db::test_pool().await;
+        let backend = IdentityImpl::for_test(&db);
+        let oauth = native_oauth(&db);
+        let id = identity_with_notified_app(&db, &oauth).await;
+        exec_sql(
+            &db,
+            "CREATE TRIGGER late_grant BEFORE DELETE ON identities BEGIN \
+             INSERT INTO oauth_login_sessions \
+             (sid, subject, auth_time, amr, remember, created_at, expires_at) \
+             VALUES ('late', OLD.id, OLD.created_at, '[]', 1, OLD.created_at, '2999-01-01T00:00:00Z'); \
+             INSERT INTO oauth_consent_grants \
+             (id, client_id, subject, session_id, scope, audience, id_token_claims, \
+             access_token_claims, remember, skipped, handled_at) \
+             VALUES ('late', 'notified', OLD.id, 'late', '[]', '[]', '{}', '{}', 1, 0, OLD.created_at); \
+             END",
+        )
+        .await;
+
+        let report = delete_with(&db, &backend, &oauth, &id, DeleteReason::Cli, false)
+            .await
+            .expect("deletes");
+        assert!(report.orphans.is_empty(), "{:?}", report.orphans);
+        let left: anyhow::Result<(i64, i64)> = async {
+            Ok(crate::db_interact!(db, |c| {
+                let grants = oauth_consent_grants::table.count().get_result(c)?;
+                let sessions = oauth_login_sessions::table.count().get_result(c)?;
+                Ok::<_, diesel::result::Error>((grants, sessions))
+            })?)
+        }
+        .await;
+        assert_eq!(left.unwrap(), (0, 0));
+    }
+
+    #[cfg(all(feature = "identity-native", feature = "oauth-native"))]
+    #[tokio::test]
+    async fn prune_refuses_an_identity_verified_after_the_listing() {
+        let db = crate::db::test_pool().await;
+        let backend = IdentityImpl::for_test(&db);
+        let oauth = native_oauth(&db);
+        let id = plant_native(&db, 1, "2025-01-01T00:00:00Z", true)
+            .await
+            .unwrap()
+            .remove(0);
+
+        let result = delete_with(&db, &backend, &oauth, &id, DeleteReason::Prune, false).await;
+        assert!(matches!(result, Err(DeleteError::Verified)));
+        assert!(
+            backend
+                .admin_get_identity_optional(&id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        delete_with(&db, &backend, &oauth, &id, DeleteReason::Cli, false)
+            .await
+            .expect("other reasons delete it");
+    }
+
+    #[cfg(all(feature = "identity-ory", feature = "oauth-ory"))]
+    const ORY_ID: &str = "00000000-0000-0000-0000-000000000001";
+
+    #[cfg(all(feature = "identity-ory", feature = "oauth-ory"))]
+    const NOT_FOUND: &str = include_str!("../ory/fixtures/kratos/error_identity_not_found.json");
+
+    /// Kratos admin and Hydra admin behind one address.
+    #[cfg(all(feature = "identity-ory", feature = "oauth-ory"))]
+    struct OryStub {
+        identity: std::sync::Arc<IdentityImpl>,
+        oauth: std::sync::Arc<OAuthImpl>,
+        script: std::sync::Arc<std::sync::Mutex<OryScript>>,
+    }
+
+    #[cfg(all(feature = "identity-ory", feature = "oauth-ory"))]
+    struct OryScript {
+        /// Kratos's answer to the identity delete.
+        delete: u16,
+        /// Kratos's answer to an identity lookup once a delete was sent; at 200 the identity.
+        lookup: (u16, &'static str),
+        /// `METHOD path?query` of every call.
+        log: Vec<String>,
+    }
+
+    #[cfg(all(feature = "identity-ory", feature = "oauth-ory"))]
+    impl OryStub {
+        /// One consent, to a client with a deletion URL, is listed until it is revoked.
+        async fn start(delete: u16, lookup: (u16, &'static str)) -> Self {
+            use axum::http::{Method, StatusCode, Uri};
+            use axum::response::IntoResponse as _;
+            const CONSENTS: &str = "/admin/oauth2/auth/sessions/consent";
+            let script = std::sync::Arc::new(std::sync::Mutex::new(OryScript {
+                delete,
+                lookup,
+                log: Vec::new(),
+            }));
+            let shared = script.clone();
+            let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+                let shared = shared.clone();
+                async move {
+                    let mut script = shared.lock().unwrap();
+                    let sent = |log: &[String], call: &str| log.iter().any(|e| e.starts_with(call));
+                    let identity = format!("/admin/identities/{ORY_ID}");
+                    let deleted = sent(&script.log, &format!("DELETE {identity}"));
+                    let revoked = sent(&script.log, &format!("DELETE {CONSENTS}"));
+                    script.log.push(format!("{method} {uri}"));
+                    let status = |code| StatusCode::from_u16(code).unwrap();
+                    if uri.path() == identity {
+                        if method == Method::DELETE {
+                            return status(script.delete).into_response();
+                        }
+                        let (code, body) = script.lookup;
+                        if deleted && code != 200 {
+                            return (status(code), body).into_response();
+                        }
+                        return axum::Json(serde_json::json!({
+                            "id": ORY_ID,
+                            "schema_id": "default",
+                            "schema_url": "",
+                            "state": "active",
+                            "traits": {"email": "t@x.test"},
+                        }))
+                        .into_response();
+                    }
+                    if method == Method::DELETE {
+                        return StatusCode::NO_CONTENT.into_response();
+                    }
+                    if uri.path() == CONSENTS && !revoked {
+                        return axum::Json(serde_json::json!([{
+                            "consent_request": {
+                                "challenge": "c",
+                                "client": {
+                                    "client_id": "notified",
+                                    "metadata": {"forseti": {
+                                        "account_deletion_url": "https://app.example/deleted",
+                                    }},
+                                },
+                            },
+                        }]))
+                        .into_response();
+                    }
+                    axum::Json(serde_json::json!([])).into_response()
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self {
+                identity: crate::ory::test_kratos_backend(&base, &base),
+                oauth: crate::ory::test_hydra_backend(&base, &base),
+                script,
+            }
+        }
+
+        async fn delete(&self, db: &DbPool) -> Result<delete::DeletionReport, DeleteError> {
+            let reason = DeleteReason::Admin;
+            delete_with(db, &self.identity, &self.oauth, ORY_ID, reason, false).await
+        }
+
+        /// The `DELETE`s sent, in order.
+        fn deletes(&self) -> Vec<String> {
+            let script = self.script.lock().unwrap();
+            script
+                .log
+                .iter()
+                .filter_map(|e| e.strip_prefix("DELETE ").map(str::to_string))
+                .collect()
+        }
+    }
+
+    #[cfg(all(feature = "identity-ory", feature = "oauth-ory"))]
+    fn notified_in(state: &str) -> (String, Option<String>) {
+        (state.to_string(), Some("notified".to_string()))
+    }
+
+    #[cfg(all(feature = "identity-ory", feature = "oauth-ory"))]
+    #[tokio::test]
+    async fn a_failed_delete_of_a_gone_identity_carries_on() {
+        let db = crate::db::test_pool().await;
+        let ory = OryStub::start(500, (404, NOT_FOUND)).await;
+
+        let report = ory.delete(&db).await.expect("the identity is gone");
+        assert!(report.orphans.is_empty(), "{:?}", report.orphans);
+        assert_eq!(outbox(&db).await, [notified_in("CONFIRMED")]);
+        let logins = format!("/admin/oauth2/auth/sessions/login?subject={ORY_ID}");
+        assert_eq!(
+            ory.deletes(),
+            [
+                logins.clone(),
+                format!("/admin/identities/{ORY_ID}"),
+                logins,
+                format!("/admin/oauth2/auth/sessions/consent?subject={ORY_ID}&all=true"),
+            ]
+        );
+    }
+
+    #[cfg(all(feature = "identity-ory", feature = "oauth-ory"))]
+    #[tokio::test]
+    async fn a_failed_delete_aborts_and_the_retry_notifies_the_same_apps() {
+        let db = crate::db::test_pool().await;
+        let ory = OryStub::start(500, (200, "")).await;
+
+        let result = ory.delete(&db).await;
+        assert!(matches!(result, Err(DeleteError::Kratos(_))));
+        assert_eq!(outbox(&db).await, [notified_in("ABORTED")]);
+
+        ory.script.lock().unwrap().delete = 204;
+        ory.delete(&db).await.expect("the retry deletes");
+        assert_eq!(
+            outbox(&db).await,
+            [notified_in("ABORTED"), notified_in("CONFIRMED")]
+        );
+    }
+
+    #[cfg(all(feature = "identity-ory", feature = "oauth-ory"))]
+    #[tokio::test]
+    async fn a_failed_delete_without_an_answer_leaves_the_webhooks_pending() {
+        let db = crate::db::test_pool().await;
+        let ory = OryStub::start(500, (500, "")).await;
+        assert_unanswered(&ory, &db, "500 Internal Server Error").await;
+    }
+
+    /// A 404 that isn't Kratos's own says nothing about the identity.
+    #[cfg(all(feature = "identity-ory", feature = "oauth-ory"))]
+    #[tokio::test]
+    async fn a_failed_delete_behind_a_foreign_404_leaves_the_webhooks_pending() {
+        let db = crate::db::test_pool().await;
+        let ory = OryStub::start(404, (404, "<html>404 Not Found</html>")).await;
+        assert_unanswered(&ory, &db, "404 Not Found").await;
+    }
+
+    /// The delete fails with the webhooks PENDING, the grants kept and a failed audit row naming
+    /// the lookup's `status`.
+    #[cfg(all(feature = "identity-ory", feature = "oauth-ory"))]
+    async fn assert_unanswered(ory: &OryStub, db: &DbPool, status: &str) {
+        let result = ory.delete(db).await;
+        assert!(matches!(result, Err(DeleteError::Kratos(_))));
+        assert_eq!(outbox(db).await, [notified_in("PENDING")]);
+        assert!(
+            !ory.deletes().iter().any(|d| d.contains("sessions/consent")),
+            "{:?}",
+            ory.deletes()
+        );
+        let action = crate::audit::action::ADMIN_IDENTITY_DELETED;
+        let meta = audited_metadata(db, ORY_ID, action).await;
+        let error = meta["error"].as_str().expect("a failed row");
+        assert!(
+            error.contains("get_identity failed") && error.ends_with(status),
+            "{meta}"
+        );
+        assert_eq!(meta["webhook_targets"], 1);
     }
 
     /// `delete-identity --force` proceeds past a failed OP-session end and says so in the audit row.
@@ -991,7 +1324,7 @@ mod tests {
             .expect("forced delete");
         assert_eq!(report.removed.webhook_targets, 1);
         assert_eq!(
-            audited_op_sessions_flag(&db, &id, crate::audit::action::ADMIN_IDENTITY_DELETED).await,
+            audited_metadata(&db, &id, crate::audit::action::ADMIN_IDENTITY_DELETED).await["op_sessions_revoked"],
             serde_json::json!(false)
         );
     }

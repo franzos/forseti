@@ -149,11 +149,12 @@ impl WorkerHandle {
     }
 }
 
-/// Spawn a periodic reconcile task. Runs `reconcile_pending` on a
-/// 60s interval so stuck `PENDING` rows get processed without waiting
-/// for a Forseti restart. `reconcile_pending` is bounded to rows older
+/// Spawn a periodic reconcile task. Runs `reconcile_pending` at once and
+/// then on a 60s interval, so stuck `PENDING` rows get processed without
+/// waiting for a Forseti restart. `reconcile_pending` is bounded to rows older
 /// than 5 minutes, so this can't interfere with in-flight saga steps.
-/// The same tick runs [`prune_finished`], whose delete scans the table.
+/// The same tick runs [`prune_finished`], whose delete scans the table, and deletes one-time
+/// secrets nobody opened; `reveal_ttl_seconds` is `[flash].reveal_ttl_seconds`.
 ///
 /// Separate from [`spawn_worker`] on purpose: the worker drains
 /// `CONFIRMED` rows (delivery), the reconciler resolves `PENDING`
@@ -163,15 +164,12 @@ impl WorkerHandle {
 pub fn spawn_reconcile(
     db: DbPool,
     identity: Arc<IdentityImpl>,
+    reveal_ttl_seconds: u64,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        // First tick fires after the interval, not immediately —
-        // startup reconciliation is already performed by `app::run`
-        // calling `reconcile_pending` directly.
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        ticker.tick().await; // consume the immediate first tick
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => {
@@ -186,6 +184,10 @@ pub fn spawn_reconcile(
                         Ok(0) => {}
                         Ok(rows) => tracing::info!(rows, "pruned finished webhook outbox rows"),
                         Err(e) => tracing::warn!(error = %e, "webhook outbox prune failed"),
+                    }
+                    match crate::flash::prune_secret_reveals(&db, reveal_ttl_seconds).await {
+                        Ok(rows) => tracing::debug!(rows, "pruned unopened one-time secrets"),
+                        Err(e) => tracing::warn!(error = %e, "one-time secret prune failed"),
                     }
                 }
             }
@@ -476,9 +478,12 @@ async fn record_outcome(
             let now = crate::db::now_rfc3339();
             let id = row.id.clone();
             let new_attempts = row.attempts + 1;
+            // A hook body can hold identity traits; a SET names only the subject.
+            let payload = (row.kind == kind::HOOK).then_some("");
             db_interact!(db, |conn| {
                 diesel::update(webhook_outbox::table.filter(webhook_outbox::id.eq(&id)))
                     .set((
+                        payload.map(|p| webhook_outbox::payload.eq(p)),
                         webhook_outbox::delivered_at.eq(Some(now.clone())),
                         webhook_outbox::attempts.eq(new_attempts),
                         webhook_outbox::last_error.eq::<Option<String>>(None),
@@ -711,6 +716,16 @@ mod tests {
         assert_eq!(header("x-forseti-event"), None);
         let hook = find_by_id(&db, &hook).await.unwrap().unwrap();
         assert!(hook.delivered_at.is_some());
+        assert_eq!(hook.payload, "", "a delivered hook keeps no personal data");
+
+        assert!(!set.payload.is_empty());
+        let cfg = crate::config::WebhookConfig::default();
+        record_outcome(&db, &set, DeliveryOutcome::Success, &cfg)
+            .await
+            .unwrap();
+        let delivered = find_by_id(&db, &set.id).await.unwrap().unwrap();
+        assert!(delivered.delivered_at.is_some());
+        assert_eq!(delivered.payload, set.payload);
     }
 
     #[tokio::test]
@@ -757,6 +772,7 @@ mod tests {
             (state::CONFIRMED, 1, Some("HTTP 503 Service Unavailable"))
         );
         assert!(row.next_attempt_at > now);
+        assert!(!row.payload.is_empty(), "the retry needs the body");
         assert_eq!(receiver.received().len(), 1);
     }
 
@@ -772,6 +788,18 @@ mod tests {
         let row = find_by_id(&db, &id).await.unwrap().unwrap();
         assert!(row.delivered_at.is_some());
         assert_eq!(receiver.received().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_requeued_row_that_fails_once_is_retried() {
+        let receiver = Receiver::start(vec![Reply::status(503)]).await;
+        let db = crate::db::test_pool().await;
+        let id = insert_test_hook_row(&db, state::DEAD, "t", &receiver.url("/requeued")).await;
+        assert!(requeue_dead(&db, &id).await.unwrap());
+        let hooks = resolver();
+        assert_eq!(drain(&db, Some(&hooks)).await.claimed, 1);
+        let row = find_by_id(&db, &id).await.unwrap().unwrap();
+        assert_eq!((row.state.as_str(), row.attempts), (state::CONFIRMED, 1));
     }
 
     #[test]
@@ -883,5 +911,87 @@ mod tests {
         assert!(aged_out("row-2", &old, MAX));
         // Unparseable timestamp is treated as aged-out (fail-closed).
         assert!(aged_out("row-3", "not-a-date", MAX));
+    }
+
+    #[cfg(feature = "identity-native")]
+    #[tokio::test]
+    async fn the_reconciler_settles_stuck_rows_as_soon_as_it_starts() {
+        use crate::webhook::{SetIssuers, SigningKey, WebhookTarget, enqueue_pending, find_by_id};
+        let db = crate::db::test_pool().await;
+        let identity = IdentityImpl::for_test(&db);
+        let issuers = SetIssuers {
+            set: "https://forseti.example.com",
+            subject: "https://forseti.example.com",
+        };
+        let target = WebhookTarget {
+            client_id: "rp".into(),
+            url: "https://rp.example.com/hook".into(),
+        };
+        let ids = enqueue_pending(
+            &db,
+            &SigningKey::ephemeral(),
+            issuers,
+            uuid::Uuid::new_v4(),
+            "gone",
+            Utc::now(),
+            &[target],
+        )
+        .await
+        .unwrap();
+        let age = async {
+            Ok::<_, anyhow::Error>(crate::db_interact!(db, |c| {
+                use diesel::prelude::*;
+                diesel::update(crate::schema::webhook_outbox::table)
+                    .set(crate::schema::webhook_outbox::created_at.eq("2000-01-01T00:00:00Z"))
+                    .execute(c)
+            })?)
+        };
+        age.await.unwrap();
+
+        let shutdown = CancellationToken::new();
+        let task = spawn_reconcile(db.clone(), identity, 60, shutdown.clone());
+        let settled = tokio::time::timeout(Duration::from_secs(20), async {
+            while find_by_id(&db, &ids[0]).await.unwrap().unwrap().state != state::CONFIRMED {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        shutdown.cancel();
+        task.await.unwrap();
+        assert!(settled.is_ok(), "still pending");
+    }
+
+    #[cfg(feature = "identity-native")]
+    #[tokio::test]
+    async fn the_tick_deletes_unopened_secrets_past_the_larger_age() {
+        use crate::flash::{CLAIM_CODE_TTL_SECONDS, SecretReveal, tests as reveals};
+        for (reveal_ttl, young, old) in [
+            (60, CLAIM_CODE_TTL_SECONDS - 60, CLAIM_CODE_TTL_SECONDS + 1),
+            (3600, CLAIM_CODE_TTL_SECONDS + 60, 3601),
+        ] {
+            let db = crate::db::test_pool().await;
+            let mut tokens = Vec::new();
+            for age in [young, old] {
+                let secret = SecretReveal::ClientSecretRotated { secret: "s".into() };
+                let token = crate::flash::store_secret_reveal(&db, reveal_ttl, secret)
+                    .await
+                    .unwrap();
+                reveals::age(&db, &token, age).await;
+                tokens.push(token);
+            }
+            let shutdown = CancellationToken::new();
+            let identity = IdentityImpl::for_test(&db);
+            let task = spawn_reconcile(db.clone(), identity, reveal_ttl, shutdown.clone());
+            let pruned = tokio::time::timeout(Duration::from_secs(20), async {
+                while reveals::stored(&db, &tokens[1]).await {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            shutdown.cancel();
+            task.await.unwrap();
+            assert!(pruned.is_ok(), "still stored with a TTL of {reveal_ttl}");
+            assert!(reveals::stored(&db, &tokens[0]).await);
+        }
     }
 }

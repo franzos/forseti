@@ -200,6 +200,16 @@ pub(super) async fn domains_add(
                 .into_response();
         }
     };
+    // The mail names the sender, so an unproven address sends none.
+    if method == "email"
+        && !crate::backend::identity::address_is_verified(sess.session.addresses(), &sess.email)
+    {
+        return Redirect::to(&format!(
+            "/verification?return_to={}",
+            crate::web::urlencode(format!("{}/domains", target.base_path))
+        ))
+        .into_response();
+    }
     let max_domains = state.cfg.orgs.domain_max_per_org;
     match domains::count_domains_for_org(&state.db, &org_id).await {
         Ok(count) if count >= i64::from(max_domains) => {
@@ -529,6 +539,38 @@ mod tests {
         let meta: serde_json::Value = serde_json::from_str(&rows[0].metadata).unwrap();
         assert_eq!(meta["from"], "invite_only");
         assert_eq!(meta["to"], "auto_join");
+    }
+
+    #[tokio::test]
+    async fn only_the_email_method_needs_a_verified_sender() {
+        use crate::orgs::Role;
+        use crate::orgs::test_harness::{Actor, OrgHarness};
+        let h = OrgHarness::new().await;
+        orgs::create_org(h.db(), "org-dom", "dom", "Dom", None)
+            .await
+            .unwrap();
+        let mut owner = Actor::new("ident-owner", "owner@dom.test");
+        orgs::db::add_member_race_safe(h.db(), &owner.identity_id, "org-dom", Role::Owner)
+            .await
+            .unwrap();
+        let page = "/settings/organizations/dom/domains";
+        let to_verify = "/verification?return_to=%2Fsettings%2Forganizations%2Fdom%2Fdomains";
+        for (verified, method, location, domain) in [
+            (false, "email", to_verify, "one.test"),
+            (false, "dns_txt", page, "two.test"),
+            (true, "email", page, "three.test"),
+        ] {
+            owner.verified = verified;
+            let resp = h
+                .post_form(page, &owner, &[("domain", domain), ("method", method)])
+                .await;
+            assert_eq!(resp.location(), Some(location), "{domain}: {}", resp.body);
+            let added = orgs::domains::get_domain(h.db(), "org-dom", domain)
+                .await
+                .unwrap()
+                .is_some();
+            assert_eq!(added, location == page, "{domain}");
+        }
     }
 
     /// Default is forbidden regardless of access_mode (matches

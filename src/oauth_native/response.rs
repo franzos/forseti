@@ -65,6 +65,12 @@ pub(crate) fn error(
     deliver(delivery, &params, nav, locale)
 }
 
+/// Forseti's error page naming a refusal, in the parameters Hydra sends its `urls.error`.
+pub(super) fn refusal_page(error: &str, description: &str) -> Response {
+    let params = [("error", error), ("error_description", description)];
+    Redirect::to(&query_location("/error", &params)).into_response()
+}
+
 fn deliver(
     delivery: &Delivery,
     params: &[(&str, &str)],

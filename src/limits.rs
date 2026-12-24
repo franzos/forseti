@@ -21,8 +21,8 @@ pub(crate) struct AppLimits {
     pub(crate) claim_recipient: KeyedQuota,
     pub(crate) invite_recipient: KeyedQuota,
     pub(crate) invite_org: KeyedQuota,
-    /// Authorization requests per IP naming a CIMD `client_id` without a metadata row, rejected,
-    /// or evicting another requester's live `localhost` literal.
+    /// Authorization requests per IP naming a CIMD `client_id` not seen before, rejected, or
+    /// evicting another requester's live `localhost` literal.
     pub(crate) cimd_ip: CimdIpLimit,
     /// First sightings of a CIMD `client_id`, shared by all callers.
     pub(crate) cimd_global: CimdGlobalLimit,

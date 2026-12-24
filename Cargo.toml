@@ -191,6 +191,10 @@ jrsonnet-evaluator = { version = "0.4", optional = true, default-features = fals
 jrsonnet-gc = { version = "0.4", optional = true, features = ["derive"] }
 jrsonnet-parser = { version = "0.4", optional = true, default-features = false }
 
+# `mallopt` in `main`.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 # Debuginfo is what the dev link spends its time on: keep it out of the linker
 # and off the dependencies.
 [profile.dev]

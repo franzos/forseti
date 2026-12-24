@@ -253,8 +253,8 @@ pub async fn list_dead(db: &DbPool) -> anyhow::Result<Vec<OutboxRow>> {
     Ok(rows)
 }
 
-/// Reset a DEAD row back to CONFIRMED with `attempts=0` so the worker
-/// picks it up again on the next tick.
+/// Reset a DEAD row back to CONFIRMED with `attempts=0` and `created_at` now, which
+/// `max_age_hours` counts from, so the worker retries it on the full schedule.
 pub async fn requeue_dead(db: &DbPool, row_id: &str) -> anyhow::Result<bool> {
     let row_id = row_id.to_string();
     let now = crate::db::now_rfc3339();
@@ -268,6 +268,7 @@ pub async fn requeue_dead(db: &DbPool, row_id: &str) -> anyhow::Result<bool> {
             webhook_outbox::state.eq(state::CONFIRMED),
             webhook_outbox::attempts.eq(0),
             webhook_outbox::next_attempt_at.eq(&now),
+            webhook_outbox::created_at.eq(&now),
             webhook_outbox::last_error.eq::<Option<String>>(None),
         ))
         .execute(conn)
@@ -329,7 +330,7 @@ fn stuck_pending<'a>(cutoff: &'a str) -> _ {
 /// identity is gone, flip to CONFIRMED; if it still exists, flip to
 /// ABORTED. Bounded to rows older than the 5-minute reconcile window so
 /// in-flight transactions aren't disturbed.
-pub async fn reconcile_pending(db: &DbPool, identity: &IdentityImpl) -> anyhow::Result<()> {
+pub(super) async fn reconcile_pending(db: &DbPool, identity: &IdentityImpl) -> anyhow::Result<()> {
     let cutoff = crate::db::rfc3339(Utc::now() - chrono::Duration::minutes(5));
     let stuck = db_interact!(db, |conn| {
         stuck_pending(&cutoff)

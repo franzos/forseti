@@ -3,10 +3,11 @@
 //!
 //! Order: guard, collect, enqueue the `account-purged` SETs as PENDING, end
 //! the OP sessions, delete the Kratos identity (point of no return; the
-//! outbox is confirmed or aborted here), delete the rows the Kratos cascade
-//! never reaches, null the references other people's data keeps, write one
-//! audit row. Everything after the Kratos call is best-effort and reported
-//! as orphans rather than returned as an error.
+//! outbox is confirmed here, or aborted when the identity is still there),
+//! revoke the grants, delete the rows the Kratos cascade never reaches, null
+//! the references other people's data keeps, write one audit row. Everything
+//! after the Kratos call is best-effort and reported as orphans rather than
+//! returned as an error.
 
 use std::fmt;
 
@@ -19,10 +20,7 @@ use crate::backend::identity::Identity;
 use crate::backend::{IdentityBackend, IdentityImpl, OAuthBackend, OAuthImpl};
 use crate::config::AppConfig;
 use crate::db::DbPool;
-use crate::oauth::op_sessions::{
-    GrantRevocation, SubjectEnd, end_op_sessions_before_deletion, end_op_sessions_for_subject,
-    forget_subject,
-};
+use crate::oauth::op_sessions::{end_op_sessions_before_deletion, forget_subject};
 use crate::state::AppState;
 use crate::webhook::{self, SetIssuers, SigningKey, WebhookTarget};
 
@@ -196,9 +194,12 @@ pub enum CollectStep {
     Identity,
 }
 
-/// Failures before the point of no return; the identity is intact.
+/// Failures before the point of no return; the identity is intact, except
+/// after [`DeleteError::Kratos`] when Kratos didn't answer.
 #[derive(Debug)]
 pub enum DeleteError {
+    /// A prune found a verified address.
+    Verified,
     /// Names of the organizations the identity is the sole owner of while
     /// other members remain.
     SoleOwner(Vec<String>),
@@ -206,7 +207,7 @@ pub enum DeleteError {
     Guard(anyhow::Error),
     Collect(CollectStep, anyhow::Error),
     Outbox(anyhow::Error),
-    /// A login session or grant could not be revoked.
+    /// A login session could not be revoked.
     OpSessions,
     Kratos(anyhow::Error),
 }
@@ -214,6 +215,7 @@ pub enum DeleteError {
 impl fmt::Display for DeleteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            DeleteError::Verified => f.write_str("the identity has a verified address"),
             DeleteError::SoleOwner(names) => {
                 write!(f, "sole owner of {} with other members", names.join(", "))
             }
@@ -368,6 +370,9 @@ pub async fn delete_identity(
     let emails = identity_verified_emails(env.identity, id)
         .await
         .map_err(|e| DeleteError::Collect(CollectStep::Identity, e))?;
+    if reason == DeleteReason::Prune && !emails.is_empty() {
+        return Err(DeleteError::Verified);
+    }
 
     webhook::enqueue_pending(
         env.db,
@@ -384,26 +389,15 @@ pub async fn delete_identity(
     .await
     .map_err(DeleteError::Outbox)?;
 
-    // A retry re-reads the consents and `forget_subject` below drops the sid rows,
-    // so a partial revoke stops here unless forced, when nothing will retry. A
-    // failed closing consent revoke may still have removed the consents, so the
-    // targets already enqueued are the ones to notify.
+    // `forget_subject` below drops the sid rows, so a partial revoke stops here
+    // unless forced, when nothing will retry.
     let forced = reason == DeleteReason::Cli && req.force;
-    let ended = if forced {
-        if end_op_sessions_for_subject(env.db, env.oauth, id, None, GrantRevocation::Keep).await {
-            SubjectEnd::Done
-        } else {
-            SubjectEnd::Failed
-        }
-    } else {
-        end_op_sessions_before_deletion(env.db, env.oauth, id).await
-    };
-    if ended == SubjectEnd::Failed && !forced {
-        abort_outbox(env.db, event_id).await;
-        return Err(DeleteError::OpSessions);
-    }
-    let op_sessions_revoked = ended == SubjectEnd::Done;
+    let op_sessions_revoked = end_op_sessions_before_deletion(env.db, env.oauth, id, forced).await;
     if !op_sessions_revoked {
+        if !forced {
+            abort_outbox(env.db, event_id).await;
+            return Err(DeleteError::OpSessions);
+        }
         tracing::warn!(
             identity_id = %id,
             "identity delete: OAuth sessions not all ended; continuing"
@@ -411,14 +405,39 @@ pub async fn delete_identity(
     }
 
     if let Err(e) = env.identity.admin_delete_identity(id).await {
-        abort_outbox(env.db, event_id).await;
-        return Err(DeleteError::Kratos(e));
+        match env.identity.admin_get_identity_optional(id).await {
+            Ok(None) => {
+                tracing::warn!(error = %e, identity_id = %id, "identity delete failed, but the identity is gone; continuing");
+            }
+            Ok(Some(_)) => {
+                abort_outbox(env.db, event_id).await;
+                return Err(DeleteError::Kratos(e));
+            }
+            Err(lookup) => {
+                tracing::error!(
+                    error = %e,
+                    lookup_error = %lookup,
+                    event_id = %event_id,
+                    identity_id = %id,
+                    "identity delete failed and the identity can't be looked up; outbox rows stay PENDING for the reconciler, and `forseti delete-identity {id} --yes` finishes the deletion"
+                );
+                let metadata = audit_metadata!(
+                    "reason" => reason.as_str(),
+                    "event_id" => event_id.to_string(),
+                    "webhook_targets" => targets.len(),
+                );
+                let event =
+                    deletion_event(&req, metadata).failed(format!("{e:#}; lookup: {lookup:#}"));
+                log_deletion(env.db, event, event_id, id).await;
+                return Err(DeleteError::Kratos(e));
+            }
+        }
     }
     if let Err(e) = webhook::confirm_event(env.db, event_id).await {
         tracing::error!(
             error = %e,
             event_id = %event_id,
-            "outbox confirm failed; rows stay PENDING and will be reconciled at startup"
+            "outbox confirm failed; rows stay PENDING for the reconciler"
         );
     }
 
@@ -434,6 +453,13 @@ pub async fn delete_identity(
         });
     };
 
+    // Again for a login that slipped in, and first, so it can't make another grant.
+    if let Err(e) = env.oauth.revoke_login_sessions_for_subject(id).await {
+        orphan("oauth_login_sessions", e);
+    }
+    if let Err(e) = env.oauth.revoke_consent_sessions_for_subject(id).await {
+        orphan("oauth_grants", e);
+    }
     match crate::orgs::db::remove_member_everywhere(env.db, id).await {
         Ok(n) => removed.org_memberships = n,
         Err(e) => orphan("org_memberships", e),
@@ -474,13 +500,13 @@ pub async fn delete_identity(
     }
 
     let orphan_steps: Vec<&str> = orphans.iter().map(|o| o.step).collect();
-    let mut metadata = req.metadata.merge(audit_metadata!(
+    let mut metadata = audit_metadata!(
         "reason" => reason.as_str(),
         "event_id" => event_id.to_string(),
         "webhook_targets" => targets.len(),
         "orphan_count" => orphans.len(),
         "orphans" => orphan_steps,
-    ));
+    );
     if !orgs_left_without_owner.is_empty() {
         metadata = metadata.merge(audit_metadata!(
             "orgs_left_without_owner" => orgs_left_without_owner.clone(),
@@ -489,28 +515,7 @@ pub async fn delete_identity(
     if !op_sessions_revoked {
         metadata = metadata.merge(audit_metadata!("op_sessions_revoked" => false));
     }
-    let mut event = AuditEvent::new(reason.action())
-        .target(target_kind::IDENTITY, id.to_string())
-        .critical()
-        .metadata(metadata);
-    event = match &req.actor {
-        DeleteActor::User { id, email } => event.actor_user(id, email),
-        DeleteActor::Admin { id, email } => event.actor_admin(id, email),
-        DeleteActor::System { source } => event.actor_system(source),
-    };
-    if let Some(ctx) = req.ctx.as_ref() {
-        event = event.with_ctx(ctx);
-    }
-    // The identity is already gone, so a failed row can't unwind anything;
-    // `audit::log` emits the `audit_fallback` stderr line.
-    if let Err(e) = audit::log(env.db, event).await {
-        tracing::error!(
-            error = %e,
-            event_id = %event_id,
-            identity_id = %id,
-            "CRITICAL audit row for identity delete failed to persist; recover from audit_fallback stderr event"
-        );
-    }
+    log_deletion(env.db, deletion_event(&req, metadata), event_id, id).await;
 
     let report = DeletionReport {
         identity_id: req.identity_id,
@@ -548,70 +553,44 @@ pub async fn delete_identity(
     Ok(report)
 }
 
+/// The critical audit row of a deletion, `metadata` over the request's own.
+fn deletion_event(req: &DeleteRequest, metadata: SafeMetadata) -> AuditEvent {
+    let event = AuditEvent::new(req.reason.action())
+        .target(target_kind::IDENTITY, req.identity_id.clone())
+        .critical()
+        .metadata(req.metadata.clone().merge(metadata));
+    let event = match &req.actor {
+        DeleteActor::User { id, email } => event.actor_user(id, email),
+        DeleteActor::Admin { id, email } => event.actor_admin(id, email),
+        DeleteActor::System { source } => event.actor_system(source),
+    };
+    match &req.ctx {
+        Some(ctx) => event.with_ctx(ctx),
+        None => event,
+    }
+}
+
+/// A failed row can't unwind anything; `audit::log` emits the `audit_fallback` stderr line.
+async fn log_deletion(db: &DbPool, event: AuditEvent, event_id: Uuid, id: &str) {
+    if let Err(e) = audit::log(db, event).await {
+        tracing::error!(
+            error = %e,
+            event_id = %event_id,
+            identity_id = %id,
+            "CRITICAL audit row for identity delete failed to persist; recover from audit_fallback stderr event"
+        );
+    }
+}
+
 async fn abort_outbox(db: &DbPool, event_id: Uuid) {
     if let Err(e) = webhook::abort_event(db, event_id).await {
         tracing::error!(error = %e, event_id = %event_id, "outbox abort failed");
     }
 }
 
-/// [`delete_identity`] in a spawned task, so dropping the caller (request
-/// timeout, client disconnect) does not cancel the write sequence midway.
-pub async fn delete_identity_detached(
-    state: &AppState,
-    req: DeleteRequest,
-) -> Result<DeletionReport, DeleteError> {
-    let state = state.clone();
-    run_detached(async move {
-        let env = DeleteEnv::from_state(&state);
-        delete_identity(&env, req).await
-    })
-    .await
-}
-
-pub(crate) async fn run_detached<F>(fut: F) -> F::Output
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    match tokio::spawn(fut).await {
-        Ok(out) => out,
-        Err(e) => match e.try_into_panic() {
-            Ok(payload) => std::panic::resume_unwind(payload),
-            // The handle is never aborted and the runtime outlives the server.
-            Err(e) => unreachable!("detached task cancelled: {e}"),
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn detached_future_survives_dropped_caller() {
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-        let caller = tokio::spawn(run_detached(async move {
-            let _ = started_tx.send(());
-            let _ = release_rx.await;
-            let _ = done_tx.send(());
-        }));
-        started_rx.await.unwrap();
-        caller.abort();
-        assert!(caller.await.unwrap_err().is_cancelled());
-        release_tx.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), done_rx)
-            .await
-            .expect("detached task did not finish")
-            .expect("detached task dropped before completing");
-    }
-
-    #[tokio::test]
-    #[should_panic(expected = "boom")]
-    async fn detached_panic_is_resumed() {
-        run_detached(async { panic!("boom") }).await;
-    }
 
     #[test]
     fn deletion_url_is_read_from_the_forseti_namespace() {

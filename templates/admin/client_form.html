@@ -27,7 +27,7 @@
     {% endif %}
     {% if id.is_empty() && !preset_label.is_empty() %}
       <p class="font-body-sm text-body-sm text-on-surface-variant mt-1">
-        {{ chrome.t("admin-client-form-preset-note") }} <a href="/admin/clients/new" class="text-primary hover:underline">{{ chrome.t("admin-client-form-preset-change") }}</a>
+        {{ chrome.t("admin-client-form-preset-note") }} <a href="/admin/clients/new{{ chrome.org_param("?") }}" class="text-primary hover:underline">{{ chrome.t("admin-client-form-preset-change") }}</a>
       </p>
     {% endif %}
   </div>
@@ -45,7 +45,7 @@
   {% endif %}
 
   <form method="POST"
-        action="{% if id.is_empty() %}/admin/clients{% else %}/admin/clients/{{ id|urlencode_strict }}{% endif %}"
+        action="{% if id.is_empty() %}/admin/clients{% else %}/admin/clients/{{ id|urlencode_strict }}{% endif %}{{ chrome.org_param("?") }}"
         class="flex flex-col gap-stack-md max-w-2xl">
     <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
     <input type="hidden" name="client_type" value="{{ preset_slug }}">
@@ -303,7 +303,7 @@
               class="bg-primary text-on-primary font-label-md text-label-md font-bold px-4 py-2 rounded-lg hover:opacity-90 transition-opacity">
         {{ submit_label }}
       </button>
-      <a href="/admin/clients"
+      <a href="/admin/clients{{ chrome.org_param("?") }}"
          class="font-label-md text-label-md text-on-surface-variant border border-outline-variant rounded-lg px-4 py-2 hover:bg-surface-container-high transition-colors">{{ chrome.t("admin-client-action-cancel") }}</a>
     </div>
   </form>

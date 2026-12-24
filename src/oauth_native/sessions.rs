@@ -93,19 +93,28 @@ pub(super) async fn find(db: &DbPool, sid: &str) -> Result<Option<LoginSession>>
     row.map(LoginSession::from_row).transpose()
 }
 
+/// Zero rows mean the session is gone. Taken before any code, grant or device row.
+#[diesel::dsl::auto_type]
+pub(super) fn session_lock(sid: String) -> _ {
+    diesel::dsl::update(oauth_login_sessions::table.filter(oauth_login_sessions::sid.eq(sid)))
+        .set(oauth_login_sessions::created_at.eq(oauth_login_sessions::created_at))
+}
+
 /// Deletes the session and the codes issued under it that were not redeemed yet; grants stay.
 /// `true` when this call deleted the session row.
 pub(super) async fn revoke_by_sid(db: &DbPool, sid: &str) -> Result<bool> {
     let sid = sid.to_string();
     let deleted = db_interact!(db, |c| {
         c.transaction(|c| {
+            // Session first: a code being issued under it is committed or refused by then.
+            let deleted = diesel::delete(oauth_login_sessions::table.find(&sid)).execute(c)?;
             diesel::delete(
                 oauth_authorization_codes::table
                     .filter(oauth_authorization_codes::session_id.eq(&sid))
                     .filter(oauth_authorization_codes::used_at.is_null()),
             )
             .execute(c)?;
-            diesel::delete(oauth_login_sessions::table.find(&sid)).execute(c)
+            Ok::<_, diesel::result::Error>(deleted)
         })
     })?;
     Ok(deleted > 0)
@@ -117,13 +126,13 @@ pub(super) async fn revoke_for_subject(db: &DbPool, subject: &str) -> Result<()>
     db_interact!(db, |c| {
         c.transaction(|c| {
             diesel::delete(
-                oauth_authorization_codes::table
-                    .filter(oauth_authorization_codes::subject.eq(&subject))
-                    .filter(oauth_authorization_codes::used_at.is_null()),
+                oauth_login_sessions::table.filter(oauth_login_sessions::subject.eq(&subject)),
             )
             .execute(c)?;
             diesel::delete(
-                oauth_login_sessions::table.filter(oauth_login_sessions::subject.eq(&subject)),
+                oauth_authorization_codes::table
+                    .filter(oauth_authorization_codes::subject.eq(&subject))
+                    .filter(oauth_authorization_codes::used_at.is_null()),
             )
             .execute(c)
         })

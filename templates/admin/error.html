@@ -11,8 +11,9 @@
     <h1 class="font-headline-lg text-headline-lg text-on-surface">{{ title }}</h1>
     <p class="font-body-md text-body-md text-on-surface-variant">{{ body }}</p>
     <div>
-      <a href="/admin/status"
-         class="font-label-md text-label-md text-primary border border-outline-variant rounded-lg px-4 py-2 hover:bg-surface-container-high transition-colors">{{ chrome.t("admin-error-back") }}</a>
+      {% if chrome.admin_org.is_some() %}<a href="/admin/clients{{ chrome.org_param("?") }}"
+         class="font-label-md text-label-md text-primary border border-outline-variant rounded-lg px-4 py-2 hover:bg-surface-container-high transition-colors">{{ chrome.t("admin-client-action-back") }}</a>{% else %}<a href="/admin/status"
+         class="font-label-md text-label-md text-primary border border-outline-variant rounded-lg px-4 py-2 hover:bg-surface-container-high transition-colors">{{ chrome.t("admin-error-back") }}</a>{% endif %}
     </div>
   </div>
 {% endblock %}

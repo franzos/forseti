@@ -382,6 +382,24 @@ pub(crate) async fn end_op_sessions_for_browser(
     }
 }
 
+/// [`end_op_sessions_for_browser`] without the `sid` an accepted logout request ends itself.
+/// Grants stay.
+pub(crate) async fn end_other_op_sessions_for_browser(
+    db: &DbPool,
+    oauth: &OAuthImpl,
+    subject: &str,
+    kratos_session_id: &str,
+    ended: Option<&str>,
+) {
+    match sids_for_browser(db, subject, kratos_session_id).await {
+        Ok(mut sids) => {
+            sids.retain(|sid| Some(sid.as_str()) != ended);
+            revoke_sids(db, oauth, sids, GrantRevocation::Keep).await;
+        }
+        Err(e) => tracing::warn!(error = %e, "hydra login session lookup failed"),
+    }
+}
+
 /// End the subject's `sid`s whose recorded Kratos session is no longer active,
 /// such as one a browser rotated away from. Grants stay, as on logout. A
 /// failed Kratos lookup skips the sweep.
@@ -425,8 +443,57 @@ pub(crate) async fn end_op_sessions_for_subject(
     except_kratos_session: Option<&str>,
     grants: GrantRevocation,
 ) -> bool {
-    end_for_subject(db, oauth, subject, except_kratos_session, grants, true).await
-        == SubjectEnd::Done
+    let mut all = end_sids_for_subject(db, oauth, subject, except_kratos_session, grants).await;
+    if except_kratos_session.is_some() {
+        return all;
+    }
+    all &= revoke_all_logins(oauth, subject).await;
+    if let Err(e) = oauth.revoke_consent_sessions_for_subject(subject).await {
+        tracing::warn!(error = %e, "hydra consent-session revoke failed");
+        all = false;
+    }
+    all
+}
+
+/// End every app session of a subject ahead of an account deletion. The grants
+/// stay, so a retry still finds the clients to notify. After a failed `sid` the
+/// subject-wide revoke, which sends no back-channel logout, only runs when
+/// `forced`. `false` when any lookup or revoke failed.
+pub(crate) async fn end_op_sessions_before_deletion(
+    db: &DbPool,
+    oauth: &OAuthImpl,
+    subject: &str,
+    forced: bool,
+) -> bool {
+    let all = end_sids_for_subject(db, oauth, subject, None, GrantRevocation::Keep).await;
+    if !all && !forced {
+        return false;
+    }
+    revoke_all_logins(oauth, subject).await && all
+}
+
+async fn end_sids_for_subject(
+    db: &DbPool,
+    oauth: &OAuthImpl,
+    subject: &str,
+    except_kratos_session: Option<&str>,
+    grants: GrantRevocation,
+) -> bool {
+    match sids_for_subject(db, subject, except_kratos_session).await {
+        Ok(sids) => revoke_sids(db, oauth, sids, grants).await,
+        Err(e) => {
+            tracing::warn!(error = %e, "hydra login session lookup failed");
+            false
+        }
+    }
+}
+
+async fn revoke_all_logins(oauth: &OAuthImpl, subject: &str) -> bool {
+    if let Err(e) = oauth.revoke_login_sessions_for_subject(subject).await {
+        tracing::warn!(error = %e, "hydra login-session revoke failed");
+        return false;
+    }
+    true
 }
 
 /// `flash` with `flash-oauth-sessions-partial` appended when the session end
@@ -443,69 +510,6 @@ pub(crate) fn flash_with_partial_end(
     let sep = if flash.ends_with('。') { "" } else { " " };
     let partial = crate::i18n::lookup(locale, "flash-oauth-sessions-partial");
     format!("{flash}{sep}{partial}")
-}
-
-/// How far ending a subject's sessions got.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SubjectEnd {
-    Done,
-    /// Every step but the closing subject-wide consent revoke succeeded.
-    ConsentRevokeFailed,
-    Failed,
-}
-
-/// [`end_op_sessions_for_subject`] ahead of an account deletion, grants kept.
-/// After a failed step the subject-wide revokes are skipped, so a retry still
-/// finds the consents whose clients it notifies.
-pub(crate) async fn end_op_sessions_before_deletion(
-    db: &DbPool,
-    oauth: &OAuthImpl,
-    subject: &str,
-) -> SubjectEnd {
-    end_for_subject(db, oauth, subject, None, GrantRevocation::Keep, false).await
-}
-
-async fn end_for_subject(
-    db: &DbPool,
-    oauth: &OAuthImpl,
-    subject: &str,
-    except_kratos_session: Option<&str>,
-    grants: GrantRevocation,
-    backstop_after_failure: bool,
-) -> SubjectEnd {
-    let mut all = match sids_for_subject(db, subject, except_kratos_session).await {
-        Ok(sids) => revoke_sids(db, oauth, sids, grants).await,
-        Err(e) => {
-            tracing::warn!(error = %e, "hydra login session lookup failed");
-            false
-        }
-    };
-    let outcome = |all: bool| {
-        if all {
-            SubjectEnd::Done
-        } else {
-            SubjectEnd::Failed
-        }
-    };
-    if except_kratos_session.is_some() || (!all && !backstop_after_failure) {
-        return outcome(all);
-    }
-    if let Err(e) = oauth.revoke_login_sessions_for_subject(subject).await {
-        tracing::warn!(error = %e, "hydra login-session revoke failed");
-        if !backstop_after_failure {
-            return SubjectEnd::Failed;
-        }
-        all = false;
-    }
-    if let Err(e) = oauth.revoke_consent_sessions_for_subject(subject).await {
-        tracing::warn!(error = %e, "hydra consent-session revoke failed");
-        return if all {
-            SubjectEnd::ConsentRevokeFailed
-        } else {
-            SubjectEnd::Failed
-        };
-    }
-    outcome(all)
 }
 
 /// A recorded Hydra login session of a subject.
@@ -623,6 +627,31 @@ mod tests {
         assert_eq!(
             sids_for_browser(&db, "user-a", "ks-2").await.unwrap(),
             vec!["sid-1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_prunes_of_an_accepted_login_use_the_created_at_indexes() {
+        use crate::webhook::sqlite_plan;
+        use diesel::sql_types::Text;
+        let db = crate::db::test_pool().await;
+        let cutoff = crate::db::now_rfc3339();
+        let (a, b) = (cutoff.clone(), cutoff.clone());
+        let logins = diesel::delete(
+            hydra_login_sessions::table.filter(hydra_login_sessions::created_at.lt(&cutoff)),
+        );
+        let plan = sqlite_plan(&db, logins, |q| q.bind::<Text, _>(a)).await;
+        assert!(
+            plan.contains("idx_hydra_login_sessions_created_at"),
+            "{plan}"
+        );
+        let grants = diesel::delete(
+            hydra_consent_grants::table.filter(hydra_consent_grants::created_at.lt(&cutoff)),
+        );
+        let plan = sqlite_plan(&db, grants, |q| q.bind::<Text, _>(b)).await;
+        assert!(
+            plan.contains("idx_hydra_consent_grants_created_at"),
+            "{plan}"
         );
     }
 
@@ -845,10 +874,7 @@ mod tests {
             !end_op_sessions_for_browser(&db, &oauth, "user-a", "ks-1", GrantRevocation::Revoke)
                 .await
         );
-        assert_eq!(
-            end_op_sessions_before_deletion(&db, &oauth, "user-a").await,
-            SubjectEnd::Failed
-        );
+        assert!(!end_op_sessions_before_deletion(&db, &oauth, "user-a", false).await);
         assert!(
             !end_op_sessions_for_subject(
                 &db,
