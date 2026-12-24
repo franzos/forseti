@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.2.50] - 2026-12-24
+
+### Security
+- A member's email address could run script in an org owner's browser
+- SAML: a sign-in started with another tenant's `idp_hint` is refused
+- Disabling an identity also disables its Linux account
+- Built-in identity: an SSO-only session can't add another way to sign in
+- An org owner's edit removes the operator's verified mark from a client
+
+### Added
+- Page for an expired sign-in request
+- Built-in OAuth: refused requests name their reason on the error page
+- `forseti-config check` warns when a password change ends no sessions
+- Org-scoped admin pages keep their organization
+
+### Changed
+- Hydra build: consent is asked once for each new audience
+- App-initiated logout ends all of the browser's app sessions
+- Password removal and mailed recovery revoke app sessions and grants
+- Inviting and proving a domain by mail need a verified address
+- Built-in OAuth: device requests with `audience` or `resource` are refused
+- Linux: `pam_forseti` runs before `pam_unix`, new homes are private
+- `forseti-config prune hydra-system` is removed
+- `forseti-config check` exits 2 when it finds no file
+
+### Fixed
+- Writes finish when the browser disconnects or the request times out
+- Concurrent membership changes could leave an org without an owner
+- One client could use up the global rate limits
+- A CIMD client could stay refused after an interrupted first sign-in
+- Deleting an identity survives an unclear answer from Kratos
+- Claim codes are valid for the stated 15 minutes
+- Linux: local logins work while the daemon is down
+- Linux: complete group lists for large teams
+- `forseti-config` diffs print no secrets, writes keep the file's owner
+- Memory stayed high after a burst of password checks
+- Pruning OAuth grants was slow on a large Postgres database
+
 ## [0.2.49] - 2026-12-22
 
 ### Added
