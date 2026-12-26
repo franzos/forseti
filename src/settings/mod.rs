@@ -344,122 +344,6 @@ fn settings_section_from_flow(flow: &Flow) -> SettingsSection {
     SettingsSection::Password
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::BrandConfig;
-    use askama::Template;
-
-    fn flow_returning_to(path: &str) -> Flow {
-        let return_to =
-            url::form_urlencoded::byte_serialize(format!("http://localhost:3000{path}").as_bytes())
-                .collect::<String>();
-        crate::flow_json::project(&serde_json::json!({
-            "request_url": format!(
-                "http://localhost:4433/self-service/settings/browser?return_to={return_to}"
-            )
-        }))
-    }
-
-    /// Every probe-only section must route its flow back to itself, or the
-    /// privileged gate lands the user on an unrelated page.
-    #[test]
-    fn probe_sections_route_back_to_themselves() {
-        for section in [
-            SettingsSection::Account,
-            SettingsSection::OfflineAccess,
-            SettingsSection::Export,
-        ] {
-            assert!(section.is_probe_only());
-            let routed = settings_section_from_flow(&flow_returning_to(section.path()));
-            assert_eq!(routed.as_slug(), section.as_slug());
-        }
-    }
-
-    fn session_signed_in_at(rfc3339: &str) -> Session {
-        let mut s = Session {
-            id: "sess-1".to_string(),
-            ..Default::default()
-        };
-        s.authenticated_at = Some(rfc3339.to_string());
-        s
-    }
-
-    const WINDOW: chrono::Duration = chrono::Duration::minutes(15);
-
-    fn at(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::parse_from_rfc3339(rfc3339)
-            .unwrap()
-            .with_timezone(&chrono::Utc)
-    }
-
-    #[test]
-    fn sign_in_inside_the_window_is_recent() {
-        let s = session_signed_in_at("2026-01-01T10:00:00Z");
-        assert!(recently_authenticated(
-            &s,
-            at("2026-01-01T10:14:59Z"),
-            WINDOW
-        ));
-    }
-
-    #[test]
-    fn sign_in_outside_the_window_is_not_recent() {
-        let s = session_signed_in_at("2026-01-01T10:00:00Z");
-        assert!(!recently_authenticated(
-            &s,
-            at("2026-01-01T10:15:01Z"),
-            WINDOW
-        ));
-    }
-
-    #[test]
-    fn session_without_a_timestamp_is_not_recent() {
-        let s = Session {
-            id: "sess-1".to_string(),
-            ..Default::default()
-        };
-        assert!(!recently_authenticated(
-            &s,
-            at("2026-01-01T10:00:00Z"),
-            WINDOW
-        ));
-    }
-
-    #[test]
-    #[ignore]
-    fn render_settings_hub_demo() {
-        let brand = BrandConfig {
-            name: "Forseti".to_string(),
-            support_email: None,
-            logo_url: None,
-            consent_intro: String::new(),
-            theme_preset: None,
-            brand_primary: None,
-            brand_on_primary: None,
-            brand_secondary: None,
-            operator_trust_anchor: None,
-        };
-
-        for locale_str in ["en", "de"] {
-            let locale: crate::locale::LanguageIdentifier = locale_str.parse().unwrap();
-            let chrome = PageChrome::from_brand_with_admin(
-                brand.clone(),
-                "maria@example.de".to_string(),
-                "csrf-demo".to_string(),
-                true,
-                locale,
-            );
-            let tmpl = SettingsHubTemplate {
-                chrome,
-                referrer_banner: None,
-            };
-            let html = tmpl.render().unwrap();
-            std::fs::write(format!("demo_settings_{locale_str}.html"), html).unwrap();
-        }
-    }
-}
-
 /// `Err(resp)` is a fully-formed early-return (redirect / error page) so
 /// callers can `?`-short-circuit; `Ok` lets them run their own renderer.
 pub(crate) type SettingsFlowOutcome = Result<(Session, Box<Flow>), Response>;
@@ -717,6 +601,122 @@ fn render_settings(
                     referrer_banner,
                 })
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::BrandConfig;
+    use askama::Template;
+
+    fn flow_returning_to(path: &str) -> Flow {
+        let return_to =
+            url::form_urlencoded::byte_serialize(format!("http://localhost:3000{path}").as_bytes())
+                .collect::<String>();
+        crate::flow_json::project(&serde_json::json!({
+            "request_url": format!(
+                "http://localhost:4433/self-service/settings/browser?return_to={return_to}"
+            )
+        }))
+    }
+
+    /// Every probe-only section must route its flow back to itself, or the
+    /// privileged gate lands the user on an unrelated page.
+    #[test]
+    fn probe_sections_route_back_to_themselves() {
+        for section in [
+            SettingsSection::Account,
+            SettingsSection::OfflineAccess,
+            SettingsSection::Export,
+        ] {
+            assert!(section.is_probe_only());
+            let routed = settings_section_from_flow(&flow_returning_to(section.path()));
+            assert_eq!(routed.as_slug(), section.as_slug());
+        }
+    }
+
+    fn session_signed_in_at(rfc3339: &str) -> Session {
+        let mut s = Session {
+            id: "sess-1".to_string(),
+            ..Default::default()
+        };
+        s.authenticated_at = Some(rfc3339.to_string());
+        s
+    }
+
+    const WINDOW: chrono::Duration = chrono::Duration::minutes(15);
+
+    fn at(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    #[test]
+    fn sign_in_inside_the_window_is_recent() {
+        let s = session_signed_in_at("2026-01-01T10:00:00Z");
+        assert!(recently_authenticated(
+            &s,
+            at("2026-01-01T10:14:59Z"),
+            WINDOW
+        ));
+    }
+
+    #[test]
+    fn sign_in_outside_the_window_is_not_recent() {
+        let s = session_signed_in_at("2026-01-01T10:00:00Z");
+        assert!(!recently_authenticated(
+            &s,
+            at("2026-01-01T10:15:01Z"),
+            WINDOW
+        ));
+    }
+
+    #[test]
+    fn session_without_a_timestamp_is_not_recent() {
+        let s = Session {
+            id: "sess-1".to_string(),
+            ..Default::default()
+        };
+        assert!(!recently_authenticated(
+            &s,
+            at("2026-01-01T10:00:00Z"),
+            WINDOW
+        ));
+    }
+
+    #[test]
+    #[ignore]
+    fn render_settings_hub_demo() {
+        let brand = BrandConfig {
+            name: "Forseti".to_string(),
+            support_email: None,
+            logo_url: None,
+            consent_intro: String::new(),
+            theme_preset: None,
+            brand_primary: None,
+            brand_on_primary: None,
+            brand_secondary: None,
+            operator_trust_anchor: None,
+        };
+
+        for locale_str in ["en", "de"] {
+            let locale: crate::locale::LanguageIdentifier = locale_str.parse().unwrap();
+            let chrome = PageChrome::from_brand_with_admin(
+                brand.clone(),
+                "maria@example.de".to_string(),
+                "csrf-demo".to_string(),
+                true,
+                locale,
+            );
+            let tmpl = SettingsHubTemplate {
+                chrome,
+                referrer_banner: None,
+            };
+            let html = tmpl.render().unwrap();
+            std::fs::write(format!("demo_settings_{locale_str}.html"), html).unwrap();
         }
     }
 }
