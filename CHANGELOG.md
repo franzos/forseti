@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.2.51] - 2026-12-26
+
+### Security
+- An org's app label shows only to that org's members
+- Org owners can't set token lifetimes on their clients
+- Invites and domain mails are limited per person, not only per org
+- Deleting an account cancels the pending invites it sent
+- SAML guide: publish only Jackson's `/_next/static/`
+- Proxy guide: body caps for Kratos and Hydra
+
+### Added
+- Org owners see their org's audit trail at `/admin/audit`
+- `robots.txt`
+- Guide for pruning the Kratos and Hydra databases
+
+### Changed
+- Discovery no longer lists `private_key_jwt`
+- CIMD clients per host: default raised from 50 to 250
+- The sign-in card doesn't name apps of a named org
+- An unknown client at `/handoff` writes no audit row
+- Built-in OAuth: front-channel logout always sends `iss` and `sid`
+
+### Fixed
+- ChatGPT couldn't finish connecting
+- CIMD clients can use any port on a loopback address
+- App logout works while the second factor is still owed
+- Reloading an expired sign-in page keeps the app
+- "Sign out and continue" on an invite opened an error page
+- "Remove password" showed for accounts without a password
+- Kratos webhook and Linux login writes finish after a disconnect
+- An upload over 2 MiB shows a message instead of a blank page
+- Proxy guide: the path-prefixed sketch never reached Kratos or Hydra
+- Built-in OAuth: a disabled resource forced consent on every sign-in
+- Built-in identity: a mailed recovery returns to the app
+- Built-in identity: passkey prompts work for 10 minutes
+- Built-in identity: notices to a dead mailbox stop after one try
+- Linux: `pam_forseti` skipped later modules on SSH key logins
+
 ## [0.2.50] - 2026-12-24
 
 ### Security

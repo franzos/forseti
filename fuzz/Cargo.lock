@@ -1586,7 +1586,7 @@ dependencies = [
 
 [[package]]
 name = "forseti"
-version = "0.2.50"
+version = "0.2.51"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1652,14 +1652,14 @@ dependencies = [
 
 [[package]]
 name = "forseti-common"
-version = "0.2.50"
+version = "0.2.51"
 dependencies = [
  "url",
 ]
 
 [[package]]
 name = "forseti-config"
-version = "0.2.50"
+version = "0.2.51"
 dependencies = [
  "anyhow",
  "clap",
