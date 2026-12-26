@@ -434,6 +434,46 @@ async fn cimd_doc_without_auth_method_registers_a_public_code_client() {
     cleanup_cimd_client(&url).await;
 }
 
+/// A document offering both methods registers a public client, whose signed assertion is refused.
+#[cfg(feature = "oauth-ory")]
+#[tokio::test]
+async fn cimd_client_offering_private_key_jwt_cant_authenticate_with_it() {
+    use crate::oauth::client_assertion;
+    assert!(portal_reachable().await);
+
+    let (key, _) = client_assertion::rsa_key();
+    let url = serve_cimd_doc(|d| {
+        d["token_endpoint_auth_method"] = serde_json::json!("private_key_jwt");
+        d["token_endpoint_auth_methods_supported"] = serde_json::json!(["none", "private_key_jwt"]);
+        d["token_endpoint_auth_signing_alg"] = serde_json::json!("RS256");
+        d["jwks_uri"] = serde_json::json!("https://client.example/jwks.json");
+    })
+    .await;
+    let redirect = "http://127.0.0.1/callback";
+    let (status, location, body) = shim_authorize(&url, redirect).await;
+    assert!(status.is_redirection(), "{status} {location} {body}");
+    assert_eq!(
+        oauth_get_client_json(&url).await["token_endpoint_auth_method"],
+        "none"
+    );
+
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", "bogus"),
+        ("redirect_uri", redirect),
+        ("client_id", url.as_str()),
+    ];
+    let (status, answer) = client_assertion::token(&form, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(answer["error"], "invalid_grant", "{answer}");
+
+    let assertion = client_assertion::sign(&key, &url);
+    let (status, answer) = client_assertion::token(&form, Some(&assertion)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{answer}");
+    assert_eq!(answer["error"], "invalid_client", "{answer}");
+    cleanup_cimd_client(&url).await;
+}
+
 /// A conventional (non-URL) client_id passes straight through to Hydra with
 /// the query untouched — pre-registered clients never hit the CIMD machinery.
 #[tokio::test]
@@ -634,8 +674,8 @@ async fn set_warm_canary(client_id: &str) {
     oauth_set_client_name(client_id, "cimd-warm-canary").await;
 }
 
-/// An IP-literal loopback request on any port is left to Hydra's own port
-/// matching: the row holds exactly the document URIs, and Hydra accepts it.
+/// An IP-literal loopback request on any port, also where the document names another one, is left
+/// to Hydra's own port matching: the row holds exactly the document URIs, and Hydra accepts it.
 #[tokio::test]
 async fn cimd_ip_loopback_port_is_not_stored_and_hydra_accepts_it() {
     assert!(portal_reachable().await);
@@ -644,9 +684,11 @@ async fn cimd_ip_loopback_port_is_not_stored_and_hydra_accepts_it() {
         "http://127.0.0.1/callback",
         "http://[::1]/callback",
         "http://localhost/callback",
+        "http://127.0.0.1:33418/named",
     ];
     let url = serve_cimd_doc(|d| d["redirect_uris"] = serde_json::json!(doc_uris)).await;
     for redirect in [
+        "http://127.0.0.1:43320/named",
         "http://127.0.0.1:43321/callback",
         "http://[::1]:43322/callback",
         "http://127.0.0.1:43323/callback",
@@ -1742,8 +1784,8 @@ async fn cimd_refuses_a_new_client_past_the_per_host_ceiling() {
         "first registration should pass: {status} {location} {body}"
     );
 
-    // Fill the host's allowance (default 50) with rows on the same origin.
-    let filler: Vec<String> = (0..50).map(|i| format!("{origin}/filler-{i}")).collect();
+    // Fill the host's allowance (default 250) with rows on the same origin.
+    let filler: Vec<String> = (0..250).map(|i| format!("{origin}/filler-{i}")).collect();
     for id in &filler {
         seed_cimd_metadata_row(id);
     }
@@ -1795,8 +1837,8 @@ async fn deleting_a_cimd_client_frees_its_ceiling_slot() {
         "first registration should pass: {status} {location} {body}"
     );
 
-    // `known` plus 49 fillers puts the host exactly at its allowance (default 50).
-    let filler: Vec<String> = (0..49).map(|i| format!("{origin}/filler-{i}")).collect();
+    // `known` plus 249 fillers puts the host exactly at its allowance (default 250).
+    let filler: Vec<String> = (0..249).map(|i| format!("{origin}/filler-{i}")).collect();
     for id in &filler {
         seed_cimd_metadata_row(id);
     }

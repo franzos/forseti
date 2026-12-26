@@ -1,6 +1,6 @@
 //! Null the pointers other people's data keeps to a deleted identity. The
 //! rows stay; only the reference to the person goes. A NOT NULL reference
-//! becomes the empty string.
+//! becomes the empty string. The pending invites they sent are deleted.
 
 use diesel::prelude::*;
 
@@ -13,16 +13,16 @@ use crate::schema::{
 
 /// Set every reference to `identity_id` to NULL in one transaction. Columns
 /// that store an admin email instead of an id also match any of `emails`,
-/// compared lowercased. Returns the number of rows changed; idempotent.
+/// compared lowercased. Returns the references nulled and the sent invites deleted; idempotent.
 pub async fn null_references(
     db: &DbPool,
     identity_id: &str,
     emails: &[String],
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<(usize, usize)> {
     let id = identity_id.to_string();
     let emails: Vec<String> = emails.iter().map(|e| e.to_lowercase()).collect();
-    let changed = db_interact!(db, |conn| {
-        conn.transaction::<usize, diesel::result::Error, _>(|c| {
+    let counts = db_interact!(db, |conn| {
+        conn.transaction::<(usize, usize), diesel::result::Error, _>(|c| {
             let mut n = 0;
             n += diesel::update(organizations::table.filter(organizations::created_by.eq(&id)))
                 .set(organizations::created_by.eq::<Option<String>>(None))
@@ -39,6 +39,12 @@ pub async fn null_references(
                 org_allowed_domains::table.filter(org_allowed_domains::added_by.eq(&id)),
             )
             .set(org_allowed_domains::added_by.eq::<Option<String>>(None))
+            .execute(c)?;
+            let invites = diesel::delete(
+                organization_invites::table
+                    .filter(organization_invites::invited_by.eq(&id))
+                    .filter(organization_invites::accepted_at.is_null()),
+            )
             .execute(c)?;
             n += diesel::update(
                 organization_invites::table.filter(organization_invites::invited_by.eq(&id)),
@@ -96,10 +102,10 @@ pub async fn null_references(
             )
             .set(oauth_trusted_issuers::created_by.eq(""))
             .execute(c)?;
-            Ok(n)
+            Ok((n, invites))
         })
     })?;
-    Ok(changed)
+    Ok(counts)
 }
 
 #[cfg(test)]
@@ -151,7 +157,7 @@ mod tests {
             &org,
             "x@example.com",
             Role::Member,
-            Some(who),
+            None,
             7,
         )
         .await
@@ -195,7 +201,11 @@ mod tests {
                 diesel::update(
                     organization_invites::table.filter(organization_invites::org_id.eq(&org)),
                 )
-                .set(organization_invites::accepted_by.eq(Some(&who)))
+                .set((
+                    organization_invites::invited_by.eq(Some(&who)),
+                    organization_invites::accepted_at.eq(Some(&now)),
+                    organization_invites::accepted_by.eq(Some(&who)),
+                ))
                 .execute(conn)?;
                 diesel::insert_into(saml_connections::table)
                     .values((
@@ -344,7 +354,7 @@ mod tests {
         let n = null_references(&db, GONE, &[GONE_EMAIL.to_lowercase()])
             .await
             .unwrap();
-        assert_eq!(n, 12);
+        assert_eq!(n, (12, 0));
         assert_eq!(refs(&db, GONE).await, none());
         assert_eq!(refs(&db, KEPT).await, all(KEPT, KEPT_EMAIL));
 
@@ -352,8 +362,42 @@ mod tests {
             null_references(&db, GONE, &[GONE_EMAIL.to_lowercase()])
                 .await
                 .unwrap(),
-            0
+            (0, 0)
         );
+    }
+
+    #[tokio::test]
+    async fn a_deleted_senders_pending_invites_go_and_accepted_ones_stay() {
+        let db = test_pool().await;
+        orgs_db::create_org(&db, "org", "org", "Org", None)
+            .await
+            .unwrap();
+        for who in [GONE, KEPT] {
+            orgs_db::add_member_race_safe(&db, who, "org", Role::Owner)
+                .await
+                .unwrap();
+        }
+        for (token, by) in [("pending", GONE), ("used", GONE), ("kept", KEPT)] {
+            let email = "x@example.com";
+            orgs_db::insert_invite(&db, token, "org", email, Role::Owner, Some(by), 7)
+                .await
+                .unwrap();
+        }
+        let used = orgs_db::invite_token_hash("used");
+        orgs_db::finalize_invite_txn(&db, &used, "org", "joined", Role::Owner, true)
+            .await
+            .unwrap();
+        orgs_db::remove_member_everywhere(&db, GONE).await.unwrap();
+
+        let (nulled, invites) = null_references(&db, GONE, &[]).await.unwrap();
+        assert_eq!((nulled, invites), (1, 1));
+        let invite = async |token: &str| orgs_db::fetch_invite(&db, token).await.unwrap();
+        assert!(invite("pending").await.is_none());
+        let used = invite("used").await.unwrap();
+        assert_eq!(used.invited_by, None);
+        assert_eq!(used.accepted_by.as_deref(), Some("joined"));
+        let kept = invite("kept").await.unwrap();
+        assert_eq!(kept.invited_by.as_deref(), Some(KEPT));
     }
 
     #[tokio::test]
@@ -361,7 +405,7 @@ mod tests {
         let db = test_pool().await;
         seed(&db, GONE, GONE_EMAIL).await;
         let n = null_references(&db, GONE, &[]).await.unwrap();
-        assert_eq!(n, 8);
+        assert_eq!(n, (8, 0));
         let left = refs(&db, GONE).await;
         assert_eq!(left.org, None);
         assert_eq!(left.saml, None);

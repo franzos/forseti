@@ -313,6 +313,10 @@ fn spawn_background(
 
 /// The public listener's app. Fails on a `[security].frame_ancestors` that is no valid header value.
 fn public_router(state: &AppState) -> anyhow::Result<Router> {
+    let no_store = SetResponseHeaderLayer::overriding(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
     // Forseti-owned CSRF-protected forms/POSTs. The middleware mints `forseti_csrf` and appends `Set-Cookie`;
     // `/healthz`, `/readyz`, the kratos webhook, and static assets stay outside the layer (no forms).
     let csrf_routes = Router::new()
@@ -338,10 +342,7 @@ fn public_router(state: &AppState) -> anyhow::Result<Router> {
         // One-shot secret reveals (client secrets, recovery codes, DCR + registration access
         // tokens, POSIX host secrets) render on these routes; none of them may reach a disk
         // cache or an intermediary.
-        .route_layer(SetResponseHeaderLayer::overriding(
-            axum::http::header::CACHE_CONTROL,
-            axum::http::HeaderValue::from_static("no-store"),
-        ))
+        .route_layer(no_store.clone())
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::csrf::middleware,
@@ -364,11 +365,12 @@ fn public_router(state: &AppState) -> anyhow::Result<Router> {
         .merge(csrf_routes)
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .merge(orgs::public_landing::router(
-            &state.cfg.orgs,
-            &state.cfg.proxy,
-        ))
-        .merge(crate::legal::router(&state.cfg.proxy))
+        // Public, but with the signed-in email and the CSRF token in the page header.
+        .merge(
+            orgs::public_landing::router(&state.cfg.orgs, &state.cfg.proxy)
+                .merge(crate::legal::router(&state.cfg.proxy))
+                .route_layer(no_store),
+        )
         .merge(orgs::logo::router(&state.cfg.orgs, &state.cfg.proxy))
         .merge(crate::client_logo::router(
             &state.cfg.orgs,
@@ -1880,6 +1882,99 @@ mod timeout_tests {
         let last = &layers[layers.rfind(".route_layer(").expect("layers")..];
         assert!(last.contains("crate::web::detached_writes"), "{last}");
         assert!(layers.contains("crate::locale::persist_locale_middleware"));
+    }
+}
+
+#[cfg(test)]
+mod cache_control_tests {
+    use axum::{body::Body, extract::ConnectInfo, http::Request, http::header};
+    use tower::ServiceExt as _;
+
+    #[tokio::test]
+    async fn public_pages_with_the_account_menu_are_not_stored() {
+        let secret: &[u8] = &[0x42; 32];
+        let cfg = crate::config::AppConfig::test_fixture();
+        let db = crate::db::test_pool().await;
+        let secrets = crate::secrets::Secrets::single(secret);
+        let identity = crate::backend::build_identity(&cfg, &db, &secrets);
+        let state = crate::state::AppState::for_test(cfg, db, identity, secret);
+        crate::orgs::create_org(&state.db, "o1", "acme", "Acme", None)
+            .await
+            .unwrap();
+        crate::orgs::db::update_theme(&state.db, "o1", None, None, None, None, 1)
+            .await
+            .unwrap();
+        let app = {
+            let _guard = crate::rate_limit::tests::TEST_SERIAL.lock().await;
+            super::public_router(&state).unwrap()
+        };
+        for (uri, cache_control) in [
+            ("/privacy", "no-store"),
+            ("/terms", "no-store"),
+            ("/imprint", "no-store"),
+            ("/o/acme", "no-store"),
+            ("/o/unknown", "no-store"),
+            ("/static/theme.js", "public, max-age=3600"),
+        ] {
+            let mut req = Request::get(uri).body(Body::empty()).unwrap();
+            let peer: std::net::SocketAddr = "192.0.2.10:40000".parse().unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), 200, "{uri}");
+            let headers = resp.headers();
+            let got = headers.get(header::CACHE_CONTROL);
+            assert_eq!(
+                got.map(|v| v.to_str().unwrap()),
+                Some(cache_control),
+                "{uri}"
+            );
+            assert_eq!(
+                headers.contains_key(header::ETAG),
+                uri.starts_with("/static/"),
+                "{uri}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod internal_tests {
+    use std::time::Duration;
+
+    use axum::{Router, body::Body, extract::ConnectInfo, http::Request, http::StatusCode};
+    use futures_util::stream;
+    use tower::ServiceExt as _;
+
+    async fn app() -> Router {
+        let secret: &[u8] = &[0x42; 32];
+        let cfg = crate::config::AppConfig::test_fixture();
+        let db = crate::db::test_pool().await;
+        let secrets = crate::secrets::Secrets::single(secret);
+        let identity = crate::backend::build_identity(&cfg, &db, &secrets);
+        super::internal_router(&crate::state::AppState::for_test(cfg, db, identity, secret))
+    }
+
+    #[tokio::test]
+    async fn a_posix_post_without_a_credential_is_refused_with_its_body_unread() {
+        let app = app().await;
+        for uri in [
+            "/posix/v1/device/init",
+            "/posix/v1/device/poll",
+            "/posix/v1/offline_audit",
+        ] {
+            let mut req = Request::post(uri)
+                .body(Body::from_stream(stream::pending::<
+                    Result<Vec<u8>, std::io::Error>,
+                >()))
+                .unwrap();
+            let peer: std::net::SocketAddr = "192.0.2.10:40000".parse().unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = tokio::time::timeout(Duration::from_secs(2), app.clone().oneshot(req))
+                .await
+                .unwrap_or_else(|_| panic!("{uri} waits for the body"))
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        }
     }
 }
 

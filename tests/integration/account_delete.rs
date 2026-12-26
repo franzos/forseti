@@ -331,7 +331,8 @@ struct Fixture {
     resource: String,
     client_id: String,
     invite_own: String,
-    invite_other: String,
+    invite_sent: String,
+    invite_accepted: String,
     other_email: String,
     gid: i64,
 }
@@ -351,7 +352,8 @@ fn seed_fixture(user: &RegisteredUser) -> Fixture {
     let resource = format!("https://del-{short}.example.test");
     let client_id = format!("client-del-{short}");
     let invite_own = format!("del-invite-own-{short}");
-    let invite_other = format!("del-invite-other-{short}");
+    let invite_sent = format!("del-invite-sent-{short}");
+    let invite_accepted = format!("del-invite-accepted-{short}");
     let other_email = format!("other-{short}@example.test");
     let gid = 800_000 + (seed % 90_000) as i64;
 
@@ -404,15 +406,21 @@ fn seed_fixture(user: &RegisteredUser) -> Fixture {
         &client_id,
         email,
     );
-    seed_org_invite(&invite_own, email, Some(id));
-    seed_org_invite(&invite_other, &other_email, Some(id));
-    set_reference_column(
-        "organization_invites",
-        "accepted_by",
-        "token",
-        &invite_other,
-        id,
-    );
+    seed_org_invite(&invite_own, email, None);
+    seed_org_invite(&invite_sent, &other_email, Some(id));
+    seed_org_invite(&invite_accepted, &other_email, Some(id));
+    for (column, value) in [
+        ("accepted_by", id),
+        ("accepted_at", "2026-01-01T00:00:00+00:00"),
+    ] {
+        set_reference_column(
+            "organization_invites",
+            column,
+            "token",
+            &invite_accepted,
+            value,
+        );
+    }
     Fixture {
         org_id,
         team_id,
@@ -420,7 +428,8 @@ fn seed_fixture(user: &RegisteredUser) -> Fixture {
         resource,
         client_id,
         invite_own,
-        invite_other,
+        invite_sent,
+        invite_accepted,
         other_email,
         gid,
     }
@@ -443,36 +452,28 @@ impl Fixture {
 }
 
 /// Everything a deletion must have done regardless of entry point: the
-/// id-matched rows and columns, the other person's invite kept with its
-/// provenance nulled, and the critical audit row.
+/// id-matched rows and columns, the pending invite they sent, the accepted one
+/// kept with its provenance nulled, and the critical audit row.
 fn assert_common_outcome(fx: &Fixture, user: &RegisteredUser, action: &str, actor_kind: &str) {
     let left = rows_referencing(&user.identity_id, "");
     assert!(left.is_empty(), "rows left after {action}: {left:?}");
     assert_eq!(
-        count_invites_with_token(&fx.invite_other),
+        count_invites_with_token(&fx.invite_sent),
+        0,
+        "the pending invite they sent goes"
+    );
+    assert_eq!(
+        count_invites_with_token(&fx.invite_accepted),
         1,
-        "the invite to another address survives"
+        "the accepted invite survives"
     );
-    assert_eq!(
-        reference_column_value(
-            "organization_invites",
-            "invited_by",
-            "token",
-            &fx.invite_other
-        ),
-        None,
-        "invited_by nulled on the surviving invite"
-    );
-    assert_eq!(
-        reference_column_value(
-            "organization_invites",
-            "accepted_by",
-            "token",
-            &fx.invite_other
-        ),
-        None,
-        "accepted_by nulled on the surviving invite"
-    );
+    for column in ["invited_by", "accepted_by"] {
+        assert_eq!(
+            reference_column_value("organization_invites", column, "token", &fx.invite_accepted),
+            None,
+            "{column} nulled on the accepted invite"
+        );
+    }
     let row = latest_audit_event(action, &user.identity_id)
         .unwrap_or_else(|| panic!("audit row {action} for {}", user.identity_id));
     assert_eq!(row.severity, "critical");

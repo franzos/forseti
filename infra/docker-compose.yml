@@ -137,7 +137,7 @@ services:
     # too old for rustls (UnsupportedCertVersion). The container name is
     # kept as `mailslurper` because Kratos's smtp uri points at it by
     # hostname inside the `ory` network.
-    image: marlonb/mailcrab:latest
+    image: marlonb/mailcrab:v1.11.0
     ports:
       - "1025:1025"  # plaintext SMTP — host-side portal mailer talks here
       - "4436:1080"  # web UI (host port preserved; mailcrab serves on 1080)
@@ -199,7 +199,7 @@ services:
   # (see the e2e spec). Signing keys live in mock-saml.env — throwaway dev
   # keys, required because the image ships none.
   mock-saml:
-    image: boxyhq/mock-saml:latest  # no versioned tags published upstream
+    image: boxyhq/mock-saml:1.5.0
     profiles: ["saml"]
     ports:
       - "4480:4000"

@@ -194,7 +194,8 @@ async fn listed(db: &DbPool, subject: &str, sid: Option<&str>) -> Result<Vec<Con
             grant_access_token_audience: Some(from_json(&row.audience)?),
             grant_scope: Some(from_json(&row.scope)?),
             handled_at: Some(row.handled_at),
-            remember: Some(row.remember != 0),
+            // The audience check reads this as the user's own approval.
+            remember: Some(row.remember != 0 && row.auto_granted == 0),
             remember_for: Some(0),
             granted_claims: from_json(&row.granted_claims)?,
         });

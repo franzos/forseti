@@ -148,6 +148,7 @@ impl OrgHarness {
             .merge(super::invite::router())
             .merge(super::join::router())
             .merge(super::domain_prompt::router())
+            .merge(crate::accounts::router())
             .merge(crate::admin::router())
             .route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),

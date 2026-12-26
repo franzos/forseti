@@ -130,6 +130,12 @@ pub(crate) async fn oauth_logout_submit(
             return Redirect::to("/error").into_response();
         }
     };
+    let cookie = cookies::cookie_header(&headers);
+    let owes_second_factor = matches!(session, OptionalSession::InsufficientAal);
+    // An AAL1 session names no identity to compare, so it ends before the check reads what is active.
+    if owes_second_factor {
+        state.identity.tear_down_session(&cookie).await;
+    }
     match caller_may_end(&state, &session, &req).await {
         Ok(Ending::May) => {}
         Ok(Ending::MayNot) => {
@@ -146,7 +152,6 @@ pub(crate) async fn oauth_logout_submit(
     }
 
     // Best-effort Kratos teardown; the user may already be signed out.
-    let cookie = cookies::cookie_header(&headers);
     state.identity.tear_down_session(&cookie).await;
 
     match state.oauth.accept_logout_request(&challenge).await {
@@ -157,6 +162,15 @@ pub(crate) async fn oauth_logout_submit(
                     &state.oauth,
                     subject,
                     &browser.id,
+                    req.sid.as_deref(),
+                )
+                .await;
+            } else if owes_second_factor && let Some(subject) = req.subject.as_deref() {
+                super::op_sessions::sweep_dead_browser_sessions(
+                    &state.db,
+                    &state.identity,
+                    &state.oauth,
+                    subject,
                     req.sid.as_deref(),
                 )
                 .await;
@@ -390,19 +404,20 @@ mod tests {
         assert!(failed.is_err());
     }
 
-    /// `alice` confirms a logout of `sid-asked` in browser `ks-1`, which also signed in as
-    /// `sid-same`; the `sid`s revoked at Hydra by the end.
+    /// A Hydra admin API whose logout request asks for `sid-asked` of `subject`; its URL and the
+    /// `sid`s revoked there.
     #[cfg(feature = "oauth-ory")]
-    async fn revoked_by_confirming(accepts: bool) -> Vec<String> {
+    async fn hydra_stub(subject: &str, accepts: bool) -> (String, Revoked) {
         use axum::http::{Method, StatusCode, Uri};
-        let revoked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let revoked = Revoked::default();
         let seen = revoked.clone();
+        let request =
+            serde_json::json!({"subject": subject, "sid": "sid-asked", "rp_initiated": true});
         let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
             let resp = match (method, uri.path()) {
-                (Method::GET, "/admin/oauth2/auth/requests/logout") => axum::Json(
-                    serde_json::json!({"subject": "alice", "sid": "sid-asked", "rp_initiated": true}),
-                )
-                .into_response(),
+                (Method::GET, "/admin/oauth2/auth/requests/logout") => {
+                    axum::Json(request.clone()).into_response()
+                }
                 (Method::PUT, "/admin/oauth2/auth/requests/logout/accept") if accepts => {
                     axum::Json(serde_json::json!({"redirect_to": "https://hydra.example.com/x"}))
                         .into_response()
@@ -417,38 +432,68 @@ mod tests {
             async move { resp }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut cfg = crate::config::AppConfig::test_fixture();
-        cfg.hydra.admin_url = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let db = crate::db::test_pool().await;
-        for (sid, subject, browser) in [
-            ("sid-asked", "alice", "ks-1"),
-            ("sid-same", "alice", "ks-1"),
-            ("sid-other", "alice", "ks-2"),
-        ] {
-            crate::oauth::op_sessions::record(&db, sid, subject, browser, 86_400)
+        (url, revoked)
+    }
+
+    #[cfg(feature = "oauth-ory")]
+    type Revoked = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    #[cfg(feature = "oauth-ory")]
+    async fn record(state: &AppState, rows: &[(&str, &str, &str)]) {
+        for (sid, subject, browser) in rows {
+            crate::oauth::op_sessions::record(&state.db, sid, subject, browser, 86_400)
                 .await
                 .unwrap();
         }
-        let secrets = crate::secrets::Secrets::single(&[0x42; 32]);
-        let identity = crate::backend::build_identity(&cfg, &db, &secrets);
+    }
+
+    #[cfg(feature = "oauth-ory")]
+    async fn confirm(state: &AppState, session: OptionalSession, cookie: &str) -> Response {
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
         oauth_logout_submit(
-            State(AppState::for_test(cfg, db, identity, &[0x42; 32])),
-            HeaderMap::new(),
-            OptionalSession::Ok {
-                session: Box::new(crate::backend::identity::Session {
-                    id: "ks-1".to_string(),
-                    ..Default::default()
-                }),
-                identity_id: "alice".to_string(),
-                email: "alice@example.com".to_string(),
-            },
+            State(state.clone()),
+            headers,
+            session,
             crate::page_chrome::ReqLocale(crate::locale::default_locale()),
             CsrfForm(OAuthLogoutForm {
                 logout_challenge: "ch".to_string(),
             }),
         )
+        .await
+    }
+
+    /// `alice` confirms a logout of `sid-asked` in browser `ks-1`, which also signed in as
+    /// `sid-same`; the `sid`s revoked at Hydra by the end.
+    #[cfg(feature = "oauth-ory")]
+    async fn revoked_by_confirming(accepts: bool) -> Vec<String> {
+        let (hydra, revoked) = hydra_stub("alice", accepts).await;
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.hydra.admin_url = hydra;
+        let db = crate::db::test_pool().await;
+        let secrets = crate::secrets::Secrets::single(&[0x42; 32]);
+        let identity = crate::backend::build_identity(&cfg, &db, &secrets);
+        let state = AppState::for_test(cfg, db, identity, &[0x42; 32]);
+        record(
+            &state,
+            &[
+                ("sid-asked", "alice", "ks-1"),
+                ("sid-same", "alice", "ks-1"),
+                ("sid-other", "alice", "ks-2"),
+            ],
+        )
         .await;
+        let session = OptionalSession::Ok {
+            session: Box::new(crate::backend::identity::Session {
+                id: "ks-1".to_string(),
+                ..Default::default()
+            }),
+            identity_id: "alice".to_string(),
+            email: "alice@example.com".to_string(),
+        };
+        confirm(&state, session, "").await;
         revoked.lock().unwrap().clone()
     }
 
@@ -457,5 +502,163 @@ mod tests {
     async fn an_accepted_logout_ends_the_browsers_other_sids() {
         assert_eq!(revoked_by_confirming(true).await, ["sid=sid-same"]);
         assert!(revoked_by_confirming(false).await.is_empty());
+    }
+
+    /// Two browsers signed in as `alice`, who has a second factor, at AAL1.
+    #[cfg(feature = "oauth-ory")]
+    struct Aal1 {
+        state: AppState,
+        alice: String,
+        /// The session ids; the first is the one `cookie` holds.
+        sessions: [String; 2],
+        cookie: String,
+        revoked: Revoked,
+    }
+
+    #[cfg(feature = "oauth-ory")]
+    impl Aal1 {
+        /// The logout request names `subject`, or `alice` without one.
+        #[cfg(feature = "identity-native")]
+        async fn new(subject: Option<&str>) -> Self {
+            let mut cfg = crate::config::AppConfig::test_fixture();
+            let db = crate::db::test_pool().await;
+            let secrets = crate::secrets::Secrets::single(&[0x42; 32]);
+            let identity = crate::backend::build_identity(&cfg, &db, &secrets);
+            let alice = crate::identity_native::identity_with_totp(&identity, "alice@x.test").await;
+            let (this, cookie) = crate::identity_native::aal1_session(&identity, &alice).await;
+            let (other, _) = crate::identity_native::aal1_session(&identity, &alice).await;
+            let (hydra, revoked) = hydra_stub(subject.unwrap_or(&alice), true).await;
+            cfg.hydra.admin_url = hydra;
+            Self {
+                state: AppState::for_test(cfg, db, identity, &[0x42; 32]),
+                alice,
+                sessions: [this, other],
+                cookie,
+                revoked,
+            }
+        }
+
+        /// The logout request names `subject`, or `alice` without one.
+        #[cfg(feature = "identity-ory")]
+        async fn new(subject: Option<&str>) -> Self {
+            use axum::http::{StatusCode, Uri};
+            use std::sync::{Arc, Mutex};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let kratos = format!("http://{}", listener.local_addr().unwrap());
+            let logout_url = format!("{kratos}/self-service/logout?token=t");
+            let live = Arc::new(Mutex::new(vec!["ks-1", "ks-2"]));
+            let app = axum::Router::new().fallback(move |uri: Uri| {
+                let mut live = live.lock().unwrap();
+                let resp = match uri.path() {
+                    "/self-service/logout/browser" if live.contains(&"ks-1") => {
+                        axum::Json(serde_json::json!({"logout_url": logout_url})).into_response()
+                    }
+                    "/self-service/logout/browser" => StatusCode::UNAUTHORIZED.into_response(),
+                    "/self-service/logout" => {
+                        live.retain(|s| *s != "ks-1");
+                        StatusCode::NO_CONTENT.into_response()
+                    }
+                    "/admin/identities/alice/sessions" => {
+                        let live: Vec<_> = live
+                            .iter()
+                            .map(|id| serde_json::json!({"id": id}))
+                            .collect();
+                        axum::Json(live).into_response()
+                    }
+                    "/admin/identities/bob/sessions" => {
+                        axum::Json(serde_json::json!([{"id": "ks-bob"}])).into_response()
+                    }
+                    _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                };
+                async move { resp }
+            });
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let (hydra, revoked) = hydra_stub(subject.unwrap_or("alice"), true).await;
+            let mut cfg = crate::config::AppConfig::test_fixture();
+            cfg.hydra.admin_url = hydra;
+            let db = crate::db::test_pool().await;
+            let identity = crate::ory::test_kratos_backend(&kratos, &kratos);
+            Self {
+                state: AppState::for_test(cfg, db, identity, &[0x42; 32]),
+                alice: "alice".to_string(),
+                sessions: ["ks-1".to_string(), "ks-2".to_string()],
+                cookie: "ory_kratos_session=s".to_string(),
+                revoked,
+            }
+        }
+
+        async fn confirm(&self) -> Response {
+            confirm(&self.state, OptionalSession::InsufficientAal, &self.cookie).await
+        }
+
+        async fn live(&self) -> Vec<String> {
+            let live = self.state.identity.active_session_ids(&self.alice).await;
+            live.unwrap().into_iter().collect()
+        }
+
+        fn revoked(&self) -> Vec<String> {
+            self.revoked.lock().unwrap().clone()
+        }
+    }
+
+    #[cfg(feature = "oauth-ory")]
+    #[tokio::test]
+    async fn an_app_logout_at_aal1_ends_the_session_and_the_browsers_other_sids() {
+        let b = Aal1::new(None).await;
+        let [this, other] = &b.sessions;
+        record(
+            &b.state,
+            &[
+                ("sid-asked", &b.alice, this),
+                ("sid-same", &b.alice, this),
+                ("sid-other", &b.alice, other),
+            ],
+        )
+        .await;
+        let resp = b.confirm().await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(b.live().await, std::slice::from_ref(other));
+        // Hydra ends `sid-asked` itself, once the browser is back there.
+        assert_eq!(b.revoked(), ["sid=sid-same"]);
+    }
+
+    /// A `sid` whose session is gone may belong to another browser.
+    #[cfg(feature = "oauth-ory")]
+    #[tokio::test]
+    async fn an_anonymous_browsers_logout_ends_no_other_sid() {
+        let b = Aal1::new(None).await;
+        record(
+            &b.state,
+            &[
+                ("sid-asked", &b.alice, "ks-gone"),
+                ("sid-elsewhere", &b.alice, "ks-expired"),
+            ],
+        )
+        .await;
+        let resp = confirm(&b.state, OptionalSession::None, "").await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert!(b.revoked().is_empty(), "{:?}", b.revoked());
+        assert_eq!(b.live().await.len(), 2);
+    }
+
+    #[cfg(feature = "oauth-ory")]
+    #[tokio::test]
+    async fn an_aal1_browser_cant_end_another_session_by_its_challenge() {
+        let refused = async |b: &Aal1| {
+            let resp = b.confirm().await;
+            assert_eq!(resp.headers()[axum::http::header::LOCATION], "/error");
+            assert_eq!(b.live().await, [b.sessions[1].clone()]);
+            assert!(b.revoked().is_empty());
+        };
+        let b = Aal1::new(None).await;
+        record(&b.state, &[("sid-asked", &b.alice, &b.sessions[1])]).await;
+        refused(&b).await;
+
+        #[cfg(feature = "identity-ory")]
+        {
+            let b = Aal1::new(Some("bob")).await;
+            record(&b.state, &[("sid-asked", "bob", "ks-bob")]).await;
+            refused(&b).await;
+        }
     }
 }

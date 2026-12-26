@@ -41,11 +41,11 @@ pub(crate) async fn verification(
     let session_opt = session.ok();
     let is_logged_in = session_opt.is_some();
     let flow_id = query.flow.as_deref();
-    let init_url = || {
+    let init_url = |return_to: Option<&str>| {
         state.identity.flow_init_url(
             FlowKind::Verification,
             FlowInit {
-                return_to: query.return_to.as_deref(),
+                return_to,
                 ..Default::default()
             },
         )
@@ -87,8 +87,16 @@ pub(crate) async fn verification(
                 is_logged_in,
             )
         }
-        FlowOutcome::Init | FlowOutcome::Reinit | FlowOutcome::Privileged(_) => {
-            Redirect::to(&init_url()).into_response()
+        FlowOutcome::Init | FlowOutcome::Privileged(_) => {
+            Redirect::to(&init_url(query.return_to.as_deref())).into_response()
+        }
+        FlowOutcome::Reinit { return_to } => {
+            let return_to = crate::auth::restart_return_to(
+                &state.cfg,
+                query.return_to.as_deref(),
+                return_to.as_deref(),
+            );
+            Redirect::to(&init_url(return_to)).into_response()
         }
         FlowOutcome::Error(e) => {
             tracing::error!(error = ?e, ?flow_id, "failed to fetch Kratos verification flow");

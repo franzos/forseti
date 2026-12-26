@@ -513,7 +513,10 @@ pub async fn toggle(
         &state.db,
         ctx.audit_event(action::ADMIN_RESOURCE_TOGGLED, &actx)
             .target(target_kind::RESOURCE, row.resource)
-            .metadata(audit_metadata!("enabled" => enabled)),
+            .metadata(audit_metadata!(
+                "org_id" => row.org_id.as_str(),
+                "enabled" => enabled,
+            )),
     )
     .await;
 

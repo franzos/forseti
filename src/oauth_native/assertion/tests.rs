@@ -520,6 +520,12 @@ async fn wrong_key_is_invalid_client() {
         URL_SAFE_NO_PAD.encode(c().to_string())
     );
     register(&state, "neighbour", json!({ "jwks": public_set(&other) })).await;
+    let public = OAuthClient {
+        token_endpoint_auth_method: Some("none".to_string()),
+        extra: extra(json!({ "jwks": public_set(&keys) })),
+        ..client("public")
+    };
+    state.oauth.create_client(public).await.unwrap();
     let oversized = sign(
         &keys,
         Alg::Rs256,
@@ -554,6 +560,10 @@ async fn wrong_key_is_invalid_client() {
         (
             "a client_secret_basic client",
             sign(&keys, Alg::Rs256, &claims("basic")),
+        ),
+        (
+            "a public client's own key",
+            sign(&keys, Alg::Rs256, &claims("public")),
         ),
         (
             "iss is not sub",

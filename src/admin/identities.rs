@@ -407,10 +407,7 @@ pub async fn show(
 
     let row = project_row(&ctx.locale, &identity);
     let can_reset_second_factors = identity.has_second_factor == Some(true);
-    let can_remove_password = identity
-        .credentials
-        .as_ref()
-        .is_some_and(|c| c.contains_key("password"));
+    let can_remove_password = identity.has_password == Some(true);
     let traits_json = identity
         .traits
         .as_ref()
@@ -977,7 +974,7 @@ mod tests {
         stub_with(
             revoke,
             serde_json::json!({
-                "password": {"identifiers": ["t@x.test"]},
+                "password": with_hash(),
                 "totp": {"identifiers": [ID]},
             }),
         )
@@ -994,11 +991,15 @@ mod tests {
         .await
     }
 
+    fn with_hash() -> serde_json::Value {
+        serde_json::json!({"identifiers": ["t@x.test"], "config": {"hashed_password": "hash"}})
+    }
+
     #[derive(Clone)]
     struct Script {
         /// Answers to the session revokes in turn; the last one repeats.
         revokes: Vec<StatusCode>,
-        /// The credentials of the identity, without `password` once its delete was sent.
+        /// The credentials of the identity; the `password` config is empty once its delete was sent.
         credentials: serde_json::Value,
         password_delete: StatusCode,
         /// Hydra's answer to every revoke.
@@ -1009,7 +1010,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 revokes: vec![StatusCode::NO_CONTENT],
-                credentials: serde_json::json!({"password": {"identifiers": ["t@x.test"]}}),
+                credentials: serde_json::json!({"password": with_hash()}),
                 password_delete: StatusCode::NO_CONTENT,
                 oauth_revoke: StatusCode::NO_CONTENT,
             }
@@ -1040,7 +1041,7 @@ mod tests {
                 if uri.path() == identity && method != Method::DELETE {
                     let sent = format!("DELETE {password}");
                     if seen.lock().unwrap().contains(&sent) {
-                        credentials.as_object_mut().unwrap().remove("password");
+                        credentials["password"]["config"] = serde_json::json!({});
                     }
                     return axum::Json(serde_json::json!({
                         "id": ID,
@@ -1557,9 +1558,13 @@ mod tests {
 
     #[tokio::test]
     async fn password_removal_without_a_password_only_flashes() {
+        // Kratos keeps an empty `password` credential on an identity that signs in by provider.
         let (state, log) = stub_with(
             StatusCode::NO_CONTENT,
-            serde_json::json!({"oidc": {"identifiers": ["t@x.test"]}}),
+            serde_json::json!({
+                "password": {"identifiers": ["t@x.test"], "config": {}},
+                "oidc": {"identifiers": ["github:1"]},
+            }),
         )
         .await;
         let show = format!("/admin/identities/{ID}");

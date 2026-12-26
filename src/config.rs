@@ -674,7 +674,7 @@ pub struct CimdConfig {
     #[serde(default)]
     pub max_clients: Option<u32>,
     /// Ceiling on CIMD clients per client_id host, so one host can't consume
-    /// the global ceiling on its own. `None` falls back to 50. Set to `0` for
+    /// the global ceiling on its own. `None` falls back to 250. Set to `0` for
     /// no per-host ceiling.
     #[serde(default)]
     pub max_clients_per_host: Option<u32>,
@@ -1787,8 +1787,9 @@ pub struct OrgsConfig {
     /// address being buried under invite mail. `0` disables.
     #[serde(default = "default_invites_per_recipient_per_hour")]
     pub invites_per_recipient_per_hour: usize,
-    /// Invites one org may mint per hour. Bounds a compromised owner account
-    /// (or an over-enthusiastic script) rather than the recipient. `0` disables.
+    /// Invites one org may mint per hour, and invites plus domain mails one person may
+    /// send per hour across orgs. Bounds a compromised owner account (or an
+    /// over-enthusiastic script) rather than the recipient. `0` disables.
     #[serde(default = "default_invites_per_org_per_hour")]
     pub invites_per_org_per_hour: usize,
     /// Per-IP rate limit on `GET /branding/{slug}/logo`, max requests per minute.

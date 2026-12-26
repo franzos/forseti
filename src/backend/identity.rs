@@ -143,6 +143,9 @@ pub struct Identity {
     /// Whether the identity has TOTP or a security key, as the backend counts them. `None` when
     /// it was read without its credentials.
     pub has_second_factor: Option<bool>,
+    /// Whether the identity has a password, as the backend judges it. `None` when it was read
+    /// without its credentials.
+    pub has_password: Option<bool>,
 }
 
 /// What an admin second-factor reset deleted, per kind.
@@ -348,8 +351,10 @@ pub enum PrivilegedReason {
 /// 403 as plain variants. The flow is projected from raw JSON by `flow_json::project`.
 pub enum FlowFetch {
     Ok(Box<Flow>),
-    /// The flow ID is unknown or expired; restart the flow.
-    Gone,
+    /// Unknown or expired flow ID; restart the flow. `return_to` is the expired flow's, unchecked.
+    Gone {
+        return_to: Option<String>,
+    },
     /// Settings-flow 403; the variant says whether to redirect with `refresh=true` or `aal=aal2`.
     PrivilegedRequired(PrivilegedReason),
 }
@@ -366,8 +371,8 @@ pub enum FlowOutcome {
     Init,
     /// Flow fetched; render it.
     Ready(Box<Flow>),
-    /// Flow unknown/expired (404/410): re-init the browser flow.
-    Reinit,
+    /// Flow unknown/expired (404/410): re-init the browser flow, see [`FlowFetch::Gone`].
+    Reinit { return_to: Option<String> },
     /// Settings-flow 403: privileged step-up required (see [`PrivilegedReason`]).
     Privileged(PrivilegedReason),
     /// Transport/upstream failure: render an error boundary.

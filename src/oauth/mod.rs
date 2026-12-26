@@ -3,6 +3,7 @@
 //! into id_token claims, and accepts (or rejects) the Hydra challenge.
 
 use axum::Router;
+use axum::middleware::from_fn;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 
@@ -106,7 +107,9 @@ pub(crate) fn router(oauth_cfg: &OAuthConfig, proxy_cfg: &ProxyConfig) -> Router
         .route("/oauth/register", get(login::oauth_register))
         .route(
             "/oauth/consent",
-            get(consent::oauth_consent).post(consent::oauth_consent_submit),
+            get(consent::oauth_consent)
+                .layer(from_fn(crate::web::detached))
+                .post(consent::oauth_consent_submit),
         )
         .route("/oauth/consent/switch", post(consent::consent_switch))
         .route(

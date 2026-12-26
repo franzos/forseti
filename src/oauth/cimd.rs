@@ -57,7 +57,7 @@ const DEFAULT_CIMD_GLOBAL_RATE_PER_HOUR: u32 = 400;
 /// many can exist, which is the part an unauthenticated caller with time on
 /// their hands would otherwise run away with.
 const DEFAULT_CIMD_MAX_CLIENTS: u32 = 500;
-const DEFAULT_CIMD_MAX_CLIENTS_PER_HOST: u32 = 50;
+const DEFAULT_CIMD_MAX_CLIENTS_PER_HOST: u32 = 250;
 
 /// Global per-minute and per-hour limits on document fetches for client_ids
 /// not seen before (see [`registered`]). `0` disables a window.
@@ -765,13 +765,15 @@ fn match_redirect_uri(request_uri: &str, doc_uris: &[String]) -> Option<Redirect
         .then_some(RedirectMatch::LoopbackPort)
 }
 
-/// `req` is `doc` on its port, query aside: `http`, same host and path, and any port when `doc`
-/// names none.
+/// `req` is `doc` on its port, query aside: `http`, same host and path, and any port on an IP
+/// literal (RFC 8252 section 7.3) or when `doc` names none.
 fn loopback_variant(doc: &url::Url, req: &url::Url) -> bool {
     doc.scheme() == "http"
         && doc.host_str() == req.host_str()
         && doc.path() == req.path()
-        && (doc.port().is_none() || doc.port() == req.port())
+        && (matches!(doc.host_str(), Some("127.0.0.1" | "[::1]"))
+            || doc.port().is_none()
+            || doc.port() == req.port())
 }
 
 /// Scopes a CIMD request may union onto its client's Hydra row:
@@ -1520,6 +1522,32 @@ mod tests {
             match_redirect_uri("http://127.0.0.1:54321/callback", &v6),
             None
         );
+        // An IP literal's own port is one of any (RFC 8252 section 7.3).
+        for host in ["127.0.0.1", "[::1]"] {
+            let named = vec![format!("http://{host}:33418/")];
+            let at = |rest: &str| match_redirect_uri(&format!("http://{host}{rest}"), &named);
+            assert_eq!(at(":33418/"), Some(RedirectMatch::Exact), "{host}");
+            assert_eq!(at(":54321/"), Some(RedirectMatch::LoopbackPort), "{host}");
+            assert_eq!(at("/"), Some(RedirectMatch::LoopbackPort), "{host}");
+            assert_eq!(at(":54321/other"), None, "{host}");
+            assert!(redirect_registered(
+                &format!("http://{host}:54321/"),
+                &named
+            ));
+        }
+        let named = strings(&[
+            "http://127.0.0.1:33418/",
+            "http://localhost:33418/",
+            "https://127.0.0.1:33418/",
+        ]);
+        for uri in [
+            "http://localhost:54321/",
+            "http://[::1]:54321/",
+            "https://127.0.0.1:54321/",
+        ] {
+            assert_eq!(match_redirect_uri(uri, &named), None, "{uri}");
+        }
+        assert!(!storable_literal("http://localhost:54321/", &named));
         // The port exception never applies off-loopback or across paths.
         assert_eq!(
             match_redirect_uri("http://localhost:1/other", &doc_uris),

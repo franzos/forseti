@@ -61,7 +61,7 @@
       <div>
         <dt class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-audit-show-field-email") }}</dt>
         <dd class="font-body-md text-body-md mt-1">
-          {% if !row.actor_id.is_empty() && !row.actor_email.is_empty() %}
+          {% if chrome.admin_org.is_none() && !row.actor_id.is_empty() && !row.actor_email.is_empty() %}
             <a href="/admin/identities/{{ row.actor_id }}"
                class="text-primary font-bold hover:underline">{{ row.actor_email }}</a>
           {% else if !row.actor_email.is_empty() %}

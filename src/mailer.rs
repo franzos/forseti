@@ -3,7 +3,7 @@
 //! `POST /admin/courier/messages` (returns 405). Provider selection + credentials come from
 //! polymail's `ProviderConfig`, flattened under `[email]`; see `config::EmailConfig`.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use polymail::{Address, Body, Email, Mailer, ProviderConfig, SendError};
 
 use crate::config::AppConfig;
@@ -102,7 +102,7 @@ impl Transport {
             .send(&email)
             .await
             .map(|_| ())
-            .map_err(|e| anyhow::anyhow!("email send failed: {e}"))
+            .context("email send failed")
     }
 }
 

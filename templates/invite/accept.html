@@ -20,6 +20,18 @@
             {{ cta_label }}
           </button>
         </form>
+      {% else if !switch_return_to.is_empty() %}
+        <form method="POST"
+              action="/accounts/switch"
+              class="flex flex-col gap-stack-md">
+          <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
+          <input type="hidden" name="identity_id" value="">
+          <input type="hidden" name="return_to" value="{{ switch_return_to }}">
+          <button type="submit"
+                  class="bg-primary text-on-primary rounded-lg px-4 py-2 font-label-md text-label-md self-start">
+            {{ cta_label }}
+          </button>
+        </form>
       {% else %}
         <a href="{{ cta_url }}"
            class="bg-primary text-on-primary rounded-lg px-4 py-2 font-label-md text-label-md inline-block w-fit">{{ cta_label }}</a>

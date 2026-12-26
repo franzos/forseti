@@ -123,7 +123,7 @@ pub trait IdentityBackend: Send + Sync + 'static {
         };
         match self.get_flow(kind, flow_id, cookie).await {
             Ok(FlowFetch::Ok(flow)) => FlowOutcome::Ready(flow),
-            Ok(FlowFetch::Gone) => FlowOutcome::Reinit,
+            Ok(FlowFetch::Gone { return_to }) => FlowOutcome::Reinit { return_to },
             Ok(FlowFetch::PrivilegedRequired(reason)) => FlowOutcome::Privileged(reason),
             Err(e) => FlowOutcome::Error(e),
         }

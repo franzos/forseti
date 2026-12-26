@@ -22,7 +22,7 @@ glibc and init" case. Guix-System wiring (nscd-dlopen, the Shepherd service,
    `linuxclash` to `/etc/passwd`, `forseti_ssh_authorizedkeys linuxclash` prints
    nothing, `ssh` as `linuxclash` with that key is refused, and the same key
    still logs `linuxtester` in (control).
-5. **PAM stack:** `pamtester` drives `pam_forseti.so` under the shipped control maps (`forseti-test.pam`). A local user without a password (`linuxnopass`) passes the account phase, a local user with one (`linuxpass`) signs in with it, a wrong or missing password is refused, and `linuxtester` passes the account phase.
+5. **PAM stack:** `pamtester` drives `pam_forseti.so` under the shipped control maps (`forseti-test.pam`). A local user without a password (`linuxnopass`) passes the account phase and `setcred`, a local user with one (`linuxpass`) signs in with it, a wrong or missing password is refused, and `linuxtester` passes the account phase. With `pam_deny.so` behind `pam_forseti.so`, `setcred` reaches it for `linuxnopass` and succeeds before it for `linuxtester`.
 6. **Daemon stopped:** local `getent passwd root` still works, `getent passwd <user>` returns empty (no hang), and `ssh` fails fast. The local PAM checks of step 5 give the same results, and `pam_forseti.so` denies `linuxtester` in the account phase.
 
 Device and offline login aren't covered: they need a browser approval or a provisioned verifier.

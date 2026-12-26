@@ -103,8 +103,8 @@ impl Row {
         self.source == source::ADMIN && self.is_verified()
     }
 
-    /// True when the owning org vouched for the client. Renders a distinct,
-    /// weaker label; never the admin checkmark, never auto-grant.
+    /// True when the owning org vouched for the client. Never the admin
+    /// checkmark; an auto-grant only on a consent the user remembered.
     pub fn is_org_vouched(&self) -> bool {
         self.source == source::ORG && self.is_verified()
     }

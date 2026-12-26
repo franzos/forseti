@@ -499,7 +499,9 @@ pub(crate) async fn fetch_settings_subpage(
         .resolve_flow(FlowKind::Settings, flow_id, &cookie)
         .await
     {
-        FlowOutcome::Init | FlowOutcome::Reinit => Err(Redirect::to(&init_url()).into_response()),
+        FlowOutcome::Init | FlowOutcome::Reinit { .. } => {
+            Err(Redirect::to(&init_url()).into_response())
+        }
         // Kratos checks only AAL when a flow is fetched; it enforces the
         // privileged window on submit. Probe-only sections never submit, so
         // they enforce it here.

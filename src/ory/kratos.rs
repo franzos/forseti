@@ -19,6 +19,7 @@ use crate::backend::identity::{
     PrivilegedReason, RecoveryCode, SecondFactorsReset, SelfServiceError, Session, WhoamiOutcome,
 };
 use crate::flow_view::Flow;
+use crate::settings::linked_providers::credential_enrolled;
 use crate::web::urlencode;
 
 fn sessions(batch: Vec<wire::Session>) -> Vec<Session> {
@@ -60,7 +61,8 @@ pub async fn whoami(clients: &KratosClients, cookie: Option<&str>) -> Result<Who
 }
 
 /// Fetch a self-service flow by ID, forwarding the user's cookies (continuity-cookie validation). 404/410 map
-/// to [`FlowFetch::Gone`]; a settings 403 maps to [`FlowFetch::PrivilegedRequired`].
+/// to [`FlowFetch::Gone`], which only a 410 gives a `return_to`; a settings 403 maps to
+/// [`FlowFetch::PrivilegedRequired`].
 ///
 /// Fetched as raw JSON and projected by [`crate::flow_json::project`]: Kratos's `ui.nodes` attributes are
 /// a union keyed by `node_type`, which the projection reads without a typed model.
@@ -89,8 +91,17 @@ pub async fn get_flow(
         .map_err(|e| anyhow::anyhow!("kratos get_flow transport error: {e}"))?;
 
     let status = resp.status();
-    if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
-        return Ok(FlowFetch::Gone);
+    if status == StatusCode::NOT_FOUND {
+        return Ok(FlowFetch::Gone { return_to: None });
+    }
+    if status == StatusCode::GONE {
+        let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+        let return_to = body
+            .pointer("/error/details/return_to")
+            .and_then(|v| v.as_str())
+            .filter(|rt| !rt.is_empty())
+            .map(str::to_string);
+        return Ok(FlowFetch::Gone { return_to });
     }
     if status == StatusCode::FORBIDDEN {
         // On settings flows, parse `error.id` into a typed reason; other flows collapse to Gone (like a stale flow).
@@ -108,7 +119,7 @@ pub async fn get_flow(
             };
             return Ok(FlowFetch::PrivilegedRequired(reason));
         }
-        return Ok(FlowFetch::Gone);
+        return Ok(FlowFetch::Gone { return_to: None });
     }
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
@@ -632,11 +643,21 @@ fn second_factor_types(creds: Option<&HashMap<String, Credential>>) -> Vec<&'sta
         .collect()
 }
 
-/// The identity of a credential-including fetch, with [`Identity::has_second_factor`] set.
+/// Whether `creds` holds a password. Kratos keeps an empty `password` credential on an identity
+/// without one, so this needs the `password` config.
+fn password_enrolled(creds: Option<&HashMap<String, Credential>>) -> bool {
+    creds
+        .and_then(|c| c.get("password"))
+        .is_some_and(|c| credential_enrolled("password", c))
+}
+
+/// The identity of a credential-including fetch, with [`Identity::has_second_factor`] and
+/// [`Identity::has_password`] set.
 fn full_identity(wire: wire::Identity) -> Identity {
     let mut identity = Identity::from(wire);
     identity.has_second_factor =
         Some(!second_factor_types(identity.credentials.as_ref()).is_empty());
+    identity.has_password = Some(password_enrolled(identity.credentials.as_ref()));
     identity
 }
 
@@ -878,10 +899,11 @@ pub async fn admin_reset_second_factors(
 const LAST_FIRST_FACTOR: &str = "You cannot remove the last first factor credential.";
 
 async fn has_password(clients: &KratosClients, id: &str) -> Result<bool> {
-    let identity = Identity::from(read_identity(clients, id).await?);
-    Ok(identity
-        .credentials
-        .is_some_and(|c| c.contains_key("password")))
+    let identity = fetch_identity(clients, id, &["password"])
+        .await
+        .map(Identity::from)
+        .map_err(|e| anyhow::anyhow!("kratos admin get_identity failed: {e}"))?;
+    Ok(password_enrolled(identity.credentials.as_ref()))
 }
 
 /// Revoke all of the identity's sessions, delete its `password` credential, then revoke the

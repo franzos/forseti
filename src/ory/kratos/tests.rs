@@ -417,14 +417,16 @@ fn fixture_identity(configs: bool) -> Identity {
         ])),
         sole_sign_in_is_oidc: None,
         has_second_factor: None,
+        has_password: None,
     }
 }
 
-/// `identity_credentials.json` as the full fetch returns it: its `totp` is a second factor, its
-/// seeded `webauthn` is not.
+/// `identity_credentials.json` as the full fetch returns it: it has a password, its `totp` is a
+/// second factor, its seeded `webauthn` is not.
 fn full_fixture_identity() -> Identity {
     Identity {
         has_second_factor: Some(true),
+        has_password: Some(true),
         ..fixture_identity(true)
     }
 }
@@ -697,11 +699,11 @@ async fn get_flow_maps_statuses_per_kind() {
     );
     assert!(matches!(
         c.resolve_flow(FlowKind::Login, Some("f"), "").await,
-        FlowOutcome::Reinit
+        FlowOutcome::Reinit { return_to: None }
     ));
     assert!(matches!(
         c.resolve_flow(FlowKind::Recovery, Some("f"), "").await,
-        FlowOutcome::Reinit
+        FlowOutcome::Reinit { return_to: None }
     ));
     assert!(matches!(
         c.resolve_flow(FlowKind::Settings, Some("f"), "").await,
@@ -713,7 +715,7 @@ async fn get_flow_maps_statuses_per_kind() {
     ));
     assert!(matches!(
         c.resolve_flow(FlowKind::Login, Some("f"), "").await,
-        FlowOutcome::Reinit
+        FlowOutcome::Reinit { return_to: None }
     ));
     let FlowOutcome::Error(e) = c.resolve_flow(FlowKind::Verification, Some("f"), "").await else {
         panic!("an error");
@@ -1998,9 +2000,11 @@ async fn a_404_that_is_not_kratoss_own_is_no_missing_identity() {
 
 // --- password removal -------------------------------------------------------------
 
-/// The paths of `seen` after the identity fetch, which asks for no credential config.
-fn after_plain_fetch(seen: &[Seen]) -> Vec<String> {
-    seen[0].assert("GET", "/adm/admin/identities/x", None);
+const PASSWORD_FETCH: Option<&str> = Some("include_credential=password");
+
+/// The paths of `seen` after the identity fetch, which asks for the `password` config.
+fn after_password_fetch(seen: &[Seen]) -> Vec<String> {
+    seen[0].assert("GET", "/adm/admin/identities/x", PASSWORD_FETCH);
     seen[1..]
         .iter()
         .map(|s| format!("{} {}", s.method, s.path))
@@ -2009,7 +2013,29 @@ fn after_plain_fetch(seen: &[Seen]) -> Vec<String> {
 
 fn with_password() -> String {
     let id = json!({"identifiers": ["t@x.test"]});
-    identity_with(json!({"password": id, "oidc": id}))
+    let password = json!({"identifiers": ["t@x.test"], "config": {"hashed_password": "hash"}});
+    identity_with(json!({"password": password, "oidc": id}))
+}
+
+/// Kratos keeps the `password` key of an identity without a password, with an empty config.
+fn emptied_password() -> String {
+    let id = json!({"identifiers": ["t@x.test"]});
+    identity_with(json!({"password": {"identifiers": ["t@x.test"], "config": {}}, "oidc": id}))
+}
+
+#[test]
+fn a_password_is_a_hash_or_the_migration_hook() {
+    let has_password = |body: &str| full_identity(decode::<wire::Identity>(body)).has_password;
+    assert_eq!(has_password(&with_password()), Some(true));
+    assert_eq!(has_password(&emptied_password()), Some(false));
+    let imported = json!({"password": {
+        "identifiers": ["t@x.test"],
+        "config": {"hashed_password": "", "use_password_migration_hook": true},
+    }});
+    assert_eq!(has_password(&identity_with(imported)), Some(true));
+    let blank = json!({"password": {"config": {"hashed_password": ""}}});
+    assert_eq!(has_password(&identity_with(blank)), Some(false));
+    assert_eq!(has_password(&identity_with(json!({}))), Some(false));
 }
 
 const LAST_FIRST_FACTOR: &str = r#"{"error":{"code":400,"status":"Bad Request","reason":"You cannot remove the last first factor credential.","message":"The request was malformed or contained invalid parameters"}}"#;
@@ -2030,7 +2056,7 @@ async fn password_removal_ends_all_sessions_around_the_delete() {
         })
     );
     assert_eq!(
-        after_plain_fetch(&stub.seen()),
+        after_password_fetch(&stub.seen()),
         [
             SESSIONS.to_string(),
             deleted("password"),
@@ -2054,14 +2080,13 @@ async fn a_refused_password_removal_names_the_rule_and_leaves_the_identity_signe
         "{err:#}"
     );
     assert_eq!(
-        after_plain_fetch(&stub.seen()),
+        after_password_fetch(&stub.seen()),
         [SESSIONS.to_string(), deleted("password")]
     );
 }
 
 #[tokio::test]
 async fn a_failed_password_delete_carries_on_only_when_the_password_is_gone() {
-    let without = identity_with(json!({"oidc": {"identifiers": ["t@x.test"]}}));
     let fetch = "GET /adm/admin/identities/x".to_string();
     let head = [SESSIONS.to_string(), deleted("password"), fetch];
 
@@ -2069,7 +2094,7 @@ async fn a_failed_password_delete_carries_on_only_when_the_password_is_gone() {
         ok(&with_password()),
         no_content(),
         reply(500, "{}"),
-        ok(&without),
+        ok(&emptied_password()),
         no_content(),
     ])
     .await;
@@ -2079,7 +2104,9 @@ async fn a_failed_password_delete_carries_on_only_when_the_password_is_gone() {
             sessions_revoked: true
         })
     );
-    let calls = after_plain_fetch(&stub.seen());
+    let seen = stub.seen();
+    seen[3].assert("GET", "/adm/admin/identities/x", PASSWORD_FETCH);
+    let calls = after_password_fetch(&seen);
     assert_eq!(calls[..3], head);
     assert_eq!(calls[3..], [SESSIONS.to_string()]);
 
@@ -2096,19 +2123,22 @@ async fn a_failed_password_delete_carries_on_only_when_the_password_is_gone() {
             err.to_string(),
             "kratos admin delete_identity_credentials (password) failed: error in response: status code 503 Service Unavailable"
         );
-        assert_eq!(after_plain_fetch(&stub.seen()), head);
+        assert_eq!(after_password_fetch(&stub.seen()), head);
     }
 }
 
 #[tokio::test]
 async fn password_removal_without_a_password_calls_nothing() {
     let id = json!({"identifiers": ["t@x.test"]});
-    let stub = Stub::new(vec![ok(&identity_with(json!({"oidc": id, "totp": id})))]).await;
-    assert_eq!(
-        admin_remove_password(&stub.clients, "x").await.unwrap(),
-        None
-    );
-    assert!(after_plain_fetch(&stub.seen()).is_empty());
+    let keyless = identity_with(json!({"oidc": id, "totp": id}));
+    for without in [keyless, emptied_password()] {
+        let stub = Stub::new(vec![ok(&without)]).await;
+        assert_eq!(
+            admin_remove_password(&stub.clients, "x").await.unwrap(),
+            None
+        );
+        assert!(after_password_fetch(&stub.seen()).is_empty());
+    }
 
     let gone = Stub::new(vec![
         ok(&with_password()),
@@ -2121,7 +2151,7 @@ async fn password_removal_without_a_password_calls_nothing() {
         None
     );
     assert_eq!(
-        after_plain_fetch(&gone.seen()),
+        after_password_fetch(&gone.seen()),
         [SESSIONS.to_string(), deleted("password")],
         "no second revoke when nothing went"
     );
@@ -2135,7 +2165,7 @@ async fn a_failed_first_revoke_keeps_the_password_and_a_retry_completes() {
         err.to_string(),
         "kratos admin delete_identity_sessions failed: error in response: status code 500 Internal Server Error"
     );
-    assert_eq!(after_plain_fetch(&stub.seen()), [SESSIONS.to_string()]);
+    assert_eq!(after_password_fetch(&stub.seen()), [SESSIONS.to_string()]);
 
     stub.push(vec![
         ok(&with_password()),
@@ -2150,7 +2180,7 @@ async fn a_failed_first_revoke_keeps_the_password_and_a_retry_completes() {
         })
     );
     assert_eq!(
-        after_plain_fetch(&stub.seen()[2..]),
+        after_password_fetch(&stub.seen()[2..]),
         [
             SESSIONS.to_string(),
             deleted("password"),

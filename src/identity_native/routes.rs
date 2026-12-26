@@ -914,21 +914,21 @@ mod tests {
 
         assert!(matches!(
             app.fetch(FlowKind::Login, &id, &other_cookie).await,
-            FlowFetch::Gone
+            FlowFetch::Gone { return_to: None }
         ));
         assert!(matches!(
             app.fetch(FlowKind::Login, &id, "").await,
-            FlowFetch::Gone
+            FlowFetch::Gone { return_to: None }
         ));
         assert!(matches!(
             app.backend
                 .resolve_flow(FlowKind::Login, Some(&id), &other_cookie)
                 .await,
-            FlowOutcome::Reinit
+            FlowOutcome::Reinit { return_to: None }
         ));
         assert!(matches!(
             app.fetch(FlowKind::Registration, &id, &cookie).await,
-            FlowFetch::Gone
+            FlowFetch::Gone { return_to: None }
         ));
 
         let uri = format!("/self-service/login?flow={id}");
@@ -958,13 +958,13 @@ mod tests {
         app.expire(&id).await;
         assert!(matches!(
             app.fetch(FlowKind::Recovery, &id, &cookie).await,
-            FlowFetch::Gone
+            FlowFetch::Gone { return_to: None }
         ));
         assert!(matches!(
             app.backend
                 .resolve_flow(FlowKind::Recovery, Some(&id), &cookie)
                 .await,
-            FlowOutcome::Reinit
+            FlowOutcome::Reinit { return_to: None }
         ));
         assert!(matches!(
             app.backend
@@ -974,7 +974,6 @@ mod tests {
         ));
         let body = format!("csrf_token={token}");
         for uri in [
-            format!("/self-service/recovery?flow={id}"),
             "/self-service/recovery?flow=00000000-0000-4000-8000-000000000000".to_string(),
             "/self-service/recovery".to_string(),
             format!("/self-service/login?flow={id}"),
@@ -990,6 +989,143 @@ mod tests {
             .post(&format!("/self-service/nothing?flow={id}"), &cookie, &body)
             .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// The `return_to` of a sign-in for an app: the challenge itself is percent-encoded.
+    const APP_RETURN: &str = "http://localhost:3000/oauth/login?login_challenge=a%2Bb%3D&x=1";
+
+    async fn finish(app: &App, id: &str) {
+        let mut rec = app.backend.load_flow(id).await.unwrap().unwrap();
+        assert!(rec.finish(&app.db).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn reloading_an_expired_flow_keeps_its_return_to_for_its_own_browser() {
+        let app = app().await;
+        let query = format!("?return_to={}", crate::web::urlencode(APP_RETURN));
+        for kind in ["login", "registration", "recovery", "verification"] {
+            let (id, cookie, _) = app.start(kind, &query).await;
+            app.expire(&id).await;
+            let page = format!("/{kind}?flow={id}");
+            let plain = format!("/self-service/{kind}/browser");
+
+            let kept = location(&app.get(&page, &cookie).await);
+            assert_eq!(kept, format!("{plain}{query}"), "{kind}");
+            let again = location(&app.get(&kept, &cookie).await);
+            let fresh = again.strip_prefix(&format!("/{kind}?flow=")).unwrap();
+            assert_ne!(fresh, id);
+            assert_eq!(
+                app.row(fresh).await.return_to.as_deref(),
+                Some(APP_RETURN),
+                "{kind}"
+            );
+
+            let own_query = location(
+                &app.get(&format!("{page}&return_to=%2Fsettings"), &cookie)
+                    .await,
+            );
+            assert_eq!(own_query, format!("{plain}?return_to=%2Fsettings"));
+
+            let (_, other, _) = app.start("login", "").await;
+            for foreign in [other.as_str(), ""] {
+                let resp = app.get(&page, foreign).await;
+                assert_eq!(location(&resp), plain, "{kind}: another browser");
+            }
+            finish(&app, &id).await;
+            let resp = app.get(&page, &cookie).await;
+            assert_eq!(location(&resp), plain, "{kind}: a finished flow");
+        }
+    }
+
+    #[tokio::test]
+    async fn submitting_an_expired_flow_starts_over_with_its_return_to() {
+        const EXPIRED: &str = "/error?id=self_service_flow_expired";
+        let app = app().await;
+        let query = format!("?return_to={}", crate::web::urlencode(APP_RETURN));
+        // Recovery and verification share one submit bucket per client.
+        for (kind, peer) in [
+            ("login", "192.0.2.21"),
+            ("registration", "192.0.2.22"),
+            ("recovery", "192.0.2.23"),
+            ("verification", "192.0.2.24"),
+        ] {
+            let init = format!("/self-service/{kind}/browser");
+            let (id, cookie, token) = app.start(kind, &query).await;
+            app.expire(&id).await;
+            let uri = format!("/self-service/{kind}?flow={id}");
+            let body = format!("csrf_token={token}&method=password&password=x");
+            let resp = app.post_from(peer, &uri, &cookie, &body).await;
+            assert_eq!(location(&resp), format!("{init}{query}"), "{kind}");
+            assert!(session_cookie(&resp).is_none());
+
+            let (_, other, other_token) = app.start("login", "").await;
+            let body_of_other = format!("csrf_token={other_token}");
+            let resp = app.post_from(peer, &uri, &other, &body_of_other).await;
+            assert_eq!(location(&resp), EXPIRED, "{kind}: another browser");
+            finish(&app, &id).await;
+            let resp = app.post_from(peer, &uri, &cookie, &body).await;
+            assert_eq!(location(&resp), EXPIRED, "{kind}: a finished flow");
+
+            let (id, cookie, token) = app.start(kind, "").await;
+            app.expire(&id).await;
+            let uri = format!("/self-service/{kind}?flow={id}");
+            let resp = app
+                .post_from(peer, &uri, &cookie, &format!("csrf_token={token}"))
+                .await;
+            assert_eq!(location(&resp), init, "{kind}: no return_to");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_flow_keeps_the_longest_return_to_it_may_hold() {
+        let app = app().await;
+        let path = "/oauth/login?login_challenge=";
+        let return_to = format!("{path}{}", "%".repeat(RETURN_TO_MAX_BYTES - path.len()));
+        let query = format!("?return_to={}", crate::web::urlencode(&return_to));
+        let (id, cookie, token) = app.start("login", &query).await;
+        app.expire(&id).await;
+        let submitted = app
+            .post(
+                &format!("/self-service/login?flow={id}"),
+                &cookie,
+                &format!("csrf_token={token}"),
+            )
+            .await;
+        let reloaded = app.get(&format!("/login?flow={id}"), &cookie).await;
+        for resp in [submitted, reloaded] {
+            let again = location(&app.get(&location(&resp), &cookie).await);
+            let fresh = again.strip_prefix("/login?flow=").unwrap();
+            assert_eq!(
+                app.row(fresh).await.return_to.as_deref(),
+                Some(return_to.as_str())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_settings_submit_is_answered_as_expired() {
+        let app = app().await;
+        let identity = app.user("late-set@example.com").await;
+        let (_, cookie, token) = app.signed_in(&identity).await;
+        let resp = app
+            .get(
+                "/self-service/settings/browser?return_to=%2Fsettings%2Fpassword",
+                &cookie,
+            )
+            .await;
+        let id = location(&resp)
+            .strip_prefix("/settings?flow=")
+            .unwrap()
+            .to_string();
+        app.expire(&id).await;
+        let resp = app
+            .post(
+                &format!("/self-service/settings?flow={id}"),
+                &cookie,
+                &format!("csrf_token={token}&method=password&password=x"),
+            )
+            .await;
+        assert_eq!(location(&resp), "/error?id=self_service_flow_expired");
     }
 
     #[tokio::test]
@@ -1918,11 +2054,11 @@ mod tests {
 
         assert!(matches!(
             app.fetch(FlowKind::Settings, &id, &other_session).await,
-            FlowFetch::Gone
+            FlowFetch::Gone { return_to: None }
         ));
         assert!(matches!(
             app.fetch(FlowKind::Settings, &id, "").await,
-            FlowFetch::Gone
+            FlowFetch::Gone { return_to: None }
         ));
 
         app.add_totp(&identity).await;
@@ -3635,7 +3771,7 @@ mod tests {
         assert!(session_cookie(&late).is_none());
         assert!(matches!(
             app.fetch(FlowKind::Recovery, &id, &elsewhere).await,
-            FlowFetch::Gone
+            FlowFetch::Gone { return_to: None }
         ));
 
         let resp = app
@@ -3654,7 +3790,7 @@ mod tests {
 
         assert!(matches!(
             app.fetch(FlowKind::Recovery, &id, &cookie).await,
-            FlowFetch::Gone
+            FlowFetch::Gone { return_to: None }
         ));
         assert_eq!(
             location(&app.get("/self-service/recovery", "").await),
@@ -4197,12 +4333,47 @@ mod tests {
         let resp = app.get(&uri, &hop.cookie).await;
         assert_eq!(location(&resp), "/", "the genuine callback still works");
         assert!(clears_state_cookie(&resp));
+    }
 
-        let hop = start_hop(&app, "login", "", "stub").await;
-        app.expire(&hop.flow).await;
-        let resp = stub_callback(&app, &stub, &hop, serde_json::json!({})).await;
-        assert_eq!(location(&resp), "/error?id=self_service_flow_expired");
-        assert!(clears_state_cookie(&resp));
+    #[tokio::test]
+    async fn an_expired_provider_callback_keeps_the_oauth_request() {
+        let stub = OidcStub::start().await;
+        let app = stub_app(&stub, false).await;
+        let holder = linked_user(&app, "late@x.test", true).await;
+        let query = format!("?return_to={}", crate::web::urlencode(APP_RETURN));
+        for kind in ["login", "registration"] {
+            let hop = start_hop(&app, kind, &query, "stub").await;
+            app.expire(&hop.flow).await;
+            let resp = stub_callback(&app, &stub, &hop, serde_json::json!({})).await;
+            let init = format!("/self-service/{kind}/browser{query}");
+            assert_eq!(location(&resp), init);
+            assert!(clears_state_cookie(&resp));
+            assert!(session_cookie(&resp).is_none());
+            assert!(stub.client_auth().is_empty(), "nothing is exchanged");
+            let signed_in = app.with_session(&holder, &hop.cookie).await;
+            assert_eq!(location(&app.get(&init, &signed_in).await), APP_RETURN);
+
+            let (_, other, _) = app.start("login", "").await;
+            let state_cookie = hop.cookie.split("; ").last().unwrap();
+            let resp = app
+                .get(
+                    &hop.callback("&code=x"),
+                    &format!("{other}; {state_cookie}"),
+                )
+                .await;
+            assert_eq!(
+                location(&resp),
+                "/error?id=self_service_flow_expired",
+                "{kind}: another browser"
+            );
+            finish(&app, &hop.flow).await;
+            let resp = stub_callback(&app, &stub, &hop, serde_json::json!({})).await;
+            assert_eq!(
+                location(&resp),
+                "/error?id=self_service_flow_expired",
+                "{kind}: a finished flow"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5672,6 +5843,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_expired_provider_sign_up_code_restarts_the_sign_up() {
+        let stub = OidcStub::start().await;
+        let app = stub_app(&stub, false).await;
+        let (hop, flow) = email_needed_flow(&app, &stub, serde_json::json!({})).await;
+        let verification = signup_verification(&app, &hop, &flow, "late@x.test").await;
+        let code = app.backend.mailed("late@x.test").await[0].code.clone();
+        app.expire(&verification).await;
+        let resp = enter_code(&app, &hop.cookie, hop.csrf(), &verification, &code).await;
+        assert_eq!(
+            location(&resp),
+            "/self-service/registration/browser?return_to=%2Fsettings"
+        );
+        assert!(session_cookie(&resp).is_none());
+        assert_eq!(identity_and_link_counts(&app.db).await, (0, 0));
+
+        let (_, other, other_token) = app.start("login", "").await;
+        let resp = enter_code(&app, &other, &other_token, &verification, &code).await;
+        assert_eq!(location(&resp), "/error?id=self_service_flow_expired");
+    }
+
+    #[tokio::test]
+    async fn an_expired_admin_recovery_link_stays_expired_for_the_browser_that_took_it() {
+        use crate::identity_native::test_support::{identity_with_password, wrong_code};
+        let app = app().await;
+        let identity = identity_with_password(&app.db, "slow-help@x.test", true).await;
+        let minted = app
+            .backend
+            .admin_create_recovery_code(&identity)
+            .await
+            .unwrap();
+        let id = minted.recovery_link.rsplit("flow=").next().unwrap();
+        let (_, cookie, token) = app.start("login", "").await;
+        let uri = format!("/self-service/recovery?flow={id}");
+        let submit = |code: &str| format!("csrf_token={token}&method=code&code={code}");
+        let wrong = submit(&wrong_code(&minted.recovery_code));
+        let resp = app.post(&uri, &cookie, &wrong).await;
+        assert_eq!(location(&resp), format!("/recovery?flow={id}"));
+        assert!(app.row(id).await.binding.is_some());
+
+        app.expire(id).await;
+        let resp = app
+            .post(&uri, &cookie, &submit(&minted.recovery_code))
+            .await;
+        assert_eq!(location(&resp), "/error?id=self_service_flow_expired");
+    }
+
+    #[tokio::test]
     async fn a_typed_address_creates_the_identity_only_when_its_code_comes_from_the_starting_browser()
      {
         let stub = OidcStub::start().await;
@@ -5714,7 +5932,7 @@ mod tests {
         assert!(matches!(
             app.fetch(FlowKind::Verification, &verification, &other)
                 .await,
-            FlowFetch::Gone
+            FlowFetch::Gone { return_to: None }
         ));
         let wrong = crate::identity_native::test_support::wrong_code(&code);
         let resp = enter_code(&app, &hop.cookie, hop.csrf(), &verification, &wrong).await;
@@ -5767,6 +5985,34 @@ mod tests {
         let again = enter_code(&app, &hop.cookie, hop.csrf(), &verification, &code).await;
         assert!(session_cookie(&again).is_none());
         assert_eq!(identity_and_link_counts(&app.db).await, (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_browser_on_a_provider_sign_up_code_creates_nothing() {
+        let stub = OidcStub::start().await;
+        let app = stub_app(&stub, false).await;
+        let holder = app.user("holder@x.test").await;
+        let (hop, flow) = email_needed_flow(&app, &stub, serde_json::json!({})).await;
+        let verification = signup_verification(&app, &hop, &flow, "second@x.test").await;
+        let code = app.backend.mailed("second@x.test").await[0].code.clone();
+        let signed_in = app.with_session(&holder, &hop.cookie).await;
+        let before = app.row(&verification).await;
+        for entered in [code.as_str(), ""] {
+            let resp = enter_code(&app, &signed_in, hop.csrf(), &verification, entered).await;
+            assert_eq!(location(&resp), "/settings", "{entered:?}");
+            assert!(session_cookie(&resp).is_none(), "{entered:?}");
+            assert_eq!(identity_and_link_counts(&app.db).await, (1, 0));
+        }
+        assert_eq!(app.row(&verification).await.version, before.version);
+        assert_eq!(app.backend.mailed("second@x.test").await.len(), 1);
+        assert!(audit_rows(&app.db).await.unwrap().is_empty());
+        let token = signed_in.rsplit("forseti_session=").next().unwrap();
+        let session = whoami_of(&app, token).await;
+        assert_eq!(session.identity.unwrap().id, holder);
+
+        let resp = enter_code(&app, &hop.cookie, hop.csrf(), &verification, &code).await;
+        assert!(session_cookie(&resp).is_some(), "the code is unspent");
+        assert_eq!(identity_and_link_counts(&app.db).await, (2, 1));
     }
 
     #[tokio::test]

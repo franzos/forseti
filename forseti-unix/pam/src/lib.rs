@@ -6,8 +6,8 @@
 //! it never sees OAuth tokens — the daemon returns `pending | success | denied`.
 //!
 //! Lockout-safety is paramount (this loads into pre-auth sshd):
-//! - a name in `/etc/passwd` → `PAM_IGNORE` in the auth and the account phase,
-//!   before the daemon is asked, so an outage never reaches local accounts.
+//! - a name in `/etc/passwd` → `PAM_IGNORE` in auth, setcred and account, before
+//!   the daemon is asked, so an outage never reaches local accounts.
 //! - non-interactive callers (no tty) → `PAM_IGNORE`, never start a device flow.
 //! - non-Forseti users → daemon says `Unknown` → `PAM_IGNORE` → falls to `pam_unix`.
 //! - daemon unreachable (auth) → `PAM_AUTHINFO_UNAVAIL` → falls to the next module.
@@ -133,7 +133,10 @@ impl PamHooks for PamForseti {
         )
     }
 
-    fn sm_setcred(_pamh: &PamHandle, _args: Vec<&CStr>, _flags: PamFlag) -> PamResultCode {
+    fn sm_setcred(pamh: &PamHandle, _args: Vec<&CStr>, _flags: PamFlag) -> PamResultCode {
+        if pamh.get_user().is_ok_and(|user| is_local_user(&user)) {
+            return PamResultCode::PAM_IGNORE;
+        }
         PamResultCode::PAM_SUCCESS
     }
 

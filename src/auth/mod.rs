@@ -142,10 +142,19 @@ pub(crate) fn aal2_step_up_url(return_to: &str) -> String {
     )
 }
 
+/// The `return_to` of a restarted flow: the query's, else the gone flow's if same-origin.
+pub(crate) fn restart_return_to<'a>(
+    cfg: &crate::config::AppConfig,
+    query: Option<&'a str>,
+    gone: Option<&'a str>,
+) -> Option<&'a str> {
+    query.or_else(|| gone.filter(|rt| crate::web::safe_return_to(cfg, rt) == *rt))
+}
+
 /// The app a login or registration flow continues to, named on the card so
 /// the user knows where they are signing in. `client_name` is whatever the
-/// registrant chose, so only an operator- or org-vouched client is named on
-/// Forseti's own sign-in page; the rest stay generic.
+/// registrant chose, so Forseti's own sign-in page names only operator-vouched
+/// clients and org-vouched ones of the Default org; the rest stay generic.
 pub(crate) async fn continuing_app_name(
     state: &AppState,
     return_to: Option<&str>,
@@ -163,7 +172,7 @@ pub(crate) async fn continuing_app_name(
 }
 
 fn names_on_card(row: &crate::oauth_client_metadata::Row) -> bool {
-    row.is_admin_vouched() || row.is_org_vouched()
+    row.is_admin_vouched() || (row.is_org_vouched() && row.org_id == crate::orgs::DEFAULT_ORG_ID)
 }
 
 /// `login_challenge` of a same-origin `/oauth/login` return target.
@@ -233,6 +242,119 @@ mod continuing_app_tests {
         let row = ocm::get(&db, cimd).await.expect("get").expect("row");
         assert!(row.is_reviewed_cimd());
         assert!(!names_on_card(&row));
+    }
+
+    #[tokio::test]
+    async fn an_org_vouched_client_is_named_for_the_default_org_only() {
+        use crate::oauth_client_metadata as ocm;
+        let db = crate::db::test_pool().await;
+        for (org, source, named) in [
+            ("acme-id", ocm::source::ORG, false),
+            ("acme-id", ocm::source::ADMIN, true),
+            (crate::orgs::DEFAULT_ORG_ID, ocm::source::ORG, true),
+        ] {
+            let id = format!("{org}-{source}");
+            let now = chrono::Utc::now();
+            ocm::insert_form_created(&db, &id, "o@example.com", org, None, source, now)
+                .await
+                .expect("insert");
+            let row = ocm::get(&db, &id).await.expect("get").expect("row");
+            assert_eq!(names_on_card(&row), named, "{id}");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "identity-ory"))]
+mod expired_flow_tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use serde_json::json;
+    use tower::ServiceExt as _;
+
+    use crate::config::AppConfig;
+    use crate::state::AppState;
+
+    const APP_RETURN: &str = "http://localhost:3000/oauth/login?login_challenge=a%2Bb%3D&x=1";
+
+    /// Kratos v26.2.0's answer to `GET /self-service/<kind>/flows` for an expired browser flow.
+    fn expired(return_to: &str) -> serde_json::Value {
+        json!({"error": {
+            "id": "self_service_flow_expired",
+            "code": 410,
+            "status": "Gone",
+            "reason": "The login flow has expired. Redirect the user to the login flow init endpoint to initialize a new login flow.",
+            "details": {
+                "redirect_to": "http://kratos.test/self-service/login/browser",
+                "return_to": return_to,
+            },
+            "message": "The requested resource is no longer available because it has expired or been deleted.",
+        }})
+    }
+
+    #[tokio::test]
+    async fn reloading_an_expired_flow_keeps_its_return_to() {
+        let answer = Arc::new(Mutex::new((StatusCode::OK, String::new())));
+        let canned = Arc::clone(&answer);
+        let kratos = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let (status, body) = if uri.path() == "/sessions/whoami" {
+                (StatusCode::UNAUTHORIZED, String::new())
+            } else {
+                canned.lock().unwrap().clone()
+            };
+            async move { (status, body) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, kratos).await.unwrap() });
+
+        let cfg = AppConfig::test_fixture();
+        let router = super::router(&cfg.proxy, &cfg.auth);
+        let db = crate::db::test_pool().await;
+        let identity = crate::ory::test_kratos_backend(&base, &base);
+        let app = router.with_state(AppState::for_test(cfg, db, identity, &[0x42; 32]));
+
+        let kept = format!("?return_to={}", crate::web::urlencode(APP_RETURN));
+        let own = expired(APP_RETURN).to_string();
+        let (gone, none) = (StatusCode::GONE, "");
+        for (status, body, query, want) in [
+            (gone, own.clone(), "", kept.as_str()),
+            (
+                gone,
+                own.clone(),
+                "&return_to=%2Fhosts",
+                "?return_to=%2Fhosts",
+            ),
+            (gone, expired("").to_string(), "", none),
+            (
+                gone,
+                expired("https://evil.example/x").to_string(),
+                "",
+                none,
+            ),
+            (gone, "{}".to_string(), "", none),
+            (gone, "not json".to_string(), "", none),
+            (StatusCode::NOT_FOUND, own.clone(), "", none),
+            (StatusCode::FORBIDDEN, own, "", none),
+        ] {
+            *answer.lock().unwrap() = (status, body.clone());
+            for kind in ["login", "registration", "recovery", "verification"] {
+                let mut req = Request::get(format!("/{kind}?flow=f{query}"))
+                    .body(Body::empty())
+                    .unwrap();
+                let peer = std::net::SocketAddr::from(([192, 0, 2, 1], 443));
+                req.extensions_mut()
+                    .insert(axum::extract::ConnectInfo(peer));
+                let resp = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{kind} {status}");
+                assert_eq!(
+                    resp.headers()[header::LOCATION],
+                    format!("{base}/self-service/{kind}/browser{want}"),
+                    "{kind} {status} {body}"
+                );
+            }
+        }
     }
 }
 

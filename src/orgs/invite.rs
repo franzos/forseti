@@ -149,13 +149,22 @@ async fn post_invite_for(
         return back_to_members(&state, &org_id, &send_failed).await;
     }
 
-    // Throttle before the insert, on two keys. Per recipient, so one address
+    // Throttle before the insert, on three keys. Per recipient, so one address
     // can't be buried under invite mail from a handful of orgs; per org, so a
-    // compromised owner account can't use the org as a mail cannon. An org
+    // compromised owner account can't use the org as a mail cannon; per sender,
+    // so a new org doesn't come with a fresh quota. An org
     // owner is a paying customer, not an anonymous caller, so the audit trail
     // (every mint is logged with its actor) is the real backstop — these caps
     // just bound the blast radius.
-    // Org first: an org over its quota must not use up a stranger's.
+    // Sender, org, recipient: a refused sender must not use up a quota others share.
+    if !state.limits.invite_org.admit(&identity_id) {
+        return back_to_members(
+            &state,
+            &org_id,
+            "You have sent too many emails in the last hour. Try again later.",
+        )
+        .await;
+    }
     if !state.limits.invite_org.admit(&org_id) {
         return back_to_members(
             &state,
@@ -175,7 +184,7 @@ async fn post_invite_for(
 
     let token = random_invite_token();
     let ttl_days = state.cfg.orgs.invite_ttl_days;
-    if let Err(e) = orgs::insert_invite(
+    match orgs::insert_invite(
         &state.db,
         &token,
         &org_id,
@@ -186,8 +195,12 @@ async fn post_invite_for(
     )
     .await
     {
-        tracing::error!(error = ?e, "invite insert failed");
-        return (StatusCode::INTERNAL_SERVER_ERROR, "invite insert failed").into_response();
+        Ok(true) => {}
+        Ok(false) => return (StatusCode::FORBIDDEN, "owner role required").into_response(),
+        Err(e) => {
+            tracing::error!(error = ?e, "invite insert failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "invite insert failed").into_response();
+        }
     }
     let role_str = role.as_str();
     let accept_url = format!(
@@ -211,7 +224,7 @@ async fn post_invite_for(
     )
     .await
     {
-        tracing::warn!(error = ?e, email = %email, "invite mail failed; invite deleted");
+        tracing::warn!(error = %format!("{e:#}"), email = %email, "invite mail failed; invite deleted");
         if let Err(e) = orgs::db::delete_invite(&state.db, &token).await {
             tracing::error!(error = ?e, "deleting unsent invite failed");
         }
@@ -349,8 +362,11 @@ struct InviteAcceptTemplate {
     cta_label: String,
     cta_url: String,
     /// `true` renders the CSRF-protected POST form; `false` renders an `<a>`
-    /// CTA (sign-out or register-first branches).
+    /// CTA, or the sign-out form when `switch_return_to` is set.
     can_accept_now: bool,
+    /// Where the sign-out form lands after the next sign-in; empty unless
+    /// another account is signed in.
+    switch_return_to: String,
     /// Carried into the POST form. Empty when `can_accept_now == false`.
     token: String,
     /// Sign-in alternative to the register CTA, for an invitee who already
@@ -364,7 +380,7 @@ struct InviteAcceptTemplate {
 /// 1. Anonymous → CTA to Kratos registration, `return_to=/invite/finalize`; to
 ///    sign-in while registration is closed.
 /// 2. Signed in + verified email matches → CSRF-protected POST form.
-/// 3. Signed in as a different email → CTA to logout + re-sign-in.
+/// 3. Signed in as a different email → form that signs out and returns here after sign-in.
 async fn invite_accept_get(
     State(state): State<AppState>,
     Query(q): Query<InviteAcceptQuery>,
@@ -460,6 +476,7 @@ async fn invite_accept_get(
             cta_label,
             cta_url,
             can_accept_now: false,
+            switch_return_to: String::new(),
             token: String::new(),
             sign_in_url,
         });
@@ -498,12 +515,13 @@ async fn invite_accept_get(
             cta_label,
             cta_url: String::new(),
             can_accept_now: true,
+            switch_return_to: String::new(),
             token,
             sign_in_url: String::new(),
         });
     }
 
-    // A different account is signed in: CTA signs out then re-routes to accept.
+    // A different account is signed in.
     let chrome = theme(PageChrome::from_parts(
         &state,
         session_email,
@@ -518,11 +536,9 @@ async fn invite_accept_get(
         invited_email: invite.email.clone(),
         role: invite.role.clone(),
         cta_label,
-        cta_url: format!(
-            "/logout?return_to=/invite/accept?token={}",
-            crate::web::urlencode(&token)
-        ),
+        cta_url: String::new(),
         can_accept_now: false,
+        switch_return_to: format!("/invite/accept?token={}", crate::web::urlencode(&token)),
         token: String::new(),
         sign_in_url: String::new(),
     })
@@ -1007,6 +1023,37 @@ mod accept_tests {
         assert!(h.audit(action::ORG_MEMBER_ADDED).await.is_empty());
     }
 
+    #[tokio::test]
+    async fn another_account_signs_out_through_the_account_switch() {
+        let h = OrgHarness::new().await;
+        anonymous_page(&h).await;
+        let other = Actor::new("ident-other", "other@acme.test");
+        let page = h.get("/invite/accept?token=tok", &other).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        for part in [
+            "Sign out and continue as new@acme.test",
+            "action=\"/accounts/switch\"",
+            "name=\"identity_id\" value=\"\"",
+            "name=\"return_to\" value=\"/invite/accept?token=tok\"",
+        ] {
+            assert!(page.body.contains(part), "{part}: {}", page.body);
+        }
+        assert!(!page.body.contains("/logout?"), "{}", page.body);
+
+        #[cfg(feature = "identity-native")]
+        {
+            let fields = [
+                ("identity_id", ""),
+                ("return_to", "/invite/accept?token=tok"),
+            ];
+            let resp = h.post_form("/accounts/switch", &other, &fields).await;
+            assert_eq!(
+                resp.location(),
+                Some("/login?return_to=%2Finvite%2Faccept%3Ftoken%3Dtok")
+            );
+        }
+    }
+
     const SIGN_IN: &str = "/login?return_to=http%3A%2F%2Flocalhost%3A3000%2Finvite%2Ffinalize%3Ftoken%3Dtok&#38;login_hint=new%40acme.test";
 
     async fn anonymous_page(h: &OrgHarness) -> String {
@@ -1243,17 +1290,21 @@ mod invite_post_tests {
         cfg.orgs.invites_per_org_per_hour = 1;
         let h = OrgHarness::with_config(cfg).await;
         let owner = owned_org(&h, "org-quota", "quota").await;
-        let invite = async |email: &str| {
+        let second = Actor::new("ident-second", "second-owner@quota.test");
+        orgs::db::add_member_race_safe(h.db(), &second.identity_id, "org-quota", Role::Owner)
+            .await
+            .unwrap();
+        let invite = async |by: &Actor, email: &str| {
             h.post_form(
                 "/settings/organizations/quota/members/invite",
-                &owner,
+                by,
                 &[("email", email), ("role", "member")],
             )
             .await
         };
-        invite("first@quota.test").await;
-        let refused = invite("second@quota.test").await;
-        let page = h.follow(&refused, &owner).await;
+        invite(&owner, "first@quota.test").await;
+        let refused = invite(&second, "second@quota.test").await;
+        let page = h.follow(&refused, &second).await;
         assert!(
             page.body
                 .contains("This organization has sent too many invites"),
@@ -1263,6 +1314,54 @@ mod invite_post_tests {
         for _ in 0..h.state.cfg.orgs.invites_per_recipient_per_hour {
             assert!(h.state.limits.invite_recipient.admit("second@quota.test"));
         }
+    }
+
+    #[tokio::test]
+    async fn invites_from_one_person_across_orgs_share_a_quota() {
+        let mut cfg = unreachable_mail();
+        cfg.orgs.invites_per_org_per_hour = 2;
+        let h = OrgHarness::with_config(cfg).await;
+        let owner = owned_org(&h, "org-a", "qa").await;
+        let other = owned_org(&h, "org-b", "qb").await;
+        orgs::db::add_member_race_safe(h.db(), &owner.identity_id, "org-b", Role::Owner)
+            .await
+            .unwrap();
+        let invite = async |slug: &str, by: &Actor, email: &str| {
+            let uri = format!("/settings/organizations/{slug}/members/invite");
+            let fields = [("email", email), ("role", "member")];
+            let resp = h.post_form(&uri, by, &fields).await;
+            h.follow(&resp, by).await.body
+        };
+        for email in ["one@q.test", "two@q.test"] {
+            let page = invite("qa", &owner, email).await;
+            assert!(page.contains(SEND_FAILED), "{page}");
+        }
+        for _ in 0..2 {
+            let page = invite("qb", &owner, "three@q.test").await;
+            assert!(page.contains("You have sent too many emails"), "{page}");
+        }
+        for _ in 0..h.state.cfg.orgs.invites_per_recipient_per_hour {
+            assert!(h.state.limits.invite_recipient.admit("three@q.test"));
+        }
+        for email in ["four@q.test", "five@q.test"] {
+            let page = invite("qb", &other, email).await;
+            assert!(page.contains(SEND_FAILED), "{page}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invite_whose_org_went_away_is_forbidden() {
+        let h = OrgHarness::with_config(unreachable_mail()).await;
+        let owner = owned_org(&h, "org-late", "late").await;
+        h.lose_orgs_at_the_lock().await;
+        let resp = h
+            .post_form(
+                "/settings/organizations/late/members/invite",
+                &owner,
+                &[("email", "new@late.test"), ("role", "owner")],
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::FORBIDDEN, "{}", resp.body);
     }
 
     #[tokio::test]

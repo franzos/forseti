@@ -651,6 +651,23 @@ pub fn kratos_psql(sql: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// End the lifespan of login flow `id`, straight in the identity store.
+pub fn expire_login_flow(id: &str) {
+    #[cfg(feature = "identity-ory")]
+    let expired = kratos_psql(&format!(
+        "UPDATE selfservice_login_flows \
+         SET expires_at = (now() AT TIME ZONE 'utc') - interval '1 hour' WHERE id = '{id}'::uuid"
+    ));
+    #[cfg(feature = "identity-native")]
+    let expired = forseti_db_conn()
+        .execute(
+            "UPDATE identity_flows SET expires_at = '2020-01-01T00:00:00.000000+00:00' WHERE id = ?1",
+            params![id],
+        )
+        .expect("expire the login flow");
+    assert_eq!(expired, 1, "login flow {id} not found");
+}
+
 /// Mark every verifiable address on an existing identity verified, via the
 /// Kratos admin PATCH API. Fixtures that register through the self-service
 /// flow start unverified; the login flow's `require_verified_address` hook

@@ -440,7 +440,7 @@ struct Recipients {
     frontchannel: Vec<String>,
 }
 
-type RecipientRow = (String, Option<String>, Option<String>, Option<i32>, String);
+type RecipientRow = (String, Option<String>, Option<String>, String);
 
 /// Clients with a grant under `sid` and a `backchannel_logout_uri` or `frontchannel_logout_uri`.
 async fn recipients(db: &DbPool, issuer: &str, sid: &str) -> Result<Recipients> {
@@ -457,17 +457,15 @@ async fn recipients(db: &DbPool, issuer: &str, sid: &str) -> Result<Recipients> 
                 oauth_clients::client_id,
                 oauth_clients::backchannel_logout_uri,
                 oauth_clients::frontchannel_logout_uri,
-                oauth_clients::frontchannel_logout_session_required,
                 oauth_clients::extra,
             ))
             .order(oauth_clients::client_id)
             .load::<RecipientRow>(c)
     })?;
     let mut out = Recipients::default();
-    for (client_id, back, front, session_required, extra) in rows {
+    for (client_id, back, front, extra) in rows {
         if let Some(uri) = front.filter(|u| !u.is_empty())
-            && let Some(url) =
-                frontchannel_url(&uri, session_required.is_some_and(|b| b != 0), issuer, sid)
+            && let Some(url) = frontchannel_url(&uri, issuer, sid)
         {
             out.frontchannel.push(url);
         }
@@ -484,13 +482,10 @@ async fn recipients(db: &DbPool, issuer: &str, sid: &str) -> Result<Recipients> 
     Ok(out)
 }
 
-/// Front-Channel Logout 1.0 section 2: `iss` and `sid` appended to any query the URI has, when
-/// the client requires them. `None` for a URI that does not parse.
-fn frontchannel_url(uri: &str, session_required: bool, issuer: &str, sid: &str) -> Option<String> {
+/// Front-Channel Logout 1.0 section 2: `iss` and `sid` appended to any query the URI has. `None`
+/// for a URI that does not parse.
+fn frontchannel_url(uri: &str, issuer: &str, sid: &str) -> Option<String> {
     let mut url = url::Url::parse(uri).ok()?;
-    if !session_required {
-        return Some(uri.to_string());
-    }
     url.query_pairs_mut()
         .append_pair("iss", issuer)
         .append_pair("sid", sid);

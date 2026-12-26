@@ -284,7 +284,8 @@ pub async fn requeue(
             let _ = audit::log(
                 &state.db,
                 ctx.audit_event(action::ADMIN_WEBHOOK_REQUEUED, &actx)
-                    .target(target_kind::WEBHOOK_OUTBOX, row_id.clone()),
+                    .target(target_kind::WEBHOOK_OUTBOX, row_id.clone())
+                    .org(scope.org_id().map(str::to_string)),
             )
             .await;
         }
@@ -321,7 +322,8 @@ pub async fn discard(
             let _ = audit::log(
                 &state.db,
                 ctx.audit_event(action::ADMIN_WEBHOOK_DISCARDED, &actx)
-                    .target(target_kind::WEBHOOK_OUTBOX, row_id.clone()),
+                    .target(target_kind::WEBHOOK_OUTBOX, row_id.clone())
+                    .org(scope.org_id().map(str::to_string)),
             )
             .await;
         }

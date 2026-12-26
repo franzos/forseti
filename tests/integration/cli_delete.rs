@@ -26,16 +26,23 @@ async fn cli_delete_with_yes_removes_the_identity_and_its_rows() {
         .await
         .expect("warm-up");
     let id = user.identity_id.clone();
+    let invitee = unique_email("cli-delete-invitee");
+    seed_org_invite(&format!("cli-sent-{id}"), &invitee, Some(&id));
 
     let out = delete_identity_cmd(&[&id, "--yes"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
+    delete_invites_for_email(&invitee);
     assert_eq!(
         out.status.code(),
         Some(0),
         "stdout: {stdout}\nstderr: {stderr}"
     );
     assert!(stdout.contains("removed"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("invites 1, references nulled 0"),
+        "stdout: {stdout}"
+    );
     assert!(stdout.contains("left as orphans: none"), "stdout: {stdout}");
 
     assert!(!identity_exists(&id).await, "identity must be gone");

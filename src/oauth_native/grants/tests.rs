@@ -271,6 +271,7 @@ async fn an_auto_grant_is_listed_but_no_basis_for_consent_skip() {
         by_subject[0].consent_request_id.as_deref(),
         Some(id.as_str())
     );
+    assert_eq!(by_subject[0].remember, Some(false));
     let sid = sid_of(&o.db, &id).await;
     let by_sid = o
         .list_consent_sessions_by_login_session("alice", &sid)
@@ -389,6 +390,8 @@ async fn requested_resources_must_be_in_the_remembered_audience_to_skip() {
         crate::web::urlencode("https://other-api.example")
     );
     let api = format!("&resource={}", crate::web::urlencode(API));
+    enroll(&o.db, API).await;
+    enroll(&o.db, "https://other-api.example").await;
     assert_eq!(skip_for(String::new()).await, Some(true));
     assert_eq!(skip_for(other.clone()).await, Some(false));
     assert_eq!(skip_for(api.clone()).await, Some(false));
@@ -405,6 +408,42 @@ async fn requested_resources_must_be_in_the_remembered_audience_to_skip() {
     ));
     assert_eq!(skip_for(api.clone()).await, Some(true));
     assert_eq!(skip_for(format!("{api}{other}")).await, Some(false));
+}
+
+#[tokio::test]
+async fn an_audience_consent_never_grants_does_not_stop_the_skip() {
+    use crate::oauth_client_metadata::{insert_form_created, source};
+    let o = backend().await;
+    let row = enroll(&o.db, API).await;
+    for (id, source) in [("ops", source::ADMIN), ("team", source::ORG)] {
+        register(&o, id).await;
+        insert_form_created(&o.db, id, "a@x.test", "default", None, source, Utc::now())
+            .await
+            .unwrap();
+        code_with(&o, id, "alice", &["openid", "email"], &[], "").await;
+    }
+    let api = crate::web::urlencode(API);
+    // Whether each spelling of the request skips, for `client_id`.
+    let skips = async |client_id: &str| {
+        let mut out = Vec::new();
+        for extra in ["&audience=", "&resource="] {
+            let s = start(&o, client_id, &format!("{extra}{api}")).await;
+            let consent = to_consent(&o, &s, "alice", true).await;
+            out.push(o.get_consent_request(&consent).await.unwrap().skip == Some(true));
+        }
+        out
+    };
+    assert_eq!(skips("ops").await, [false, false], "enabled");
+    assert_eq!(skips("team").await, [false, false], "enabled");
+    crate::resource_registry::set_enabled(&o.db, row, false)
+        .await
+        .unwrap();
+    assert_eq!(skips("team").await, [true, true], "nobody can grant it");
+    assert_eq!(skips("ops").await, [false, false], "the operator wrote it");
+
+    let scope = ["openid", "email"];
+    code_with(&o, "ops", "alice", &scope, &[API], "&prompt=consent").await;
+    assert_eq!(skips("ops").await, [true, true], "approved");
 }
 
 /// Whether a request by `subject` with `extra` on the query reports consent `skip`.

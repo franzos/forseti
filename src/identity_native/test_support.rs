@@ -10,10 +10,10 @@ use super::NativeBackend;
 use super::flows::{Dispatch, Form, InitOutcome, InitParams, SubmitOutcome, Submitted};
 use super::lookup;
 use super::password::{self, PasswordConfig};
-use super::session::Device;
+use super::session::{self, Device};
 use super::store;
 use super::totp::{self, TotpConfig};
-use crate::backend::identity::FlowKind;
+use crate::backend::identity::{Aal, FlowKind};
 use crate::db::DbPool;
 
 /// The password every [`identity_with_password`] identity has.
@@ -63,6 +63,23 @@ pub(super) async fn plant_totp(backend: &NativeBackend, identity_id: &str) -> Ve
             .unwrap()
     );
     secret
+}
+
+/// An active identity with a password and TOTP; returns its id.
+pub(crate) async fn identity_with_totp(backend: &NativeBackend, email: &str) -> String {
+    let identity = identity_with_password(&backend.db, email, true).await;
+    plant_totp(backend, &identity).await;
+    identity
+}
+
+/// Signs `identity` in at AAL1 in a new browser: the session's id and its `Cookie` header.
+pub(crate) async fn aal1_session(backend: &NativeBackend, identity: &str) -> (String, String) {
+    let issued = backend
+        .issue_session(identity, "password", None, Aal::Aal1, Device::default())
+        .await
+        .unwrap();
+    let name = session::cookie_name(backend.https);
+    (issued.id, format!("{name}={}", issued.token))
 }
 
 /// Fresh lookup codes, stored hashed; returns them in display form.

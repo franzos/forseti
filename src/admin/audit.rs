@@ -2,10 +2,12 @@
 //!
 //! Master/detail. List filters via query string:
 //!
-//! - `email`: substring match against `actor_email`
+//! - `email`: substring match against `actor_email`; ignored in an org scope
 //! - `action`: substring match against `action` (`LIKE %x%`)
 //! - `severity`: exact match (`info` / `warning` / `error` / `critical`)
 //! - `since`: RFC3339 / `datetime-local`; older rows filtered out
+
+use std::collections::HashSet;
 
 use axum::{
     extract::{Path, Query, State},
@@ -132,7 +134,11 @@ pub async fn show(
 ) -> Response {
     let RequireAdminScoped { ctx, scope } = admin;
 
-    let filter_email = query.email.unwrap_or_default();
+    // An org scope blanks this column for outsiders; a match would still give it away.
+    let filter_email = match scope {
+        AdminScope::Forseti => query.email.unwrap_or_default(),
+        AdminScope::Org { .. } => String::new(),
+    };
     let filter_action = query.action.unwrap_or_default();
     let filter_severity = query.severity.unwrap_or_default();
     let filter_since = query.since.unwrap_or_default();
@@ -179,7 +185,7 @@ pub async fn show(
         ..Default::default()
     };
 
-    let (raw_rows, total) = match audit::query(&state.db, filter).await {
+    let (mut raw_rows, total) = match audit::query(&state.db, filter).await {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(error = ?e, "admin: audit query failed");
@@ -192,6 +198,7 @@ pub async fn show(
         }
     };
 
+    redact_for_scope(&state, &scope, &mut raw_rows).await;
     let rows: Vec<AuditRow> = raw_rows
         .into_iter()
         .map(|r| project_summary_row(&ctx.locale, &scope, r))
@@ -275,7 +282,7 @@ pub async fn show_one(
 ) -> Response {
     let RequireAdminScoped { ctx, scope } = admin;
 
-    let raw = match audit::find_by_id(&state.db, &event_id).await {
+    let mut raw = match audit::find_by_id(&state.db, &event_id).await {
         Ok(Some(r)) => r,
         Ok(None) => {
             return render_scoped_error(
@@ -310,7 +317,8 @@ pub async fn show_one(
         }
     }
 
-    let row = project_detail_row(&state, &ctx.locale, &scope, raw).await;
+    let members = redact_for_scope(&state, &scope, std::slice::from_mut(&mut raw)).await;
+    let row = project_detail_row(&state, &ctx.locale, &scope, members.as_ref(), raw).await;
 
     let chrome = ctx.chrome(&csrf);
     render(&AuditShowTemplate {
@@ -318,6 +326,50 @@ pub async fn show_one(
         admin_active: AdminSection::Audit,
         row,
     })
+}
+
+/// Blanks what an org owner may not see; returns the org's members among actors and targets.
+async fn redact_for_scope(
+    state: &AppState,
+    scope: &AdminScope,
+    rows: &mut [audit::AuditRow],
+) -> Option<HashSet<String>> {
+    let org_id = scope.org_id()?;
+    let people = rows
+        .iter()
+        .flat_map(|r| [&r.actor_id, &r.target_id])
+        .flatten()
+        .cloned()
+        .collect();
+    let members = crate::orgs::db::members_among(&state.db, org_id, people)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = ?e, org_id, "admin: audit member lookup failed");
+            HashSet::new()
+        });
+    for row in rows {
+        redact(row, &members);
+    }
+    Some(members)
+}
+
+fn redact(row: &mut audit::AuditRow, members: &HashSet<String>) {
+    row.ip_hash = None;
+    row.user_agent = None;
+    // Proxies build request ids from the client's address.
+    row.request_id = None;
+    if row.actor_id.as_ref().is_some_and(|id| members.contains(id)) {
+        return;
+    }
+    let actor = [row.actor_id.take(), row.actor_email.take()];
+    let names_actor = |v: &serde_json::Value| {
+        v.as_str()
+            .is_some_and(|v| actor.iter().flatten().any(|a| a.eq_ignore_ascii_case(v)))
+    };
+    if let Ok(serde_json::Value::Object(mut metadata)) = serde_json::from_str(&row.metadata) {
+        metadata.retain(|_, v| !names_actor(v));
+        row.metadata = serde_json::Value::Object(metadata).to_string();
+    }
 }
 
 /// Project one DB row into the summary view-model. No external lookups: those
@@ -354,13 +406,15 @@ async fn project_detail_row(
     state: &AppState,
     locale: &crate::locale::LanguageIdentifier,
     scope: &AdminScope,
+    members: Option<&HashSet<String>>,
     r: audit::AuditRow,
 ) -> AuditDetail {
     let target_kind = r.target_kind.clone().unwrap_or_default();
     let target_id = r.target_id.clone().unwrap_or_default();
     let target_link = target_admin_link(&target_kind, &target_id, scope);
 
-    let (target_label, target_exists) = resolve_target_label(state, &target_kind, &target_id).await;
+    let (target_label, target_exists) =
+        resolve_target_label(state, members, &target_kind, &target_id).await;
 
     let success = r.succeeded();
     let metadata_pretty = if r.metadata.is_empty() || r.metadata == "{}" {
@@ -397,9 +451,10 @@ async fn project_detail_row(
 }
 
 /// Resolve a friendly label for the event's target. At most one Hydra or Kratos
-/// admin call per render. Returns `(label, exists)`.
+/// admin call per render. Returns `(label, exists)`; an identity outside `members` keeps its id.
 async fn resolve_target_label(
     state: &AppState,
+    members: Option<&HashSet<String>>,
     target_kind: &str,
     target_id: &str,
 ) -> (String, bool) {
@@ -418,6 +473,9 @@ async fn resolve_target_label(
             }
             Err(_) => (target_id.to_string(), false),
         },
+        audit::target_kind::IDENTITY if members.is_some_and(|m| !m.contains(target_id)) => {
+            (target_id.to_string(), true)
+        }
         audit::target_kind::IDENTITY => match state.identity.admin_get_identity(target_id).await {
             Ok(ident) => {
                 let email = ident
@@ -441,13 +499,15 @@ async fn resolve_target_label(
 }
 
 /// URL of the target's own admin detail page; empty when none exists.
-/// Identity pages are operator-only and take no scope.
+/// Identity pages are operator-only, so an org scope gets no link to them.
 fn target_admin_link(target_kind: &str, target_id: &str, scope: &AdminScope) -> String {
     if target_id.is_empty() {
         return String::new();
     }
     match target_kind {
-        audit::target_kind::IDENTITY => format!("/admin/identities/{target_id}"),
+        audit::target_kind::IDENTITY if scope.org_id().is_none() => {
+            format!("/admin/identities/{target_id}")
+        }
         audit::target_kind::OAUTH_CLIENT => with_org(
             &format!("/admin/clients/{}", crate::web::urlencode(target_id)),
             scope,

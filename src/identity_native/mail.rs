@@ -11,6 +11,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use futures_util::StreamExt;
+use polymail::SendError;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -458,6 +459,8 @@ async fn claim(db: &DbPool, row: &OutboxRow) -> Result<Option<String>> {
 enum Outcome {
     Sent,
     Failed(String),
+    /// The recipient's mailbox was refused for good (RFC 5321 section 4.2.1).
+    Refused(String),
     /// The payload no longer opens (key change); retrying cannot help.
     Unreadable,
     /// The code in it no longer works.
@@ -476,6 +479,9 @@ async fn deliver<S: Sender>(
             let send = sender.send(&message);
             match tokio::time::timeout(send_timeout, send).await {
                 Ok(Ok(())) => Outcome::Sent,
+                Ok(Err(e)) if row.kind == NOTICE && mailbox_refused(&e) => {
+                    Outcome::Refused(format!("{e:#}"))
+                }
                 Ok(Err(e)) => Outcome::Failed(format!("{e:#}")),
                 Err(_) => Outcome::Failed(format!("no answer within {send_timeout:?}")),
             }
@@ -486,6 +492,20 @@ async fn deliver<S: Sender>(
         // The lease runs out and the row is tried again.
         tracing::error!(error = %e, row_id = %row.id, "identity mail bookkeeping failed");
     }
+}
+
+/// Whether `e` is a hard bounce whose enhanced status (RFC 3463) names a dead mailbox. The reply
+/// code alone may also mean a refused relay, sender or quota.
+fn mailbox_refused(e: &anyhow::Error) -> bool {
+    let Some(SendError::HardBounce(reply)) = e.downcast_ref() else {
+        return false;
+    };
+    reply.split_whitespace().any(|word| {
+        matches!(
+            word,
+            "5.1.1" | "5.1.2" | "5.1.3" | "5.1.6" | "5.1.10" | "5.2.1"
+        )
+    })
 }
 
 /// The mail `row` sends, or why it cannot go out. A notice carries no code, so it does not expire.
@@ -537,6 +557,7 @@ async fn record(db: &DbPool, row: &OutboxRow, lease: &str, outcome: Outcome) -> 
             (e, aged_out(&row.created_at, now, limit))
         }
         Outcome::Failed(e) => (e, attempts >= MAX_ATTEMPTS),
+        Outcome::Refused(e) => (e, true),
         Outcome::Unreadable => ("payload does not open".to_string(), true),
         Outcome::Expired => (
             "the code expired before the mail was sent".to_string(),
@@ -1238,6 +1259,90 @@ mod tests {
         let old = only_row(&backend, "day@x.test").await;
         assert_eq!((old.state.as_str(), old.attempts), ("abandoned", 4));
         assert_eq!(old.payload, "");
+    }
+
+    /// An SMTP server that answers `command` with `reply` and accepts everything else.
+    async fn smtp_answering(command: &'static str, reply: &'static str) -> EmailSender {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.split();
+                    let mut lines = BufReader::new(read).lines();
+                    let mut answer = "220 stub";
+                    loop {
+                        let line = format!("{answer}\r\n");
+                        if write.write_all(line.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let Ok(Some(line)) = lines.next_line().await else {
+                            return;
+                        };
+                        answer = if line.starts_with(command) {
+                            reply
+                        } else {
+                            "250 stub"
+                        };
+                    }
+                });
+            }
+        });
+        let mut cfg = AppConfig::test_fixture();
+        let email = serde_json::json!({
+            "from_address": "noreply@forseti.test",
+            "provider": "smtp",
+            "host": "127.0.0.1",
+            "port": port,
+            "tls": "none",
+        });
+        cfg.email = Some(serde_json::from_value(email).unwrap());
+        EmailSender::new(Arc::new(crate::mailer::Transport::new(&cfg).unwrap()))
+    }
+
+    #[tokio::test]
+    async fn a_notice_to_a_refused_mailbox_is_abandoned_after_one_try() {
+        for (command, reply, state) in [
+            ("RCPT", "550 5.1.1 <gone@x.test>: User unknown", "abandoned"),
+            ("RCPT", "550 5.2.1 Mailbox disabled", "abandoned"),
+            ("RCPT", "550 No such user here", "queued"),
+            ("RCPT", "550 relay not permitted", "queued"),
+            ("RCPT", "550 #5.7.1 Relaying denied", "queued"),
+            ("RCPT", "451 4.3.0 Try again later", "queued"),
+            ("RCPT", "552 5.2.2 Mailbox full", "queued"),
+            ("RCPT", "550 5.2.2 Mailbox full", "queued"),
+            ("MAIL", "553 5.7.1 Sender address rejected", "queued"),
+            ("MAIL", "550 5.4.5 Daily sending quota exceeded", "queued"),
+            ("MAIL", "530 5.7.0 Authentication required", "queued"),
+        ] {
+            let (_, backend, _) = setup().await;
+            let sender = smtp_answering(command, reply).await;
+            let row = verified_row(&backend, "gone@x.test").await;
+            backend
+                .queue_notice(&row, Notice::PasswordChanged, None)
+                .await;
+            queued(&backend, "code@x.test").await;
+            assert_eq!(drain_once(&backend, &sender).await.unwrap(), 2, "{reply}");
+
+            let notice = only_row(&backend, "gone@x.test").await;
+            assert_eq!(
+                (notice.state.as_str(), notice.attempts),
+                (state, 1),
+                "{reply}"
+            );
+            assert_eq!(notice.payload.is_empty(), state == "abandoned", "{reply}");
+            let error = notice.last_error.unwrap();
+            assert!(error.starts_with("email send failed: "), "{error}");
+            assert!(error.ends_with(&reply[4..]), "{error}");
+            assert_eq!(error.matches(&reply[4..]).count(), 1, "{error}");
+            let code = only_row(&backend, "code@x.test").await;
+            assert_eq!(
+                (code.state.as_str(), code.attempts),
+                ("queued", 1),
+                "{reply}"
+            );
+        }
     }
 
     #[tokio::test]

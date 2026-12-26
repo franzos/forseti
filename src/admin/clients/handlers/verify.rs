@@ -14,7 +14,7 @@ use crate::orgs::AdminScope;
 use crate::render::render;
 use crate::state::AppState;
 
-use crate::admin::clients::scope::{RequireClientInScope, is_named_org};
+use crate::admin::clients::scope::{RequireClientInScope, client_org, is_named_org};
 
 /// `POST /admin/clients/{id}/verify` — admin vouches for the client. Writes
 /// the `oauth_client_metadata` row (lazy-creating for legacy clients). No
@@ -213,7 +213,7 @@ async fn set_verification(
             ))
             .critical()
     };
-    let _ = audit::log(&state.db, event).await;
+    let _ = audit::log(&state.db, event.org(client_org(state, id).await)).await;
 
     let target = with_org(
         &format!("/admin/clients/{}", crate::web::urlencode(id)),

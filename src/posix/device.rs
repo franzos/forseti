@@ -16,6 +16,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use tracing::Instrument as _;
 
 use crate::audit::{self, AuditCtx, AuditEvent, action};
 use crate::audit_metadata;
@@ -26,6 +27,7 @@ use crate::posix::host_auth::RequirePosixHost;
 use crate::posix::scope;
 use crate::rate_limit;
 use crate::state::AppState;
+use crate::web::run_detached;
 
 /// Second-factor `amr` values that satisfy a `force_mfa` host (R11). `pwd` is
 /// deliberately absent: a password alone is never a second factor. A const
@@ -161,6 +163,16 @@ async fn device_init(
     actx: AuditCtx,
     JsonBody(req): JsonBody<DeviceInitRequest>,
 ) -> Response {
+    // A layer would read the body before `RequirePosixHost` refuses the caller.
+    run_detached(init_session(state, host, actx, req).in_current_span()).await
+}
+
+async fn init_session(
+    state: AppState,
+    host: RequirePosixHost,
+    actx: AuditCtx,
+    req: DeviceInitRequest,
+) -> Response {
     let cfg = &state.cfg.posix;
     let username = req.username;
 
@@ -271,6 +283,15 @@ async fn device_poll(
     host: RequirePosixHost,
     actx: AuditCtx,
     JsonBody(req): JsonBody<DevicePollRequest>,
+) -> Response {
+    run_detached(poll_session(state, host, actx, req).in_current_span()).await
+}
+
+async fn poll_session(
+    state: AppState,
+    host: RequirePosixHost,
+    actx: AuditCtx,
+    req: DevicePollRequest,
 ) -> Response {
     let cfg = &state.cfg.posix;
     let now = Utc::now();
@@ -961,5 +982,141 @@ mod tests {
         };
         assert!(!session_expired(&s, "2026-06-23T00:05:00+00:00"));
         assert!(session_expired(&s, "2026-06-23T00:11:00+00:00"));
+    }
+
+    #[cfg(feature = "oauth-ory")]
+    mod dropped {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use axum::body::Body;
+        use axum::extract::ConnectInfo;
+        use axum::http::{Request, header};
+        use tokio::sync::{Notify, mpsc};
+        use tower::ServiceExt as _;
+
+        use super::super::*;
+        use crate::posix::test_harness::{
+            HOST_ID, HOST_SECRET, ORG_ID, PEER, ResolverHarness, basic_auth,
+        };
+
+        /// Posts to `uri` against a Hydra that answers `status` and `answer`, and drops the
+        /// request while Hydra still holds its answer back.
+        async fn drop_during_hydra(
+            uri: &str,
+            body: serde_json::Value,
+            status: StatusCode,
+            answer: serde_json::Value,
+        ) -> ResolverHarness {
+            let (asked_tx, mut asked) = mpsc::channel::<()>(1);
+            let release = Arc::new(Notify::new());
+            let released = release.clone();
+            let hydra = Router::new().fallback(move || {
+                let (asked, released, answer) =
+                    (asked_tx.clone(), released.clone(), answer.clone());
+                async move {
+                    asked.send(()).await.unwrap();
+                    released.notified().await;
+                    (status, Json(answer))
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut cfg = crate::config::AppConfig::test_fixture();
+            cfg.hydra.public_url = format!("http://{}", listener.local_addr().unwrap());
+            cfg.posix.pam_client_secret = Some(crate::config::Redacted("pam-secret".to_string()));
+            tokio::spawn(async move { axum::serve(listener, hydra).await.unwrap() });
+
+            let h = ResolverHarness::with_config(cfg).await;
+            db::provision_account(
+                h.db(),
+                "alice-id",
+                "alice",
+                10_000,
+                20_000,
+                "/bin/bash",
+                "/home",
+            )
+            .await
+            .unwrap();
+            crate::orgs::db::add_member_race_safe(
+                h.db(),
+                "alice-id",
+                ORG_ID,
+                crate::orgs::Role::Member,
+            )
+            .await
+            .unwrap();
+            db::insert_device_session(
+                h.db(),
+                "dc-poll",
+                "UC-POLL",
+                HOST_ID,
+                "alice",
+                "2999-01-01T00:00:00Z",
+                &crate::posix::hash_token("client-code"),
+            )
+            .await
+            .unwrap();
+
+            let mut req = Request::post(uri)
+                .header(header::AUTHORIZATION, basic_auth(HOST_ID, HOST_SECRET))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(std::net::SocketAddr::new(PEER, 40_000)));
+            let app = router(&h.state.cfg.internal_proxy()).with_state(h.state.clone());
+            let caller = tokio::spawn(app.oneshot(req));
+            tokio::time::timeout(Duration::from_secs(5), asked.recv())
+                .await
+                .expect("Hydra was never asked")
+                .unwrap();
+            caller.abort();
+            assert!(caller.await.unwrap_err().is_cancelled());
+            release.notify_one();
+            h
+        }
+
+        /// Waits until the session `device_code` has `status`.
+        async fn settles(h: &ResolverHarness, device_code: &str, status: &str) -> bool {
+            for _ in 0..200 {
+                let row = db::device_session_by_code(h.db(), device_code)
+                    .await
+                    .unwrap();
+                if row.is_some_and(|s| s.status == status) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        }
+
+        #[tokio::test]
+        async fn a_dropped_init_still_stores_the_session() {
+            let h = drop_during_hydra(
+                "/posix/v1/device/init",
+                serde_json::json!({ "username": "alice" }),
+                StatusCode::OK,
+                serde_json::json!({
+                    "device_code": "dc-init",
+                    "user_code": "UC-INIT",
+                    "verification_uri": "https://id.example/oauth/device",
+                }),
+            )
+            .await;
+            assert!(settles(&h, "dc-init", device_status::PENDING).await);
+        }
+
+        #[tokio::test]
+        async fn a_dropped_poll_still_settles_the_session() {
+            let h = drop_during_hydra(
+                "/posix/v1/device/poll",
+                serde_json::json!({ "device_code": "client-code" }),
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "access_denied" }),
+            )
+            .await;
+            assert!(settles(&h, "dc-poll", device_status::DENIED).await);
+        }
     }
 }

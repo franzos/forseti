@@ -1665,7 +1665,7 @@ mod tests {
                 .get_flow(FlowKind::Login, &id, &browser.cookie())
                 .await
                 .unwrap(),
-            FlowFetch::Gone
+            FlowFetch::Gone { return_to: None }
         ));
 
         let mut signed_in = browser.clone();

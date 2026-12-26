@@ -117,13 +117,14 @@ pub(super) fn privileged(backend: &NativeBackend, session: &SessionRow) -> bool 
     })
 }
 
-/// Send the browser to a re-authentication that comes back to the settings flow's page; nothing
-/// is applied or saved.
+/// Send the browser to a re-authentication that comes back to the flow's `return_to`, or to its
+/// page without one or while a recovery still waits for the new password; nothing is saved.
 pub(super) fn refresh_required(flow: &FlowRecord) -> Submitted {
     let back = flow
         .row
         .return_to
         .clone()
+        .filter(|_| !flow.ctx.recovery_handoff)
         .unwrap_or_else(|| flow_page(flow));
     SubmitOutcome::Redirect {
         location: format!(

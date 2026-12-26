@@ -175,7 +175,7 @@ async fn claim_post(
                             send_claim_email_code(&mailer, &email_for_task, &code, &cfg).await
                         {
                             tracing::warn!(
-                                error = ?e,
+                                error = %format!("{e:#}"),
                                 "claim-email: courier dispatch failed; consuming reveal",
                             );
                             let _ = flash::take_secret_reveal(

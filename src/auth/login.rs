@@ -31,7 +31,7 @@ struct LoginTemplate {
     /// challenge message with no input nodes, so the template shows a CTA to
     /// `/settings/2fa` instead of a blank form.
     aal2_unavailable: bool,
-    /// The OAuth client this sign-in continues to, when it is vouched for.
+    /// The OAuth client this sign-in continues to, when the card may name it.
     continue_to_app: Option<String>,
     /// Re-authentication or step-up for a signed-in user: there's no
     /// account to create, so the page doesn't offer it.
@@ -84,11 +84,11 @@ pub(crate) async fn login(
         .map(|rt| safe_return_to(&state.cfg, rt));
 
     let flow_id = query.flow.as_deref();
-    let init_url = || {
+    let init_url = |return_to: Option<&str>| {
         state.identity.flow_init_url(
             FlowKind::Login,
             FlowInit {
-                return_to: safe_return,
+                return_to,
                 aal: requested_aal,
                 refresh: query.refresh.unwrap_or_default(),
             },
@@ -108,12 +108,12 @@ pub(crate) async fn login(
         FlowOutcome::Init => {
             #[cfg(feature = "identity-ory")]
             let mut resp = csrf::attach_csrf(
-                Redirect::to(&init_url()).into_response(),
+                Redirect::to(&init_url(safe_return)).into_response(),
                 Some(csrf::delete_csrf_cookie(secure)),
             );
             // Native flows are bound to this browser's CSRF token; a new one would orphan them.
             #[cfg(feature = "identity-native")]
-            let mut resp = Redirect::to(&init_url()).into_response();
+            let mut resp = Redirect::to(&init_url(safe_return)).into_response();
             // Kratos's init hop drops our query; the hint rides a cookie.
             if let Some(hint) = query_hint {
                 crate::web::append_set_cookie(
@@ -181,9 +181,12 @@ pub(crate) async fn login(
             );
             resp
         }
-        FlowOutcome::Reinit | FlowOutcome::Privileged(_) => {
-            Redirect::to(&init_url()).into_response()
+        FlowOutcome::Reinit { return_to } => {
+            let return_to =
+                crate::auth::restart_return_to(&state.cfg, safe_return, return_to.as_deref());
+            Redirect::to(&init_url(return_to)).into_response()
         }
+        FlowOutcome::Privileged(_) => Redirect::to(&init_url(safe_return)).into_response(),
         FlowOutcome::Error(e) => {
             tracing::error!(error = ?e, ?flow_id, "failed to fetch Kratos login flow");
             render_error_boundary(

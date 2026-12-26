@@ -15,7 +15,9 @@ use crate::flash::{self, SecretReveal};
 use crate::render::render;
 use crate::state::AppState;
 
-use crate::admin::clients::scope::{DEVICE_CODE_GRANT, RequireClientInScope, drop_operator_mark};
+use crate::admin::clients::scope::{
+    DEVICE_CODE_GRANT, RequireClientInScope, client_org, drop_operator_mark,
+};
 
 pub async fn rotate_confirm(client_in_scope: RequireClientInScope, csrf: Csrf) -> Response {
     let RequireClientInScope { id, ctx, scope } = client_in_scope;
@@ -75,6 +77,7 @@ pub async fn rotate(
                 &state.db,
                 ctx.audit_event(action::ADMIN_CLIENT_SECRET_ROTATED, &actx)
                     .target(target_kind::OAUTH_CLIENT, id.clone())
+                    .org(client_org(&state, &id).await)
                     .critical(),
             )
             .await;

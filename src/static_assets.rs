@@ -39,7 +39,10 @@ fn etag_of(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn router() -> Router<AppState> {
-    Router::new().route("/static/{*path}", get(serve))
+    Router::new().route("/static/{*path}", get(serve)).route(
+        "/robots.txt",
+        get(|headers| serve(Path("robots.txt".to_string()), headers)),
+    )
 }
 
 async fn serve(Path(path): Path<String>, headers: HeaderMap) -> Response {
@@ -108,6 +111,28 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::NOT_MODIFIED, "{path}");
             assert_eq!(resp.headers()[header::ETAG], want.as_str(), "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn robots_txt_allows_the_legal_and_org_pages_only() {
+        use tower::ServiceExt as _;
+        let secret: &[u8] = &[0x42; 32];
+        let cfg = crate::config::AppConfig::test_fixture();
+        let db = crate::db::test_pool().await;
+        let secrets = crate::secrets::Secrets::single(secret);
+        let identity = crate::backend::build_identity(&cfg, &db, &secrets);
+        let app = router().with_state(AppState::for_test(cfg, db, identity, secret));
+        let req = axum::http::Request::get("/robots.txt")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/plain");
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            "User-agent: *\nAllow: /privacy\nAllow: /terms\nAllow: /imprint\nAllow: /o/\nDisallow: /\n"
+        );
     }
 
     #[tokio::test]

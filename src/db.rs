@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use deadpool_diesel::{
-    ManagerConfig, RecyclingMethod,
     postgres::{Manager as PgManager, Pool as PgPool, Runtime as PgRuntime},
     sqlite::{
         Hook, HookError, Manager as SqliteManager, Pool as SqlitePool, Runtime as SqliteRuntime,
@@ -61,14 +60,6 @@ const SQLITE_MAX_POOL: usize = 8;
 
 const POOL_CREATE_TIMEOUT: Duration = Duration::from_secs(5);
 const POOL_RECYCLE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Checks each connection before use: one the server or a proxy closed would fail its next query.
-fn postgres_manager(url: &str) -> PgManager {
-    let config = ManagerConfig {
-        recycling_method: RecyclingMethod::Verified,
-    };
-    PgManager::from_config(url, PgRuntime::Tokio1, config)
-}
 
 /// Pool handle stored in `AppState`; both variants share one Rust query API via `interact`.
 #[derive(Clone)]
@@ -131,7 +122,7 @@ impl DbPool {
                 Ok(DbPool::Sqlite(pool))
             }
             DatabaseBackend::Postgres => {
-                let mut builder = PgPool::builder(postgres_manager(&cfg.url))
+                let mut builder = PgPool::builder(PgManager::new(&cfg.url, PgRuntime::Tokio1))
                     .runtime(PgRuntime::Tokio1)
                     .create_timeout(Some(POOL_CREATE_TIMEOUT))
                     .recycle_timeout(Some(POOL_RECYCLE_TIMEOUT))
@@ -395,7 +386,7 @@ pub(crate) async fn test_pool() -> DbPool {
 #[cfg(test)]
 pub(crate) async fn test_postgres_pool() -> DbPool {
     let url = std::env::var("FORSETI_TEST_POSTGRES_URL").expect("FORSETI_TEST_POSTGRES_URL is set");
-    let pool = PgPool::builder(postgres_manager(&url))
+    let pool = PgPool::builder(PgManager::new(&url, PgRuntime::Tokio1))
         .max_size(1)
         .build()
         .expect("build test postgres pool");

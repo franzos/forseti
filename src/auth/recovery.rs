@@ -32,11 +32,11 @@ pub(crate) async fn recovery(
 ) -> Response {
     let cookie = cookies::cookie_header(&headers);
     let flow_id = query.flow.as_deref();
-    let init_url = || {
+    let init_url = |return_to: Option<&str>| {
         state.identity.flow_init_url(
             FlowKind::Recovery,
             FlowInit {
-                return_to: query.return_to.as_deref(),
+                return_to,
                 ..Default::default()
             },
         )
@@ -47,8 +47,16 @@ pub(crate) async fn recovery(
         .resolve_flow(FlowKind::Recovery, flow_id, &cookie)
         .await
     {
-        FlowOutcome::Init | FlowOutcome::Reinit | FlowOutcome::Privileged(_) => {
-            Redirect::to(&init_url()).into_response()
+        FlowOutcome::Init | FlowOutcome::Privileged(_) => {
+            Redirect::to(&init_url(query.return_to.as_deref())).into_response()
+        }
+        FlowOutcome::Reinit { return_to } => {
+            let return_to = crate::auth::restart_return_to(
+                &state.cfg,
+                query.return_to.as_deref(),
+                return_to.as_deref(),
+            );
+            Redirect::to(&init_url(return_to)).into_response()
         }
         FlowOutcome::Ready(flow) => render_recovery(chrome, &flow, query.return_to.as_deref()),
         FlowOutcome::Error(e) => {

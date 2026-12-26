@@ -643,6 +643,12 @@ impl AuditEvent {
         self
     }
 
+    /// The org whose owner may read the row, when neither the target nor `metadata.org_id` names it.
+    pub fn org(mut self, id: Option<String>) -> Self {
+        self.org_id = id;
+        self
+    }
+
     /// Merge ip_hash / user_agent / request_id from the request context.
     /// Existing values on the builder are preserved — callers can override
     /// individual fields before or after this call.
@@ -983,6 +989,18 @@ fn build_row(event: AuditEvent) -> anyhow::Result<NewAuditEvent> {
     {
         map.insert("error".to_string(), serde_json::Value::String(err));
     }
+    // SAML rows can name people from outside the org, so its owner never gets them.
+    let org_id = if event.action.contains("saml.") {
+        None
+    } else {
+        event
+            .org_id
+            .or_else(|| {
+                let is_org = event.target_kind == Some(target_kind::ORG);
+                event.target_id.clone().filter(|_| is_org)
+            })
+            .or_else(|| meta.get("org_id")?.as_str().map(String::from))
+    };
     Ok(NewAuditEvent {
         id: Uuid::new_v4().to_string(),
         created_at: created_at_text(Utc::now()),
@@ -992,7 +1010,7 @@ fn build_row(event: AuditEvent) -> anyhow::Result<NewAuditEvent> {
         action: event.action.to_string(),
         target_kind: event.target_kind.map(String::from),
         target_id: event.target_id,
-        org_id: event.org_id,
+        org_id,
         ip_hash: event.ip_hash,
         user_agent: event.user_agent,
         request_id: event.request_id,
@@ -1688,6 +1706,62 @@ mod prune_tests {
         };
         let (rows, total) = query(&db, filter).await.unwrap();
         assert_eq!((rows.len(), total), (0, 1));
+    }
+}
+
+#[cfg(test)]
+mod org_tag_tests {
+    use super::*;
+
+    #[test]
+    fn a_row_takes_its_org_from_the_event_the_target_or_the_metadata() {
+        let tag = |event: AuditEvent| build_row(event).unwrap().org_id;
+        let in_metadata = || audit_metadata!("org_id" => "o1");
+        for (event, org) in [
+            (
+                AuditEvent::new(action::ORG_LOGO_UPLOADED).target(target_kind::ORG, "o1"),
+                Some("o1"),
+            ),
+            (
+                AuditEvent::new(action::ORG_TEAM_CREATED)
+                    .target(target_kind::TEAM, "t1")
+                    .metadata(in_metadata()),
+                Some("o1"),
+            ),
+            (
+                AuditEvent::new(action::ADMIN_CLIENT_UPDATED)
+                    .target(target_kind::OAUTH_CLIENT, "c1")
+                    .org(Some("o1".into())),
+                Some("o1"),
+            ),
+            (
+                AuditEvent::new(action::ADMIN_CLIENT_UPDATED)
+                    .target(target_kind::OAUTH_CLIENT, "c1"),
+                None,
+            ),
+            (
+                AuditEvent::new(action::SAML_LOGIN_FAILED).metadata(in_metadata()),
+                None,
+            ),
+            (
+                AuditEvent::new(action::SAML_LOGIN_SUCCEEDED).target(target_kind::ORG, "o1"),
+                None,
+            ),
+            (
+                AuditEvent::new(action::ADMIN_SAML_CONNECTION_CREATED)
+                    .target(target_kind::SAML_CONNECTION, "o1")
+                    .metadata(in_metadata()),
+                None,
+            ),
+            (
+                AuditEvent::new(action::ORG_TEAM_CREATED)
+                    .metadata(audit_metadata!("org_id" => serde_json::Value::Null)),
+                None,
+            ),
+        ] {
+            let what = format!("{event:?}");
+            assert_eq!(tag(event).as_deref(), org, "{what}");
+        }
     }
 }
 

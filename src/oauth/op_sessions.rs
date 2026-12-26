@@ -401,13 +401,14 @@ pub(crate) async fn end_other_op_sessions_for_browser(
 }
 
 /// End the subject's `sid`s whose recorded Kratos session is no longer active,
-/// such as one a browser rotated away from. Grants stay, as on logout. A
-/// failed Kratos lookup skips the sweep.
+/// such as one a browser rotated away from, except `ended`, which an accepted logout request ends
+/// itself. Grants stay, as on logout. A failed Kratos lookup skips the sweep.
 pub(crate) async fn sweep_dead_browser_sessions(
     db: &DbPool,
     identity: &IdentityImpl,
     oauth: &OAuthImpl,
     subject: &str,
+    ended: Option<&str>,
 ) {
     let recorded = match sids_with_kratos_session_for_subject(db, subject).await {
         Ok(r) if !r.is_empty() => r,
@@ -426,7 +427,7 @@ pub(crate) async fn sweep_dead_browser_sessions(
     };
     let dead = recorded
         .into_iter()
-        .filter(|(_, ksid)| !active.contains(ksid))
+        .filter(|(sid, ksid)| Some(sid.as_str()) != ended && !active.contains(ksid))
         .map(|(sid, _)| sid)
         .collect();
     revoke_sids(db, oauth, dead, GrantRevocation::Keep).await;

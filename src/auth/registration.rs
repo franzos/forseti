@@ -34,7 +34,7 @@ struct RegistrationTemplate {
     /// WebAuthn / passkey helper script; without it the passkey enrollment
     /// button's `window.oryPasskeyRegistration` is undefined.
     webauthn_scripts: Vec<ScriptView>,
-    /// The OAuth client this sign-up continues to, when it is vouched for.
+    /// The OAuth client this sign-up continues to, when the card may name it.
     continue_to_app: Option<String>,
     /// Second step of the two-step flow: the address is in, a credential is
     /// being chosen. Kratos marks it with a `screen=previous` back button.
@@ -83,11 +83,11 @@ pub(crate) async fn registration(
     }
 
     let flow_id = query.flow.as_deref();
-    let init_url = || {
+    let init_url = |return_to: Option<&str>| {
         state.identity.flow_init_url(
             FlowKind::Registration,
             FlowInit {
-                return_to: query.return_to.as_deref(),
+                return_to,
                 ..Default::default()
             },
         )
@@ -107,12 +107,12 @@ pub(crate) async fn registration(
         FlowOutcome::Init => {
             #[cfg(feature = "identity-ory")]
             let mut resp = csrf::attach_csrf(
-                Redirect::to(&init_url()).into_response(),
+                Redirect::to(&init_url(query.return_to.as_deref())).into_response(),
                 Some(csrf::delete_csrf_cookie(secure)),
             );
             // Native flows are bound to this browser's CSRF token; a new one would orphan them.
             #[cfg(feature = "identity-native")]
-            let mut resp = Redirect::to(&init_url()).into_response();
+            let mut resp = Redirect::to(&init_url(query.return_to.as_deref())).into_response();
             if let Some(hint) = query_hint {
                 crate::web::append_set_cookie(
                     &mut resp,
@@ -186,8 +186,16 @@ pub(crate) async fn registration(
             );
             resp
         }
-        FlowOutcome::Reinit | FlowOutcome::Privileged(_) => {
-            Redirect::to(&init_url()).into_response()
+        FlowOutcome::Reinit { return_to } => {
+            let return_to = crate::auth::restart_return_to(
+                &state.cfg,
+                query.return_to.as_deref(),
+                return_to.as_deref(),
+            );
+            Redirect::to(&init_url(return_to)).into_response()
+        }
+        FlowOutcome::Privileged(_) => {
+            Redirect::to(&init_url(query.return_to.as_deref())).into_response()
         }
         FlowOutcome::Error(e) => {
             tracing::error!(error = ?e, ?flow_id, "failed to fetch Kratos registration flow");

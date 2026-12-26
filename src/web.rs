@@ -223,7 +223,11 @@ pub(crate) async fn detached(req: Request, next: Next) -> Response {
     let (parts, body) = req.into_parts();
     // Read before the spawn, so the request timeout still ends a stalled upload.
     let Ok(body) = axum::body::to_bytes(body, DETACHED_BODY_LIMIT_BYTES).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "The request body is larger than 2 MiB.",
+        )
+            .into_response();
     };
     let req = Request::from_parts(parts, Body::from(body));
     run_detached(next.run(req).in_current_span()).await
@@ -372,6 +376,8 @@ mod tests {
         let req = Request::post("/").body(Body::from(body)).unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let text = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(text, "The request body is larger than 2 MiB.");
     }
 
     #[tokio::test]
@@ -411,7 +417,9 @@ mod tests {
     fn the_gets_that_write_are_detached() {
         let native = include_str!("identity_native/routes.rs");
         let settings = include_str!("settings/mod.rs");
+        let oauth = include_str!("oauth/mod.rs");
         for (file, handler) in [
+            (oauth, "consent::oauth_consent"),
             (native, "callback"),
             (native, "provider_link"),
             (

@@ -15,7 +15,7 @@ use super::verification::{INVALID_CODE, address_problem};
 use super::{
     Checked, Context, Dispatch, FINISHED, FlowRecord, LinkHint, PendingTraits, SAVE_ATTEMPTS,
     SEAL_UPSTREAM, Saved, Submission, SubmitOutcome, Submitted, kind_from_segment, new_flow,
-    page_url,
+    page_url, restart_url,
 };
 use crate::audit::{AuditEvent, action, target_kind};
 use crate::backend::IdentityBackend;
@@ -630,6 +630,10 @@ impl NativeBackend {
         let (mut flow, session) = match self.check(kind, &payload.f, &cookie, false).await? {
             Checked::Ok(found) => *found,
             Checked::Missing | Checked::Expired => return Ok(Some(Dispatch::Expired)),
+            Checked::TimedOut { restart, return_to } => {
+                let to = restart_url(restart, return_to.as_deref());
+                return Ok(Some(Dispatch::SignIn(to)));
+            }
             Checked::Foreign => return Ok(Some(Dispatch::Forged)),
             Checked::NoSession => {
                 return Ok(Some(Dispatch::SignIn(format!(

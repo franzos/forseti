@@ -190,6 +190,10 @@ Fine — it's a navigation, not an XHR. Token/userinfo CORS is per-client via `a
 
 **Throttle password logins at the proxy.** The login form posts straight to Kratos, so none of Forseti's limiters see it, and Kratos has no brute-force protection of its own. Cap `POST /kratos/self-service/login` per client IP at the proxy, as the Shape (1) sketch does. The same sketch answers `/kratos/admin/*` with a 404: Kratos's public port redirects admin paths to its internal admin URL, which leaks that hostname.
 
+**Cap request bodies in front of Kratos and Hydra.** Neither limits what a caller makes it allocate: Kratos v26.2.0 compares a submitted password with the email before it checks the length, which takes about 8 bytes times the length of one times the length of the other, and Hydra parses a client assertion of up to 10 MB. The sketches allow 24 KB on Kratos and 64 KB on Hydra, which leaves room for passkeys and client assertions with post-quantum signatures. haproxy sees the size of a body without `Content-Length` only as far as it has buffered it, so on Kratos, which only browsers send bodies to, any method but `GET` and `OPTIONS` without the header gets a 411, and Hydra takes them up to 10 KB with at most 3 KB of headers, because an HTTP/2 client may leave the header out. Without the 431 rule large headers fill the buffer and hide the size of the body. Give both containers a memory limit as well, for example `mem_limit: 1g` with `GOMEMLIMIT=920MiB`.
+
+**Refuse credentials on port 80.** The plain-http frontend in the sketches redirects `GET` and `HEAD` and answers everything else, and any request with an `Authorization` header, with a 403 (RFC 10095 section 2.4). A redirect would hide a client that sends its secret in clear. If you renew certificates by ACME http-01, send `/.well-known/acme-challenge/` to your ACME client before these rules.
+
 **Offer the hybrid post-quantum key exchange.** Add `ssl-default-bind-curves X25519MLKEM768:X25519:P-256` to the `global` section so browsers that support X25519MLKEM768 get it and the rest fall back to X25519 or P-256. It needs HAProxy built against OpenSSL 3.5 or later, or AWS-LC.
 
 **Send `Strict-Transport-Security` from the proxy.** Forseti never sets it, so the TLS frontend has to add it to every response.
@@ -197,9 +201,15 @@ Fine — it's a navigation, not an XHR. Token/userinfo CORS is per-client via `a
 ### Shape (1) — path-prefixed
 
 ```haproxy
+frontend fe_plain
+    bind *:80
+    # A credential sent in clear is already leaked; refuse it, don't redirect it.
+    http-request return status 403 unless METH_GET
+    http-request return status 403 if { req.hdr(authorization) -m found }
+    http-request redirect scheme https code 301
+
 frontend fe_accounts
     bind *:443 ssl crt /etc/haproxy/certs/accounts.example.com.pem alpn h2,http/1.1
-    http-request redirect scheme https code 301 unless { ssl_fc }
 
     # Drop anything the client may have sent — only our values are trusted.
     http-request del-header X-Forwarded-For
@@ -224,19 +234,32 @@ frontend fe_accounts
     acl is_kratos path_beg /kratos/
 
     # Kratos's public port redirects /admin/* to its internal admin URL.
-    http-request deny deny_status 404 if { path_beg /kratos/admin }
+    # Kratos decodes the path before it routes, so these two match it decoded.
+    http-request deny deny_status 404 if { path,url_dec -m beg /kratos/admin }
 
     # Kratos doesn't throttle password attempts; 10 submissions per IP per minute.
-    acl is_login_submit path_beg /kratos/self-service/login
+    acl is_login_submit path,url_dec -m beg /kratos/self-service/login
     http-request track-sc1 src table st_login if is_login_submit METH_POST
     http-request deny deny_status 429 if is_login_submit METH_POST { sc1_http_req_rate(st_login) gt 10 }
+
+    # Body caps, see "Cap request bodies" above. The order matters.
+    acl has_length req.hdr(content-length) -m found
+    http-request return status 411 if is_kratos !METH_GET !METH_OPTIONS !has_length
+    http-request deny deny_status 413 if is_kratos { req.body_size gt 24576 }
+    http-request deny deny_status 431 if is_hydra !METH_GET !has_length { req.hdrs,length gt 3072 }
+    http-request wait-for-body time 5s at-least 10241 if is_hydra !METH_GET !has_length
+    http-request deny deny_status 413 if is_hydra !has_length { req.body_size gt 10240 }
+    http-request deny deny_status 413 if is_hydra { req.body_size gt 65536 }
+
+    # Pick the backend first: is_hydra and is_kratos no longer match once the prefix is gone.
+    http-request set-var(txn.be) str(be_hydra)  if is_hydra
+    http-request set-var(txn.be) str(be_kratos) if is_kratos
 
     # Strip the prefix BEFORE upstream sees it. Hydra/Kratos serve at root.
     http-request replace-path ^/hydra/?(.*)  /\1 if is_hydra
     http-request replace-path ^/kratos/?(.*) /\1 if is_kratos
 
-    use_backend be_hydra  if is_hydra
-    use_backend be_kratos if is_kratos
+    use_backend %[var(txn.be)] if { var(txn.be) -m found }
     # Everything else — including /oauth2/authorize (CIMD shim) and the
     # path-insertion well-knowns /.well-known/oauth-authorization-server/hydra
     # + /.well-known/openid-configuration/hydra — must land on Forseti.
@@ -263,9 +286,15 @@ backend be_kratos
 ### Shape (2) — subdomain ACLs
 
 ```haproxy
+frontend fe_plain
+    bind *:80
+    # A credential sent in clear is already leaked; refuse it, don't redirect it.
+    http-request return status 403 unless METH_GET
+    http-request return status 403 if { req.hdr(authorization) -m found }
+    http-request redirect scheme https code 301
+
 frontend fe_accounts
     bind *:443 ssl crt /etc/haproxy/certs/accounts.example.com-wildcard.pem alpn h2,http/1.1
-    http-request redirect scheme https code 301 unless { ssl_fc }
 
     # Drop anything the client may have sent — only our values are trusted.
     http-request del-header X-Forwarded-For
@@ -280,6 +309,15 @@ frontend fe_accounts
     acl host_hydra  req.hdr(host) -i hydra.accounts.example.com
     acl host_kratos req.hdr(host) -i kratos.accounts.example.com
     acl host_forseti req.hdr(host) -i accounts.example.com
+
+    # Body caps, see "Cap request bodies" above. The order matters.
+    acl has_length req.hdr(content-length) -m found
+    http-request return status 411 if host_kratos !METH_GET !METH_OPTIONS !has_length
+    http-request deny deny_status 413 if host_kratos { req.body_size gt 24576 }
+    http-request deny deny_status 431 if host_hydra !METH_GET !has_length { req.hdrs,length gt 3072 }
+    http-request wait-for-body time 5s at-least 10241 if host_hydra !METH_GET !has_length
+    http-request deny deny_status 413 if host_hydra !has_length { req.body_size gt 10240 }
+    http-request deny deny_status 413 if host_hydra { req.body_size gt 65536 }
 
     use_backend be_hydra  if host_hydra
     use_backend be_kratos if host_kratos
@@ -320,6 +358,12 @@ frontend fe_hydra
     http-request set-header X-Forwarded-Proto https
     http-request set-header X-Forwarded-Host  %[req.hdr(host)]:8443
     http-request set-header X-Real-IP         %[src]
+    # Body caps, see "Cap request bodies" above. The order matters.
+    acl has_length req.hdr(content-length) -m found
+    http-request deny deny_status 431 if !METH_GET !has_length { req.hdrs,length gt 3072 }
+    http-request wait-for-body time 5s at-least 10241 if !METH_GET !has_length
+    http-request deny deny_status 413 if !has_length { req.body_size gt 10240 }
+    http-request deny deny_status 413 if { req.body_size gt 65536 }
     default_backend be_hydra
 
 frontend fe_kratos
@@ -330,6 +374,10 @@ frontend fe_kratos
     http-request set-header X-Forwarded-Proto https
     http-request set-header X-Forwarded-Host  %[req.hdr(host)]:9443
     http-request set-header X-Real-IP         %[src]
+    # Body caps, see "Cap request bodies" above. The order matters.
+    acl has_length req.hdr(content-length) -m found
+    http-request return status 411 if !METH_GET !METH_OPTIONS !has_length
+    http-request deny deny_status 413 if { req.body_size gt 24576 }
     default_backend be_kratos
 
 # DO NOT add backends for Hydra :4445 or Kratos :4434 here.
@@ -361,7 +409,7 @@ Bind it to loopback when Kratos and Forseti share a host, or to a private interf
 
 On the native identity build (see [Native identity backend](./operator-guide-native.md)) there is no Kratos to route. What changes in the sketches above:
 
-- **`/self-service/*` is Forseti's.** Flow starts (`/self-service/{kind}/browser`), form submits, the verification mail link, logout and the upstream provider callback (`/self-service/methods/oidc/callback/<id>`, the redirect URI registered at each provider) are served by Forseti at the root of its host. There is no Kratos public URL to expose: drop the `/kratos/*` ACL, rewrite and backend in Shape (1), and the Kratos subdomain in Shape (2). Do not rewrite or strip `/self-service/` in front of Forseti.
+- **`/self-service/*` is Forseti's.** Flow starts (`/self-service/{kind}/browser`), form submits, the verification mail link, logout and the upstream provider callback (`/self-service/methods/oidc/callback/<id>`, the redirect URI registered at each provider) are served by Forseti at the root of its host. There is no Kratos public URL to expose: drop the `/kratos/*` ACL, the rules that use it, the rewrite and the backend in Shape (1), and the Kratos subdomain in Shape (2). Do not rewrite or strip `/self-service/` in front of Forseti.
 - **The provider callback is a cross-site GET.** It arrives from the provider's site carrying `code` and `state` in the query and Forseti's `forseti_upstream_state` cookie (path `/self-service/methods/oidc/callback`, `SameSite=Lax`). Pass the query string and the cookie through unchanged.
 - **The session cookie is Forseti's.** It is `forseti_session`, or `__Host-forseti_session` when `[self].url` is https. The `__Host-` prefix means `Secure`, `Path=/` and no `Domain`, so the cookie is host-only on Forseti's hostname and is never shared with another subdomain. Whether cookies are `Secure` follows the scheme of `[self].url`, not `X-Forwarded-Proto`.
 - **Login throttling is built in.** Forseti limits `POST /self-service/login` per client IP itself (`[identity].login_ip_rate_per_minute` and `login_ip_rate_per_hour`) and password attempts per email address. A proxy-level throttle is optional; the per-IP buckets need `[proxy].trust_forwarded_for` and `trusted_hops` set to tell clients apart behind the proxy.
@@ -374,7 +422,7 @@ On the native identity build (see [Native identity backend](./operator-guide-nat
 
 On the built-in OAuth build (see [Built-in OAuth server](./operator-guide-native-oauth.md)) there is no Hydra to route. What changes in the sketches above:
 
-- **The OAuth endpoints are Forseti's.** `/oauth2/authorize`, `/oauth2/auth`, `/oauth2/auth/resume/{flow_id}`, `/oauth2/token`, `/oauth2/device/auth`, `/oauth2/revoke`, `/oauth2/sessions/logout`, `/userinfo`, `/.well-known/openid-configuration`, `/.well-known/oauth-authorization-server` and `/.well-known/jwks.json` are served by Forseti at the root of its host, and the issuer is `[self].url`. Drop the `/hydra/*` ACL, rewrite and backend in Shape (1), and the Hydra subdomain in Shape (2). Do not strip or rewrite `/oauth2/` in front of Forseti.
+- **The OAuth endpoints are Forseti's.** `/oauth2/authorize`, `/oauth2/auth`, `/oauth2/auth/resume/{flow_id}`, `/oauth2/token`, `/oauth2/device/auth`, `/oauth2/revoke`, `/oauth2/sessions/logout`, `/userinfo`, `/.well-known/openid-configuration`, `/.well-known/oauth-authorization-server` and `/.well-known/jwks.json` are served by Forseti at the root of its host, and the issuer is `[self].url`. Drop the `/hydra/*` ACL, the rules that use it, the rewrite and the backend in Shape (1), and the Hydra subdomain in Shape (2). Do not strip or rewrite `/oauth2/` in front of Forseti.
 - **Introspection stays internal.** `POST /oauth2/introspect` is served on the internal listener only. Don't route any public path to it; resource servers that introspect need their own route into the internal network.
 - **Cookies on `/oauth2`.** `forseti_op` (the remembered sign-in; `__Host-forseti_op` with `Path=/` when `[self].url` is https, `forseti_op` with `Path=/oauth2` on http) and `forseti_flow` (binds one pending request to the browser that started it, one cookie per request with `Path=/oauth2/auth/resume/{flow_id}`, 30 minutes) are host-only, `HttpOnly`, `SameSite=Lax`, `Secure` when `[self].url` is https. `forseti_flow` is only accepted together with `forseti_browser`, or `__Host-forseti_browser` when `[self].url` is https (`Path=/`, 30 days), which the authorization endpoint sets. Pass all three through unchanged, and keep the resume path as the browser sees it: a cookie path that doesn't match the request path is never sent.
 - **Rate limits are built in** for the authorization, logout, token, device authorization, revocation, userinfo and JWKS endpoints, per client IP; they need `[proxy].trust_forwarded_for` and `trusted_hops` set to tell clients apart behind the proxy. Introspection's limit keys on `[internal].trust_forwarded_for`.

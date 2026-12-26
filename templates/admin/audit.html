@@ -12,13 +12,15 @@
         action="/admin/audit"
         class="mb-stack-md flex flex-wrap items-end gap-stack-sm">{% if let Some(org) = chrome.admin_org %}
     <input type="hidden" name="org" value="{{ org }}">{% endif %}
-    <label class="flex flex-col gap-1">
-      <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-audit-filter-email") }}</span>
-      <input type="text"
-             name="email"
-             value="{{ filter_email }}"
-             class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">
-    </label>
+    {% if chrome.admin_org.is_none() %}
+      <label class="flex flex-col gap-1">
+        <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-audit-filter-email") }}</span>
+        <input type="text"
+               name="email"
+               value="{{ filter_email }}"
+               class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">
+      </label>
+    {% endif %}
     <label class="flex flex-col gap-1">
       <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-audit-filter-action") }}</span>
       <input type="text"
@@ -113,7 +115,7 @@
               <td class="px-4 py-3 font-body-sm text-body-sm text-on-surface-variant whitespace-nowrap"
                   title="{{ r.when }}">{{ r.when_pretty }}</td>
               <td class="px-4 py-3 font-body-md text-body-md">
-                {% if !r.actor_id.is_empty() %}
+                {% if chrome.admin_org.is_none() && !r.actor_id.is_empty() %}
                   <a href="/admin/identities/{{ r.actor_id }}"
                      class="text-primary font-bold hover:underline inline-block max-w-[16rem] truncate align-bottom"
                      title="{{ r.actor_email }}"><bdi>{{ r.actor_email }}</bdi></a>

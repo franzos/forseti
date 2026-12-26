@@ -456,7 +456,7 @@ pub(super) enum Dispatch {
     Expired,
     /// Binding or CSRF mismatch.
     Forged,
-    /// Go to this URL: a sign-in the submit needs first, or an error page.
+    /// Go to this URL: a sign-in the submit needs first, a fresh flow, or an error page.
     SignIn(String),
     /// Over a rate limit: the plain `429`, with these `Retry-After` seconds.
     TooManyRequests(Option<u64>),
@@ -490,6 +490,15 @@ pub(super) fn sign_in_for(kind: FlowKind, id: &str) -> String {
     }
 }
 
+/// Where a flow of `kind` that timed out starts over.
+fn restart_url(kind: FlowKind, return_to: Option<&str>) -> String {
+    let init = FlowInit {
+        return_to,
+        ..FlowInit::default()
+    };
+    browser_init_url("", kind, init)
+}
+
 /// Where a signed-in browser goes instead of a login, registration or recovery flow.
 fn signed_in_home(return_to: Option<&str>) -> String {
     return_to.unwrap_or("/").to_string()
@@ -519,6 +528,11 @@ enum Checked {
     Ok(Box<(FlowRecord, Option<SessionRow>)>),
     Missing,
     Expired,
+    /// This browser's own flow, unfinished when its lifespan ended; `restart` is the kind to start.
+    TimedOut {
+        restart: FlowKind,
+        return_to: Option<String>,
+    },
     /// Another browser's flow, or a settings flow of another session.
     Foreign,
     /// A settings flow and no live session.
@@ -530,7 +544,10 @@ enum Checked {
 /// What `get_flow` reports.
 pub(super) enum Found {
     Ready(Box<FlowRecord>),
-    Gone,
+    /// `return_to` only for [`Checked::TimedOut`].
+    Gone {
+        return_to: Option<String>,
+    },
     Aal2Required,
 }
 
@@ -1003,14 +1020,19 @@ impl NativeBackend {
     }
 
     /// Where a submit on `rec` goes when the browser holding `cookie` is already signed in:
-    /// `None` unless `rec` is a login or registration flow that belongs to no session.
+    /// `None` unless `rec` is a login or registration flow that belongs to no session, or the
+    /// verification flow of a provider sign-up.
     pub(super) async fn signed_in_detour(
         &self,
         rec: &FlowRecord,
         cookie: &str,
     ) -> Result<Option<String>> {
-        let sign_in = matches!(rec.kind(), Some(FlowKind::Login | FlowKind::Registration));
-        if !sign_in || rec.row.session_id.is_some() {
+        let issues_session = match rec.kind() {
+            Some(FlowKind::Login | FlowKind::Registration) => rec.row.session_id.is_none(),
+            Some(FlowKind::Verification) => rec.ctx.upstream.is_some(),
+            _ => false,
+        };
+        if !issues_session {
             return Ok(None);
         }
         Ok(self
@@ -1029,7 +1051,22 @@ impl NativeBackend {
             return Ok(Checked::Missing);
         }
         if rec.is_expired() {
-            return Ok(Checked::Expired);
+            let restarts = rec.row.state != FINISHED
+                && !rec.ctx.admin_code
+                && self.binding_matches(&rec, cookie);
+            if !restarts {
+                return Ok(Checked::Expired);
+            }
+            // A provider sign-up has no identity yet, so a new verification flow would mail nothing.
+            let restart = if rec.ctx.upstream.is_some() {
+                FlowKind::Registration
+            } else {
+                kind
+            };
+            return Ok(Checked::TimedOut {
+                restart,
+                return_to: rec.row.return_to,
+            });
         }
         match kind {
             FlowKind::Settings => {
@@ -1159,8 +1196,9 @@ impl NativeBackend {
         Ok(match self.check(kind, id, cookie, false).await? {
             Checked::Ok(found) => Found::Ready(Box::new(found.0)),
             Checked::Aal2Required => Found::Aal2Required,
+            Checked::TimedOut { return_to, .. } => Found::Gone { return_to },
             Checked::Missing | Checked::Expired | Checked::Foreign | Checked::NoSession => {
-                Found::Gone
+                Found::Gone { return_to: None }
             }
         })
     }
@@ -1508,6 +1546,9 @@ impl NativeBackend {
         let (flow, session) = match self.check(kind, id, cookie, csrf_valid).await? {
             Checked::Ok(found) => *found,
             Checked::Missing | Checked::Expired => return Ok(Dispatch::Expired),
+            Checked::TimedOut { restart, return_to } => {
+                return Ok(Dispatch::SignIn(restart_url(restart, return_to.as_deref())));
+            }
             Checked::Foreign => return Ok(Dispatch::Forged),
             Checked::NoSession => return Ok(Dispatch::SignIn(sign_in_for(kind, id))),
             Checked::Aal2Required => return Ok(Dispatch::SignIn(step_up_for(kind, id))),

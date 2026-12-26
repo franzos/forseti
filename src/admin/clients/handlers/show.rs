@@ -28,7 +28,7 @@ use crate::admin::clients::projection::{
     ClientRow, project_row, read_client_type, read_require_pkce,
 };
 use crate::admin::clients::scope::{
-    RequireClientInScope, constrain_org_scoped_client, drop_operator_mark,
+    RequireClientInScope, client_org, constrain_org_scoped_client, drop_operator_mark,
 };
 
 /// Provider-wide OIDC endpoints shown on the "Connection details" card.
@@ -490,6 +490,7 @@ pub async fn update(
                 &state.db,
                 ctx.audit_event(action::ADMIN_CLIENT_UPDATED, &actx)
                     .target(target_kind::OAUTH_CLIENT, id.clone())
+                    .org(client_org(&state, &id).await)
                     .metadata(audit_metadata!("client_type" => client_type)),
             )
             .await;

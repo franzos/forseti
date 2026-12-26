@@ -221,6 +221,6 @@ Each row uploads its report as `playwright-report-ory` or
   `/invite/accept?token=...` GET handler renders three different
   templates depending on (no session) vs. (signed-in matching) vs.
   (signed-in mismatch). Tests that "carry the admin's cookies" will
-  hit the mismatch branch and see a `/logout?return_to=...` CTA, NOT
+  hit the mismatch branch and see a `POST /accounts/switch` form, NOT
   the "Register as ..." CTA — always open the invitee flow in a
   fresh `browser.newContext()`.

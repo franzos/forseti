@@ -15,8 +15,10 @@ use webauthn_rs::prelude::{
 use super::NativeBackend;
 use super::flows::{Context, FlowRecord, SAVE_ATTEMPTS, Saved};
 
-/// How long an issued challenge stays usable; matches the options' `timeout`.
-pub(super) const CEREMONY_LIFETIME: Duration = Duration::from_secs(300);
+/// A render replaces a challenge this old; matches the options' `timeout`.
+const REMINT_AFTER: Duration = Duration::from_secs(300);
+/// How long a submit may use a challenge: one shown just before its re-mint keeps a full `timeout`.
+const ACCEPT_FOR: Duration = Duration::from_secs(600);
 
 /// Stored name of every passkey; neither sign-up nor settings asks for one.
 pub(super) const PASSKEY_NAME: &str = "Passkey";
@@ -60,9 +62,9 @@ struct Held {
     ceremony: Ceremony,
 }
 
-/// Minted less than [`CEREMONY_LIFETIME`] before `now`; a mint time ahead of `now` is not.
-fn is_fresh(minted_at: i64, now: i64) -> bool {
-    let lifetime = i64::try_from(CEREMONY_LIFETIME.as_secs()).unwrap_or(i64::MAX);
+/// Minted less than `lifetime` before `now`; a mint time ahead of `now` is not.
+fn is_fresh(minted_at: i64, now: i64, lifetime: Duration) -> bool {
+    let lifetime = i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX);
     (0..lifetime).contains(&now.saturating_sub(minted_at))
 }
 
@@ -92,7 +94,10 @@ impl NativeBackend {
             let mut options = Vec::with_capacity(slots.len());
             let mut minted = false;
             for &slot in slots {
-                if let Some(held) = self.held(rec, slot).filter(|h| is_fresh(h.minted_at, now)) {
+                if let Some(held) = self
+                    .held(rec, slot)
+                    .filter(|h| is_fresh(h.minted_at, now, REMINT_AFTER))
+                {
                     options.push(held.options);
                     continue;
                 }
@@ -120,7 +125,7 @@ impl NativeBackend {
         ))
     }
 
-    /// Remove the slot's ceremony from the flow and return it if it was fresh. The flow is saved
+    /// Remove the slot's ceremony from the flow and return it if it is within [`ACCEPT_FOR`]. The flow is saved
     /// as it is, so the ceremony is gone from the store before the caller verifies anything;
     /// `None` when another request saved the flow first, and `rec` is then reloaded.
     pub(super) async fn take(&self, rec: &mut FlowRecord, slot: Slot) -> Result<Option<Ceremony>> {
@@ -135,7 +140,8 @@ impl NativeBackend {
                 .ok_or_else(|| anyhow!("flow {} disappeared", rec.row.id))?;
             return Ok(None);
         }
-        Ok(is_fresh(held.minted_at, chrono::Utc::now().timestamp()).then_some(held.ceremony))
+        let now = chrono::Utc::now().timestamp();
+        Ok(is_fresh(held.minted_at, now, ACCEPT_FOR).then_some(held.ceremony))
     }
 }
 
@@ -435,7 +441,7 @@ mod tests {
         assert_eq!(value["publicKey"]["rp"]["name"], "Test");
         assert_eq!(
             value["publicKey"]["timeout"].as_u64(),
-            u64::try_from(CEREMONY_LIFETIME.as_millis()).ok()
+            u64::try_from((ACCEPT_FOR - REMINT_AFTER).as_millis()).ok()
         );
     }
 
@@ -606,7 +612,7 @@ mod tests {
         use super::super::super::store::keys::KeyRow;
         use super::super::super::test_authenticator::Authenticator;
         use super::super::super::test_support::{
-            Browser, DEVICE, identity_with_password, start, submit,
+            Browser, DEVICE, identity_with_password, session_cookie, start, submit,
         };
         use super::super::*;
         use super::{ORIGIN, RP_ID, register_passkey, rp};
@@ -815,7 +821,7 @@ mod tests {
             let browser = Browser::new();
             let id = login_flow(&backend, &browser).await;
             render(&backend, &browser, FlowKind::Login, &id).await;
-            age(&backend, &id, Slot::Passkey, 300).await;
+            age(&backend, &id, Slot::Passkey, 600).await;
             let mut rec = load(&backend, &id).await;
             assert!(
                 backend
@@ -825,6 +831,45 @@ mod tests {
                     .is_none()
             );
             assert_eq!(load(&backend, &id).await.ctx.passkey_ceremony, None);
+        }
+
+        #[tokio::test]
+        async fn a_passkey_signs_in_six_minutes_after_the_render_and_not_after_ten() {
+            let backend = setup().await;
+            let identity = identity_with_password(&backend.db, "slow@example.com", true).await;
+            let mut authenticator = Authenticator::passkey();
+            let (_, passkey) = register_passkey(&rp(), &mut authenticator);
+            authenticator.user_handle =
+                Some(Uuid::parse_str(&identity).unwrap().as_bytes().to_vec());
+            insert_key(
+                &backend,
+                &identity,
+                "passkey",
+                passkey.cred_id(),
+                serde_json::to_string(&passkey).unwrap(),
+            )
+            .await;
+            for (minutes, signs_in) in [(6, true), (10, false)] {
+                let browser = Browser::new();
+                let id = login_flow(&backend, &browser).await;
+                let flow = render(&backend, &browser, FlowKind::Login, &id).await;
+                let shown = options(&flow, "passkey_challenge");
+                let response = authenticator.assert(RP_ID, ORIGIN, &shown).to_string();
+                age(&backend, &id, Slot::Passkey, minutes * 60).await;
+                let done = submit(
+                    &backend,
+                    &browser,
+                    FlowKind::Login,
+                    &id,
+                    &[("passkey_login", &response)],
+                )
+                .await;
+                assert_eq!(
+                    session_cookie(&done).is_some(),
+                    signs_in,
+                    "{minutes} minutes"
+                );
+            }
         }
 
         #[tokio::test]

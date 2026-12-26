@@ -217,6 +217,7 @@ pub fn active_org(
 pub async fn org_role(db: &crate::db::DbPool, identity_id: &str, org_id: &str) -> Option<Role> {
     find_member(db, identity_id, org_id)
         .await
+        .inspect_err(|e| tracing::warn!(error = ?e, org_id, "org membership lookup failed"))
         .ok()
         .flatten()
         .and_then(|m| parse_role(&m.role))

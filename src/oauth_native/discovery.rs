@@ -12,13 +12,8 @@ use super::logout::LOGOUT_PATH;
 /// Scopes the token endpoint understands on its own, ahead of the ones the ID token builder adds.
 const BASE_SCOPES: [&str; 3] = ["offline_access", "offline", "openid"];
 
-/// Revocation authenticates clients as the token endpoint does.
-const CLIENT_AUTH_METHODS: [&str; 4] = [
-    "none",
-    "client_secret_basic",
-    "client_secret_post",
-    "private_key_jwt",
-];
+/// Without `private_key_jwt`: a CIMD client that picks it is refused, being registered as `none`.
+const CLIENT_AUTH_METHODS: [&str; 3] = ["none", "client_secret_basic", "client_secret_post"];
 
 /// The document for `issuer` (no trailing slash). Lists only what this build serves.
 pub(crate) fn document(
@@ -60,7 +55,7 @@ pub(crate) fn document(
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": Alg::ALL.map(Alg::name),
         "token_endpoint_auth_methods_supported": CLIENT_AUTH_METHODS,
-        // RFC 8414 section 2: required once private_key_jwt is listed.
+        // openid-client v5 throws for a pre-registered `private_key_jwt` client without this list.
         "token_endpoint_auth_signing_alg_values_supported": Alg::ALL.map(Alg::name),
         "revocation_endpoint_auth_methods_supported": CLIENT_AUTH_METHODS,
         "revocation_endpoint_auth_signing_alg_values_supported": Alg::ALL.map(Alg::name),
@@ -129,11 +124,11 @@ mod tests {
                 "subject_types_supported": ["public"],
                 "id_token_signing_alg_values_supported": ["RS256", "ES256"],
                 "token_endpoint_auth_methods_supported": [
-                    "none", "client_secret_basic", "client_secret_post", "private_key_jwt"
+                    "none", "client_secret_basic", "client_secret_post"
                 ],
                 "token_endpoint_auth_signing_alg_values_supported": ["RS256", "ES256"],
                 "revocation_endpoint_auth_methods_supported": [
-                    "none", "client_secret_basic", "client_secret_post", "private_key_jwt"
+                    "none", "client_secret_basic", "client_secret_post"
                 ],
                 "revocation_endpoint_auth_signing_alg_values_supported": ["RS256", "ES256"],
                 "code_challenge_methods_supported": ["S256"],

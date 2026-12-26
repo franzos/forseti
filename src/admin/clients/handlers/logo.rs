@@ -14,7 +14,7 @@ use crate::orgs::AdminScope;
 use crate::state::AppState;
 use crate::theming::image::{MAX_LOGO_BYTES, validate_logo};
 
-use crate::admin::clients::scope::{RequireClientInScope, drop_operator_mark};
+use crate::admin::clients::scope::{RequireClientInScope, client_org, drop_operator_mark};
 
 /// Parsed multipart body. `_csrf` rides in the body because a multipart
 /// POST can't use the form extractor's CSRF wrapper.
@@ -24,9 +24,7 @@ struct LogoForm {
     bytes: Option<Vec<u8>>,
 }
 
-/// Drains the multipart body, aborting the file field the moment it crosses
-/// [`MAX_LOGO_BYTES`] so an oversized upload is never fully buffered — the
-/// router's body limit is the outer guard, this is the inner one.
+/// Reads the multipart body, which `web::detached_writes` has buffered, up to [`MAX_LOGO_BYTES`] of file.
 async fn read_form(multipart: &mut Multipart) -> Result<LogoForm, &'static str> {
     let mut form = LogoForm {
         csrf_token: String::new(),
@@ -118,6 +116,7 @@ pub async fn logo_upload(
         &state.db,
         ctx.audit_event(action::ADMIN_CLIENT_LOGO_UPLOADED, &actx)
             .target(target_kind::OAUTH_CLIENT, id.clone())
+            .org(client_org(&state, &id).await)
             .metadata(audit_metadata!("content_type" => content_type)),
     )
     .await;
@@ -149,7 +148,8 @@ async fn remove_logo(
     let _ = audit::log(
         &state.db,
         ctx.audit_event(action::ADMIN_CLIENT_LOGO_REMOVED, actx)
-            .target(target_kind::OAUTH_CLIENT, id.to_string()),
+            .target(target_kind::OAUTH_CLIENT, id.to_string())
+            .org(client_org(state, id).await),
     )
     .await;
 

@@ -68,7 +68,9 @@ Browsers need only these paths of Jackson, so publish them at `jackson_url` and 
 
 - `/api/oauth/authorize`: where `/sso/{org-slug}` sends the browser.
 - `/api/oauth/saml`: the ACS URL the IdP posts the assertion to.
-- `/error` and `/_next/`: the page Jackson shows when it refuses a sign-in. Without them the user gets your proxy's error page instead.
+- `/error` and `/_next/static/`: the page Jackson shows when it refuses a sign-in. Without them the user gets your proxy's error page instead.
+
+Don't widen that to `/_next/`: `/_next/image` fetches and converts any image URL a caller names, and the Next.js in Jackson 26.2.0 has a remote code execution flaw there ([GHSA-2xp9-vwfh-vxw4](https://github.com/advisories/GHSA-2xp9-vwfh-vxw4)). Have the proxy resolve or refuse `..` in the decoded path before it matches these prefixes (in haproxy `http-request deny if { path,url_dec -m sub .. }`), or `/_next/static/../image` gets through.
 
 Keep the rest on a private network, above all the admin UI (`/admin`, `/api/admin`, `/api/auth`) and the management API (`/api/v1`). Set `jackson_internal_url` to Jackson's address there: Forseti calls `/api/oauth/token`, `/api/oauth/userinfo` and `/api/v1/connections` itself, and uses `jackson_url` for them when the key is unset. Forseti manages the connections through the API, so the admin UI isn't needed for day-to-day work.
 

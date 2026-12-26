@@ -1529,6 +1529,15 @@ mod tests {
 
     /// `GET /oauth/consent` for `challenge`, signed in as `alice`: the status and the body.
     async fn consent_page(state: &AppState, challenge: &str) -> (StatusCode, String) {
+        let resp = consent_response(state, challenge).await;
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    async fn consent_response(state: &AppState, challenge: &str) -> axum::response::Response {
         use crate::backend::identity::{Identity, Session, WhoamiOutcome};
         let app = axum::Router::new()
             .route(
@@ -1552,12 +1561,7 @@ mod tests {
             .insert(crate::orgs::middleware::CachedWhoami(std::sync::Arc::new(
                 WhoamiOutcome::Ok(Box::new(session)),
             )));
-        let resp = app.oneshot(req).await.unwrap();
-        let status = resp.status();
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        (status, String::from_utf8(body.to_vec()).unwrap())
+        app.oneshot(req).await.unwrap()
     }
 
     /// `(skipped, granted_claims, userinfo_claims)` of the grants of `alice`, oldest first.
@@ -1801,6 +1805,145 @@ mod tests {
         assert!(is_consent_page(&body), "{body}");
         assert!(body.contains(r#"id="claim-scope-email""#), "{body}");
         assert_eq!(claim_grants(&state).await.len(), 2);
+    }
+
+    const RESOURCE: &str = "https://api.example/orders";
+
+    /// `alice` remembers a consent to the operator's client `app` while [`RESOURCE`] is disabled.
+    /// The registry row's id and the query parameter that asks for it.
+    async fn remembered_without_the_resource() -> (axum::Router, AppState, Browser, i64, String) {
+        let (app, state) = flow_app().await;
+        crate::oauth_client_metadata::backfill_legacy_admin(&state.db, "app")
+            .await
+            .unwrap();
+        let row = crate::oauth_native::test_support::enroll(&state.db, RESOURCE).await;
+        crate::resource_registry::set_enabled(&state.db, row, false)
+            .await
+            .unwrap();
+        let extra = format!("&resource={}", crate::web::urlencode(RESOURCE));
+        let mut browser = Browser::default();
+        let challenge = authorize(&app, &mut browser, &extra).await;
+        let consent = to_consent(&app, &state, &mut browser, &challenge).await;
+        let (_, body) = consent_page(&state, &consent).await;
+        assert!(is_consent_page(&body), "{body}");
+        state
+            .oauth
+            .accept_consent_request(
+                &consent,
+                vec!["openid".to_string()],
+                vec![],
+                crate::backend::oauth::GrantPath::Interactive { remember: true },
+                serde_json::json!({}),
+                serde_json::Map::new(),
+                crate::oauth::claims_request::GrantedClaims::default(),
+            )
+            .await
+            .unwrap();
+        (app, state, browser, row, extra)
+    }
+
+    /// `(skipped, audience)` of the grants of `alice`, oldest first.
+    async fn audience_grants(state: &AppState) -> Vec<(i32, String)> {
+        use crate::schema::oauth_consent_grants as g;
+        use diesel::prelude::*;
+        let r: anyhow::Result<_> = async {
+            Ok(crate::db_interact!(state.db, |c| {
+                g::table
+                    .filter(g::subject.eq("alice"))
+                    .order(g::handled_at.asc())
+                    .select((g::skipped, g::audience))
+                    .load::<(i32, String)>(c)
+            })?)
+        }
+        .await;
+        r.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_disabled_resource_does_not_bring_a_remembered_consent_back() {
+        let (app, state, mut browser, _, extra) = remembered_without_the_resource().await;
+        for prompt in ["", "&prompt=none"] {
+            let query = format!("{extra}{prompt}");
+            let challenge = authorize(&app, &mut browser, &query).await;
+            let consent = to_consent(&app, &state, &mut browser, &challenge).await;
+            let (status, body) = consent_page(&state, &consent).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!is_consent_page(&body), "{prompt}: {body}");
+        }
+        let none = "[]".to_string();
+        assert_eq!(
+            audience_grants(&state).await,
+            [(0, none.clone()), (1, none.clone()), (1, none)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resource_enabled_again_after_the_login_step_shows_the_page() {
+        let (app, state, mut browser, row, extra) = remembered_without_the_resource().await;
+        let challenge = authorize(&app, &mut browser, &extra).await;
+        let consent = to_consent(&app, &state, &mut browser, &challenge).await;
+        crate::resource_registry::set_enabled(&state.db, row, true)
+            .await
+            .unwrap();
+        let resp = consent_response(&state, &consent).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let restart = location(&resp);
+        assert_eq!(param(&restart, "prompt").as_deref(), Some("consent"));
+
+        let resp = browser.get(&app, &local(&restart)).await;
+        let challenge = param(&location(&resp), "login_challenge").unwrap();
+        let consent = to_consent(&app, &state, &mut browser, &challenge).await;
+        let (_, body) = consent_page(&state, &consent).await;
+        assert!(
+            is_consent_page(&body) && body.contains("Orders API"),
+            "{body}"
+        );
+        assert_eq!(audience_grants(&state).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_audience_granted_under_skip_consent_is_not_the_users_approval() {
+        use crate::oauth_native::test_support::set_skip_consent;
+        use crate::resource_registry::set_enabled;
+        let (app, state, mut browser, row, extra) = remembered_without_the_resource().await;
+        set_skip_consent(&state.oauth, "app", true).await;
+        set_enabled(&state.db, row, true).await.unwrap();
+        let challenge = authorize(&app, &mut browser, &extra).await;
+        let consent = to_consent(&app, &state, &mut browser, &challenge).await;
+        consent_page(&state, &consent).await;
+        let grants = audience_grants(&state).await;
+        assert_eq!(grants[1..], [(0, format!("[\"{RESOURCE}\"]"))]);
+
+        set_skip_consent(&state.oauth, "app", false).await;
+        set_enabled(&state.db, row, false).await.unwrap();
+        let challenge = authorize(&app, &mut browser, &extra).await;
+        let consent = to_consent(&app, &state, &mut browser, &challenge).await;
+        set_enabled(&state.db, row, true).await.unwrap();
+        let resp = consent_response(&state, &consent).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            param(&location(&resp), "prompt").as_deref(),
+            Some("consent")
+        );
+        assert_eq!(audience_grants(&state).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_registry_shows_the_page() {
+        let (app, state, mut browser, _, extra) = remembered_without_the_resource().await;
+        let dropped: anyhow::Result<usize> = async {
+            use diesel::RunQueryDsl as _;
+            Ok(crate::db_interact!(state.db, |c| {
+                diesel::sql_query("DROP TABLE resource_registry").execute(c)
+            })?)
+        }
+        .await;
+        dropped.unwrap();
+        let challenge = authorize(&app, &mut browser, &extra).await;
+        let consent = to_consent(&app, &state, &mut browser, &challenge).await;
+        let (_, body) = consent_page(&state, &consent).await;
+        assert!(is_consent_page(&body), "{body}");
+        assert_eq!(audience_grants(&state).await.len(), 1);
     }
 
     #[tokio::test]

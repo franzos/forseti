@@ -469,7 +469,6 @@ pub(super) async fn members_hidden(
     if !is_owner && actor != &target_identity {
         return (StatusCode::FORBIDDEN, "owner role required").into_response();
     }
-    // A no-op UPDATE on a non-member would still write an audit row naming them.
     if orgs::org_role(&state.db, &target_identity, org_id)
         .await
         .is_none()
@@ -477,9 +476,13 @@ pub(super) async fn members_hidden(
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
     let hidden = form.hidden == "true";
-    if let Err(e) = orgs::set_member_hidden(&state.db, org_id, &target_identity, hidden).await {
-        tracing::error!(error = ?e, "set_member_hidden failed");
-    } else {
+    let changed = orgs::set_member_hidden(&state.db, org_id, &target_identity, hidden)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(error = ?e, "set_member_hidden failed");
+            false
+        });
+    if changed {
         let act = if hidden {
             action::ORG_MEMBER_DIRECTORY_HIDDEN
         } else {
@@ -558,6 +561,29 @@ mod members_page_tests {
     use crate::config::AppConfig;
     use crate::orgs::test_harness::{Actor, OrgHarness, insert_bulk_members};
     use crate::orgs::{self, Role};
+
+    #[tokio::test]
+    async fn hiding_yourself_again_writes_no_second_audit_row() {
+        let h = OrgHarness::new().await;
+        orgs::create_org(h.db(), "org-1", "acme", "Acme", None)
+            .await
+            .unwrap();
+        let member = Actor::new("ident-1", "u@acme.test");
+        orgs::db::add_member_race_safe(h.db(), &member.identity_id, "org-1", Role::Member)
+            .await
+            .unwrap();
+        let uri = "/settings/organizations/acme/members/ident-1/hidden";
+        for hidden in ["false", "true", "true", "true", "false", "false"] {
+            let resp = h.post_form(uri, &member, &[("hidden", hidden)]).await;
+            assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+        }
+        for act in [
+            action::ORG_MEMBER_DIRECTORY_HIDDEN,
+            action::ORG_MEMBER_DIRECTORY_UNHIDDEN,
+        ] {
+            assert_eq!(h.audit(act).await.len(), 1, "{act}");
+        }
+    }
 
     #[tokio::test]
     async fn members_page_two_lists_the_rest() {

@@ -51,12 +51,12 @@ For every way into an org that a person takes themselves: domain auto-join (it t
 Owners add people to a named org by inviting them:
 
 1. The owner opens the org's members page and invites an email address, choosing the role (owner or member) the invite grants. The owner's own address has to be verified; otherwise Forseti sends them to the verification page first and no invite is created.
-2. Forseti emails the invitee a link. Invites expire after a configurable window (7 days by default). Invites need outbound mail configured: when the email can't be sent, no invite is created and the owner sees "Invite email could not be sent".
-3. The invitee opens the link. If they're not signed in, they're walked through registration first; if they're signed in with the wrong email, they're told to sign out and retry. Otherwise they confirm and join. If they're already a member, an owner invite makes them an owner; a member invite never demotes an existing owner.
+2. Forseti emails the invitee a link. Invites expire after a configurable window (7 days by default). Invites need outbound mail configured: when the email can't be sent, no invite is created and the owner sees "Invite email could not be sent". Each org can send 100 invites an hour, and so can each person across all their orgs; the emails that prove a domain count towards the person's limit too. Your operator can change that number.
+3. The invitee opens the link. If they're not signed in, they're walked through registration first; if they're signed in with the wrong email, a button signs them out and brings them back to the invite once they've signed in with the right one. Then they confirm and join. If they're already a member, an owner invite makes them an owner; a member invite never demotes an existing owner.
 
 Only **verified** email addresses can accept an invite — the invitee must have confirmed their email with Forseti before they can join. A leaked or forwarded invite link can't be replayed once it's expired or already been accepted.
 
-Owners see pending invites, with the role each grants, on the members page and can revoke any of them before it's accepted. Removing a person from the org also cancels the pending invites they sent; making an owner a member cancels the pending owner invites they sent.
+Owners see pending invites, with the role each grants, on the members page and can revoke any of them before it's accepted. Removing a person from the org also cancels the pending invites they sent; making an owner a member cancels the pending owner invites they sent. Deleting a person's account cancels every pending invite they sent, in all orgs.
 
 ## Teams
 
@@ -110,6 +110,16 @@ An org owner gets a scoped slice of the admin surface for **their own org** with
 
 Owners open it at `/admin/clients?org=<slug>`; the org settings don't link to it, so hand them the address. Identities and sessions are operator-only, because an account can belong to several orgs; owners manage people on their org's members page. The Forseti operator continues to see the full, unfiltered surface.
 
+**What the audit trail shows an owner.** `/admin/audit?org=<slug>` lists changes to the org's settings, branding, domains, members, invites and teams, resources registered to it, turned on or off, or deleted, undelivered webhooks an owner requeued or discarded, and every change to one of its OAuth clients, including one your operator made. The rows leave out what isn't the org's to know:
+
+- No IP hash, user agent or request id, not even for the owner's own actions.
+- The person who acted is named only while they're a member of the org. For an operator, or for someone who has left, that field is empty.
+- Someone an action was done to is listed by account id. The row's own page shows their email, but only while they're a member. An invite keeps the address an owner sent it to.
+- Nothing about SAML is listed, because those rows can name people from outside the org. That includes someone who joins through their first SAML sign-in.
+- A member whose account is deleted disappears from the org without a row here. The operator's trail has it.
+- Older rows aren't tagged with an org, so only the operator sees them.
+- There's no email filter. Action, severity and date work as they do for the operator.
+
 ## OIDC claims
 
 Two OIDC scopes surface org membership to your apps:
@@ -137,7 +147,7 @@ invite_ttl_days = 7                        # how long a minted invite stays rede
 
 The full key list (rate limits, domain-verification toggles, `domain_max_per_org`, and the rest) is in the [operator guide's `[orgs]` reference](../operator-guide.md#orgs-configuration).
 
-The maximum number of orgs (`max_orgs`) is **not** a config knob — it comes from the license blob. There are no org-specific CLI commands: invites simply expire in place, and deleting an identity automatically removes all of its memberships.
+The maximum number of orgs (`max_orgs`) is **not** a config knob — it comes from the license blob. There are no org-specific CLI commands: invites simply expire in place, and deleting an identity automatically removes all of its memberships and the pending invites it sent.
 
 ## Related
 

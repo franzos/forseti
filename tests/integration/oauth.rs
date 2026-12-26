@@ -846,22 +846,67 @@ async fn prompt_login_completes_after_the_user_reauthenticates() {
     user.cleanup().await;
 }
 
-/// `prompt` and `max_age` inside a signed `request` object, with the query carrying neither.
-/// Native OAuth covers the same in its route tests.
+/// A sign-in page left open past the flow's lifespan: a reload starts a new flow on the same
+/// OAuth request.
+#[tokio::test]
+async fn reloading_an_expired_login_page_keeps_the_oauth_request() {
+    assert!(portal_reachable().await);
+
+    let user = register_test_user("oauth-stale-login").await;
+    mark_identity_verified(&user.identity_id).await;
+    let (client_id, _secret, redirect_uri) = oauth_create_test_client(&["openid"]).await;
+    mark_client_verified(&client_id);
+
+    let anon = browser_client();
+    let auth_url = oauth_auth_url(&client_id, &redirect_uri, "openid", "");
+    let landed = chase_auth_url(&anon, &auth_url).await;
+    let stale = extract_flow_id_from_url(&landed).expect("a login flow");
+    expire_login_flow(&stale);
+
+    let landed = chase_auth_url(&anon, &format!("{PORTAL}/login?flow={stale}")).await;
+    let fresh = extract_flow_id_from_url(&landed).expect("a new login flow");
+    assert_ne!(fresh, stale);
+    let flow = fetch_flow(&anon, "login", &fresh).await;
+    let action = flow["ui"]["action"].as_str().expect("ui.action");
+    let csrf = flow_csrf_token(&flow).expect("csrf_token on the login flow");
+    let res = anon
+        .post(action)
+        .form(&[
+            ("identifier", user.email.as_str()),
+            ("password", user.password.as_str()),
+            ("method", "password"),
+            ("csrf_token", csrf.as_str()),
+        ])
+        .send()
+        .await
+        .expect("submit the password");
+    let landed = res.url().to_string();
+    assert!(
+        landed.contains("/oauth/consent"),
+        "the sign-in must continue the OAuth request; landed on {landed}"
+    );
+
+    oauth_delete_client(&client_id).await;
+    delete_client_metadata(&client_id);
+    user.cleanup().await;
+}
+
+/// `private_key_jwt` at Hydra's token endpoint; native OAuth covers it in its assertion tests.
 #[cfg(feature = "oauth-ory")]
-mod request_object {
+pub(crate) mod client_assertion {
     use super::*;
     use aws_lc_rs::encoding::AsDer as _;
     use aws_lc_rs::rsa::{KeyPair, KeySize};
     use aws_lc_rs::signature::KeyPair as _;
     use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use reqwest::StatusCode;
     use serde_json::Value;
 
-    const KID: &str = "request-object-test";
+    pub(super) const KID: &str = "integration-test-key";
 
     /// An RS256 key: the signing key and its public JWK.
-    fn rsa_key() -> (jsonwebtoken::EncodingKey, Value) {
+    pub(crate) fn rsa_key() -> (jsonwebtoken::EncodingKey, Value) {
         let pair = KeyPair::generate(KeySize::Rsa2048).expect("generate RSA key");
         let der = pair.as_der().expect("PKCS#8 DER");
         let body = STANDARD.encode(der.as_ref());
@@ -886,6 +931,82 @@ mod request_object {
         });
         (key, jwk)
     }
+
+    /// An RS256 client assertion with Hydra's token endpoint URL as `aud`.
+    pub(crate) fn sign(key: &jsonwebtoken::EncodingKey, client_id: &str) -> String {
+        let now = chrono::Utc::now().timestamp();
+        let claims = serde_json::json!({
+            "iss": client_id,
+            "sub": client_id,
+            "aud": format!("{}/oauth2/token", oauth_issuer()),
+            "iat": now,
+            "exp": now + 120,
+            "jti": uuid::Uuid::new_v4().to_string(),
+        });
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some(KID.to_string());
+        jsonwebtoken::encode(&header, &claims, key).expect("sign client assertion")
+    }
+
+    /// A token request with `form`, authenticated by `assertion` when given.
+    pub(crate) async fn token(
+        form: &[(&str, &str)],
+        assertion: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut form = form.to_vec();
+        if let Some(assertion) = assertion {
+            form.push((
+                "client_assertion_type",
+                "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            ));
+            form.push(("client_assertion", assertion));
+        }
+        let res = browser_client()
+            .post(format!("{}/oauth2/token", oauth_public()))
+            .form(&form)
+            .send()
+            .await
+            .expect("token transport");
+        let status = res.status();
+        (status, res.json().await.expect("token json"))
+    }
+
+    #[tokio::test]
+    async fn a_registered_key_client_gets_a_token() {
+        assert!(portal_reachable().await);
+
+        let (key, jwk) = rsa_key();
+        let res = browser_client()
+            .post(format!("{HYDRA_ADMIN}/admin/clients"))
+            .json(&serde_json::json!({
+                "client_name": "integration-test-client",
+                "grant_types": ["client_credentials"],
+                "token_endpoint_auth_method": "private_key_jwt",
+                "jwks": { "keys": [jwk] },
+            }))
+            .send()
+            .await
+            .expect("hydra create client transport");
+        assert!(res.status().is_success(), "create: {}", res.status());
+        let client: Value = res.json().await.expect("hydra create client body");
+        let client_id = client["client_id"].as_str().expect("client_id");
+
+        let form = [("grant_type", "client_credentials")];
+        let (status, answer) = token(&form, Some(&sign(&key, client_id))).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(answer["access_token"].is_string(), "{answer}");
+
+        oauth_delete_client(client_id).await;
+    }
+}
+
+/// `prompt` and `max_age` inside a signed `request` object, with the query carrying neither.
+/// Native OAuth covers the same in its route tests.
+#[cfg(feature = "oauth-ory")]
+mod request_object {
+    use super::client_assertion::{KID, rsa_key};
+    use super::*;
+    use serde_json::Value;
 
     /// A Hydra client that accepts RS256 request objects signed by `jwk`.
     async fn create_client(jwk: &Value) -> (String, String) {
@@ -1183,6 +1304,39 @@ async fn only_an_operator_client_wears_the_admin_badge() {
     user.cleanup().await;
 }
 
+/// Anyone can own an org, so its word counts for its own members only; a remembered consent
+/// doesn't depend on the label.
+#[tokio::test]
+async fn an_orgs_label_shows_to_its_members_only() {
+    assert!(portal_reachable().await);
+    const LABEL: &str = "Added by your organization";
+    const WARNING: &str = "This application has not been reviewed by an administrator.";
+
+    let org = format!("consent-org-{}", chrono::Utc::now().timestamp_micros());
+    seed_organization(&org, &org, "Consent Tenant", "all");
+    let user = register_test_user("consent-org-label").await;
+    let (client_id, _secret, redirect_uri) = oauth_create_test_client(&["openid"]).await;
+    set_client_metadata_owner(&client_id, "org", &org);
+    mark_client_org_verified(&client_id);
+    let auth_url = oauth_auth_url(&client_id, &redirect_uri, "openid", "");
+
+    seed_org_membership(&org, &user.identity_id, "member");
+    let (_challenge, _csrf, body) = drive_to_consent(&user.client, &auth_url).await;
+    assert!(body.contains(LABEL) && !body.contains(WARNING), "member");
+
+    delete_org_membership(&org, &user.identity_id);
+    let (_challenge, _csrf, body) = drive_to_consent(&user.client, &auth_url).await;
+    assert!(!body.contains(LABEL) && body.contains(WARNING), "outsider");
+
+    approve_and_remember(&user, &auth_url).await;
+    assert!(is_silent(&user, &auth_url).await);
+
+    oauth_delete_client(&client_id).await;
+    delete_client_metadata(&client_id);
+    user.cleanup().await;
+    delete_organization(&org);
+}
+
 /// An org-vouched client is not auto-grant eligible: `skip_consent` must not
 /// bypass the consent screen for it, only for an operator-reviewed client.
 #[tokio::test]
@@ -1334,6 +1488,34 @@ async fn a_remembered_consent_covers_only_the_audiences_this_user_approved() {
     delete_registry_resource(resource);
     alice.cleanup().await;
     bob.cleanup().await;
+}
+
+/// Consent grants a disabled resource to nobody, so asking for one keeps a remembered consent.
+#[tokio::test]
+async fn a_disabled_resource_keeps_a_remembered_consent_silent() {
+    assert!(portal_reachable().await);
+
+    let resource = "https://disabled-resource.example.com/mcp";
+    seed_registry_resource(resource);
+    set_registry_resource_enabled(resource, false);
+
+    let user = register_test_user("consent-aud-off").await;
+    let (client_id, _secret, redirect_uri) = oauth_create_test_client(&["openid"]).await;
+    mark_client_verified(&client_id);
+    let auth_url = oauth_auth_url(
+        &client_id,
+        &redirect_uri,
+        "openid",
+        &format!("&resource={}", form_urlencode(resource)),
+    );
+    approve_and_remember(&user, &auth_url).await;
+    assert!(is_silent(&user, &auth_url).await);
+    assert!(is_silent(&user, &format!("{auth_url}&prompt=none")).await);
+
+    oauth_delete_client(&client_id).await;
+    delete_client_metadata(&client_id);
+    delete_registry_resource(resource);
+    user.cleanup().await;
 }
 
 /// An audience the operator wrote on the client, with no registry row, needs no approval of its

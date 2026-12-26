@@ -10,6 +10,7 @@ use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use axum::response::Response;
 
+use crate::admin::clients::form::lifespans_text;
 use crate::admin::{AdminCtx, render_scoped_error};
 use crate::audit::{self, AuditCtx, action, target_kind};
 use crate::audit_metadata;
@@ -113,6 +114,17 @@ async fn operator_row(
     Ok(row.filter(|r| r.source == oauth_client_metadata::source::ADMIN))
 }
 
+/// The org of the client's metadata row, for tagging audit rows. Read it before a delete.
+pub(super) async fn client_org(state: &AppState, client_id: &str) -> Option<String> {
+    oauth_client_metadata::get(&state.db, client_id)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = ?e, client_id, "admin: client org lookup failed; audit row stays untagged");
+            None
+        })
+        .map(|row| row.org_id)
+}
+
 /// Takes an operator's verification off a client an org owner is about to edit.
 pub(super) async fn drop_operator_mark(
     state: &AppState,
@@ -153,6 +165,7 @@ pub(super) async fn drop_operator_mark(
         &state.db,
         ctx.audit_event(action::ADMIN_CLIENT_UNVERIFIED, actx)
             .target(target_kind::OAUTH_CLIENT, client_id.to_string())
+            .org(client_org(state, client_id).await)
             .metadata(audit_metadata!("previous_state" => prior))
             .critical(),
     )
@@ -161,8 +174,8 @@ pub(super) async fn drop_operator_mark(
 }
 
 /// Constrain a client payload to what an org owner may ask for; Forseti-wide
-/// scope is a no-op. An org owner is not an operator, so two things are theirs
-/// to keep and Forseti's to refuse:
+/// scope is a no-op. An org owner is not an operator, so these are Forseti's
+/// to refuse:
 ///
 ///   * `skip_consent` - a silent-grant client would issue tokens for any user
 ///     who follows an authorize link, without a consent screen.
@@ -171,6 +184,7 @@ pub(super) async fn drop_operator_mark(
 ///     tenant's resource server. An unchanged list passes.
 ///   * `grant_types`/`response_types`/`scope` - the code flow only, and only
 ///     scopes the operator describes; `orgs`/`groups` stay operator-only.
+///   * token lifespans - in a named org, only the stored ones pass.
 ///
 /// `existing` is the pre-edit client and its id: a device-grant client keeps
 /// that grant without an owner being able to introduce it, and the audience of
@@ -186,6 +200,14 @@ pub(super) async fn constrain_org_scoped_client(
         return Ok(());
     };
     payload.skip_consent = Some(false);
+    let stored_lifespans = existing.map(|(_, c)| lifespans_text(c)).unwrap_or_default();
+    if is_named_org(scope) && lifespans_text(payload) != stored_lifespans {
+        return Err(
+            "Only a Forseti operator can set or change a client's token lifetimes. \
+             Ask an administrator."
+                .to_string(),
+        );
+    }
     check_org_client_protocol(
         payload,
         existing.and_then(|(_, c)| c.grant_types.as_deref()),
@@ -361,6 +383,69 @@ pub(super) async fn resolve_create_target_org(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admin::clients::form::ClientForm;
+
+    const ACCESS_LIFESPAN: &str = "authorization_code_grant_access_token_lifespan";
+
+    fn lifespans_form(text: &str) -> ClientForm {
+        serde_json::from_value(serde_json::json!({
+            "name": "App",
+            "grant_types": ["authorization_code"],
+            "response_types": "code",
+            "scope": "openid",
+            "redirect_uris": "https://app.example/cb",
+            "post_logout_redirect_uris": "",
+            "token_endpoint_auth_method": "client_secret_basic",
+            "token_lifespans": text,
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn token_lifespans_change_outside_a_named_org_only() {
+        let h = crate::orgs::test_harness::OrgHarness::new().await;
+        let org = |id: &str| AdminScope::Org {
+            id: id.into(),
+            slug: id.into(),
+        };
+        let (named, default) = (org("acme"), org(crate::orgs::DEFAULT_ORG_ID));
+        let stored = |access: serde_json::Value| -> OAuthClient {
+            serde_json::from_value(serde_json::json!({
+                "client_id": "c",
+                ACCESS_LIFESPAN: access,
+                "authorization_code_grant_id_token_lifespan": null,
+                "refresh_token_grant_refresh_token_lifespan": null,
+            }))
+            .unwrap()
+        };
+        let unset = stored(serde_json::Value::Null);
+        let set = stored("1h0m0s".into());
+        let same = format!("{ACCESS_LIFESPAN}=1h0m0s");
+        let longer = format!("{ACCESS_LIFESPAN}=8760h");
+        for (scope, existing, text, allowed) in [
+            (&named, None, "", true),
+            (&named, None, longer.as_str(), false),
+            (&named, Some(&unset), "", true),
+            (&named, Some(&unset), &longer, false),
+            (&named, Some(&set), &same, true),
+            (&named, Some(&set), &longer, false),
+            (&named, Some(&set), "", false),
+            (&default, None, &longer, true),
+            (&default, Some(&set), &longer, true),
+            (&AdminScope::Forseti, Some(&set), &longer, true),
+        ] {
+            let mut payload = lifespans_form(text)
+                .to_oauth2_client(existing.cloned())
+                .unwrap();
+            let existing = existing.map(|c| ("c", c));
+            let got = constrain_org_scoped_client(&h.state, scope, &mut payload, existing).await;
+            let what = format!("{scope:?} {existing:?} {text:?}: {got:?}");
+            assert_eq!(got.is_ok(), allowed, "{what}");
+            if let Err(msg) = got {
+                assert!(msg.contains("token lifetimes"), "{what}");
+            }
+        }
+    }
 
     fn client(grants: &[&str], responses: &[&str], scope: &str) -> OAuthClient {
         OAuthClient {

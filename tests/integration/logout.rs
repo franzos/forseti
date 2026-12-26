@@ -352,10 +352,34 @@ fn forget_op_login(jar: &reqwest::cookie::Jar) {
     }
 }
 
-/// Two apps signed in under two `sid`s in one browser both get their logout token when the user
-/// confirms a logout one of them started; another browser's session stays.
+/// Whether `client` holds a session that has to step up to AAL2.
+async fn waits_for_second_factor(client: &reqwest::Client) -> bool {
+    let res = client
+        .get(format!("{PORTAL}/settings"))
+        .send()
+        .await
+        .expect("GET /settings");
+    res.headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|l| l.to_str().ok())
+        .is_some_and(|l| l.contains("aal=aal2"))
+}
+
 #[tokio::test]
 async fn rp_initiated_logout_ends_every_sid_of_that_browser() {
+    logout_ends_every_sid_of_that_browser(false).await;
+}
+
+/// The same for a browser that hasn't done its second factor, whose session names nobody.
+#[tokio::test]
+async fn rp_initiated_logout_at_aal1_ends_every_sid_of_that_browser() {
+    logout_ends_every_sid_of_that_browser(true).await;
+}
+
+/// Two apps signed in under two `sid`s in one browser both get their logout token when the user
+/// confirms a logout one of them started; another browser's session stays. `second_factor` adds
+/// TOTP to the user first, which leaves both browsers at AAL1.
+async fn logout_ends_every_sid_of_that_browser(second_factor: bool) {
     assert!(
         portal_reachable().await,
         "portal not reachable at {PORTAL}: bring up the playground first"
@@ -395,7 +419,11 @@ async fn rp_initiated_logout_ends_every_sid_of_that_browser() {
     let sid_b = sid_of(&sign_in(&browser, &b).await);
     assert_ne!(sid_of(&hint), sid_b, "one browser, two OP sessions");
     // The first browser, whose session must survive.
-    sign_in(&user, &b).await;
+    let kept_hint = sign_in(&user, &a).await;
+    if second_factor {
+        plant_totp(&user.identity_id, TEST_TOTP_SECRET);
+        assert!(waits_for_second_factor(&browser.manual_client).await);
+    }
 
     let (_, _, res) = confirm_logout(&browser, &hint, post_logout, "st4te").await;
     assert!(res.status().is_success(), "status {}", res.status());
@@ -412,7 +440,21 @@ async fn rp_initiated_logout_ends_every_sid_of_that_browser() {
 
     assert_eq!(sink_a.sids_after(1, 10).await, [sid_of(&hint)]);
     assert_eq!(sink_b.sids_after(1, 10).await, [sid_b]);
-    assert!(whoami_is_active(&user.client).await);
+    if second_factor {
+        assert!(!waits_for_second_factor(&browser.manual_client).await);
+        assert!(waits_for_second_factor(&user.manual_client).await);
+
+        // A challenge for the first browser's session ends only the session of the one confirming.
+        password_login_aal1(&browser.client, &user.email, &user.password).await;
+        assert!(waits_for_second_factor(&browser.manual_client).await);
+        let (_, _, res) = confirm_logout(&browser, &kept_hint, post_logout, "st4te").await;
+        assert_eq!(res.headers()[reqwest::header::LOCATION], "/error");
+        assert!(!waits_for_second_factor(&browser.manual_client).await);
+        assert!(waits_for_second_factor(&user.manual_client).await);
+        assert_eq!(sink_a.sids_after(1, 10).await, [sid_of(&hint)]);
+    } else {
+        assert!(whoami_is_active(&user.client).await);
+    }
 
     oauth_delete_client(&a.0).await;
     oauth_delete_client(&b.0).await;

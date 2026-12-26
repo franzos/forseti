@@ -3,7 +3,8 @@
 
 use axum::http::{StatusCode, header};
 
-use crate::audit::action;
+use crate::audit::{self, AuditCtx, AuditEvent, action, target_kind};
+use crate::audit_metadata;
 use crate::oauth_client_metadata::{self as ocm, source};
 use crate::orgs::test_harness::{Actor, OrgHarness, TestResponse};
 use crate::orgs::{self, Role};
@@ -350,12 +351,249 @@ async fn an_org_owner_verifies_their_orgs_own_client() {
     }
 }
 
+const IP_HASH: &str = "ip-hash-of-the-caller";
+const AGENT: &str = "CallerBrowser/1.0";
+const REQUEST_ID: &str = "C0000264:9C40-request";
+
+/// Logs `event` as a request would and returns the row's id.
+async fn log(h: &OrgHarness, event: AuditEvent) -> String {
+    let ctx = AuditCtx {
+        ip_hash: Some(IP_HASH.into()),
+        user_agent: Some(AGENT.into()),
+        request_id: Some(REQUEST_ID.into()),
+    };
+    let known = audit_ids(h).await;
+    audit::log(h.db(), event.with_ctx(&ctx)).await.unwrap();
+    let mut new = audit_ids(h).await;
+    new.retain(|id| !known.contains(id));
+    new.remove(0)
+}
+
+async fn audit_ids(h: &OrgHarness) -> Vec<String> {
+    let all = audit::AuditFilter {
+        limit: 200,
+        ..Default::default()
+    };
+    let (rows, _) = audit::query(h.db(), all).await.unwrap();
+    rows.into_iter().map(|r| r.id).collect()
+}
+
+fn listed(page: &TestResponse, id: &str) -> bool {
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    page.body.contains(&format!("/admin/audit/{id}"))
+}
+
+fn assert_shows(page: &TestResponse, texts: &[&str], shown: bool) {
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    for text in texts {
+        assert_eq!(page.body.contains(text), shown, "{text}: {}", page.body);
+    }
+}
+
+#[tokio::test]
+async fn an_owner_reads_their_orgs_audit_rows_without_operator_data() {
+    let f = Fixture::new(source::ADMIN).await;
+    let logo = "/admin/clients/client-1/logo";
+    f.h.post_multipart(logo, &f.operator, &[("logo", PNG)])
+        .await;
+    let by_route = f.h.audit(action::ADMIN_CLIENT_LOGO_UPLOADED).await[0]
+        .id
+        .clone();
+    let by_operator = log(
+        &f.h,
+        AuditEvent::new(action::ADMIN_RESOURCE_CREATED)
+            .actor_admin("ident-op", OPERATOR)
+            .target(target_kind::RESOURCE, "https://mcp.acme.test/mcp")
+            .metadata(audit_metadata!("org_id" => ORG_ID, "display_name" => "Acme MCP")),
+    )
+    .await;
+    let by_owner = log(
+        &f.h,
+        AuditEvent::new(action::ORG_LOGO_UPLOADED)
+            .actor_user("ident-owner", "owner@acme.test")
+            .target(target_kind::ORG, ORG_ID),
+    )
+    .await;
+
+    let list = f.h.get("/admin/audit?org=acme", &f.owner).await;
+    for id in [&by_route, &by_operator, &by_owner] {
+        assert!(listed(&list, id), "{}", list.body);
+    }
+    assert_shows(&list, &[OPERATOR, "ident-op"], false);
+    let owner_cell = [r#"title="owner@acme.test""#];
+    assert_shows(&list, &owner_cell, true);
+    assert_shows(&list, &["/admin/identities/ident"], false);
+    let request = [IP_HASH, AGENT, REQUEST_ID];
+    for id in [&by_route, &by_operator] {
+        let page =
+            f.h.get(&format!("/admin/audit/{id}?org=acme"), &f.owner)
+                .await;
+        assert_shows(&page, &[OPERATOR, "ident-op"], false);
+        assert_shows(&page, &request, false);
+    }
+    let page =
+        f.h.get(&format!("/admin/audit/{by_owner}?org=acme"), &f.owner)
+            .await;
+    assert_shows(&page, &["ident-owner"], true);
+    assert_shows(&page, &["/admin/identities/ident"], false);
+    assert_shows(&page, &request, false);
+
+    let list = f.h.get("/admin/audit", &f.operator).await;
+    assert_shows(
+        &list,
+        &[
+            "/admin/identities/ident-op",
+            "/admin/identities/ident-owner",
+        ],
+        true,
+    );
+    let page =
+        f.h.get(&format!("/admin/audit/{by_operator}"), &f.operator)
+            .await;
+    assert_shows(&page, &["/admin/identities/ident-op"], true);
+    assert_shows(&page, &request, true);
+}
+
+#[tokio::test]
+async fn webhook_and_resource_changes_carry_the_org() {
+    let f = Fixture::new(source::ORG).await;
+    let resource_id = seed_rows(&f.h).await;
+    let toggle = format!("/admin/resources/{resource_id}/toggle");
+    f.h.post_form(&toggle, &f.operator, &[]).await;
+    let confirm = [("confirm", "yes")];
+    f.h.post_form("/admin/webhooks/wh-1/requeue?org=acme", &f.owner, &confirm)
+        .await;
+    f.h.sql("UPDATE webhook_outbox SET state = 'DEAD'").await;
+    f.h.post_form("/admin/webhooks/wh-1/discard?org=acme", &f.owner, &confirm)
+        .await;
+    for act in [
+        action::ADMIN_RESOURCE_TOGGLED,
+        action::ADMIN_WEBHOOK_REQUEUED,
+        action::ADMIN_WEBHOOK_DISCARDED,
+    ] {
+        let mut rows = f.h.audit(act).await;
+        rows.retain(|r| r.id != "au-2");
+        assert_eq!(rows.len(), 1, "{act}");
+        assert_eq!(rows[0].org_id.as_deref(), Some(ORG_ID), "{act}");
+    }
+}
+
+#[tokio::test]
+async fn saml_untagged_and_foreign_rows_stay_out_of_an_org_scope() {
+    let f = Fixture::new(source::ADMIN).await;
+    for event in [
+        AuditEvent::new(action::SAML_LOGIN_FAILED)
+            .metadata(audit_metadata!("org_id" => ORG_ID, "email" => "someone@else.test")),
+        AuditEvent::new(action::ADMIN_CLIENT_DELETED).target(target_kind::OAUTH_CLIENT, "client-2"),
+        AuditEvent::new(action::ORG_RENAMED).target(target_kind::ORG, "another-org"),
+    ] {
+        let id = log(&f.h, event).await;
+        let list = f.h.get("/admin/audit?org=acme", &f.owner).await;
+        assert!(!listed(&list, &id));
+        let page =
+            f.h.get(&format!("/admin/audit/{id}?org=acme"), &f.owner)
+                .await;
+        assert_shows(&page, &["That audit event doesn"], true);
+        assert!(listed(&f.h.get("/admin/audit", &f.operator).await, &id));
+    }
+}
+
+#[tokio::test]
+async fn a_former_member_leaves_no_address_in_an_org_scope() {
+    let f = Fixture::new(source::ADMIN).await;
+    let (who, email) = ("ident-guest", "guest@else.test");
+    orgs::db::add_member_race_safe(f.h.db(), who, ORG_ID, Role::Member)
+        .await
+        .unwrap();
+    let id = log(
+        &f.h,
+        AuditEvent::new(action::ORG_INVITE_ACCEPTED)
+            .actor_user(who, "Guest@else.test")
+            .target(target_kind::ORG, ORG_ID)
+            .metadata(audit_metadata!("email" => email, "role" => "member")),
+    )
+    .await;
+    let detail = format!("/admin/audit/{id}?org=acme");
+    assert_shows(&f.h.get(&detail, &f.owner).await, &[who, email], true);
+
+    let removed = orgs::remove_member(f.h.db(), ORG_ID, who).await.unwrap();
+    assert!(matches!(removed, orgs::MemberWrite::Done));
+    let page = f.h.get(&detail, &f.owner).await;
+    assert_shows(&page, &[who, email, "Guest@else.test"], false);
+    assert_shows(&page, &["role", "member"], true);
+    let global = f.h.get(&format!("/admin/audit/{id}"), &f.operator).await;
+    assert_shows(&global, &[who, email, "Guest@else.test"], true);
+}
+
+#[tokio::test]
+async fn the_audit_email_filter_is_off_in_an_org_scope() {
+    let f = Fixture::new(source::ADMIN).await;
+    let id = log(
+        &f.h,
+        AuditEvent::new(action::ORG_RENAMED)
+            .actor_admin("ident-op", OPERATOR)
+            .target(target_kind::ORG, ORG_ID),
+    )
+    .await;
+    for email in ["op@example.com", "nobody"] {
+        let uri = format!("/admin/audit?org=acme&email={email}");
+        let page = f.h.get(&uri, &f.owner).await;
+        assert!(listed(&page, &id), "{email}");
+        assert_shows(&page, &[r#"name="email""#, email], false);
+        let page = f.h.get(&format!("{uri}&page=2"), &f.owner).await;
+        assert_shows(&page, &["email="], false);
+    }
+    for (email, found) in [("op@example.com", true), ("nobody", false)] {
+        let uri = format!("/admin/audit?email={email}");
+        let page = f.h.get(&uri, &f.operator).await;
+        assert_eq!(listed(&page, &id), found, "{email}");
+        assert_shows(&page, &[r#"name="email""#], true);
+    }
+}
+
+const LIFESPAN: &str = "authorization_code_grant_access_token_lifespan";
+
+#[tokio::test]
+async fn an_org_owner_cannot_create_a_client_with_a_token_lifetime() {
+    let f = Fixture::new(source::ORG).await;
+    let lifespan = format!("{LIFESPAN}=8760h");
+    let form = client_form(&[("token_lifespans", &lifespan)]);
+    let uri = "/admin/clients?org=acme";
+    let resp = f.h.post_form(uri, &f.owner, &form).await;
+    assert!(resp.body.contains("token lifetimes"), "{}", resp.body);
+    assert!(f.h.audit(action::ADMIN_CLIENT_CREATED).await.is_empty());
+}
+
 #[cfg(feature = "oauth-native")]
 mod native {
     use super::*;
     use crate::backend::OAuthBackend as _;
 
     const EDIT: &str = "/admin/clients/client-1?org=acme";
+
+    #[tokio::test]
+    async fn an_org_owner_keeps_but_cannot_change_a_token_lifetime() {
+        let f = Fixture::new(source::ORG).await;
+        let oauth = &f.h.state.oauth;
+        let mut client = oauth.get_client(CLIENT).await.unwrap();
+        client.extra.insert(LIFESPAN.into(), "2h".into());
+        let stored = oauth.update_client(CLIENT, client).await.unwrap().extra[LIFESPAN].clone();
+        let unchanged = format!("{LIFESPAN}={}", stored.as_str().unwrap());
+        let longer = format!("{LIFESPAN}=8760h");
+        for (text, allowed) in [(longer.as_str(), false), ("", false), (&unchanged, true)] {
+            let form = client_form(&[("token_lifespans", text)]);
+            let resp = f.h.post_form(EDIT, &f.owner, &form).await;
+            assert_eq!(
+                resp.location().is_some(),
+                allowed,
+                "{text:?}: {}",
+                resp.body
+            );
+            assert_eq!(resp.body.contains("token lifetimes"), !allowed, "{text:?}");
+            let kept = oauth.get_client(CLIENT).await.unwrap();
+            assert_eq!(kept.extra[LIFESPAN], stored, "{text:?}");
+        }
+    }
 
     #[tokio::test]
     async fn an_org_owners_edit_drops_the_operators_mark() {
@@ -484,6 +722,50 @@ mod native {
         assert!(page.body.contains("Client logo updated."), "{}", page.body);
     }
 
+    /// The operator works without a scope, so only the client's row can name the org.
+    #[tokio::test]
+    async fn an_operators_client_changes_reach_the_owners_audit() {
+        let f = Fixture::new(source::ORG).await;
+        let confirm = [("confirm", "yes")];
+        let edit = client_form(&[]);
+        for (path, fields) in [
+            ("", edit.as_slice()),
+            ("/rotate-secret", &confirm),
+            ("/unverify", &confirm),
+            ("/verify", &[]),
+            ("/delete", &confirm),
+        ] {
+            let uri = format!("/admin/clients/client-1{path}");
+            let resp = f.h.post_form(&uri, &f.operator, fields).await;
+            assert_eq!(resp.status, StatusCode::SEE_OTHER, "{uri}: {}", resp.body);
+        }
+        let list = f.h.get("/admin/audit?org=acme", &f.owner).await;
+        let actions = [
+            action::ADMIN_CLIENT_UPDATED,
+            action::ADMIN_CLIENT_SECRET_ROTATED,
+            action::ADMIN_CLIENT_UNVERIFIED,
+            action::ADMIN_CLIENT_VERIFIED,
+            action::ADMIN_CLIENT_DELETED,
+        ];
+        assert_shows(&list, &actions, true);
+        assert_shows(&list, &[OPERATOR, "ident-op"], false);
+    }
+
+    #[tokio::test]
+    async fn an_owners_client_changes_reach_their_audit() {
+        let f = Fixture::new(source::ADMIN).await;
+        f.h.post_form("/admin/clients?org=acme", &f.owner, &client_form(&[]))
+            .await;
+        f.h.post_form(EDIT, &f.owner, &client_form(&[])).await;
+        let list = f.h.get("/admin/audit?org=acme", &f.owner).await;
+        let actions = [
+            action::ADMIN_CLIENT_CREATED,
+            action::ADMIN_CLIENT_UNVERIFIED,
+            action::ADMIN_CLIENT_UPDATED,
+        ];
+        assert_shows(&list, &actions, true);
+    }
+
     #[tokio::test]
     async fn org_scoped_writes_land_in_the_scope() {
         let f = Fixture::new(source::ORG).await;
@@ -515,5 +797,42 @@ mod native {
             assert_lands_in_scope(&uri, &f.h.post_form(&uri, &f.owner, fields).await);
         }
         assert!(ocm::get(f.h.db(), CLIENT).await.unwrap().is_none());
+    }
+}
+
+#[cfg(feature = "identity-native")]
+#[tokio::test]
+async fn an_identity_target_is_named_only_for_a_member() {
+    use crate::backend::IdentityBackend as _;
+    let f = Fixture::new(source::ADMIN).await;
+    for (email, member) in [("in@acme.test", true), ("out@else.test", false)] {
+        let created =
+            f.h.state
+                .identity
+                .admin_create_identity_verified("default", email, "A", "B")
+                .await
+                .unwrap();
+        let who = created.unwrap().id;
+        if member {
+            orgs::db::add_member_race_safe(f.h.db(), &who, ORG_ID, Role::Member)
+                .await
+                .unwrap();
+        }
+        let id = log(
+            &f.h,
+            AuditEvent::new(action::ORG_MEMBER_REMOVED)
+                .actor_user("ident-owner", "owner@acme.test")
+                .target(target_kind::IDENTITY, who.clone())
+                .metadata(audit_metadata!("org_id" => ORG_ID)),
+        )
+        .await;
+        let scoped =
+            f.h.get(&format!("/admin/audit/{id}?org=acme"), &f.owner)
+                .await;
+        assert_shows(&scoped, &[email], member);
+        assert_shows(&scoped, &[&who], true);
+        assert_shows(&scoped, &["/admin/identities/"], false);
+        let global = f.h.get(&format!("/admin/audit/{id}"), &f.operator).await;
+        assert_shows(&global, &[email], true);
     }
 }

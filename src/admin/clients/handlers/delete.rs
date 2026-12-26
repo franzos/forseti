@@ -14,7 +14,7 @@ use crate::extractors::Csrf;
 use crate::render::render;
 use crate::state::AppState;
 
-use crate::admin::clients::scope::RequireClientInScope;
+use crate::admin::clients::scope::{RequireClientInScope, client_org};
 
 pub async fn delete_confirm(client_in_scope: RequireClientInScope, csrf: Csrf) -> Response {
     let RequireClientInScope { id, ctx, scope } = client_in_scope;
@@ -51,6 +51,7 @@ pub async fn delete(
     }
     // A CIMD request between the two deletes would leave a client without a row.
     let _guard = crate::oauth::cimd::lock_client(&id).await;
+    let org = client_org(&state, &id).await;
     match state.oauth.delete_client(&id).await {
         Ok(()) => {
             // Best-effort: an orphaned blob is only wasted storage, not a
@@ -66,6 +67,7 @@ pub async fn delete(
                 &state.db,
                 ctx.audit_event(action::ADMIN_CLIENT_DELETED, &actx)
                     .target(target_kind::OAUTH_CLIENT, id.clone())
+                    .org(org)
                     .critical(),
             )
             .await;

@@ -936,7 +936,7 @@
                                                  " '' | "
                                                  #$(file-append pamtester "/bin/pamtester")
                                                  " -I tty=tty2 login " user
-                                                 " authenticate acct_mgmt 2>&1")))
+                                                 " authenticate acct_mgmt setcred 2>&1")))
 
                                ;; pam_forseti is the first PHASE entry of SERVICE and has
                                ;; CONTROL; pam_unix comes after it.

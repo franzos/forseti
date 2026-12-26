@@ -263,6 +263,23 @@ pub async fn find_member(
     Ok(row)
 }
 
+/// Which of `identity_ids` are members of `org_id`.
+pub async fn members_among(
+    db: &DbPool,
+    org_id: &str,
+    identity_ids: Vec<String>,
+) -> anyhow::Result<std::collections::HashSet<String>> {
+    let o = org_id.to_string();
+    let found: Vec<String> = db_interact!(db, |conn| {
+        organization_members::table
+            .filter(organization_members::org_id.eq(&o))
+            .filter(organization_members::identity_id.eq_any(&identity_ids))
+            .select(organization_members::identity_id)
+            .load(conn)
+    })?;
+    Ok(found.into_iter().collect())
+}
+
 pub async fn count_members(db: &DbPool, org_id: &str) -> anyhow::Result<i64> {
     let o = org_id.to_string();
     let n: i64 = db_interact!(db, |conn| {
@@ -1123,25 +1140,26 @@ pub async fn set_member_visibility(
     Ok(())
 }
 
+/// Whether the stored value changed.
 pub async fn set_member_hidden(
     db: &DbPool,
     org_id: &str,
     identity_id: &str,
     hidden: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let (oid, iid) = (org_id.to_string(), identity_id.to_string());
     let flag = i32::from(hidden);
-    db_interact!(db, |conn| {
+    let changed = db_interact!(db, |conn| {
         diesel::update(
             organization_members::table
                 .filter(organization_members::org_id.eq(&oid))
-                .filter(organization_members::identity_id.eq(&iid)),
+                .filter(organization_members::identity_id.eq(&iid))
+                .filter(organization_members::hidden_from_directory.ne(flag)),
         )
         .set(organization_members::hidden_from_directory.eq(flag))
         .execute(conn)
-        .map(|_| ())
     })?;
-    Ok(())
+    Ok(changed > 0)
 }
 
 // --- invites -------------------------------------------------------------
@@ -1166,6 +1184,7 @@ pub fn invite_token_hash(raw: &str) -> String {
     hex::encode(sha2::Sha256::digest(raw.as_bytes()))
 }
 
+/// `false` writes nothing: the org is gone, or `invited_by` is no longer an owner of it.
 pub async fn insert_invite(
     db: &DbPool,
     token: &str,
@@ -1174,7 +1193,7 @@ pub async fn insert_invite(
     role: super::Role,
     invited_by: Option<&str>,
     ttl_days: i64,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let token = invite_token_hash(token);
     let org = org_id.to_string();
     let email = email.to_string();
@@ -1183,7 +1202,21 @@ pub async fn insert_invite(
     let now = Utc::now();
     let created_at = crate::db::rfc3339(now);
     let expires_at = crate::db::rfc3339(now + ChronoDuration::days(ttl_days));
-    db_interact!(db, |conn| {
+    let inserted = crate::serialized_txn!(db, bool, diesel::result::Error, |c| {
+        if org_lock(org.clone()).execute(c)? == 0 {
+            return Ok(false);
+        }
+        if let Some(sender) = &invited_by {
+            let owns: i64 = organization_members::table
+                .filter(organization_members::org_id.eq(&org))
+                .filter(organization_members::identity_id.eq(sender))
+                .filter(organization_members::role.eq(super::Role::Owner.as_str()))
+                .count()
+                .get_result(c)?;
+            if owns == 0 {
+                return Ok(false);
+            }
+        }
         diesel::insert_into(organization_invites::table)
             .values(NewInvite {
                 token: &token,
@@ -1194,10 +1227,10 @@ pub async fn insert_invite(
                 created_at: created_at.clone(),
                 expires_at: expires_at.clone(),
             })
-            .execute(conn)
-            .map(|_| ())
+            .execute(c)?;
+        Ok(true)
     })?;
-    Ok(())
+    Ok(inserted)
 }
 
 pub async fn fetch_invite(db: &DbPool, token: &str) -> anyhow::Result<Option<OrgInvite>> {
@@ -2258,6 +2291,9 @@ mod tests {
         create_org(&db, "org-i", "org-i", "Org I", None)
             .await
             .unwrap();
+        add_member_race_safe(&db, "inviter", "org-i", Role::Owner)
+            .await
+            .unwrap();
         insert_invite(
             &db,
             "t1",
@@ -2401,6 +2437,9 @@ mod tests {
         create_org(&db, "other-id", "other", "Other", None)
             .await
             .unwrap();
+        add_member_race_safe(&db, "a", "other-id", Role::Owner)
+            .await
+            .unwrap();
         for (org, email, role, by) in [
             ("acme-id", "a-member", Role::Member, "a"),
             ("acme-id", "a-owner", Role::Owner, "a"),
@@ -2408,9 +2447,11 @@ mod tests {
             ("acme-id", "b-owner", Role::Owner, "b"),
             ("other-id", "a-other", Role::Owner, "a"),
         ] {
-            insert_invite(&db, email, org, email, role, Some(by), 7)
-                .await
-                .unwrap();
+            assert!(
+                insert_invite(&db, email, org, email, role, Some(by), 7)
+                    .await
+                    .unwrap()
+            );
         }
         let used = invite_token_hash("a-used");
         finalize_invite_txn(&db, &used, "acme-id", "c", Role::Owner, true)
@@ -2430,6 +2471,32 @@ mod tests {
         assert_eq!(pending(&db, "acme-id").await, ["b-owner"]);
         assert_eq!(pending(&db, "other-id").await, ["a-other"]);
         assert!(fetch_invite(&db, "a-used").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn an_invite_needs_its_org_and_a_sender_who_is_an_owner() {
+        let db = test_pool().await;
+        acme_with(&db, &[("a", Role::Owner), ("b", Role::Owner)]).await;
+        let send = async |org: &str, by: Option<&str>| {
+            let token = uuid::Uuid::new_v4().to_string();
+            insert_invite(&db, &token, org, "u@x.test", Role::Owner, by, 7)
+                .await
+                .unwrap()
+        };
+        assert!(send("acme-id", Some("a")).await);
+        update_role(&db, "acme-id", "a", Role::Member)
+            .await
+            .unwrap();
+        for (org, by) in [
+            ("acme-id", Some("a")),
+            ("acme-id", Some("stranger")),
+            ("gone", Some("b")),
+            ("gone", None),
+        ] {
+            assert!(!send(org, by).await, "{org} {by:?}");
+            assert!(pending(&db, org).await.is_empty(), "{org} {by:?}");
+        }
+        assert!(send("acme-id", None).await);
     }
 
     #[tokio::test]
@@ -2459,9 +2526,19 @@ mod tests {
     async fn joining_a_deleted_org_writes_nothing() {
         let db = test_pool().await;
         add_default_floor_member_txn(&db, "ident-1").await.unwrap();
+        create_org(&db, "gone", "gone", "Gone", None).await.unwrap();
         insert_invite(&db, "tok", "gone", "u@acme.com", Role::Owner, None, 7)
             .await
             .unwrap();
+        // `delete_org` would take the invite along.
+        let dropped: anyhow::Result<usize> = async {
+            Ok(db_interact!(db, |conn| {
+                diesel::delete(organizations::table.filter(organizations::id.eq("gone")))
+                    .execute(conn)
+            })?)
+        }
+        .await;
+        assert_eq!(dropped.unwrap(), 1);
 
         assert!(
             !join_org_race_safe(&db, "ident-1", "gone", Role::Member, true)
@@ -2579,6 +2656,43 @@ mod tests {
             assert_eq!(owners, 1);
             assert!(outcomes.contains(&MemberWrite::Done), "{outcomes:?}");
             assert!(outcomes.contains(&MemberWrite::LastOwner), "{outcomes:?}");
+        }
+
+        #[tokio::test]
+        #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+        async fn an_invite_sent_during_the_senders_demotion_is_refused() {
+            let (one, two, org, ident) = two_pools_and_an_org().await;
+            for who in [ident.as_str(), "other-owner"] {
+                add_member_race_safe(&one, who, &org, Role::Owner)
+                    .await
+                    .unwrap();
+            }
+            // The locked member row stops the demotion after it took the org row.
+            let mut gate = Gate::hold(&format!(
+                "SELECT 1 FROM organization_members WHERE org_id = '{org}' FOR UPDATE"
+            ));
+            let demote = {
+                let (db, org, ident) = (one.clone(), org.clone(), ident.clone());
+                tokio::spawn(async move { update_role(&db, &org, &ident, Role::Member).await })
+            };
+            gate.until_blocked(1, || false).await;
+            let invite = {
+                let (db, org, ident) = (two.clone(), org.clone(), ident.clone());
+                tokio::spawn(async move {
+                    let role = Role::Owner;
+                    insert_invite(&db, &org, &org, "u@acme.test", role, Some(&ident), 7).await
+                })
+            };
+            gate.until_blocked(2, || invite.is_finished()).await;
+            gate.release();
+            let demoted = demote.await.unwrap().unwrap();
+            let sent = invite.await.unwrap().unwrap();
+            let left = pending(&one, &org).await;
+            delete_org(&one, &org).await.unwrap();
+
+            assert_eq!(demoted, MemberWrite::Done);
+            assert!(!sent);
+            assert!(left.is_empty(), "{left:?}");
         }
 
         #[tokio::test]

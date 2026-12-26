@@ -34,6 +34,8 @@ mod store;
 mod test_authenticator;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+pub(crate) use test_support::{aal1_session, identity_with_totp};
 mod totp;
 mod ui;
 pub(crate) mod upstream;

@@ -138,6 +138,7 @@ pub struct Removed {
     pub username_history: usize,
     pub oidc_links: usize,
     pub op_session_rows: bool,
+    /// Invites to the identity's addresses plus pending ones it sent.
     pub invites: usize,
     pub references_nulled: usize,
 }
@@ -495,7 +496,10 @@ pub async fn delete_identity(
         &[]
     };
     match super::pseudonymise::null_references(env.db, id, email_match).await {
-        Ok(n) => removed.references_nulled = n,
+        Ok((nulled, invites)) => {
+            removed.references_nulled = nulled;
+            removed.invites += invites;
+        }
         Err(e) => orphan("references", e),
     }
 

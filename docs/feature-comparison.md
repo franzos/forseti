@@ -67,7 +67,7 @@ This page lists the known differences. When a gap closes, its row changes in the
 | Authorization code | Yes, PKCE as Hydra is configured | Yes, PKCE S256 only, required for public clients |
 | `iss` in the authorization response (RFC 9207) | No | Yes, on success and on error |
 | `state` | At least 8 characters | Any length, or none |
-| Port of a loopback `redirect_uri` | Ignored on `127.0.0.1` and `[::1]`, not on `localhost` | Ignored on `localhost`, `127.0.0.1` and `[::1]` (RFC 8252 section 7.3) |
+| Port of a loopback `redirect_uri` | Ignored on `127.0.0.1` and `[::1]`, not on `localhost` | Ignored on `localhost`, `127.0.0.1` and `[::1]` (RFC 8252 section 7.3), except for a CIMD `localhost` entry that names one |
 | Implicit and hybrid flows, `response_mode=fragment` | Yes | No |
 | Refresh tokens | Yes | Yes, rotated, with replay detection |
 | Refresh token lifetime | `ttl.refresh_token` from each rotation, with no limit on the chain | `[oauth].refresh_token_ttl_secs` from each rotation, and every refresh token of a grant ends `[oauth].refresh_token_max_age_secs` (default 90 days) after consent |
@@ -77,12 +77,15 @@ This page lists the known differences. When a gap closes, its row changes in the
 | Client credentials | Yes | Yes |
 | JWT bearer grant (RFC 7523) | Through Hydra's admin API; no admin page in Forseti | Yes, managed on `/admin/trusted-issuers` |
 | Access tokens | JWT (`typ: JWT`) or opaque | JWT only (`typ: at+jwt`, RFC 9068) |
+| Audiences a remembered consent covers | Those in any consent the user remembered for the client, and one the operator wrote on an admin-created client that isn't a registry resource | Those in the newest remembered consent only; an audience the operator wrote on the client is asked for once |
+| `resource` (RFC 8707) on a token request | Ignored | Narrows the token's `aud`; a value outside the grant's audience, or the client's on a grant without a user, is `invalid_target` |
 | Pairwise subjects | Yes | No |
 | Signed UserInfo, `rat` claim, `/credentials` | Yes | No |
 | `/userinfo` body | The ID token claims of the session, whatever the token's scope | `sub` and the consent-time ID token claims the token's scope releases, plus the `userinfo` claims of a granted `claims` request |
+| `/userinfo` with a user's token that lacks the `openid` scope | Answers | `403 insufficient_scope` |
 | `claims` request parameter (OIDC Core section 5.5) | No; discovery says `claims_parameter_supported: false` and the parameter is ignored | Yes; single claims by name, each shown on the consent screen under its scope |
 | Request objects | Yes; `organization_id`, `idp_hint` and `resource` inside one are not read | Signed RS256 or ES256 only; every parameter is read |
-| `private_key_jwt` assertion | Token endpoint URL as `aud`; RS, PS or ES, 256 to 512 | The issuer as the only `aud`; RS256 or ES256 |
+| `private_key_jwt` assertion (clients the operator registers with a key; not listed in discovery) | Token endpoint URL as `aud`; RS, PS or ES, 256 to 512 | The issuer as the only `aud`; RS256 or ES256 |
 | Token and refresh hooks | Yes | No |
 | Admin REST API | Hydra's | None; clients are managed on `/admin/clients` |
 | Dynamic client registration | No; Forseti removes it from discovery | No |
@@ -94,4 +97,5 @@ This page lists the known differences. When a gap closes, its row changes in the
 | Logout | RP-initiated, back-channel, front-channel | The same; the back-channel token has `typ: logout+jwt` and `exp` |
 | Signing keys | Hydra's JWKS; import and HSM possible | Generated on first boot, sealed in the database; `forseti rotate-oauth-key` and `remove-oauth-key` |
 | Per-client token lifespans | Yes | Yes, same field names |
+| CORS on the token, device authorization, revocation and userinfo endpoints | Off by default; with `serve.public.cors` enabled, for its `allowed_origins` and, except on device authorization, the client's `allowed_cors_origins` | `Access-Control-Allow-Origin: *`, always on, without credentials |
 | Per-IP rate limits | None; set them at the proxy | `429` at the token, device authorization, revocation, userinfo and JWKS endpoints, among others; the JWKS carries `Cache-Control: public, max-age=300` |

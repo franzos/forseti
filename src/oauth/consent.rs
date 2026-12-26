@@ -69,10 +69,6 @@ struct ConsentTemplate {
     chrome: PageChrome,
     consent_intro: String,
     client_name: String,
-    /// Subject email for the "Signed in as ..." line. Distinct from the
-    /// chrome's `user_email`: consent runs out-of-band from the Kratos session
-    /// cookie, so we look up the subject directly via the admin API.
-    subject_email: String,
     challenge: String,
     scopes: Vec<ConsentScopeView>,
     /// True only when a Forseti OPERATOR vouched for the client
@@ -80,8 +76,8 @@ struct ConsentTemplate {
     /// the "Reviewed by your administrator" checkmark only, never the policy.
     /// A missing metadata row is not trusted.
     verified: bool,
-    /// The owning org vouched for it, but no operator did. Renders a distinct,
-    /// weaker label instead of the admin checkmark, and never auto-grants.
+    /// The owning org vouched for it, but no operator did, and its word counts
+    /// for the subject (see [`org_label_applies`]). Display only.
     org_vouched: bool,
     /// The audiences the access token will carry, resolved by the same
     /// function the grant uses. Empty for the common no-audience consent.
@@ -178,8 +174,10 @@ pub(crate) async fn oauth_consent(
         .as_ref()
         .and_then(|c| c.client_id.as_deref())
         .unwrap_or_default();
-    let (admin_vouched, org_vouched, is_cimd, reviewed_cimd) = if client_id_lookup.is_empty() {
-        (false, false, false, false)
+    let (admin_vouched, org_vouched, is_cimd, reviewed_cimd, client_org) = if client_id_lookup
+        .is_empty()
+    {
+        (false, false, false, false, String::new())
     } else {
         match oauth_client_metadata::get(&state.db, client_id_lookup).await {
             Ok(Some(row)) => (
@@ -187,13 +185,14 @@ pub(crate) async fn oauth_consent(
                 row.is_org_vouched(),
                 row.source == oauth_client_metadata::source::CIMD,
                 row.is_reviewed_cimd(),
+                row.org_id,
             ),
             // A client Hydra knows but Forseti has no row for is NOT trusted.
             // Hydra's `/oauth2/register` is publicly routed in this
             // deployment, so "no row" includes "registered itself a minute
             // ago". Existing operator clients are stamped by the one-shot
             // `reconcile-client-metadata` verb before this ships.
-            Ok(None) => (false, false, false, false),
+            Ok(None) => (false, false, false, false, String::new()),
             Err(e) => {
                 // Fail closed: a DB blip must not silently auto-grant a
                 // DCR-registered client that hasn't been admin-reviewed.
@@ -208,7 +207,7 @@ pub(crate) async fn oauth_consent(
                     .severity(severity::WARNING)
                     .failed(e.to_string());
                 let _ = audit::log(&state.db, ev).await;
-                (false, false, false, false)
+                (false, false, false, false, String::new())
             }
         }
     };
@@ -236,8 +235,7 @@ pub(crate) async fn oauth_consent(
         return rejected;
     }
     let audience_approved = auto_grant
-        && (cfg!(feature = "oauth-native")
-            || (admin_vouched && client_skip_consent)
+        && ((admin_vouched && client_skip_consent)
             || audience_already_approved(
                 &state,
                 client_id_lookup,
@@ -374,21 +372,6 @@ pub(crate) async fn oauth_consent(
             }),
     );
 
-    // Subject email for the "Signed in as ..." line, via the admin API; the
-    // session was checked against `subject` above.
-    let subject_identity = match state.identity.admin_get_identity(&subject).await {
-        Ok(id) => Some(id),
-        Err(e) => {
-            tracing::warn!(error = ?e, subject, "failed to fetch identity for consent display");
-            None
-        }
-    };
-    let subject_email = subject_identity
-        .as_ref()
-        .and_then(|id| id.traits.as_ref())
-        .and_then(|t| t.get("email").and_then(|v| v.as_str()).map(str::to_string))
-        .unwrap_or_default();
-
     // Operator-uploaded, so it's safe to show before the user has decided;
     // a probe failure just falls back to the generic icon.
     let has_logo = !client_id_lookup.is_empty()
@@ -403,15 +386,17 @@ pub(crate) async fn oauth_consent(
                 false
             });
 
-    let known_ids = crate::accounts::cookie::read_known_account_ids(
-        &headers,
-        &state.cookie_secret,
-        state.cfg.accounts.known_accounts_cookie_ttl_seconds,
+    let known_ids = crate::accounts::cookie::remove(
+        crate::accounts::cookie::read_known_account_ids(
+            &headers,
+            &state.cookie_secret,
+            state.cfg.accounts.known_accounts_cookie_ttl_seconds,
+        ),
+        &subject,
     );
     let known_accounts: Vec<ConsentAccountView> = crate::accounts::resolve(&state, &known_ids)
         .await
         .into_iter()
-        .filter(|a| a.id != subject)
         .map(|a| ConsentAccountView {
             id: a.id,
             label: if a.email.is_empty() {
@@ -435,8 +420,8 @@ pub(crate) async fn oauth_consent(
         &state.cfg.brand,
         PageChrome::from_parts(
             &state,
-            subject_email.clone(),
-            subject_identity.as_ref().and_then(Identity::addresses),
+            session.email().unwrap_or_default().to_string(),
+            session.addresses(),
             csrf.0,
             locale,
         ),
@@ -461,16 +446,16 @@ pub(crate) async fn oauth_consent(
     } else {
         state.cfg.brand.consent_intro.clone()
     };
+    let org_label = org_vouched && org_label_applies(&state.db, &subject, &client_org).await;
     render(&ConsentTemplate {
         chrome,
         granted_audience,
         consent_intro,
         client_name,
-        subject_email,
         challenge,
         scopes,
         verified: admin_vouched || reviewed_cimd,
-        org_vouched,
+        org_vouched: org_label,
         client_id: client_id_lookup.to_string(),
         has_logo,
         known_accounts,
@@ -481,6 +466,12 @@ pub(crate) async fn oauth_consent(
         can_switch_account: may_switch_account(is_pam_client, request_url),
         return_to,
     })
+}
+
+/// Anyone can own a named org, so its word counts for its own members only.
+async fn org_label_applies(db: &crate::db::DbPool, subject: &str, client_org: &str) -> bool {
+    client_org == crate::orgs::DEFAULT_ORG_ID
+        || crate::orgs::is_member(db, subject, client_org).await
 }
 
 /// The scope's operator-supplied description, else its translated built-in one, else its name.
@@ -623,7 +614,6 @@ pub(crate) async fn oauth_consent_submit(
             .as_ref()
             .and_then(|c| c.client_id.clone())
             .unwrap_or_default();
-        let actor_email = lookup_identity_email(&state, &subject).await;
         match state
             .oauth
             .reject_consent_request(
@@ -636,7 +626,7 @@ pub(crate) async fn oauth_consent_submit(
             Ok(redirect) => {
                 let mut ev = AuditEvent::new(action::OAUTH_CONSENT_DENIED).with_ctx(&actx);
                 if !subject.is_empty() {
-                    ev = ev.actor_user(&subject, &actor_email);
+                    ev = ev.actor_user(&subject, session.email().unwrap_or_default());
                 }
                 if !client_id.is_empty() {
                     ev = ev.target(target_kind::OAUTH_CLIENT, client_id);
@@ -753,7 +743,6 @@ pub(crate) async fn oauth_consent_submit(
         crate::web::append_set_cookie(&mut redirect, Some(set_cookie));
     }
 
-    let actor_email = lookup_identity_email(&state, &subject).await;
     let mut metadata = audit_metadata!(
         "scope" => granted_scope.join(" "),
         "remember" => remember,
@@ -764,7 +753,7 @@ pub(crate) async fn oauth_consent_submit(
         metadata = metadata.merge(audit_metadata!("claims" => granted_names));
     }
     let mut ev = AuditEvent::new(action::OAUTH_CONSENT_GRANTED)
-        .actor_user(&subject, &actor_email)
+        .actor_user(&subject, session.email().unwrap_or_default())
         .with_ctx(&actx)
         .metadata(metadata);
     if !client_id.is_empty() {
@@ -1015,10 +1004,9 @@ async fn switch_account(
         .await;
     }
 
-    let actor_email = lookup_identity_email(state, &subject).await;
     let mut ev = AuditEvent::new(action::OAUTH_ACCOUNT_SWITCH).with_ctx(actx);
     if !subject.is_empty() {
-        ev = ev.actor_user(&subject, &actor_email);
+        ev = ev.actor_user(&subject, session.email().unwrap_or_default());
     }
     if !client_id.is_empty() {
         ev = ev.target(target_kind::OAUTH_CLIENT, client_id);
@@ -1370,21 +1358,6 @@ fn with_prompt_consent(request_url: &str) -> Option<String> {
         .extend_pairs(preserved)
         .append_pair("prompt", &prompts.join(" "));
     Some(url.into())
-}
-
-/// Best-effort identity email for the audit row. Empty `subject` or a
-/// lookup failure returns an empty string; the email is display-only.
-async fn lookup_identity_email(state: &AppState, subject: &str) -> String {
-    if subject.is_empty() {
-        return String::new();
-    }
-    match state.identity.admin_get_identity(subject).await {
-        Ok(id) => id
-            .traits
-            .and_then(|t| t.get("email").and_then(|v| v.as_str()).map(str::to_string))
-            .unwrap_or_default(),
-        Err(_) => String::new(),
-    }
 }
 
 /// Scopes that apply to every audience: base and supported scopes,
@@ -2239,7 +2212,7 @@ mod tests {
     ) -> super::ConsentTemplate {
         let chrome = crate::page_chrome::PageChrome::from_brand_with_admin(
             crate::config::AppConfig::test_fixture().brand,
-            String::new(),
+            "a@example.com".to_string(),
             "csrf".to_string(),
             false,
             en(),
@@ -2267,7 +2240,6 @@ mod tests {
             chrome,
             consent_intro: "intro".to_string(),
             client_name: "App".to_string(),
-            subject_email: "a@example.com".to_string(),
             challenge: "ch".to_string(),
             scopes,
             verified: true,
@@ -3972,7 +3944,7 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "oauth-ory"))]
-mod switch_account_tests {
+mod handler_tests {
     use std::sync::{Arc, Mutex};
 
     use axum::extract::State;
@@ -3980,41 +3952,56 @@ mod switch_account_tests {
     use axum::response::{IntoResponse, Response};
 
     use super::{OAuthConsentForm, oauth_consent_submit};
+    use crate::audit::AuditCtx;
     use crate::csrf::CsrfForm;
     use crate::extractors::OptionalSession;
     use crate::page_chrome::ReqLocale;
     use crate::state::AppState;
 
-    /// State whose Hydra admin serves one consent request for `alice` and records every call.
+    const AUTH: &str = "https://hydra.example.com/oauth2/auth?client_id=c&response_type=code";
+    const CONSENT: &str = "GET /admin/oauth2/auth/requests/consent";
+
+    /// State whose Hydra admin serves one consent request for `alice`, and whose Kratos admin
+    /// knows every id as `<id>@kratos.test`; both record every call.
     async fn state(client_id: &str, request_url: &str) -> (AppState, Arc<Mutex<Vec<String>>>) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let consent = serde_json::json!({
             "subject": "alice",
             "request_url": request_url,
             "client": { "client_id": client_id },
+            "redirect_to": "https://app.example/cb",
         });
         let seen = calls.clone();
         let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
             let seen = seen.clone();
             let consent = consent.clone();
             async move {
+                let path = req.uri().path();
                 seen.lock()
                     .unwrap()
-                    .push(format!("{} {}", req.method(), req.uri().path()));
-                axum::Json(consent).into_response()
+                    .push(format!("{} {path}", req.method()));
+                let body = match path.strip_prefix("/admin/identities/") {
+                    Some(id) => serde_json::json!({
+                        "id": id,
+                        "schema_id": "default",
+                        "schema_url": "",
+                        "traits": { "email": format!("{id}@kratos.test") },
+                    }),
+                    None => consent,
+                };
+                axum::Json(body).into_response()
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut cfg = crate::config::AppConfig::test_fixture();
-        cfg.hydra.admin_url = base;
-        // Refused at once, so the session teardown does not wait on DNS.
         #[cfg(feature = "identity-ory")]
         {
-            cfg.kratos.public_url = "http://127.0.0.1:1".to_string();
-            cfg.kratos.admin_url = "http://127.0.0.1:1".to_string();
+            cfg.kratos.public_url.clone_from(&base);
+            cfg.kratos.admin_url.clone_from(&base);
         }
+        cfg.hydra.admin_url = base;
         let db = crate::db::test_pool().await;
         let identity = crate::backend::build_identity(
             &cfg,
@@ -4024,21 +4011,25 @@ mod switch_account_tests {
         (AppState::for_test(cfg, db, identity, &[0x42; 32]), calls)
     }
 
-    async fn switch(state: AppState) -> Response {
+    fn alice() -> OptionalSession {
+        OptionalSession::Ok {
+            session: Box::default(),
+            identity_id: "alice".to_string(),
+            email: "alice@example.com".to_string(),
+        }
+    }
+
+    async fn submit(state: &AppState, decision: &str) -> Response {
         oauth_consent_submit(
-            State(state),
+            State(state.clone()),
             Uri::from_static("/oauth/consent"),
             HeaderMap::new(),
-            OptionalSession::Ok {
-                session: Box::default(),
-                identity_id: "alice".to_string(),
-                email: "alice@example.com".to_string(),
-            },
-            crate::audit::AuditCtx::default(),
+            alice(),
+            AuditCtx::default(),
             ReqLocale(crate::locale::default_locale()),
             CsrfForm(OAuthConsentForm {
                 consent_challenge: "ch".to_string(),
-                decision: "switch_account".to_string(),
+                decision: decision.to_string(),
                 grant_scope: Vec::new(),
                 grant_claim_scope: Vec::new(),
                 remember: None,
@@ -4055,25 +4046,95 @@ mod switch_account_tests {
     #[tokio::test]
     async fn a_device_consent_refuses_the_account_switch_and_keeps_its_challenge() {
         let device = "https://hydra.example.com/oauth2/device/verify?device_challenge=x";
-        let auth = "https://hydra.example.com/oauth2/auth?client_id=c&response_type=code";
-        for (client_id, request_url) in [("c", device), ("forseti-linux-pam", auth)] {
+        for (client_id, request_url) in [("c", device), ("forseti-linux-pam", AUTH)] {
             let (state, calls) = state(client_id, request_url).await;
-            let resp = switch(state).await;
+            let resp = submit(&state, "switch_account").await;
             assert_eq!(location(&resp), "/error", "{client_id}");
-            assert_eq!(
-                *calls.lock().unwrap(),
-                ["GET /admin/oauth2/auth/requests/consent"],
-                "{client_id}"
-            );
+            assert_eq!(*calls.lock().unwrap(), [CONSENT], "{client_id}");
         }
 
-        let (state, _) = state("c", auth).await;
-        let resp = switch(state).await;
+        let (state, _) = state("c", AUTH).await;
+        let resp = submit(&state, "switch_account").await;
         let to = location(&resp);
         assert!(
             to.starts_with("https://hydra.example.com/oauth2/auth?") && to.contains("prompt=login"),
             "{to}"
         );
+    }
+
+    #[cfg(feature = "identity-ory")]
+    mod kratos_reads {
+        use axum::extract::Query;
+
+        use super::super::{OAuthConsentQuery, oauth_consent};
+        use super::*;
+        use crate::audit::{AuditFilter, action};
+        use crate::extractors::Csrf;
+
+        #[tokio::test]
+        async fn the_page_reads_only_the_other_accounts_from_kratos() {
+            let (state, calls) = state("c", AUTH).await;
+            let cookie = crate::accounts::cookie::set_known_accounts_cookie(
+                &state.cookie_secret,
+                state.cfg.accounts.known_accounts_cookie_ttl_seconds,
+                &["alice".to_string(), "bob".to_string()],
+                false,
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, cookie.parse().unwrap());
+            let resp = oauth_consent(
+                State(state),
+                Query(OAuthConsentQuery {
+                    consent_challenge: "ch".to_string(),
+                }),
+                Uri::from_static("/oauth/consent"),
+                headers,
+                Csrf("t".to_string()),
+                alice(),
+                AuditCtx::default(),
+            )
+            .await;
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert_eq!(
+                *calls.lock().unwrap(),
+                [CONSENT, "GET /admin/identities/bob"]
+            );
+            assert!(body.contains("<bdi>alice@example.com</bdi>"), "{body}");
+            assert_eq!(body.matches(r#"name="identity_id""#).count(), 1, "{body}");
+            assert!(body.contains("bob@kratos.test"), "{body}");
+        }
+
+        #[tokio::test]
+        async fn a_decision_is_audited_with_the_sessions_email() {
+            const GRANT_READ: &[&str] = &["GET /admin/identities/alice"];
+            for (decision, action, reads) in [
+                ("accept", action::OAUTH_CONSENT_GRANTED, GRANT_READ),
+                ("deny", action::OAUTH_CONSENT_DENIED, &[]),
+                ("switch_account", action::OAUTH_ACCOUNT_SWITCH, &[]),
+            ] {
+                let (state, calls) = state("c", AUTH).await;
+                submit(&state, decision).await;
+                let mut calls = calls.lock().unwrap().clone();
+                calls.retain(|c| c.contains("/admin/identities/"));
+                assert_eq!(calls, reads, "{decision}");
+                let filter = AuditFilter {
+                    action_exact: Some(action.to_string()),
+                    limit: 10,
+                    ..Default::default()
+                };
+                let (rows, _) = crate::audit::query(&state.db, filter).await.unwrap();
+                assert_eq!(rows.len(), 1, "{decision}");
+                let actor = (rows[0].actor_id.as_deref(), rows[0].actor_email.as_deref());
+                assert_eq!(
+                    actor,
+                    (Some("alice"), Some("alice@example.com")),
+                    "{decision}"
+                );
+            }
+        }
     }
 }
 
@@ -4089,6 +4150,7 @@ mod audience_approval_tests {
     use super::{OAuthConsentQuery, oauth_consent};
     use crate::extractors::{Csrf, OptionalSession};
     use crate::oauth_client_metadata::{self, source};
+    use crate::orgs::{self, DEFAULT_ORG_ID};
     use crate::state::AppState;
 
     const AUTH: &str = "https://hydra.example.com/oauth2/auth";
@@ -4109,6 +4171,9 @@ mod audience_approval_tests {
         query: &'static str,
         skip_consent: bool,
         source: &'static str,
+        org_id: &'static str,
+        /// Whether `bob` belongs to `org_id`, when it isn't the Default org.
+        member: bool,
         /// The `audience` on the client's Hydra record.
         record: &'static [&'static str],
         registry: &'static [&'static str],
@@ -4122,6 +4187,8 @@ mod audience_approval_tests {
                 query: MCP_QUERY,
                 skip_consent: false,
                 source: source::ADMIN,
+                org_id: DEFAULT_ORG_ID,
+                member: false,
                 record: &[MCP],
                 registry: &[MCP],
                 registry_enabled: true,
@@ -4134,7 +4201,7 @@ mod audience_approval_tests {
     enum Outcome {
         Granted,
         Restarted(String),
-        Page,
+        Page { org_label: bool },
         Rejected(String),
     }
 
@@ -4240,13 +4307,23 @@ mod audience_approval_tests {
             &db,
             "c",
             "op@example.com",
-            crate::orgs::DEFAULT_ORG_ID,
+            case.org_id,
             None,
             case.source,
             now,
         )
         .await
         .unwrap();
+        if case.org_id != DEFAULT_ORG_ID {
+            orgs::create_org(&db, case.org_id, "acme", "Acme", None)
+                .await
+                .unwrap();
+        }
+        if case.member {
+            orgs::db::add_member_race_safe(&db, "bob", case.org_id, orgs::Role::Member)
+                .await
+                .unwrap();
+        }
         for resource in case.registry {
             crate::resource_registry::insert(
                 &db,
@@ -4300,7 +4377,9 @@ mod audience_approval_tests {
             _ if accepted => Outcome::Granted,
             (Some(error), _) => Outcome::Rejected(error),
             (_, Some(to)) => Outcome::Restarted(to),
-            _ if body.contains(r#"name="consent_challenge""#) => Outcome::Page,
+            _ if body.contains(r#"name="consent_challenge""#) => Outcome::Page {
+                org_label: body.contains("Added by your organization"),
+            },
             _ => panic!("{body}"),
         };
         (outcome, calls)
@@ -4499,7 +4578,41 @@ mod audience_approval_tests {
                 query,
                 ..Case::default()
             };
-            assert_eq!(run(case).await.0, Outcome::Page, "{query}");
+            let page = Outcome::Page { org_label: false };
+            assert_eq!(run(case).await.0, page, "{query}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_org_label_shows_to_members_and_for_the_default_org() {
+        for (org_id, member, org_label) in [
+            ("acme-id", false, false),
+            ("acme-id", true, true),
+            (DEFAULT_ORG_ID, false, true),
+        ] {
+            let case = Case {
+                query: "client_id=c&prompt=consent&resource=https%3A%2F%2Fmcp.example.com%2Fmcp",
+                source: source::ORG,
+                org_id,
+                member,
+                ..Case::default()
+            };
+            assert_eq!(
+                run(case).await.0,
+                Outcome::Page { org_label },
+                "{org_id} member={member}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_non_members_remembered_consent_skips() {
+        let case = Case {
+            query: "client_id=c",
+            source: source::ORG,
+            org_id: "acme-id",
+            ..Case::default()
+        };
+        assert_eq!(run(case).await.0, Outcome::Granted);
     }
 }

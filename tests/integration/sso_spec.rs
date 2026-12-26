@@ -50,6 +50,26 @@ async fn discovery_advertises_only_supported_features() {
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect()
     };
+    for key in [
+        "token_endpoint_auth_methods_supported",
+        "revocation_endpoint_auth_methods_supported",
+    ] {
+        let methods = listed(key);
+        assert!(methods.iter().any(|m| m == "none"), "{key}: {methods:?}");
+        assert!(
+            !methods.iter().any(|m| m == "private_key_jwt"),
+            "{key}: {methods:?}"
+        );
+    }
+    for key in [
+        "token_endpoint_auth_signing_alg_values_supported",
+        "revocation_endpoint_auth_signing_alg_values_supported",
+    ] {
+        let algs = listed(key);
+        for alg in ["RS256", "ES256"] {
+            assert!(algs.iter().any(|a| a == alg), "{key}: {algs:?}");
+        }
+    }
     let scopes = listed("scopes_supported");
     for s in [
         "openid",

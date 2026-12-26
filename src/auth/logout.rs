@@ -69,6 +69,7 @@ pub(crate) async fn logout(
                     &state.identity,
                     &state.oauth,
                     actor_id,
+                    None,
                 )
                 .await;
                 let _ = audit::log(

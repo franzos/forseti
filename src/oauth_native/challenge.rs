@@ -21,17 +21,18 @@ use super::sessions::{self, LoginSession, SessionRow};
 use super::{FLOW_TTL_SECS, NativeOAuth, clients, from_json, random_token, to_json, token_hash};
 use crate::backend::oauth::{
     ChallengeExpired, ChallengeGone, ConsentRequest, GrantPath, LoginAccept, LoginRequest,
-    OidcContext, RedirectTo,
+    OAuthClient, OidcContext, RedirectTo,
 };
 use crate::db::{DbPool, rfc3339};
 use crate::oauth::claims_request::{ClaimSpec, ClaimsRequest, GrantedClaims};
+use crate::oauth::held_audience;
 use crate::schema::{
     oauth_authorization_codes, oauth_authorize_requests, oauth_consent_grants, oauth_device_codes,
     oauth_login_sessions,
 };
 use crate::secrets::Secrets;
 use crate::signed_cookie::{SignedCookie, unix_seconds_now};
-use crate::{db_interact, serialized_txn};
+use crate::{db_interact, oauth_client_metadata, resource_registry, serialized_txn};
 
 /// The resume route; `{flow_id}` scopes the binding cookie to one request.
 pub(super) const RESUME_ROUTE: &str = "/oauth2/auth/resume/{flow_id}";
@@ -976,6 +977,29 @@ async fn device_pending(db: &DbPool, row: &FlowRow) -> Result<bool> {
     Ok(n == 1)
 }
 
+/// The `requested` audiences consent can grant `client`: operator-written on it, or enabled in
+/// the registry.
+async fn grantable_audience(
+    db: &DbPool,
+    client_id: &str,
+    client: &OAuthClient,
+    mut requested: Vec<String>,
+) -> Result<Vec<String>> {
+    if requested.is_empty() {
+        return Ok(requested);
+    }
+    let enabled = resource_registry::list_enabled(db).await?;
+    let operator_written = oauth_client_metadata::get(db, client_id)
+        .await?
+        .is_some_and(|m| m.source == oauth_client_metadata::source::ADMIN);
+    let on_client = match &client.audience {
+        Some(audience) if operator_written => audience.as_slice(),
+        _ => &[],
+    };
+    requested.retain(|r| on_client.contains(r) || held_audience(&enabled, r).is_some());
+    Ok(requested)
+}
+
 async fn to_consent(db: &DbPool, row: FlowRow, verifier_hash: String) -> Result<Resumed> {
     if row.is_device() && !device_pending(db, &row).await? {
         let moved = db_interact!(db, |c| {
@@ -993,20 +1017,28 @@ async fn to_consent(db: &DbPool, row: FlowRow, verifier_hash: String) -> Result<
     let subject = row.subject.clone().ok_or(ChallengeError::EmptySubject)?;
     let oidc = row.oidc_context()?;
     let prompt_consent = oidc.prompt.iter().any(|p| p == "consent");
-    let mut required_audience: Vec<String> = from_json(&row.requested_audience)?;
-    required_audience.extend(from_json::<Vec<String>>(&row.requested_resource)?);
-    let skip = !row.is_device()
-        && grants::consent_skip(
-            db,
-            &subject,
-            &client,
-            &row.redirect_uri,
-            &from_json::<Vec<String>>(&row.requested_scope)?,
-            &required_audience,
-            &oidc.claims,
-            prompt_consent,
-        )
-        .await?;
+    let mut requested_audience: Vec<String> = from_json(&row.requested_audience)?;
+    requested_audience.extend(from_json::<Vec<String>>(&row.requested_resource)?);
+    let skip = match grantable_audience(db, &row.client_id, &client, requested_audience).await {
+        Ok(audience) => {
+            !row.is_device()
+                && grants::consent_skip(
+                    db,
+                    &subject,
+                    &client,
+                    &row.redirect_uri,
+                    &from_json::<Vec<String>>(&row.requested_scope)?,
+                    &audience,
+                    &oidc.claims,
+                    prompt_consent,
+                )
+                .await?
+        }
+        Err(e) => {
+            tracing::error!(error = ?e, client_id = %row.client_id, "consent: requested audience not checked; showing the consent screen");
+            false
+        }
+    };
     let challenge = random_token();
     let challenge_hash = token_hash(&challenge);
     let moved = {

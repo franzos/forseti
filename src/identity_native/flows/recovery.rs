@@ -6,7 +6,9 @@ use anyhow::{Result, anyhow};
 
 use super::completion::{self, Blocking, Gate};
 use super::verification::{address_problem, page, request_code};
-use super::{AfterEffect, Context, FlowRecord, Saved, Submission, SubmitOutcome, Submitted};
+use super::{
+    AfterEffect, Context, FlowRecord, FlowRow, Saved, Submission, SubmitOutcome, Submitted,
+};
 use crate::audit::{AuditEvent, action, target_kind};
 use crate::backend::identity::{Aal, FlowInit, FlowKind, RecoveryCode, browser_init_url};
 use crate::identity_native::codes::{Purpose, UsedCode};
@@ -22,6 +24,9 @@ const INVALID_CODE: (u64, &str) = (
     4_060_006,
     "The recovery code is invalid or has already been used. Please try again.",
 );
+
+/// `error` of the audit row of a mailed recovery that ended without a session.
+const NOT_COMPLETED: &str = "recovery not completed after the code was accepted";
 
 pub(super) async fn submit(backend: &NativeBackend, mut s: Submission<'_>) -> Result<Submitted> {
     s.flow.clear_messages();
@@ -110,16 +115,15 @@ async fn check_code(
         Err(e) => return Err(e),
     };
     if let Some(mut stop) = stopped {
-        // A reset is stored, so its audit row and the old identity's deletion still go out.
-        if let Some(reset) = &reset {
+        if after.is_some() {
             let event = recovered_event(
                 action::PASSWORD_RECOVERED,
                 &row,
                 &flow.row.id,
                 None,
-                Some(reset),
+                reset.as_ref(),
             );
-            stop.audit.push(event);
+            stop.audit.push(event.failed(NOT_COMPLETED));
         }
         stop.after = after;
         return Ok(stop);
@@ -140,8 +144,13 @@ async fn check_code(
         reset.as_ref(),
     );
     let Some(issued) = issued else {
+        let audit = if after.is_some() {
+            vec![event.failed(NOT_COMPLETED)]
+        } else {
+            Vec::new()
+        };
         return Ok(Submitted {
-            audit: reset.map(|_| event).into_iter().collect(),
+            audit,
             after,
             ..expired()
         });
@@ -153,7 +162,7 @@ async fn check_code(
             .await;
     }
     completion::queue(backend, &flow.row, FlowKind::Recovery, "code", ctx).await;
-    let location = match handoff(backend, &issued, &flow.row.id, req).await {
+    let location = match handoff(backend, &issued, &flow.row, req).await {
         Ok(Some(settings)) => format!("/settings?flow={}", crate::web::urlencode(&settings)),
         // The password page starts its own flow, whose `before` hooks decide again.
         Ok(None) => "/settings/password".to_string(),
@@ -272,11 +281,12 @@ pub(super) async fn recovered_identity(
     store::verify_recovered(&backend.db, &row.id, &row.email, end_sessions).await
 }
 
-/// The id of the settings flow a completed recovery hands over to; `None` when a hook refused it.
+/// The id of the settings flow a completed recovery hands over to, with the recovery's
+/// `return_to`; `None` when a hook refused it.
 async fn handoff(
     backend: &NativeBackend,
     issued: &Issued,
-    recovery_flow: &str,
+    recovery: &FlowRow,
     req: &RequestMeta,
 ) -> Result<Option<String>> {
     let session = session::find_live(&backend.db, &issued.id)
@@ -285,10 +295,16 @@ async fn handoff(
     let request_url = format!(
         "{}/self-service/recovery?flow={}",
         backend.self_url,
-        crate::web::urlencode(recovery_flow)
+        crate::web::urlencode(&recovery.id)
     );
     let settings = backend
-        .create_settings_flow(&session, None, request_url, true, req)
+        .create_settings_flow(
+            &session,
+            recovery.return_to.as_deref(),
+            request_url,
+            true,
+            req,
+        )
         .await?;
     Ok(settings.ok().map(|rec| rec.row.id))
 }
@@ -360,7 +376,7 @@ mod tests {
         Browser, DEVICE, PASSWORD, audit_lines, identity_with_password, messages,
         plant_lookup_codes, plant_totp, session_cookie, sql, start, submit, wrong_code,
     };
-    use crate::schema::{identity_codes, identity_mail_outbox};
+    use crate::schema::{identity_codes, identity_mail_outbox, identity_sessions};
 
     const NEW_PASSWORD: &str = "violet staircase 42";
 
@@ -612,7 +628,7 @@ mod tests {
                 .get_flow(FlowKind::Recovery, &id, &browser.cookie())
                 .await
                 .unwrap(),
-            FlowFetch::Gone
+            FlowFetch::Gone { return_to: None }
         ));
         assert_eq!(backend.mailed("spent@x.test").await.len(), 1);
     }
@@ -640,7 +656,7 @@ mod tests {
                 .get_flow(FlowKind::Recovery, &id, &thief.cookie())
                 .await
                 .unwrap(),
-            FlowFetch::Gone
+            FlowFetch::Gone { return_to: None }
         ));
         assert_eq!(attempts(&db, &id).await, 0, "the code was not touched");
         let done = enter(&backend, &browser, &id, &code).await;
@@ -900,6 +916,80 @@ mod tests {
                 .is_none(),
             "a recovery ends the identity's earlier sessions"
         );
+    }
+
+    const APP_RETURN: &str = "/oauth/login?login_challenge=a%2Bb";
+
+    /// [`recover`] on a flow started on the way to [`APP_RETURN`].
+    async fn recover_for_app(backend: &NativeBackend, email: &str) -> (Browser, String) {
+        let browser = Browser::new();
+        let params = InitParams {
+            return_to: Some(APP_RETURN),
+            ..InitParams::default()
+        };
+        let id = start(backend, &browser, FlowKind::Recovery, params).await;
+        ask(backend, &browser, &id, email).await;
+        let code = backend.mailed(email).await.last().unwrap().code.clone();
+        let done = enter(backend, &browser, &id, &code).await;
+        (signed_in(&browser, &done), handoff_id(&done))
+    }
+
+    #[tokio::test]
+    async fn a_mailed_recovery_returns_to_the_app_once_the_password_is_set() {
+        let (db, backend) = setup().await;
+        for (email, was_verified) in [("app@x.test", true), ("app-nv@x.test", false)] {
+            identity_with_password(&db, email, was_verified).await;
+            let (recovered, settings) = recover_for_app(&backend, email).await;
+            let FlowFetch::Ok(page) = settings_page(&backend, &recovered, &settings).await else {
+                panic!("readable");
+            };
+            assert!(page.recovery_handoff);
+            let fields = [("method", "password"), ("password", NEW_PASSWORD)];
+            let kind = FlowKind::Settings;
+            let changed = submit(&backend, &recovered, kind, &settings, &fields).await;
+            assert_eq!(location(&changed), APP_RETURN, "{email}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_handoff_past_the_privileged_window_comes_back_to_the_password_form() {
+        let (db, backend) = setup().await;
+        identity_with_password(&db, "slow@x.test", true).await;
+        let (mut recovered, settings) = recover_for_app(&backend, "slow@x.test").await;
+        sql(&db, |c| {
+            diesel::update(identity_sessions::table)
+                .set(identity_sessions::authenticated_at.eq("2026-01-01T00:00:00.000000+00:00"))
+                .execute(c)
+        })
+        .await;
+        let fields = [("method", "password"), ("password", NEW_PASSWORD)];
+        let kind = FlowKind::Settings;
+        let refused = submit(&backend, &recovered, kind, &settings, &fields).await;
+        let form = format!("/settings?flow={settings}");
+        assert_eq!(
+            location(&refused),
+            format!(
+                "/login?refresh=true&return_to={}",
+                crate::web::urlencode(&form)
+            )
+        );
+
+        let params = InitParams {
+            return_to: Some(&form),
+            refresh: true,
+            ..InitParams::default()
+        };
+        let refresh = start(&backend, &recovered, FlowKind::Login, params).await;
+        let old = [("method", "password"), ("password", PASSWORD)];
+        let done = submit(&backend, &recovered, FlowKind::Login, &refresh, &old).await;
+        assert_eq!(location(&done), form);
+        recovered.session = session_cookie(&done);
+        let FlowFetch::Ok(page) = settings_page(&backend, &recovered, &settings).await else {
+            panic!("readable");
+        };
+        assert!(page.recovery_handoff && page.has_node("password", "password"));
+        let changed = submit(&backend, &recovered, kind, &settings, &fields).await;
+        assert_eq!(location(&changed), APP_RETURN);
     }
 
     #[tokio::test]

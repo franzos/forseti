@@ -536,7 +536,7 @@ mod tests {
                 .get_flow(FlowKind::Registration, &id, &browser.cookie())
                 .await
                 .unwrap(),
-            FlowFetch::Gone
+            FlowFetch::Gone { return_to: None }
         ));
     }
 

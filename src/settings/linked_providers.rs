@@ -303,7 +303,10 @@ pub(crate) fn linked_provider_ids(identity: &Identity) -> BTreeSet<String> {
 /// True when a credential method carries real enrolment data, not just the
 /// identifier reservation Kratos seeds for an OIDC-created identity (whose
 /// password/webauthn/code entries exist with empty `config`).
-fn credential_enrolled(method: &str, cred: &crate::backend::identity::Credential) -> bool {
+pub(crate) fn credential_enrolled(
+    method: &str,
+    cred: &crate::backend::identity::Credential,
+) -> bool {
     let config = cred.config.as_ref();
     let non_empty_str = |key: &str| {
         config
@@ -320,7 +323,11 @@ fn credential_enrolled(method: &str, cred: &crate::backend::identity::Credential
             .unwrap_or(false)
     };
     match method {
-        "password" => non_empty_str("hashed_password"),
+        // An imported password has no hash until Kratos's migration hook accepts it at a sign-in.
+        "password" => {
+            non_empty_str("hashed_password")
+                || config.is_some_and(|c| c["use_password_migration_hook"] == true)
+        }
         "webauthn" | "passkey" => non_empty_arr("credentials"),
         "lookup_secret" => non_empty_arr("recovery_codes"),
         "totp" => non_empty_str("totp_url"),
@@ -439,6 +446,16 @@ mod tests {
     #[test]
     fn sole_credential_false_with_real_password() {
         assert!(!sole_credential(&oidc_plus_password()));
+    }
+
+    /// An imported account whose password still waits for Kratos's migration hook.
+    #[test]
+    fn sole_credential_false_with_a_password_to_migrate() {
+        let mut imported = oidc_only();
+        let config = json!({ "hashed_password": "", "use_password_migration_hook": true });
+        let creds = imported.credentials.as_mut().unwrap();
+        creds.insert("password".to_string(), cred(&["user@example.com"], config));
+        assert!(!sole_credential(&imported));
     }
 
     #[test]

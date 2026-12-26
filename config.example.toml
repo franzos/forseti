@@ -245,10 +245,12 @@ support_email = "support@example.com"
 # Same clamping and `0`-disables semantics as the other rate keys above.
 #
 # `max_clients` / `max_clients_per_host` cap how many CIMD clients may exist
-# (defaults 500 and 50). The rate keys bound how fast clients are registered;
+# (defaults 500 and 250). The rate keys bound how fast clients are registered;
 # these bound the standing count, since every distinct client_id URL leaves a
-# permanent Hydra client and metadata row behind. Only a first sighting is
-# refused - clients already registered keep working. `0` lifts a ceiling.
+# permanent Hydra client and metadata row behind. The per-host default leaves
+# room for ChatGPT, which uses one client_id per connector on the Hydra build.
+# Only a first sighting is refused - clients already registered keep working.
+# `0` lifts a ceiling.
 # [oauth.cimd]
 # allow_private_targets = false
 # client_scope_extra = []
@@ -258,7 +260,7 @@ support_email = "support@example.com"
 # global_rate_per_minute = 40
 # global_rate_per_hour   = 400
 # max_clients          = 500
-# max_clients_per_host = 50
+# max_clients_per_host = 250
 
 # Human-readable descriptions for OAuth2 scopes surfaced on the consent screen.
 # Unknown scopes fall back to the raw scope name (the admin client show page
@@ -619,7 +621,9 @@ support_email = "support@example.com"
 #
 # `invites_per_recipient_per_hour` stops one address being buried under
 # invite mail from several orgs; `invites_per_org_per_hour` bounds a
-# compromised owner account using the org as a mail cannon. Both are
+# compromised owner account using the org as a mail cannon. The same number
+# also caps one person across all their orgs, counting invites and
+# domain-verification mails. Both are
 # process-local (a multi-instance deployment multiplies them by the
 # instance count); the audit log, which records every mint with its
 # actor, stays the real backstop. Set either to 0 to disable.

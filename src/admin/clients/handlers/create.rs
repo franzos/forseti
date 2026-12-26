@@ -26,7 +26,9 @@ use crate::admin::clients::form::{
     BadLifespanLine, ClientForm, check_keys, check_redirect_uris, lists_auth_method,
 };
 use crate::admin::clients::presets::{ClientTypeCard, Preset, picker_cards};
-use crate::admin::clients::scope::{constrain_org_scoped_client, resolve_create_target_org};
+use crate::admin::clients::scope::{
+    client_org, constrain_org_scoped_client, resolve_create_target_org,
+};
 
 /// Step-1 picker shown by `GET /admin/clients/new` (no `?type=`). Five
 /// cards, each linking to `/admin/clients/new?type=<slug>`. No form on
@@ -442,6 +444,7 @@ pub async fn create(
                 &state.db,
                 ctx.audit_event(action::ADMIN_CLIENT_CREATED, &actx)
                     .target(target_kind::OAUTH_CLIENT, id.clone())
+                    .org(client_org(&state, &id).await)
                     .metadata(audit_metadata!(
                         "client_name" => client_name,
                         "client_type" => client_type,

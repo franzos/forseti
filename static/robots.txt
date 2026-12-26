@@ -1,0 +1,6 @@
+User-agent: *
+Allow: /privacy
+Allow: /terms
+Allow: /imprint
+Allow: /o/
+Disallow: /

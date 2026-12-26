@@ -506,12 +506,6 @@ async fn a_hint_for_another_session_also_ends_the_browsers_session_once() {
 /// Confirms the logout `challenge` as `alice`, signed in from browser `ks-1`.
 async fn confirm(state: &crate::state::AppState, challenge: &str) -> StatusCode {
     use crate::backend::identity::{Identity, Session, WhoamiOutcome};
-    let app = axum::Router::new()
-        .route(
-            "/oauth/logout",
-            axum::routing::post(crate::oauth::logout::oauth_logout_submit),
-        )
-        .with_state(state.clone());
     let session = Session {
         id: "ks-1".to_string(),
         active: Some(true),
@@ -521,7 +515,24 @@ async fn confirm(state: &crate::state::AppState, challenge: &str) -> StatusCode 
         })),
         ..Default::default()
     };
-    let cookie = format!("{}=csrf", crate::csrf::CSRF_COOKIE_NAME);
+    let whoami = WhoamiOutcome::Ok(Box::new(session));
+    confirm_as(state, challenge, "", Some(whoami)).await
+}
+
+/// Confirms the logout `challenge` with `cookie`, whose session is `whoami` when given.
+async fn confirm_as(
+    state: &crate::state::AppState,
+    challenge: &str,
+    cookie: &str,
+    whoami: Option<crate::backend::identity::WhoamiOutcome>,
+) -> StatusCode {
+    let app = axum::Router::new()
+        .route(
+            "/oauth/logout",
+            axum::routing::post(crate::oauth::logout::oauth_logout_submit),
+        )
+        .with_state(state.clone());
+    let cookie = format!("{}=csrf; {cookie}", crate::csrf::CSRF_COOKIE_NAME);
     let mut req = Request::post("/oauth/logout")
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header(header::COOKIE, cookie)
@@ -529,10 +540,10 @@ async fn confirm(state: &crate::state::AppState, challenge: &str) -> StatusCode 
             "_csrf=csrf&logout_challenge={challenge}"
         )))
         .unwrap();
-    req.extensions_mut()
-        .insert(crate::orgs::middleware::CachedWhoami(Arc::new(
-            WhoamiOutcome::Ok(Box::new(session)),
-        )));
+    if let Some(whoami) = whoami {
+        req.extensions_mut()
+            .insert(crate::orgs::middleware::CachedWhoami(Arc::new(whoami)));
+    }
     app.oneshot(req).await.unwrap().status()
 }
 
@@ -570,6 +581,64 @@ async fn confirming_a_logout_ends_every_session_this_browser_signed_in() {
             .is_some()
     );
     assert_eq!(grant_count(&o.db, "alice").await, grants);
+}
+
+#[cfg(feature = "identity-native")]
+#[tokio::test]
+async fn an_aal1_browser_ends_its_own_sids_and_no_other_browsers() {
+    use crate::backend::IdentityBackend as _;
+    use crate::backend::identity::WhoamiOutcome;
+    use crate::identity_native::{aal1_session, identity_with_totp};
+    let (_, state) = token_app_with(|cfg| cfg.oauth.cimd.allow_private_targets = true).await;
+    let o = &state.oauth;
+    let (sink_a, sink_b) = (
+        Sink::start(Answer::Status(200)).await,
+        Sink::start(Answer::Status(200)).await,
+    );
+    register_with(o, "a", Some(&sink_a.url)).await;
+    register_with(o, "b", Some(&sink_b.url)).await;
+    let alice = identity_with_totp(&state.identity, "alice@x.test").await;
+    let (this, cookie) = aal1_session(&state.identity, &alice).await;
+    let (other, _) = aal1_session(&state.identity, &alice).await;
+    let hinted = signed_in(o, &alice, &["a"]).await;
+    let same_browser = signed_in(o, &alice, &["b"]).await;
+    let other_browser = signed_in(o, &alice, &["a", "b"]).await;
+    for (sid, session) in [
+        (&hinted, &this),
+        (&same_browser, &this),
+        (&other_browser, &other),
+    ] {
+        op_sessions::record(&o.db, sid, &alice, session, 86_400)
+            .await
+            .unwrap();
+    }
+
+    let hint = id_token(o, "a", &alice, &other_browser, 3600);
+    let foreign = opened(o, &with_hint(&hint), None).await;
+    let hint = id_token(o, "a", &alice, &hinted, 3600);
+    let own = opened(o, &with_hint(&hint), Some(&hinted)).await;
+
+    assert_eq!(
+        confirm_as(&state, &own, &cookie, None).await,
+        StatusCode::OK
+    );
+    assert!(o.drain_deliveries(DELIVERY_DRAIN).await);
+    assert_eq!(announced(&sink_a), [hinted.as_str()]);
+    assert_eq!(announced(&sink_b), [same_browser.as_str()]);
+
+    let (_, cookie) = aal1_session(&state.identity, &alice).await;
+    let whoami = state.identity.whoami(Some(&cookie)).await.unwrap();
+    assert!(matches!(whoami, WhoamiOutcome::InsufficientAal));
+    let refused = confirm_as(&state, &foreign, &cookie, None).await;
+    assert_eq!(refused, StatusCode::SEE_OTHER);
+    let live = state.identity.active_session_ids(&alice).await.unwrap();
+    assert_eq!(live.into_iter().collect::<Vec<_>>(), [other]);
+    assert!(
+        sessions::find(&o.db, &other_browser)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -704,21 +773,23 @@ async fn register_frontchannel(o: &NativeOAuth, id: &str, uri: Option<&str>, wit
 }
 
 #[test]
-fn frontchannel_urls_append_iss_and_sid_only_when_required() {
+fn frontchannel_urls_always_carry_iss_and_sid() {
     let iss = "https://id.example.com";
     assert_eq!(
-        frontchannel_url("https://app.example/fcl", true, iss, "s 1&").as_deref(),
+        frontchannel_url("https://app.example/fcl", iss, "s 1&").as_deref(),
         Some("https://app.example/fcl?iss=https%3A%2F%2Fid.example.com&sid=s+1%26")
     );
     assert_eq!(
-        frontchannel_url("https://app.example/fcl?tenant=a", true, iss, "s1").as_deref(),
+        frontchannel_url("https://app.example/fcl?tenant=a", iss, "s1").as_deref(),
         Some("https://app.example/fcl?tenant=a&iss=https%3A%2F%2Fid.example.com&sid=s1")
     );
+    let own = "https://app.example/fcl?sid=own";
     assert_eq!(
-        frontchannel_url("https://app.example/fcl?tenant=a", false, iss, "s1").as_deref(),
-        Some("https://app.example/fcl?tenant=a")
+        frontchannel_url(own, iss, "s1").as_deref(),
+        Some("https://app.example/fcl?sid=own&iss=https%3A%2F%2Fid.example.com&sid=s1"),
+        "a registered query is retained"
     );
-    assert_eq!(frontchannel_url("/fcl", true, iss, "s1"), None);
+    assert_eq!(frontchannel_url("/fcl", iss, "s1"), None);
 }
 
 #[tokio::test]
@@ -733,8 +804,8 @@ async fn accept_returns_the_frontchannel_urls_of_both_sessions_once_each() {
     let challenge = opened(&o, &hint, Some(&browser)).await;
 
     let r = o.accept_logout_request(&challenge).await.unwrap();
-    let with_sid = |sid: &str| {
-        let mut u = url::Url::parse("https://app.example/fcl?t=a").unwrap();
+    let with_sid = |uri: &str, sid: &str| {
+        let mut u = url::Url::parse(uri).unwrap();
         u.query_pairs_mut()
             .append_pair("iss", &o.issuer)
             .append_pair("sid", sid);
@@ -743,9 +814,10 @@ async fn accept_returns_the_frontchannel_urls_of_both_sessions_once_each() {
     assert_eq!(
         r.frontchannel_logout_urls,
         [
-            with_sid(&hinted),
-            "https://app.example/fcl-b".to_string(),
-            with_sid(&browser),
+            with_sid("https://app.example/fcl?t=a", &hinted),
+            with_sid("https://app.example/fcl-b", &hinted),
+            with_sid("https://app.example/fcl?t=a", &browser),
+            with_sid("https://app.example/fcl-b", &browser),
         ]
     );
 }

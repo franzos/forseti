@@ -201,10 +201,11 @@ pub(crate) async fn augmented_discovery(state: &AppState) -> Response {
 /// Hydra's raw discovery doc, adjusted to what Forseti actually serves:
 /// advertise CIMD support, point `authorization_endpoint` at the Forseti
 /// shim, drop `registration_endpoint` (no anonymous registration surface),
-/// advertise only the code flow, S256 and signed tokens, fill in the token
-/// endpoint signing algorithms and the revocation endpoint auth methods when
-/// Hydra omits them, add the `prompt`/`acr` values Forseti handles, and list
-/// the upstream providers an `idp_hint` can name. `issuer` and the remaining endpoints pass through
+/// advertise only the code flow, S256 and signed tokens, drop `private_key_jwt`
+/// from the client auth methods, fill in the client auth signing algorithms and
+/// the revocation endpoint auth methods when Hydra omits them, add the
+/// `prompt`/`acr` values Forseti handles, and list the upstream providers an
+/// `idp_hint` can name. `issuer` and the remaining endpoints pass through
 /// untouched. `None` when the doc is not a JSON object.
 fn augment_discovery_doc(
     raw: &serde_json::Value,
@@ -244,24 +245,28 @@ fn augment_discovery_doc(
     {
         grants.retain(|g| g.as_str() != Some("implicit"));
     }
-    let auth_methods = doc.get("token_endpoint_auth_methods_supported").cloned();
-    if let Some(methods) = auth_methods {
-        let lists_private_key_jwt = methods
-            .as_array()
-            .is_some_and(|m| m.iter().any(|v| v.as_str() == Some("private_key_jwt")));
-        if lists_private_key_jwt {
-            // Hydra's client validator accepts these for private_key_jwt.
-            doc.entry("token_endpoint_auth_signing_alg_values_supported")
-                .or_insert_with(|| {
-                    serde_json::json!([
-                        "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384",
-                        "ES512"
-                    ])
-                });
+    // A CIMD client that picks `private_key_jwt` from these lists is refused: it is registered as `none`.
+    for key in [
+        "token_endpoint_auth_methods_supported",
+        "revocation_endpoint_auth_methods_supported",
+    ] {
+        if let Some(methods) = doc.get_mut(key).and_then(serde_json::Value::as_array_mut) {
+            methods.retain(|m| m.as_str() != Some("private_key_jwt"));
         }
-        if doc.contains_key("revocation_endpoint") {
-            doc.entry("revocation_endpoint_auth_methods_supported")
-                .or_insert(methods);
+    }
+    // openid-client v5 throws for a pre-registered `private_key_jwt` client when either endpoint has no list.
+    doc.entry("token_endpoint_auth_signing_alg_values_supported")
+        .or_insert_with(|| {
+            serde_json::json!([
+                "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"
+            ])
+        });
+    if doc.contains_key("revocation_endpoint") {
+        for list in ["methods_supported", "signing_alg_values_supported"] {
+            if let Some(value) = doc.get(&format!("token_endpoint_auth_{list}")).cloned() {
+                doc.entry(format!("revocation_endpoint_auth_{list}"))
+                    .or_insert(value);
+            }
         }
     }
     for (key, value) in doc.iter_mut() {
@@ -362,10 +367,16 @@ mod tests {
                 "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"
             ])
         );
-        assert_eq!(
-            out["revocation_endpoint_auth_methods_supported"],
-            raw["token_endpoint_auth_methods_supported"]
-        );
+        for key in [
+            "token_endpoint_auth_methods_supported",
+            "revocation_endpoint_auth_methods_supported",
+        ] {
+            assert_eq!(
+                out[key],
+                serde_json::json!(["client_secret_basic", "none"]),
+                "{key}"
+            );
+        }
 
         // Every untouched key survives byte-identical — the issuer above all,
         // since it is the `iss` in every token.
@@ -379,6 +390,7 @@ mod tests {
             "credentials_endpoint_draft_00",
             "credentials_supported_draft_00",
             "grant_types_supported",
+            "token_endpoint_auth_methods_supported",
             "token_endpoint_auth_signing_alg_values_supported",
             "revocation_endpoint_auth_methods_supported",
         ];
@@ -418,38 +430,49 @@ mod tests {
                 "urn:ietf:params:oauth:grant-type:device_code"
             ])
         );
+        for key in [
+            "token_endpoint_auth_signing_alg_values_supported",
+            "revocation_endpoint_auth_signing_alg_values_supported",
+        ] {
+            assert_eq!(
+                out[key],
+                serde_json::json!([
+                    "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"
+                ]),
+                "{key}"
+            );
+        }
+        for key in [
+            "token_endpoint_auth_methods_supported",
+            "revocation_endpoint_auth_methods_supported",
+        ] {
+            assert_eq!(
+                out[key],
+                serde_json::json!(["client_secret_post", "client_secret_basic", "none"]),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn augmentation_lists_signing_algs_whatever_the_auth_methods() {
+        let raw = serde_json::json!({
+            "issuer": "http://localhost:4444",
+            "token_endpoint_auth_methods_supported": ["client_secret_basic", "none"],
+        });
+        let out = augment_discovery_doc(&raw, None, &[]).expect("object doc");
         assert_eq!(
             out["token_endpoint_auth_signing_alg_values_supported"],
             serde_json::json!([
                 "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"
             ])
         );
-        assert_eq!(
-            out["revocation_endpoint_auth_methods_supported"],
-            serde_json::json!([
-                "client_secret_post",
-                "client_secret_basic",
-                "private_key_jwt",
-                "none"
-            ])
-        );
-    }
-
-    #[test]
-    fn augmentation_without_private_key_jwt_omits_signing_algs() {
-        let raw = serde_json::json!({
-            "issuer": "http://localhost:4444",
-            "token_endpoint_auth_methods_supported": ["client_secret_basic", "none"],
-        });
-        let out = augment_discovery_doc(&raw, None, &[]).expect("object doc");
-        assert!(
-            out.get("token_endpoint_auth_signing_alg_values_supported")
-                .is_none()
-        );
-        assert!(
-            out.get("revocation_endpoint_auth_methods_supported")
-                .is_none()
-        );
+        for key in [
+            "revocation_endpoint_auth_methods_supported",
+            "revocation_endpoint_auth_signing_alg_values_supported",
+        ] {
+            assert!(out.get(key).is_none(), "{key}");
+        }
     }
 
     #[test]
@@ -457,9 +480,9 @@ mod tests {
         let raw = serde_json::json!({
             "issuer": "http://localhost:4444",
             "revocation_endpoint": "http://localhost:4444/oauth2/revoke",
-            "token_endpoint_auth_methods_supported": ["private_key_jwt"],
+            "token_endpoint_auth_methods_supported": ["client_secret_post", "private_key_jwt"],
             "token_endpoint_auth_signing_alg_values_supported": ["ES256"],
-            "revocation_endpoint_auth_methods_supported": ["client_secret_basic"],
+            "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "private_key_jwt"],
         });
         let out = augment_discovery_doc(&raw, None, &[]).expect("object doc");
         assert_eq!(

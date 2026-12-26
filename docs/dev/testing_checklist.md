@@ -193,7 +193,7 @@ Needs a row with self-service set up against the playground `mock-oidc` issuer (
 - [ ] Confirm page shows the "What we keep" card: audit entries for `[audit].audit_retention_days` days, created organizations/teams/hosts/domains stay with the name removed, apps keep what they hold until they act
 - [ ] Privileged-session refresh enforced before delete proceeds
 - [ ] Self-delete → Kratos identity gone, `webhook_outbox` rows inserted in `PENDING`, worker drains to `CONFIRMED` with `attempts=1` + `delivered_at` set
-- [ ] Self-delete leaves no rows for the identity in `member_profiles`, `oidc_links`, `offline_secrets`, `device_sessions`, `posix_accounts`, `organization_members`, `org_team_members`, and no pending `organization_invites` to its email; `created_by`/`added_by`/`invited_by` columns that pointed at it are NULL
+- [ ] Self-delete leaves no rows for the identity in `member_profiles`, `oidc_links`, `offline_secrets`, `device_sessions`, `posix_accounts`, `organization_members`, `org_team_members`, and no pending `organization_invites` to its email or sent by it; `created_by`/`added_by`/`invited_by` columns that pointed at it are NULL
 - [ ] Audit row: `account.self_deleted` (critical) with `webhook_targets: N` matching the consent-grant count, `event_id`, `orphan_count`
 - [ ] Lands on `/login` with the Kratos session cookie cleared (`ory_kratos_session`, or `__Host-ory_kratos_session` where the Kratos config sets it; DevTools → Application → Cookies)
 
@@ -225,6 +225,7 @@ Needs a row with self-service set up against the playground `mock-oidc` issuer (
 ### 5.4 Logout (`/oauth/logout`)
 
 - [ ] RP-initiated logout flow from Hydra → Forseti confirm page → session cleared, redirected back to client
+- [ ] The same from a browser that is signed in but hasn't done its second factor → signed out, back at the client, and the browser's other apps get their back-channel logout
 - [ ] Audit row: `auth.logout`
 - [ ] Saving a client with an `http` post-logout redirect URI on a host other than `localhost`, `127.0.0.1` or `[::1]` is refused
 
@@ -246,7 +247,7 @@ These are the classic spec-violation bugs custom IdPs ship. Drive each via Chrom
 - [ ] Shim with a URL `client_id` (fixture doc, `allow_private_targets = true`) → Hydra client upserted, 302 into the flow; client lands in `oauth_client_metadata` as `source='cimd'`, `verification='unverified'`
 - [ ] Document `client_id` mismatch → 400 (plain page, no redirect)
 - [ ] Confidential doc (`token_endpoint_auth_method != "none"`) → 400
-- [ ] `redirect_uri` not matching the document → 400; loopback `localhost:{ephemeral}` matches a port-less doc entry and the literal is upserted; a literal requested in the last 30 minutes isn't evicted by another client IP (past 5, only older ones go; one IP holds at most 8 live ports per client, its ninth evicts its own oldest; 32 in total); a `localhost` URI with a query the document entry doesn't carry, a fragment, userinfo or more than 512 bytes → 400; `127.0.0.1:{ephemeral}` and `[::1]:{ephemeral}` match too, nothing is stored, and Hydra still sends the browser to login
+- [ ] `redirect_uri` not matching the document → 400; loopback `localhost:{ephemeral}` matches a port-less doc entry and the literal is upserted, but not an entry that names another port; a literal requested in the last 30 minutes isn't evicted by another client IP (past 5, only older ones go; one IP holds at most 8 live ports per client, its ninth evicts its own oldest; 32 in total); a `localhost` URI with a query the document entry doesn't carry, a fragment, userinfo or more than 512 bytes → 400; `127.0.0.1:{ephemeral}` and `[::1]:{ephemeral}` match too, also when the doc entry names a port (VS Code's `http://127.0.0.1:33418/`), nothing is stored, and Hydra still sends the browser to login
 - [ ] A redirect URI removed from the document is gone from the Hydra row after the next cold upsert
 - [ ] `client_id` colliding with an existing admin-created client → 400, Hydra row untouched
 - [ ] URL-shaped client on Hydra without a metadata row → 400 saying an operator has to delete it; after the delete on `/admin/clients` the same request goes through
@@ -410,7 +411,7 @@ All admin pages require AAL2 + Forseti-admin allowlist or org ownership.
 - [ ] Confirm pages render and reject without `confirm=yes`
 - [ ] Native build: disabling an identity revokes its sessions (`/admin/sessions` no longer lists them as active), and enabling it again brings none back
 - [ ] "Reset 2FA" shows only for an identity with TOTP or a security key → confirm → TOTP, security keys and backup codes are gone, passkeys stay, the user signs in with the password alone; audit row `admin.identity.second_factors_reset` (critical). Native build: AAL2 sessions stay and a session waiting at the step-up is signed out. Kratos build: every session of the identity is signed out
-- [ ] "Remove password" shows only for an identity with a password → confirm → the password is gone, every session of the identity is signed out, its apps get a back-channel logout and their grants are revoked, passkeys and provider links stay; audit row `admin.identity.password_removed` (critical). Native build: an account with only a password is accepted, the user gets the password-changed mail, and recovery sets a new password. Kratos build: an account with only a password shows Kratos's refusal, is still signed out, and its password still works
+- [ ] "Remove password" shows only for an identity with a password (not for one that only signs in by provider) → confirm → the password is gone, every session of the identity is signed out, its apps get a back-channel logout and their grants are revoked, passkeys and provider links stay; audit row `admin.identity.password_removed` (critical). Native build: an account with only a password is accepted, the user gets the password-changed mail, and recovery sets a new password. Kratos build: an account with only a password shows Kratos's refusal, is still signed out, and its password still works
 - [ ] Audit rows: `identity.recovered`, `.disabled`, `.enabled`, `.deleted`
 
 ### 7.5 Sessions (`/admin/sessions`)
@@ -425,6 +426,7 @@ All admin pages require AAL2 + Forseti-admin allowlist or org ownership.
 - [ ] Filters: by email, action prefix, severity, since
 - [ ] Detail page (`/admin/audit/{id}`) renders sectioned data — actor, target (resolved to human label), metadata pretty-printed
 - [ ] Unknown actor / target IDs render gracefully (no panic)
+- [ ] `/admin/audit?org=<slug>` as an org owner → the org's rows, an operator's client edit without a name, no email field in the filter, no IP hash / user agent / request id on the detail page
 
 ### 7.7 Webhooks (`/admin/webhooks`) — dead-letter queue
 

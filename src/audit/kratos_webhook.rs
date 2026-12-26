@@ -244,17 +244,18 @@ pub async fn receive(
     }
     let metadata = build_safe_metadata(meta_value);
     let event = build_kratos_event(action_str, &payload, metadata);
-    let _ = audit::log(&state.db, event).await;
-    audit::record_kratos_webhook_received();
-
-    if action_str == action::PASSWORD_CHANGED {
-        // Kratos gives up on a slow hook; the revokes have to finish anyway.
-        crate::web::run_detached(
-            async move { end_other_browsers_after_password_change(&state, &payload).await }
-                .in_current_span(),
-        )
-        .await;
-    }
+    // Kratos gives up on a slow hook; the row and the revokes have to finish anyway.
+    crate::web::run_detached(
+        async move {
+            let _ = audit::log(&state.db, event).await;
+            audit::record_kratos_webhook_received();
+            if action_str == action::PASSWORD_CHANGED {
+                end_other_browsers_after_password_change(&state, &payload).await;
+            }
+        }
+        .in_current_span(),
+    )
+    .await;
 
     StatusCode::NO_CONTENT.into_response()
 }
@@ -424,12 +425,14 @@ mod tests {
     mod revocation {
         use std::sync::{Arc, Mutex};
 
-        use axum::extract::{Json, Query, State};
-        use axum::http::{HeaderMap, StatusCode};
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode, header};
         use axum::response::IntoResponse;
+        use futures_util::FutureExt as _;
+        use tower::ServiceExt as _;
 
-        use super::super::{ActionQuery, KratosAuditPayload, receive};
         use crate::config::{AppConfig, WebhookTokens};
+        use crate::db::DbPool;
         use crate::state::AppState;
 
         const SESSIONS: &str = include_str!("../ory/fixtures/kratos/identity_sessions.json");
@@ -470,6 +473,7 @@ mod tests {
         ) -> (
             impl Future<Output = StatusCode> + Send + 'static,
             Arc<Mutex<Vec<String>>>,
+            DbPool,
         ) {
             let (admin, seen) = kratos_admin().await;
             let token = "t".repeat(32);
@@ -481,55 +485,58 @@ mod tests {
             }
             let db = crate::db::test_pool().await;
             let identity = crate::ory::test_kratos_backend("http://127.0.0.1:1", &admin);
-            let state = AppState::for_test(cfg, db, identity, &[0x42; 32]);
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                axum::http::header::AUTHORIZATION,
-                format!("Bearer {token}").parse().unwrap(),
-            );
-            let payload = KratosAuditPayload {
-                actor_id: Some(IDENTITY.to_string()),
-                actor_email: Some("a@x.test".to_string()),
-                target_id: None,
-                issued_at: None,
-                metadata: serde_json::json!({ "kratos_session_id": ACTING }),
-            };
-            let action = action.to_string();
-            let received = async move {
-                receive(
-                    State(state),
-                    Query(ActionQuery { action }),
-                    headers,
-                    Ok(Json(payload)),
-                )
-                .await
-                .status()
-            };
-            (received, seen)
+            let state = AppState::for_test(cfg, db.clone(), identity, &[0x42; 32]);
+            let payload = serde_json::json!({
+                "actor_id": IDENTITY,
+                "actor_email": "a@x.test",
+                "metadata": { "kratos_session_id": ACTING },
+            });
+            let req = Request::post(format!("/internal/audit/kratos?action={action}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let app = super::super::router().with_state(state);
+            let received = async move { app.oneshot(req).await.unwrap().status() };
+            (received, seen, db)
         }
 
         async fn deliver(action: &str) -> Vec<String> {
-            let (received, seen) = delivery(action).await;
+            let (received, seen, _) = delivery(action).await;
             assert_eq!(received.await, StatusCode::NO_CONTENT);
             seen.lock().unwrap().clone()
         }
 
+        async fn audit_rows(db: &DbPool, name: &'static str) -> i64 {
+            use crate::schema::audit_events::dsl::{action, audit_events};
+            use diesel::prelude::*;
+            let count: anyhow::Result<i64> = async {
+                Ok(crate::db_interact!(db, |c| {
+                    audit_events.filter(action.eq(name)).count().get_result(c)
+                })?)
+            }
+            .await;
+            count.unwrap()
+        }
+
         #[tokio::test]
-        async fn a_dropped_password_changed_hook_still_revokes_every_session() {
-            let (received, seen) = delivery("password.changed").await;
-            let count = |n: usize| {
-                let seen = seen.clone();
-                tokio::time::timeout(std::time::Duration::from_secs(5), async move {
-                    while seen.lock().unwrap().len() < n {
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    }
-                })
+        async fn a_hook_dropped_during_the_audit_insert_still_records_and_revokes() {
+            let (received, seen, db) = delivery("password.changed").await;
+            let DbPool::Sqlite(pool) = &db else {
+                unreachable!()
             };
-            let hook = tokio::spawn(received);
-            count(1).await.unwrap();
-            hook.abort();
-            assert!(hook.await.unwrap_err().is_cancelled());
-            count(4).await.expect("the revokes stopped with the hook");
+            // The pool's only connection, so the insert waits.
+            let held = pool.get().await.unwrap();
+            assert!(received.now_or_never().is_none());
+            drop(held);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while seen.lock().unwrap().len() < 4 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the revokes stopped with the hook");
+            assert_eq!(audit_rows(&db, "password.changed").await, 1);
         }
 
         #[tokio::test]

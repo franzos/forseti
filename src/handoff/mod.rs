@@ -162,15 +162,6 @@ pub(crate) async fn handoff_enter(
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(error = ?e, referrer = referrer_id, "handoff: unknown referrer client");
-            let _ = audit::log(
-                &state.db,
-                AuditEvent::new(action::APP_REFERRER_ENTERED)
-                    .target(target_kind::OAUTH_CLIENT, referrer_id.to_string())
-                    .with_ctx(&actx)
-                    .severity(audit::severity::WARNING)
-                    .failed("client_not_found"),
-            )
-            .await;
             return invalid_referrer();
         }
     };
@@ -561,6 +552,29 @@ mod tests {
         // A junk entry in redirect_uris doesn't poison the comparison.
         let c = client_with(vec!["not a url", "https://bank.app/oauth/callback"], None);
         assert!(client_origin_matches(&c, "https://bank.app/account"));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_client_is_refused_without_an_audit_row() {
+        let cfg = crate::config::AppConfig::test_fixture();
+        let secret = [0x42; 32];
+        let db = crate::db::test_pool().await;
+        let identity =
+            crate::backend::build_identity(&cfg, &db, &crate::secrets::Secrets::single(&secret));
+        let state = AppState::for_test(cfg, db, identity, &secret);
+        let query = HandoffQuery {
+            referrer: Some("made-up-by-the-caller".into()),
+            referrer_uri: Some("https://app.example.com/".into()),
+            action: None,
+        };
+        let resp = handoff_enter(State(state.clone()), Query(query), AuditCtx::default()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let all = audit::AuditFilter {
+            limit: 10,
+            ..Default::default()
+        };
+        let (rows, _) = audit::query(&state.db, all).await.unwrap();
+        assert!(rows.is_empty(), "{rows:?}");
     }
 
     #[tokio::test]

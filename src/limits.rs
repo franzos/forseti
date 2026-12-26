@@ -20,6 +20,7 @@ pub(crate) struct AppLimits {
     /// Claim emails per address, on top of the route's per-IP limit, which can't bound one address.
     pub(crate) claim_recipient: KeyedQuota,
     pub(crate) invite_recipient: KeyedQuota,
+    /// Invites per org id, and invites plus domain mails per sender's identity id.
     pub(crate) invite_org: KeyedQuota,
     /// Authorization requests per IP naming a CIMD `client_id` not seen before, rejected, or
     /// evicting another requester's live `localhost` literal.

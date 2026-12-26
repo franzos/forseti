@@ -656,7 +656,7 @@ async fn an_interrupted_or_failed_recovery_issues_no_session_but_the_address_sta
             .await;
             let label = format!("verified={verified} interrupt={interrupt}");
             let old = identity_with_password(&app.db, "lost@x.test", verified).await;
-            let (resp, flow, cookie, _) = recover(&app, "lost@x.test").await;
+            let (resp, flow, cookie, code) = recover(&app, "lost@x.test").await;
             assert!(session_cookie(&resp).is_none(), "{label}");
             assert_eq!(live_sessions(&app.db).await, 0, "{label}");
             assert_eq!(outbox_rows(&app).await, 0, "{label}");
@@ -687,14 +687,104 @@ async fn an_interrupted_or_failed_recovery_issues_no_session_but_the_address_sta
                     "{label}"
                 );
             }
-            let rows = audit_rows(&app.db).await.unwrap();
-            let recovered = rows.iter().any(|r| r.action == "password.recovered");
+            let row = failed_recovery(&app, &label).await;
+            assert!(!row.metadata.contains(&code), "{label}");
             assert_eq!(
-                recovered, !verified,
-                "{label}: only a reset is a recovery here"
+                row.metadata.contains("unverified_reset"),
+                !verified,
+                "{label}"
             );
         }
     }
+}
+
+/// The only `password.recovered` row, which is marked failed.
+async fn failed_recovery(app: &App, label: &str) -> crate::audit::AuditRow {
+    let mut rows = audit_rows(&app.db).await.unwrap();
+    rows.retain(|r| r.action == "password.recovered");
+    assert_eq!(rows.len(), 1, "{label}");
+    let row = rows.remove(0);
+    assert!(!row.succeeded(), "{label}");
+    assert!(
+        row.metadata
+            .contains("recovery not completed after the code was accepted"),
+        "{label}: {}",
+        row.metadata
+    );
+    row
+}
+
+#[tokio::test]
+async fn a_mailed_recovery_that_gets_no_session_writes_a_failed_row() {
+    for verified in [true, false] {
+        let stub = OidcStub::start().await;
+        let receiver = Receiver::start(Vec::new()).await;
+        let app = plain(
+            &stub,
+            vec![hook(FlowKind::Recovery, receiver.url("/ok"), &["code"])],
+        )
+        .await;
+        let label = format!("verified={verified}");
+        identity_with_password(&app.db, "lost@x.test", verified).await;
+        let db = app.db.clone();
+        receiver.on_request(move || {
+            let db = db.clone();
+            Box::pin(async move {
+                sql(&db, |c| {
+                    use crate::schema::identity_flows::dsl::{identity_flows, state};
+                    diesel::update(identity_flows)
+                        .set(state.eq("passed_challenge"))
+                        .execute(c)
+                })
+                .await;
+            })
+        });
+        let (resp, ..) = recover(&app, "lost@x.test").await;
+        assert_eq!(
+            location(&resp),
+            "/error?id=self_service_flow_expired",
+            "{label}"
+        );
+        assert!(session_cookie(&resp).is_none(), "{label}");
+        failed_recovery(&app, &label).await;
+        assert!(
+            !app.backend
+                .notices("lost@x.test")
+                .await
+                .contains(&Notice::RecoveryCompleted),
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stopped_admin_recovery_writes_no_row() {
+    let stub = OidcStub::start().await;
+    let (reply, make) = blocking_reply(true);
+    let receiver = Receiver::start(vec![reply]).await;
+    let app = plain(
+        &stub,
+        vec![make(FlowKind::Recovery, receiver.url("/no"), &["code"])],
+    )
+    .await;
+    let id = identity_with_password(&app.db, "helped@x.test", true).await;
+    let minted = app.backend.admin_create_recovery_code(&id).await.unwrap();
+    let flow = minted.recovery_link.rsplit("flow=").next().unwrap();
+    let (_, cookie, token) = app.start("login", "").await;
+    let resp = app
+        .post(
+            &format!("/self-service/recovery?flow={flow}"),
+            &cookie,
+            &format!(
+                "csrf_token={token}&method=code&code={}",
+                minted.recovery_code
+            ),
+        )
+        .await;
+    assert_eq!(paths(&receiver), ["/no"]);
+    assert_eq!(location(&resp), format!("/recovery?flow={flow}"));
+    assert!(session_cookie(&resp).is_none());
+    assert!(audit_rows(&app.db).await.unwrap().is_empty());
 }
 
 /// How a verification code completes.

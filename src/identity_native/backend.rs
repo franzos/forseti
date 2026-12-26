@@ -79,7 +79,7 @@ impl IdentityBackend for NativeBackend {
                 let doc = self.flow_document(&mut rec, cookie).await?;
                 FlowFetch::Ok(Box::new(crate::flow_json::project(&doc)))
             }
-            Found::Gone => FlowFetch::Gone,
+            Found::Gone { return_to } => FlowFetch::Gone { return_to },
             Found::Aal2Required => FlowFetch::PrivilegedRequired(PrivilegedReason::Aal2Required),
         })
     }

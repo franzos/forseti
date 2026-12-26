@@ -244,10 +244,10 @@ pam_run() {
 
 # The same for every daemon state: local accounts never depend on it.
 check_local_pam() {
-  pam_run "${NOPASS_USER}" '' acct_mgmt \
-    || fail "${NOPASS_USER} (no password) failed the account phase: ${PAM_OUT}"
-  pass "local ${NOPASS_USER} without a password passes the account phase"
-  pam_run "${PASS_USER}" "${PASS_SECRET}" authenticate acct_mgmt \
+  pam_run "${NOPASS_USER}" '' acct_mgmt setcred \
+    || fail "${NOPASS_USER} (no password) failed the account phase or setcred: ${PAM_OUT}"
+  pass "local ${NOPASS_USER} without a password passes the account phase and setcred"
+  pam_run "${PASS_USER}" "${PASS_SECRET}" authenticate acct_mgmt setcred \
     || fail "${PASS_USER} was refused with its password: ${PAM_OUT}"
   pass "local ${PASS_USER} signs in with its password"
   if pam_run "${PASS_USER}" wrong authenticate; then
@@ -263,6 +263,19 @@ check_local_pam
 pam_run "${TEST_USER}" '' acct_mgmt \
   || fail "${TEST_USER} failed the account phase with the daemon running: ${PAM_OUT}"
 pass "Forseti user ${TEST_USER} passes the account phase"
+
+# pam_deny fails setcred, so the result tells whether the stack went past pam_forseti.
+{ grep '^auth .*pam_forseti\.so' /etc/pam.d/forseti-test; echo 'auth required pam_deny.so'; } \
+  > /etc/pam.d/forseti-setcred
+if PAM_OUT="$(pamtester forseti-setcred "${NOPASS_USER}" setcred 2>&1)"; then
+  fail "setcred for local ${NOPASS_USER} stopped at pam_forseti.so: ${PAM_OUT}"
+fi
+printf '%s' "${PAM_OUT}" | grep -q 'Failure setting user credentials' \
+  || fail "setcred for local ${NOPASS_USER} did not reach pam_deny.so: ${PAM_OUT}"
+pass "setcred for local ${NOPASS_USER} reaches the module behind pam_forseti.so"
+PAM_OUT="$(pamtester forseti-setcred "${TEST_USER}" setcred 2>&1)" \
+  || fail "setcred for ${TEST_USER} went past pam_forseti.so: ${PAM_OUT}"
+pass "setcred for Forseti user ${TEST_USER} succeeds at pam_forseti.so"
 
 #############################################################################
 # Assertion 6: daemon stopped:

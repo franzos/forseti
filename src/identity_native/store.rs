@@ -283,6 +283,7 @@ pub(super) fn to_identity(row: IdentityRow, creds: Vec<CredentialSummary>) -> Re
     let has_second_factor = creds
         .iter()
         .any(|c| matches!(c.kind.as_str(), "totp" | "webauthn"));
+    let has_password = creds.iter().any(|c| c.kind == "password");
     // Kratos identifies password credentials by the lowercased email, second factors by the
     // identity id, oidc by `provider:subject`.
     let credentials: HashMap<String, Credential> = creds
@@ -335,6 +336,7 @@ pub(super) fn to_identity(row: IdentityRow, creds: Vec<CredentialSummary>) -> Re
         // Needs the configured providers; the backend sets it.
         sole_sign_in_is_oidc: None,
         has_second_factor: Some(has_second_factor),
+        has_password: Some(has_password),
         id: row.id,
         created_at: Some(row.created_at),
         updated_at: Some(row.updated_at),
@@ -1826,6 +1828,18 @@ mod tests {
         );
         assert!(creds.values().all(|c| c.config.is_none()));
         assert!(!creds.contains_key("lookup_secret"));
+    }
+
+    #[tokio::test]
+    async fn a_password_row_is_a_password() {
+        let db = test_pool().await;
+        let id = seed(&db, "p@x.test", "2026-01-01T00:00:00.000000+00:00").await;
+        let has_password =
+            async |db: &DbPool, id: &str| get(db, id).await.unwrap().unwrap().has_password;
+        add_credential(&db, &id, "totp").await;
+        assert_eq!(has_password(&db, &id).await, Some(false));
+        add_credential(&db, &id, "password").await;
+        assert_eq!(has_password(&db, &id).await, Some(true));
     }
 
     #[tokio::test]

@@ -77,7 +77,7 @@
 
   <div class="flex flex-col gap-stack-sm">
     <p class="font-body-sm text-body-sm text-on-surface-variant">
-      {{ chrome.t("consent-signed-in-as-prefix") }} <strong class="text-on-surface"><bdi>{{ subject_email }}</bdi></strong>.
+      {{ chrome.t("consent-signed-in-as-prefix") }} <strong class="text-on-surface"><bdi>{{ chrome.user_email }}</bdi></strong>.
     </p>
 
     {% if can_switch_account %}

@@ -225,6 +225,14 @@ pub(super) async fn domains_add(
             return (StatusCode::INTERNAL_SERVER_ERROR, "could not add domain").into_response();
         }
     }
+    // Before the insert: re-adding a pending domain never mails.
+    if method == "email" && !state.limits.invite_org.admit(&sess.identity_id) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "You have sent too many emails in the last hour. Try again later.",
+        )
+            .into_response();
+    }
     let token = domains::mint_verification_token();
     match domains::add_pending_domain(
         &state.db,
@@ -570,6 +578,37 @@ mod tests {
                 .unwrap()
                 .is_some();
             assert_eq!(added, location == page, "{domain}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_domain_mail_over_the_senders_quota_leaves_no_pending_row() {
+        use crate::orgs::Role;
+        use crate::orgs::test_harness::{Actor, OrgHarness};
+        use axum::http::StatusCode;
+        let mut cfg = crate::config::AppConfig::test_fixture();
+        cfg.orgs.invites_per_org_per_hour = 1;
+        let h = OrgHarness::with_config(cfg).await;
+        let owner = Actor::new("ident-owner", "owner@dom.test");
+        for org in ["one", "two"] {
+            orgs::create_org(h.db(), org, org, org, None).await.unwrap();
+            orgs::db::add_member_race_safe(h.db(), &owner.identity_id, org, Role::Owner)
+                .await
+                .unwrap();
+        }
+        for (org, method, status) in [
+            ("one", "email", StatusCode::SEE_OTHER),
+            ("two", "email", StatusCode::TOO_MANY_REQUESTS),
+            ("two", "dns_txt", StatusCode::SEE_OTHER),
+        ] {
+            let page = format!("/settings/organizations/{org}/domains");
+            let fields = [("domain", "claimed.test"), ("method", method)];
+            let resp = h.post_form(&page, &owner, &fields).await;
+            assert_eq!(resp.status, status, "{org} {method}: {}", resp.body);
+            let row = orgs::domains::get_domain(h.db(), org, "claimed.test")
+                .await
+                .unwrap();
+            assert_eq!(row.is_some(), status == StatusCode::SEE_OTHER);
         }
     }
 

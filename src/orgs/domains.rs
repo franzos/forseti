@@ -508,7 +508,7 @@ pub async fn send_domain_challenge_emails(
     for local in ["admin", "postmaster"] {
         let to = format!("{local}@{domain}");
         if let Err(e) = mailer.send_text(&to, &subject, &body).await {
-            tracing::warn!(error = ?e, recipient = %to, "domain verification courier dispatch failed");
+            tracing::warn!(error = %format!("{e:#}"), recipient = %to, "domain verification courier dispatch failed");
         }
     }
 }

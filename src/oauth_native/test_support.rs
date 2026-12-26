@@ -53,6 +53,20 @@ pub(super) async fn register(o: &NativeOAuth, id: &str) -> OAuthClient {
     o.create_client(client(id)).await.unwrap()
 }
 
+/// Adds an enabled registry row for `resource`: its id.
+pub(super) async fn enroll(db: &DbPool, resource: &str) -> i64 {
+    use crate::resource_registry as rr;
+    let new = rr::NewResource {
+        resource: resource.to_string(),
+        display_name: "Orders API".to_string(),
+        org_id: crate::orgs::DEFAULT_ORG_ID.to_string(),
+        created_by: "admin@example.com".to_string(),
+    };
+    rr::insert(db, new).await.unwrap();
+    let rows = rr::list_all(db).await.unwrap();
+    rows.iter().find(|r| r.resource == resource).unwrap().id
+}
+
 pub(super) fn raw_query(client_id: &str, extra: &str) -> String {
     format!(
         "client_id={}&redirect_uri={}&response_type=code&scope=openid+email&state=xyz{extra}",

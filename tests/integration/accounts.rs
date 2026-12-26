@@ -160,6 +160,73 @@ async fn accounts_switch_tears_down_and_redirects() {
     user.cleanup().await;
 }
 
+/// The invite page's "Sign out and continue" ends on the same invite, signed in as the invitee.
+#[tokio::test]
+async fn sign_out_and_continue_from_an_invite_completes() {
+    assert!(portal_reachable().await);
+    let other = register_test_user("inv-signed-in").await;
+    let email = unique_email("inv-switch");
+    let password = "correct-horse-battery-staple-9";
+    let invitee_id = kratos_admin_create_verified_password_identity(&email, password).await;
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    seed_org_invite(&sha256_hex(&token), &email, None);
+
+    let accept_path = format!("/invite/accept?token={token}");
+    let page = other
+        .client
+        .get(format!("{PORTAL}{accept_path}"))
+        .send()
+        .await
+        .expect("GET /invite/accept")
+        .text()
+        .await
+        .expect("accept page");
+    let form = page
+        .split("<form")
+        .find(|f| f.contains("action=\"/accounts/switch\""))
+        .unwrap_or_else(|| panic!("no switch form: {page}"));
+    let field = |name: &str| extract_input_value(form, name).unwrap_or_else(|| panic!("{name}"));
+    let (csrf, identity_id, return_to) = (field("_csrf"), field("identity_id"), field("return_to"));
+    assert_eq!(identity_id, "");
+    assert_eq!(return_to, accept_path);
+
+    let res = other
+        .client
+        .post(format!("{PORTAL}/accounts/switch"))
+        .form(&[
+            ("_csrf", csrf),
+            ("identity_id", identity_id),
+            ("return_to", return_to),
+        ])
+        .send()
+        .await
+        .expect("POST /accounts/switch");
+    assert!(!whoami_is_active(&other.client).await);
+    let flow_id = extract_flow_id_from_url(res.url().as_str())
+        .unwrap_or_else(|| panic!("no login flow on {}", res.url()));
+    let flow = fetch_flow(&other.client, "login", &flow_id).await;
+    let csrf = flow_csrf_token(&flow).expect("csrf_token on the login flow");
+    let res = other
+        .client
+        .post(flow["ui"]["action"].as_str().expect("ui.action"))
+        .form(&[
+            ("identifier", email.as_str()),
+            ("password", password),
+            ("method", "password"),
+            ("csrf_token", csrf.as_str()),
+        ])
+        .send()
+        .await
+        .expect("submit the invitee's password");
+    let landed = res.url().to_string();
+    let page = res.text().await.expect("page after sign-in");
+    delete_invites_for_email(&email);
+    let _ = delete_test_identity(&invitee_id).await;
+    other.cleanup().await;
+    assert!(landed.ends_with(&accept_path), "landed on {landed}");
+    assert!(page.contains("action=\"/invite/accept\""), "{page}");
+}
+
 // ---------------------------------------------------------------------------
 // Consent accept with remember_account sets forseti_known_accounts cookie.
 // ---------------------------------------------------------------------------

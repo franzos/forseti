@@ -287,20 +287,21 @@ async fn join_confirm_post(
         .actor_user(&identity_id, &session_email)
         .target(target_kind::IDENTITY, identity_id.clone())
         .with_ctx(&actx);
-    // Audit `via` field: oauth_interstitial for OAuth joins, self_serve for direct joins.
-    let event = match form.client_id.as_deref().filter(|s| !s.is_empty()) {
-        Some(cid) => event.metadata(audit_metadata!(
-            "org_id" => &org.id,
-            "role" => Role::Member.as_str(),
-            "via" => "oauth_interstitial",
-            "client_id" => cid,
-        )),
-        None => event.metadata(audit_metadata!(
-            "org_id" => &org.id,
-            "role" => Role::Member.as_str(),
-            "via" => "self_serve",
-        )),
+    let client_id = form.client_id.as_deref().filter(|s| !s.is_empty());
+    let via = if client_id.is_some() {
+        "oauth_interstitial"
+    } else {
+        "self_serve"
     };
+    let mut event = event.metadata(audit_metadata!(
+        "org_id" => &org.id,
+        "role" => Role::Member.as_str(),
+        "via" => via,
+    ));
+    // Straight from the form, so it's bounded before it reaches the owner's audit page.
+    if let Some(cid) = client_id.filter(|s| s.chars().count() <= 255) {
+        event = event.merge_metadata(audit_metadata!("client_id" => cid));
+    }
     let _ = audit::log(&state.db, event).await;
     Redirect::to(&redirect_target(&state.cfg, form.return_to.as_deref())).into_response()
 }
@@ -518,6 +519,24 @@ mod confirm_page_tests {
             "{body}"
         );
         assert!(body.contains(">Sign in</a>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_client_id_stays_out_of_the_audit_row() {
+        use crate::orgs::test_harness::Actor;
+        for (len, kept) in [(255, true), (256, false)] {
+            let h = OrgHarness::new().await;
+            anonymous_page(&h).await;
+            let actor = Actor::new("ident-1", "u@acme.test");
+            let client_id = "c".repeat(len);
+            let form = [("org", "acme"), ("client_id", client_id.as_str())];
+            let resp = h.post_form("/join/confirm", &actor, &form).await;
+            assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+            let added = h.audit(crate::audit::action::ORG_MEMBER_ADDED).await;
+            let meta: serde_json::Value = serde_json::from_str(&added[0].metadata).unwrap();
+            assert_eq!(meta.get("client_id").is_some(), kept, "{len}");
+            assert_eq!(meta["via"], "oauth_interstitial", "{len}");
+        }
     }
 
     #[tokio::test]

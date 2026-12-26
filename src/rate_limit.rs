@@ -358,14 +358,14 @@ impl SharedBuckets {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // RETAINERS is a process-global static; cargo runs tests in parallel
     // threads by default, so two tests asserting on its length race each
     // other (and a failing assert while a guard is alive poisons the mutex
     // for the rest of the suite). Serialize the RETAINERS-touching tests here.
-    static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
     fn apply_registers_retainer_only_for_active_buckets() {
