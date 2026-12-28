@@ -1,33 +1,39 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.52] - 2026-12-28
+
+### Upgrade notes
+- Upgrade Forseti before the apps that receive deletion notices
+- Select the organization of every client marked in `/admin/clients`; its users sign in again
+- Third-party receivers of deletion notices have to follow the new format
+- Notices queued before the upgrade are refused: clear those accounts by hand, listed at `/admin/webhooks`
+- Deleting an identity disabled before the upgrade tells no app
+
+### Security
+- Operator clients get `groups` and `org` from one organization, Default until selected
+- Older invites end with an accept, a removal or a new invite
+- Usernames stay reserved after an account deletion
+- Org slugs given up by a rename or deletion stay reserved
 
 ### Added
-- Operators select the organization a client's `groups` and `org` claims come from, or all of them as `org-slug/team-slug`
-- `/admin/clients` marks clients that request `groups` or `org` and have no organization confirmed
-- Built-in OAuth: sign-out with `client_id` instead of `id_token_hint` returns to the app
-- `/admin/webhooks` shows the error code a receiver answered with
+- Clients can get the teams of all organizations as `org-slug/team-slug`
+- `/admin/webhooks` shows the receiver's error code
 - `forseti-config check` warns when `[hydra].public_url` leads back to Forseti
-- Operator guide: what third-party apps keep after an account deletion, and how to clear it
+- Built-in OAuth: sign-out with `client_id` instead of `id_token_hint`
+- Operator guide: third-party apps after an account deletion
 
 ### Changed
-- Upgrade Forseti before the apps that receive deletion notices
-- Operator clients get `groups` and `org` from the Default organization until an operator selects one
-- Saving that selection, the first confirmation included, ends the app's grants, so its users sign in again
-- Deletion notices name the user in `sub_id`, with an empty event; third-party receivers have to follow
-- Notices queued before the upgrade are refused by new receivers: clear those accounts in the app by hand, they're listed at `/admin/webhooks`
-- Deletion notices go to every app the user authorized and didn't revoke, and authorized apps lists the same ones
-- Identities disabled before the upgrade have no list of apps left, so their deletion tells no app
-- Hydra: users who only used an app through a skipped consent are recorded at their next sign-in
-- Usernames stay reserved after an account deletion, except for accounts that never verified an address
-- Org slugs given up by a rename or deletion stay reserved, and so does `default`
+- Deletion notices name the user in a top-level `sub_id`
+- Deletion notices go to every app the user authorized and didn't revoke
+- Authorized apps lists apps without a live grant
+- Hydra: skipped consents are recorded at the next sign-in
 - Reserved org names match whole words: "Factory" passes
 - The Kenning client template is now Sortello
 
 ### Fixed
-- Older invites kept working after an accept, a removal or a new invite
 - Deleting a disabled identity told no app
-- Templates: Nextcloud and Mattermost sign-in, missing sign-out and deletion URLs, Stackpit's audience
+- Nextcloud and Mattermost templates failed at sign-in
+- Templates lacked sign-out and deletion URLs, and Stackpit's audience
 - `/signed-out` showed for a browser that was still signed in
 
 ## [0.2.51] - 2026-12-26
