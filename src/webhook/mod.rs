@@ -10,9 +10,7 @@
 //!
 //! Every `set` row's payload is a compact-serialised RFC 8417 Security Event Token
 //! (SET) signed EdDSA (RFC 8037, Ed25519) or ES384 against the Forseti-owned key,
-//! following the Google Cross-Account Protection / RISC convention so
-//! integrators can reuse existing RISC handlers. See [`signing`] for the
-//! claims shape.
+//! with a RISC event type. See [`signing`] for the claims shape.
 
 mod jwks;
 mod outbox;
@@ -22,10 +20,7 @@ pub(crate) mod test_receiver;
 mod validate;
 mod worker;
 
-/// RISC event-type URIs we emit. Follows
-/// <https://schemas.openid.net/secevent/risc/event-type/> so integrators
-/// already wired up to Google's Cross-Account Protection can reuse
-/// receivers.
+/// RISC 1.0 event-type URIs we emit.
 pub mod event_type {
     pub const ACCOUNT_PURGED: &str =
         "https://schemas.openid.net/secevent/risc/event-type/account-purged";

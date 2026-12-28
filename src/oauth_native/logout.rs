@@ -44,7 +44,7 @@ pub(super) enum Refused {
     RepeatedParameter,
     InvalidHint,
     ClientMismatch,
-    /// A `post_logout_redirect_uri` without an `id_token_hint`.
+    /// A `post_logout_redirect_uri` without an `id_token_hint` or a `client_id`.
     RedirectWithoutHint,
     UnregisteredRedirect,
     /// A `post_logout_redirect_uri` that is not http or https, which `/oauth/logout` cannot
@@ -68,7 +68,7 @@ impl Refused {
                 "Sign-out failed: the client_id is not the client of the id_token_hint."
             }
             Self::RedirectWithoutHint => {
-                "Sign-out failed: a post_logout_redirect_uri needs an id_token_hint."
+                "Sign-out failed: a post_logout_redirect_uri needs an id_token_hint or a client_id."
             }
             Self::UnregisteredRedirect => {
                 "Sign-out failed: the post_logout_redirect_uri is not registered for the client."
@@ -189,13 +189,14 @@ pub(super) fn hint_audience(claims: &serde_json::Value) -> Option<&str> {
 
 /// Stores a logout request and returns its challenge. With a hint, the hint names the session and
 /// the client, and a `forseti_op` cookie naming another session of the hint's subject is stored
-/// as the browser's session; without one, the cookie's `sid` names the session.
+/// as the browser's session. Without one, the cookie's `sid` names the session, and `client_id`
+/// the client a `post_logout_redirect_uri` is checked against; without that URI it is ignored.
 pub(super) async fn open(
     oauth: &NativeOAuth,
     params: &Params,
     cookie_sid: Option<&str>,
 ) -> Result<Result<String, Refused>> {
-    let (client_id, sid, browser_sid, subject, redirect) = match &params.id_token_hint {
+    let (client_id, sid, browser_sid, subject) = match &params.id_token_hint {
         Some(hint) => {
             let Ok(claims) = oauth.verify_hint(hint).await else {
                 return Ok(Err(Refused::InvalidHint));
@@ -210,19 +211,11 @@ pub(super) async fn open(
             if params.client_id.as_deref().is_some_and(|c| c != aud) {
                 return Ok(Err(Refused::ClientMismatch));
             }
-            if let Some(uri) = &params.post_logout_redirect_uri {
-                if !is_web_uri(uri) {
-                    return Ok(Err(Refused::RedirectScheme));
-                }
-                let client = clients::get(&oauth.db, aud).await?;
-                if !client.is_some_and(|c| is_registered(&c, uri)) {
-                    return Ok(Err(Refused::UnregisteredRedirect));
-                }
+            if let Some(uri) = &params.post_logout_redirect_uri
+                && let Err(refused) = check_redirect(&oauth.db, aud, uri).await?
+            {
+                return Ok(Err(refused));
             }
-            let redirect = params
-                .post_logout_redirect_uri
-                .clone()
-                .map(|uri| (uri, params.state.clone()));
             let browser_sid = match cookie_sid.filter(|c| *c != sid) {
                 Some(c) => sessions::find(&oauth.db, c)
                     .await?
@@ -235,13 +228,19 @@ pub(super) async fn open(
                 sid.to_string(),
                 browser_sid,
                 sub.to_string(),
-                redirect,
             )
         }
         None => {
-            if params.post_logout_redirect_uri.is_some() {
-                return Ok(Err(Refused::RedirectWithoutHint));
-            }
+            let client_id = match (&params.post_logout_redirect_uri, &params.client_id) {
+                (Some(uri), Some(client_id)) => {
+                    if let Err(refused) = check_redirect(&oauth.db, client_id, uri).await? {
+                        return Ok(Err(refused));
+                    }
+                    Some(client_id.clone())
+                }
+                (Some(_), None) => return Ok(Err(Refused::RedirectWithoutHint)),
+                (None, _) => None,
+            };
             let session = match cookie_sid {
                 Some(sid) => sessions::find(&oauth.db, sid).await?,
                 None => None,
@@ -249,12 +248,13 @@ pub(super) async fn open(
             let Some(session) = session else {
                 return Ok(Err(Refused::NoSession));
             };
-            (None, session.sid, None, session.subject, None)
+            (client_id, session.sid, None, session.subject)
         }
     };
     let challenge = random_token();
     let now = Utc::now();
-    let (post_logout_redirect_uri, oauth_state) = redirect.unzip();
+    let post_logout_redirect_uri = params.post_logout_redirect_uri.clone();
+    let oauth_state = post_logout_redirect_uri.as_ref().and(params.state.clone());
     let row = LogoutRow {
         id: uuid::Uuid::new_v4().to_string(),
         challenge_hash: token_hash(&challenge),
@@ -263,10 +263,11 @@ pub(super) async fn open(
         browser_sid,
         subject,
         post_logout_redirect_uri,
-        oauth_state: oauth_state.flatten(),
+        oauth_state,
         accepted_at: None,
         created_at: rfc3339(now),
         expires_at: rfc3339(now + chrono::Duration::seconds(REQUEST_TTL_SECS)),
+        hinted: i32::from(params.id_token_hint.is_some()),
     };
     db_interact!(oauth.db, |c| {
         diesel::insert_into(oauth_logout_requests::table)
@@ -276,12 +277,22 @@ pub(super) async fn open(
     Ok(Ok(challenge))
 }
 
-fn is_registered(client: &crate::backend::oauth::OAuthClient, uri: &str) -> bool {
-    client
-        .post_logout_redirect_uris
-        .iter()
-        .flatten()
-        .any(|registered| registered == uri)
+/// Whether `uri` is http(s) and registered by `client_id`, byte for byte.
+async fn check_redirect(db: &DbPool, client_id: &str, uri: &str) -> Result<Result<(), Refused>> {
+    if !is_web_uri(uri) {
+        return Ok(Err(Refused::RedirectScheme));
+    }
+    let registered = clients::get(db, client_id).await?.is_some_and(|c| {
+        c.post_logout_redirect_uris
+            .iter()
+            .flatten()
+            .any(|registered| registered == uri)
+    });
+    Ok(if registered {
+        Ok(())
+    } else {
+        Err(Refused::UnregisteredRedirect)
+    })
 }
 
 #[derive(Queryable, Selectable, Insertable, Debug, Clone)]
@@ -298,6 +309,7 @@ struct LogoutRow {
     accepted_at: Option<String>,
     created_at: String,
     expires_at: String,
+    hinted: i32,
 }
 
 /// The unexpired, unaccepted request of `challenge`.
@@ -320,8 +332,8 @@ async fn pending(db: &DbPool, challenge: &str) -> Result<LogoutRow> {
     Ok(row)
 }
 
-/// What `/oauth/logout` shows: `rp_initiated` and `client` when an `id_token_hint` named the
-/// client, as on Hydra.
+/// What `/oauth/logout` works with: `rp_initiated` when an `id_token_hint` named the session, as
+/// on Hydra, and `client` also when a `client_id` came with a `post_logout_redirect_uri`.
 pub(super) async fn get_logout_request(db: &DbPool, challenge: &str) -> Result<LogoutRequest> {
     let row = pending(db, challenge).await?;
     let client = match &row.client_id {
@@ -330,7 +342,7 @@ pub(super) async fn get_logout_request(db: &DbPool, challenge: &str) -> Result<L
     };
     Ok(LogoutRequest {
         client,
-        rp_initiated: Some(row.client_id.is_some()),
+        rp_initiated: Some(row.hinted != 0),
         sid: Some(row.sid),
         subject: Some(row.subject),
         post_logout_redirect_uri: row.post_logout_redirect_uri,
@@ -404,13 +416,7 @@ async fn honoured_redirect(db: &DbPool, row: &LogoutRow) -> Result<Option<String
     let (Some(client_id), Some(uri)) = (&row.client_id, &row.post_logout_redirect_uri) else {
         return Ok(None);
     };
-    if !is_web_uri(uri) {
-        return Ok(None);
-    }
-    if !clients::get(db, client_id)
-        .await?
-        .is_some_and(|c| is_registered(&c, uri))
-    {
+    if check_redirect(db, client_id, uri).await?.is_err() {
         return Ok(None);
     }
     let Some(state) = &row.oauth_state else {

@@ -5,6 +5,8 @@
 //! target resolution). Generic query-string threading lives in
 //! [`crate::admin::with_org`].
 
+use std::collections::HashSet;
+
 use axum::extract::{FromRef, FromRequestParts, Path, State};
 use axum::http::HeaderMap;
 use axum::http::request::Parts;
@@ -14,8 +16,10 @@ use crate::admin::clients::form::lifespans_text;
 use crate::admin::{AdminCtx, render_scoped_error};
 use crate::audit::{self, AuditCtx, action, target_kind};
 use crate::audit_metadata;
+use crate::backend::OAuthBackend;
 use crate::backend::oauth::OAuthClient;
 use crate::extractors::RequireAdminScoped;
+use crate::oauth::app_authorizations;
 use crate::oauth_client_metadata;
 use crate::orgs::AdminScope;
 use crate::state::AppState;
@@ -170,6 +174,168 @@ pub(super) async fn drop_operator_mark(
             .critical(),
     )
     .await;
+    Ok(())
+}
+
+/// Whether the actor may set the claim org of a client with this metadata `source`.
+pub(super) fn may_set_claim_org(scope: &AdminScope, source: Option<&str>) -> bool {
+    !is_named_org(scope) && source == Some(oauth_client_metadata::source::ADMIN)
+}
+
+pub(super) struct ClaimOrgOption {
+    pub(super) value: String,
+    pub(super) label: String,
+    pub(super) selected: bool,
+}
+
+/// The claim org select with `selected` chosen; an empty `selected` adds the option that leaves
+/// the setting unconfirmed. Empty, which hides the select, when the orgs can't be read.
+pub(super) async fn claim_org_options(
+    state: &AppState,
+    locale: &crate::locale::LanguageIdentifier,
+    selected: &str,
+) -> Vec<ClaimOrgOption> {
+    let orgs = match crate::orgs::db::list_org_choices(&state.db).await {
+        Ok(orgs) => orgs,
+        Err(e) => {
+            tracing::error!(error = ?e, "admin/clients: org list for the claim org select failed");
+            return Vec::new();
+        }
+    };
+    let mut options: Vec<(String, String)> = orgs
+        .into_iter()
+        .map(|(id, slug, name)| (id, format!("{name} ({slug})")))
+        .collect();
+    options.push((
+        oauth_client_metadata::CLAIM_ALL_ORGS.to_string(),
+        crate::i18n::lookup(locale, "admin-client-claim-org-all"),
+    ));
+    // Without an option of its own, the browser would post the first one on the next save.
+    if !options.iter().any(|(value, _)| value == selected) {
+        let label = if selected.is_empty() {
+            crate::i18n::lookup(locale, "admin-client-claim-org-unconfirmed")
+        } else {
+            let unknown = crate::i18n::lookup(locale, "admin-client-claim-org-unknown");
+            format!("{unknown} ({selected})")
+        };
+        options.insert(0, (selected.to_string(), label));
+    }
+    options
+        .into_iter()
+        .map(|(value, label)| ClaimOrgOption {
+            selected: value == selected,
+            value,
+            label,
+        })
+        .collect()
+}
+
+/// The claim org to save out of the `posted` value: `None` when it is empty or already `stored`.
+/// The Err variant is the message to show.
+pub(super) async fn claim_org_change(
+    state: &AppState,
+    allowed: bool,
+    posted: &str,
+    stored: Option<&str>,
+) -> Result<Option<String>, String> {
+    let posted = posted.trim();
+    if posted.is_empty() {
+        return Ok(None);
+    }
+    if !allowed {
+        return Err(
+            "Only a Forseti operator can set the organization for a client's groups and org \
+             claims, and only on a client an operator created."
+                .to_string(),
+        );
+    }
+    if Some(posted) == stored {
+        return Ok(None);
+    }
+    if posted != oauth_client_metadata::CLAIM_ALL_ORGS {
+        let org = crate::orgs::db::org_by_id(&state.db, posted)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = ?e, "admin/clients: claim org lookup failed");
+                "We couldn't check the organization for the groups and org claims. Please try \
+                 again in a moment."
+                    .to_string()
+            })?;
+        if org.is_none() {
+            return Err(
+                "The organization for the groups and org claims doesn't exist.".to_string(),
+            );
+        }
+    }
+    Ok(Some(posted.to_string()))
+}
+
+/// Saves a client's claim org and audits the change. The setting is written nowhere else. For a
+/// client that `has_grants`, [`end_outdated_grants`] must follow.
+pub(super) async fn save_claim_org(
+    state: &AppState,
+    ctx: &AdminCtx,
+    actx: &AuditCtx,
+    client_id: &str,
+    claim_org: &str,
+    has_grants: bool,
+) -> anyhow::Result<()> {
+    let previous =
+        oauth_client_metadata::set_claim_org(&state.db, client_id, claim_org, has_grants).await?;
+    if previous.as_deref() == Some(claim_org) {
+        return Ok(());
+    }
+    // Without an org tag: the values name orgs the client's owner may not see.
+    let _ = audit::log(
+        &state.db,
+        ctx.audit_event(action::ADMIN_CLIENT_CLAIM_ORG_CHANGED, actx)
+            .target(target_kind::OAUTH_CLIENT, client_id.to_string())
+            .metadata(audit_metadata!("previous" => previous, "claim_org" => claim_org)),
+    )
+    .await;
+    Ok(())
+}
+
+/// Ends the client's grants, whose claims a refresh would repeat. Safe to run twice at once.
+pub(super) async fn end_outdated_grants(
+    state: &AppState,
+    ctx: &AdminCtx,
+    actx: &AuditCtx,
+    client_id: &str,
+) -> anyhow::Result<()> {
+    let ended = end_grants(state, client_id).await;
+    let mut event = ctx
+        .audit_event(action::ADMIN_CLIENT_GRANTS_ENDED, actx)
+        .target(target_kind::OAUTH_CLIENT, client_id.to_string())
+        .org(client_org(state, client_id).await)
+        .metadata(audit_metadata!("reason" => "claim_org"));
+    if ended.is_err() {
+        // The client's org owner reads this row; the caller logs the error itself.
+        event = event.failed("not every grant was ended");
+    }
+    let _ = audit::log(&state.db, event).await;
+    ended
+}
+
+async fn end_grants(state: &AppState, client_id: &str) -> anyhow::Result<()> {
+    // Read before the revokes, so the mark of a save in between stays.
+    let mark = oauth_client_metadata::get(&state.db, client_id)
+        .await?
+        .and_then(|row| row.grants_outdated);
+    if !state
+        .oauth
+        .revoke_consent_sessions_of_client(client_id)
+        .await?
+    {
+        let ids = crate::identity::all_identity_ids(&state.identity).await?;
+        let mut subjects: HashSet<String> = ids.into_iter().collect();
+        subjects.extend(app_authorizations::subjects_of_client(&state.db, client_id).await?);
+        app_authorizations::end_grants_per_subject(&state.db, &state.oauth, client_id, subjects)
+            .await?;
+    }
+    if let Some(mark) = mark {
+        oauth_client_metadata::clear_grants_outdated(&state.db, client_id, &mark).await?;
+    }
     Ok(())
 }
 
@@ -444,6 +610,32 @@ mod tests {
             if let Err(msg) = got {
                 assert!(msg.contains("token lifetimes"), "{what}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_claim_org_select_offers_every_org_with_default_first() {
+        let h = crate::orgs::test_harness::OrgHarness::new().await;
+        // Every name sorts before "Default", and there are more than `list_orgs` returns.
+        h.sql(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 501) \
+             INSERT INTO organizations (id, slug, name, created_at) \
+             SELECT printf('id-%03d', i), printf('a-%03d', i), printf('A %03d', i), \
+             '2026-01-01T00:00:00Z' FROM n",
+        )
+        .await;
+        let locale = "en".parse().unwrap();
+        for (selected, label) in [
+            ("default", "Default (default)"),
+            ("id-501", "A 501 (a-501)"),
+        ] {
+            let options = claim_org_options(&h.state, &locale, selected).await;
+            assert_eq!(options.len(), 503, "{selected}");
+            assert_eq!(options[0].value, crate::orgs::DEFAULT_ORG_ID, "{selected}");
+            let chosen: Vec<_> = options.iter().filter(|o| o.selected).collect();
+            assert_eq!(chosen.len(), 1, "{selected}");
+            assert_eq!(chosen[0].value, selected);
+            assert_eq!(chosen[0].label, label);
         }
     }
 

@@ -171,6 +171,7 @@ struct ProfileUpsert {
 #[diesel(table_name = member_username_history)]
 struct UsernameTombstone {
     username_lc: String,
+    /// Empty once the holder's account is deleted.
     identity_id: String,
     released_at: String,
 }
@@ -308,12 +309,19 @@ pub async fn upsert(db: &DbPool, input: ProfileInput<'_>) -> Result<()> {
     Ok(())
 }
 
+/// An empty id would match the handles kept from deleted accounts.
+fn ensure_identity(identity_id: &str) -> Result<()> {
+    anyhow::ensure!(!identity_id.is_empty(), "empty identity id");
+    Ok(())
+}
+
 /// Set (or clear, with an empty string) the handle for `identity_id`; the
 /// profile row is created if there is none. Availability, tombstone and
 /// cooldown checks are settled in the same transaction as the write, so a
 /// concurrent save can't slip between the check and the write. `username`
 /// must already have passed [`username::validate`].
 pub async fn set_username(db: &DbPool, identity_id: &str, username: &str) -> Result<(), SaveError> {
+    ensure_identity(identity_id)?;
     let username = null_if_empty(username);
     let row = ProfileUpsert {
         identity_id: identity_id.to_string(),
@@ -420,6 +428,7 @@ pub async fn set_username(db: &DbPool, identity_id: &str, username: &str) -> Res
 /// Released handles of `identity_id` as `(username_lc, released_at)`, oldest
 /// first.
 pub async fn username_history(db: &DbPool, identity_id: &str) -> Result<Vec<(String, String)>> {
+    ensure_identity(identity_id)?;
     let id = identity_id.to_string();
     let rows: Vec<(String, String)> = db_interact!(db, |conn| {
         member_username_history::table
@@ -434,23 +443,61 @@ pub async fn username_history(db: &DbPool, identity_id: &str) -> Result<Vec<(Str
     Ok(rows)
 }
 
-/// Remove the profile row and the username tombstones of `identity_id`.
+/// What a deletion does with the live and the released handles of the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handles {
+    /// Reserved for good, without a link to the identity.
+    Keep,
+    Free,
+}
+
+/// Remove the profile row of `identity_id` and keep or free its handles.
 /// Returns whether a profile row existed and how many history rows went.
 /// Idempotent.
-pub async fn delete_for_identity(db: &DbPool, identity_id: &str) -> Result<(bool, usize)> {
+pub async fn delete_for_identity(
+    db: &DbPool,
+    identity_id: &str,
+    handles: Handles,
+) -> Result<(bool, usize)> {
+    ensure_identity(identity_id)?;
     let id = identity_id.to_string();
-    let (profiles, history) = db_interact!(db, |conn| {
-        conn.transaction::<_, diesel::result::Error, _>(|c| {
-            let profiles =
-                diesel::delete(member_profiles::table.filter(member_profiles::identity_id.eq(&id)))
-                    .execute(c)?;
-            let history = diesel::delete(
-                member_username_history::table.filter(member_username_history::identity_id.eq(&id)),
-            )
-            .execute(c)?;
-            Ok((profiles, history))
-        })
-    })?;
+    let now = crate::db::now_rfc3339();
+    let (profiles, history) =
+        crate::serialized_txn!(db, (usize, usize), diesel::result::Error, |c| {
+            let profile = member_profiles::table.filter(member_profiles::identity_id.eq(&id));
+            let past =
+                member_username_history::table.filter(member_username_history::identity_id.eq(&id));
+            let freed = match handles {
+                Handles::Free => diesel::delete(past).execute(c)?,
+                Handles::Keep => {
+                    // A row lock on Postgres, so a concurrent rename can't swap the handle read next.
+                    diesel::update(profile)
+                        .set(member_profiles::updated_at.eq(member_profiles::updated_at))
+                        .execute(c)?;
+                    let live: Option<String> = profile
+                        .select(member_profiles::username_lc)
+                        .first::<Option<String>>(c)
+                        .optional()?
+                        .flatten();
+                    diesel::update(past)
+                        .set(member_username_history::identity_id.eq(""))
+                        .execute(c)?;
+                    if let Some(username_lc) = live {
+                        diesel::insert_into(member_username_history::table)
+                            .values(&UsernameTombstone {
+                                username_lc,
+                                identity_id: String::new(),
+                                released_at: now.clone(),
+                            })
+                            .on_conflict(member_username_history::username_lc)
+                            .do_nothing()
+                            .execute(c)?;
+                    }
+                    0
+                }
+            };
+            Ok((diesel::delete(profile).execute(c)?, freed))
+        })?;
     Ok((profiles > 0, history))
 }
 
@@ -658,24 +705,106 @@ mod tests {
         assert!(p.bio.is_none() && p.website.is_none() && p.avatar_url.is_none());
     }
 
-    #[tokio::test]
-    async fn delete_for_identity_drops_profile_and_username_history() {
-        let db = test_pool().await;
-        set_username(&db, "id-del", "first").await.unwrap();
-        set_username(&db, "id-del", "second").await.unwrap();
-        set_username(&db, "id-other", "other").await.unwrap();
+    async fn assert_taken(db: &DbPool, identity_id: &str, handles: &[&str]) {
+        for handle in handles {
+            for casing in [handle.to_lowercase(), handle.to_uppercase()] {
+                assert!(
+                    matches!(
+                        set_username(db, identity_id, &casing).await,
+                        Err(SaveError::UsernameTaken)
+                    ),
+                    "{casing}"
+                );
+            }
+        }
+    }
 
-        assert_eq!(delete_for_identity(&db, "id-del").await.unwrap(), (true, 1));
-        assert!(fetch(&db, "id-del").await.unwrap().username.is_none());
-        // The released handle is free again once the tombstone is gone.
-        set_username(&db, "id-third", "first").await.unwrap();
+    async fn a_deleted_users_handles_stay_taken(db: DbPool) {
+        let uid = uuid::Uuid::new_v4().simple().to_string();
+        let [gone, gone2, other] = ["gone", "gone2", "other"].map(|n| format!("{n}-{uid}"));
+        let [first, live, second_user, new] =
+            ["First", "Live", "Second", "new"].map(|n| format!("{n}-{uid}"));
+        set_username(&db, &gone, &first).await.unwrap();
+        set_username(&db, &gone, &live).await.unwrap();
+        set_username(&db, &gone2, &second_user).await.unwrap();
+
+        for profile_existed in [true, false] {
+            assert_eq!(
+                delete_for_identity(&db, &gone, Handles::Keep)
+                    .await
+                    .unwrap(),
+                (profile_existed, 0)
+            );
+            assert_taken(&db, &other, &[&first, &live]).await;
+        }
         assert_eq!(
-            fetch(&db, "id-other").await.unwrap().username.as_deref(),
-            Some("other")
-        );
-        assert_eq!(
-            delete_for_identity(&db, "id-del").await.unwrap(),
+            delete_for_identity(&db, &gone, Handles::Free)
+                .await
+                .unwrap(),
             (false, 0)
         );
+        delete_for_identity(&db, &gone2, Handles::Keep)
+            .await
+            .unwrap();
+        assert_taken(&db, &other, &[&first, &live, &second_user]).await;
+        assert!(fetch(&db, &gone).await.unwrap().username.is_none());
+        assert!(username_history(&db, &gone).await.unwrap().is_empty());
+
+        // The kept rows start no cooldown for anyone.
+        for handle in [&new, &format!("{new}2")] {
+            set_username(&db, &other, handle).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deleted_users_handles_stay_taken_on_sqlite() {
+        a_deleted_users_handles_stay_taken(test_pool().await).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    async fn a_deleted_users_handles_stay_taken_on_postgres() {
+        a_deleted_users_handles_stay_taken(crate::db::test_postgres_pool().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_reclaimed_live_handle_is_kept_once() {
+        let db = test_pool().await;
+        for handle in ["franz", "franz2", "franz"] {
+            set_username(&db, "a", handle).await.unwrap();
+            expire_cooldown(&db, "a").await.unwrap();
+        }
+        delete_for_identity(&db, "a", Handles::Keep).await.unwrap();
+        assert_eq!(tombstone_count(&db).await.unwrap(), 2);
+        assert_taken(&db, "b", &["franz", "franz2"]).await;
+    }
+
+    #[tokio::test]
+    async fn freed_handles_can_be_taken_again() {
+        let db = test_pool().await;
+        set_username(&db, "a", "first").await.unwrap();
+        set_username(&db, "a", "second").await.unwrap();
+        assert_eq!(
+            delete_for_identity(&db, "a", Handles::Free).await.unwrap(),
+            (true, 1)
+        );
+        set_username(&db, "b", "first").await.unwrap();
+        set_username(&db, "c", "second").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_empty_identity_id_reaches_no_kept_handle() {
+        let db = test_pool().await;
+        set_username(&db, "a", "franz").await.unwrap();
+        delete_for_identity(&db, "a", Handles::Keep).await.unwrap();
+        assert!(matches!(
+            set_username(&db, "", "franz").await,
+            Err(SaveError::Other(_))
+        ));
+        assert!(username_history(&db, "").await.is_err());
+        for handles in [Handles::Keep, Handles::Free] {
+            assert!(delete_for_identity(&db, "", handles).await.is_err());
+        }
+        assert_taken(&db, "b", &["franz"]).await;
     }
 }

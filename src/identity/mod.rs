@@ -237,7 +237,7 @@ pub struct PruneOrphan {
     pub steps: Vec<&'static str>,
 }
 
-const PRUNE_PAGE_SIZE: i64 = 250;
+const IDENTITY_PAGE_SIZE: i64 = 250;
 
 /// Ids passing [`should_prune`] and how many identities were read to find them.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -247,53 +247,86 @@ pub(crate) struct PruneCandidates {
     pub pages: u64,
 }
 
+/// How far [`walk_identities`] got.
+#[derive(Default)]
+struct Walk {
+    pages: u64,
+    scanned: u64,
+    /// The backend ignored or rewound the page token, so identities may be missing.
+    cut_short: bool,
+}
+
 /// Page through `list_identities`, the last id of each page as the next page
-/// token, and collect the ids passing [`should_prune`].
+/// token, and hand each identity to `each`.
 ///
 /// Stops on a page shorter than the page size, and on a page whose last id
-/// was already seen (a backend that ignores or rewinds the token); that page
-/// is dropped.
-pub(crate) async fn prune_candidates(
+/// was already seen; that page is dropped.
+async fn walk_identities(
     identity: &IdentityImpl,
-    cutoff: DateTime<Utc>,
-) -> anyhow::Result<PruneCandidates> {
-    let mut found = PruneCandidates::default();
+    mut each: impl FnMut(crate::backend::identity::Identity),
+) -> anyhow::Result<Walk> {
+    let mut walk = Walk::default();
     let mut seen = std::collections::HashSet::new();
     let mut token: Option<String> = None;
     loop {
         let page = identity
-            .list_identities(PRUNE_PAGE_SIZE, token.as_deref(), None)
+            .list_identities(IDENTITY_PAGE_SIZE, token.as_deref(), None)
             .await?;
         let last = page.last().map(|i| i.id.clone());
         if let Some(last) = &last
             && !seen.insert(last.clone())
         {
             tracing::warn!(
-                pages = found.pages,
+                pages = walk.pages,
                 token = ?token,
-                "unverified-prune: the identity list repeated a page; stopped paging"
+                "the identity list repeated a page; stopped paging"
             );
+            walk.cut_short = true;
             break;
         }
-        found.pages += 1;
-        found.scanned += page.len() as u64;
-        found.ids.extend(
-            page.iter()
-                .filter(|i| should_prune(i, cutoff))
-                .map(|i| i.id.clone()),
-        );
-        if page.len() != PRUNE_PAGE_SIZE as usize {
+        walk.pages += 1;
+        walk.scanned += page.len() as u64;
+        let full = page.len() == IDENTITY_PAGE_SIZE as usize;
+        page.into_iter().for_each(&mut each);
+        if !full {
             break;
         }
         token = last;
     }
+    Ok(walk)
+}
+
+/// The id of every identity, disabled ones included; an incomplete listing is an error.
+pub(crate) async fn all_identity_ids(identity: &IdentityImpl) -> anyhow::Result<Vec<String>> {
+    let mut ids = Vec::new();
+    let walk = walk_identities(identity, |i| ids.push(i.id)).await?;
+    anyhow::ensure!(!walk.cut_short, "the identity list repeated a page");
+    Ok(ids)
+}
+
+/// Collect the ids passing [`should_prune`].
+pub(crate) async fn prune_candidates(
+    identity: &IdentityImpl,
+    cutoff: DateTime<Utc>,
+) -> anyhow::Result<PruneCandidates> {
+    let mut ids = Vec::new();
+    let walk = walk_identities(identity, |i| {
+        if should_prune(&i, cutoff) {
+            ids.push(i.id);
+        }
+    })
+    .await?;
     tracing::info!(
-        pages = found.pages,
-        scanned = found.scanned,
-        candidates = found.ids.len(),
+        pages = walk.pages,
+        scanned = walk.scanned,
+        candidates = ids.len(),
         "unverified-prune: identity list read"
     );
-    Ok(found)
+    Ok(PruneCandidates {
+        ids,
+        scanned: walk.scanned,
+        pages: walk.pages,
+    })
 }
 
 /// Delete the unverified-and-old identities through [`delete_identity`],
@@ -888,7 +921,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let targets = delete::notified_clients(&oauth, &id).await.unwrap();
+        let targets = delete::notified_clients(&db, &oauth, &id).await.unwrap();
         assert_eq!(targets.len(), 1);
 
         exec_sql(
@@ -1013,7 +1046,7 @@ mod tests {
         assert!(report.orphans.is_empty(), "{:?}", report.orphans);
         assert!(report.removed.profile);
         assert!(
-            delete::notified_clients(&oauth, &id)
+            delete::notified_clients(&db, &oauth, &id)
                 .await
                 .unwrap()
                 .is_empty()
@@ -1104,6 +1137,46 @@ mod tests {
         delete_with(&db, &backend, &oauth, &id, DeleteReason::Cli, false)
             .await
             .expect("other reasons delete it");
+    }
+
+    #[cfg(all(feature = "identity-native", feature = "oauth-native"))]
+    #[tokio::test]
+    async fn only_a_never_verified_account_frees_its_handles() {
+        use crate::profiles::{SaveError, set_username};
+        use DeleteReason::{Admin, Cli, Prune, Reclaim, SelfService};
+        for (reason, verified, frees) in [
+            (Prune, false, true),
+            (Reclaim, false, true),
+            (Reclaim, true, false),
+            (SelfService, false, false),
+            (Admin, true, false),
+            (Cli, true, false),
+        ] {
+            let case = format!("{reason:?}, verified: {verified}");
+            let db = crate::db::test_pool().await;
+            let backend = IdentityImpl::for_test(&db);
+            let oauth = native_oauth(&db);
+            let id = plant_native(&db, 1, "2025-01-01T00:00:00Z", verified)
+                .await
+                .unwrap()
+                .remove(0);
+            for handle in ["earlier", "live"] {
+                set_username(&db, &id, handle).await.unwrap();
+            }
+            for (reason, missing) in [(reason, false), (Prune, true), (Cli, true)] {
+                delete_with(&db, &backend, &oauth, &id, reason, false)
+                    .await
+                    .unwrap_or_else(|e| panic!("{case}, missing: {missing}: {e}"));
+            }
+            for (who, handle) in [("b", "earlier"), ("c", "live")] {
+                let taken = set_username(&db, who, handle).await;
+                assert_eq!(taken.is_ok(), frees, "{case}: {handle}");
+                assert!(
+                    matches!(taken, Ok(()) | Err(SaveError::UsernameTaken)),
+                    "{case}: {handle}"
+                );
+            }
+        }
     }
 
     #[cfg(all(feature = "identity-ory", feature = "oauth-ory"))]

@@ -7,8 +7,8 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 use unicode_security::skeleton;
 
-/// Default name denylist. Case-insensitive substring match so an org can't
-/// pose as e.g. "Microsoft Login" on member-facing surfaces. Operators
+/// Default name denylist. Matched as whole words so an org can't pose as e.g.
+/// "Microsoft Login" on member-facing surfaces while "Factory" passes. Operators
 /// replace it wholesale via `[orgs].reserved_names`.
 pub const RESERVED_NAMES_DEFAULT: &[&str] = &[
     "ory",
@@ -32,26 +32,45 @@ pub const RESERVED_NAMES_DEFAULT: &[&str] = &[
     "root",
 ];
 
-/// Substring search for any reserved-name pattern in `name`, returning
-/// the match (for logging only; the response doesn't echo it). Falls back to
-/// [`RESERVED_NAMES_DEFAULT`] when unconfigured. Inputs are normalised first
+/// Whole-word search for any reserved-name pattern in `name`, returning
+/// the match (for logging only; the response doesn't echo it). A pattern of
+/// several words matches them in sequence. Falls back to
+/// [`RESERVED_NAMES_DEFAULT`] when unconfigured. Both sides are normalised
 /// (see [`normalise_for_reserved_check`]) so Unicode spoofs collapse to the
 /// covered skeleton.
 pub(crate) fn reserved_name_hit(configured: &Option<Vec<String>>, name: &str) -> Option<String> {
-    let needle = normalise_for_reserved_check(name);
-    if needle.is_empty() {
-        return None;
-    }
+    let name = word_readings(name);
+    let hits = |pattern: &str| {
+        name.iter()
+            .zip(&word_readings(pattern))
+            .any(|(name, words)| {
+                !words.is_empty() && name.windows(words.len()).any(|w| w == words.as_slice())
+            })
+    };
     match configured {
-        Some(list) => list
-            .iter()
-            .find(|p| !p.is_empty() && needle.contains(&normalise_for_reserved_check(p)))
-            .cloned(),
+        Some(list) => list.iter().find(|p| hits(p)).cloned(),
         None => RESERVED_NAMES_DEFAULT
             .iter()
-            .find(|p| needle.contains(&normalise_for_reserved_check(p)))
+            .find(|p| hits(p))
             .map(|p| (*p).to_string()),
     }
+}
+
+/// The normalised words of `input`, split before and after normalising: `|` is a separator in
+/// "Google|Login" and an `l` in "Goog|e".
+fn word_readings(input: &str) -> [Vec<String>; 2] {
+    let in_word = |c: char| c.is_alphanumeric() || is_combining_mark(c) || is_invisible_control(c);
+    let split_first = input
+        .split(|c| !in_word(c))
+        .map(normalise_for_reserved_check)
+        .filter(|w| !w.is_empty())
+        .collect();
+    let split_last = normalise_for_reserved_check(input)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    [split_first, split_last]
 }
 
 /// Fold a string into the canonical shape for reserved-name matching:
@@ -63,7 +82,8 @@ pub(crate) fn reserved_name_hit(configured: &Option<Vec<String>>, name: &str) ->
 /// 4. Collapse whitespace runs (incl. NBSP, ideographic space) to one space.
 /// 5. Lowercase: the case-sensitive skeleton needs both sides lowered to
 ///    line up against the lowercase denylist.
-/// 6. UTS 39 confusable skeleton: fold cross-script homoglyphs.
+/// 6. UTS 39 confusable skeleton: fold cross-script homoglyphs, and strip the
+///    combining marks it adds (`"ø"` becomes `o` plus a mark).
 ///
 /// Order matters: the skeleton leaves invisible controls / whitespace alone
 /// and doesn't case-fold, so steps 3-5 must precede it.
@@ -89,7 +109,9 @@ fn normalise_for_reserved_check(input: &str) -> String {
             stripped.push(lc);
         }
     }
-    skeleton(stripped.trim()).collect()
+    skeleton(stripped.trim())
+        .filter(|c| !is_combining_mark(*c))
+        .collect()
 }
 
 /// Zero-width, bidi-control, variation-selector and tag characters that render
@@ -170,7 +192,7 @@ mod tests {
     }
 
     /// Bidi-control wrap: U+202E (right-to-left override) used to break
-    /// rendering. Should be stripped before the substring check.
+    /// rendering. Should be stripped before the word check.
     #[test]
     fn reserved_bidi_control_is_stripped() {
         let hit = reserved_name_hit(&None, "Goo\u{202E}gle\u{202C}");
@@ -222,6 +244,60 @@ mod tests {
     fn reserved_forseti_cyrillic_homoglyph_is_caught() {
         let hit = reserved_name_hit(&None, "F\u{043E}rseti");
         assert_eq!(hit.as_deref(), Some("forseti"));
+    }
+
+    #[test]
+    fn a_reserved_word_inside_a_longer_word_passes() {
+        for name in ["Mallory Inc", "Factory", "Administratum", "K\u{00F8}system"] {
+            assert_eq!(reserved_name_hit(&None, name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn separators_and_lookalikes_do_not_hide_a_reserved_word() {
+        for name in [
+            "Google Login",
+            "Google-Login",
+            "google_login",
+            "My.Google",
+            "Google|Login",
+            "Google\u{00D7}Acme",
+            "Google\u{2122}",
+            "Goog|e",
+            "G\u{00F8}ogle Login",
+            "G\u{043E}\u{043E}gle\u{2010}Login",
+            "\u{FF27}\u{FF2F}\u{FF2F}\u{FF27}\u{FF2C}\u{FF25}\u{FF3F}Login",
+            "Goog\u{200B}le\u{00A0}Login",
+        ] {
+            let hit = reserved_name_hit(&None, name);
+            assert_eq!(hit.as_deref(), Some("google"), "{name}");
+        }
+        assert_eq!(
+            reserved_name_hit(&None, "The Adrnin Team").as_deref(),
+            Some("admin")
+        );
+    }
+
+    #[test]
+    fn a_pattern_of_several_words_matches_them_in_sequence() {
+        let list = Some(vec!["--".to_string(), "Acme Corp".to_string()]);
+        for name in [
+            "Acme Corp",
+            "The acme-corp Team",
+            "\u{0410}cme  C\u{043E}rp",
+        ] {
+            let hit = reserved_name_hit(&list, name);
+            assert_eq!(hit.as_deref(), Some("Acme Corp"), "{name}");
+        }
+        for name in [
+            "Acme",
+            "Corp Acme",
+            "Acme Big Corp",
+            "Acme Corporation",
+            "--",
+        ] {
+            assert_eq!(reserved_name_hit(&list, name), None, "{name}");
+        }
     }
 
     #[test]

@@ -778,6 +778,35 @@ pub(crate) async fn oauth_consent_submit(
     redirect
 }
 
+/// `who` ticks `scope` and clicks Allow on the consent screen of `challenge`.
+#[cfg(test)]
+pub(crate) async fn allow(
+    state: &AppState,
+    challenge: &str,
+    who: &str,
+    scope: &[&str],
+) -> Response {
+    let form = serde_json::json!({
+        "consent_challenge": challenge,
+        "decision": "accept",
+        "grant_scope": scope,
+    });
+    oauth_consent_submit(
+        State(state.clone()),
+        axum::http::Uri::from_static("/oauth/consent"),
+        HeaderMap::new(),
+        OptionalSession::Ok {
+            session: Box::default(),
+            identity_id: who.to_string(),
+            email: format!("{who}@example.com"),
+        },
+        AuditCtx::default(),
+        crate::page_chrome::ReqLocale(crate::locale::default_locale()),
+        CsrfForm(serde_json::from_value(form).expect("a consent form")),
+    )
+    .await
+}
+
 struct ConsentPolicy {
     /// A remembered consent takes effect, so offer the checkbox.
     can_remember: bool,
@@ -1455,26 +1484,164 @@ impl FinalizeOutcome {
     }
 }
 
-/// The one org whose membership a client may see in `orgs`/`org`/`groups`, or
-/// `None` for an operator-written (`source = admin`) client, which sees all of
-/// them. Anything else, rowless included, is held to its own org (Default).
-async fn claim_org_scope(state: &AppState, client_id: &str, needed: bool) -> Option<String> {
-    if !needed {
-        return None;
+/// Which of the subject's orgs a client's `orgs`, `org` and `groups` claims draw on.
+#[derive(Debug, PartialEq)]
+enum ClaimOrgScope {
+    /// Not operator-written: all three are held to the client's own org.
+    OwnOrg(String),
+    /// `orgs` lists every org, `org` and `groups` come from this one alone.
+    Bound(String),
+    /// `orgs` lists every org, `org` follows the pin or the active org, `groups` covers all.
+    AllOrgs,
+}
+
+/// The claim orgs of `client_id`. A rowless client is held to Default like an unconfirmed one.
+async fn claim_org_scope(state: &AppState, client_id: &str) -> anyhow::Result<ClaimOrgScope> {
+    let row = if client_id.is_empty() {
+        None
+    } else {
+        oauth_client_metadata::get(&state.db, client_id).await?
+    };
+    let default = || crate::orgs::DEFAULT_ORG_ID.to_string();
+    Ok(match row {
+        Some(row) if row.source == oauth_client_metadata::source::ADMIN => match row.claim_org {
+            Some(org) if org == oauth_client_metadata::CLAIM_ALL_ORGS => ClaimOrgScope::AllOrgs,
+            org => ClaimOrgScope::Bound(org.unwrap_or_else(default)),
+        },
+        Some(row) => ClaimOrgScope::OwnOrg(row.org_id),
+        None => ClaimOrgScope::OwnOrg(default()),
+    })
+}
+
+/// What the `orgs`, `org` and `groups` claims are built from.
+#[derive(Debug, Default)]
+struct OrgClaims {
+    memberships: Vec<crate::orgs::Membership>,
+    orgs_truncated: bool,
+    org: Option<crate::orgs::Membership>,
+    groups: Vec<String>,
+    groups_truncated: bool,
+    /// `None` when no org claim is released.
+    claim_scope: Option<ClaimOrgScope>,
+}
+
+/// The org claims of `subject` for `client_id`; empty when `scope` releases none of them. An
+/// error must fail the consent: RPs like Forgejo read `groups: []` as "remove from every group".
+async fn org_claims(
+    state: &AppState,
+    client_id: &str,
+    subject: &str,
+    scope: &[String],
+    headers: &axum::http::HeaderMap,
+    requested_org_id: Option<&str>,
+) -> anyhow::Result<OrgClaims> {
+    use crate::orgs::nav::ORGS_CLAIM_CAP;
+    use crate::orgs::teams;
+
+    if !scope
+        .iter()
+        .any(|s| s == "org" || s == "orgs" || s == "groups")
+    {
+        return Ok(OrgClaims::default());
     }
-    let default = || Some(crate::orgs::DEFAULT_ORG_ID.to_string());
-    if client_id.is_empty() {
-        return default();
-    }
-    match oauth_client_metadata::get(&state.db, client_id).await {
-        Ok(Some(row)) if row.source == oauth_client_metadata::source::ADMIN => None,
-        Ok(Some(row)) => Some(row.org_id),
-        Ok(None) => default(),
-        Err(e) => {
-            tracing::warn!(error = ?e, client_id, "consent: client metadata lookup failed; scoping org claims to Default");
-            default()
+    let claim_scope = claim_org_scope(state, client_id).await?;
+    let mut memberships = match &claim_scope {
+        // Capping first could drop the one membership it is allowed to see.
+        ClaimOrgScope::OwnOrg(org_id) => {
+            let mut all = crate::orgs::list_memberships(&state.db, subject).await?;
+            all.retain(|m| m.org_id == *org_id);
+            all
         }
+        ClaimOrgScope::Bound(_) | ClaimOrgScope::AllOrgs => {
+            crate::orgs::list_memberships_limited(&state.db, subject, ORGS_CLAIM_CAP as i64 + 1)
+                .await?
+        }
+    };
+    let orgs_truncated = memberships.len() > ORGS_CLAIM_CAP;
+    memberships.truncate(ORGS_CLAIM_CAP);
+    if orgs_truncated {
+        tracing::warn!(
+            subject,
+            kept = memberships.len(),
+            "consent: orgs claim truncated to cap"
+        );
     }
+
+    let org = match &claim_scope {
+        ClaimOrgScope::Bound(org_id) => crate::orgs::list_memberships(&state.db, subject)
+            .await?
+            .into_iter()
+            .find(|m| m.org_id == *org_id),
+        ClaimOrgScope::OwnOrg(_) | ClaimOrgScope::AllOrgs => {
+            active_claim_org(state, subject, headers, requested_org_id, &memberships).await?
+        }
+    };
+
+    let slugs = match (&claim_scope, &org) {
+        _ if !scope.iter().any(|s| s == "groups") => Vec::new(),
+        (ClaimOrgScope::AllOrgs, _) => {
+            teams::qualified_group_slugs_for_identity(&state.db, subject).await?
+        }
+        (_, Some(m)) => teams::group_slugs_for_identity(&state.db, &m.org_id, subject).await?,
+        (_, None) => Vec::new(),
+    };
+    let (groups, groups_truncated) = project_group_slugs(slugs, teams::GROUPS_CLAIM_CAP);
+    if groups_truncated {
+        tracing::warn!(
+            subject,
+            kept = groups.len(),
+            "consent: groups claim truncated to cap"
+        );
+    }
+    Ok(OrgClaims {
+        memberships,
+        orgs_truncated,
+        org,
+        groups,
+        groups_truncated,
+        claim_scope: Some(claim_scope),
+    })
+}
+
+/// The membership the request's `organization_id` pins, else the active-org cookie's, else the
+/// first.
+async fn active_claim_org(
+    state: &AppState,
+    subject: &str,
+    headers: &axum::http::HeaderMap,
+    requested_org_id: Option<&str>,
+    memberships: &[crate::orgs::Membership],
+) -> anyhow::Result<Option<crate::orgs::Membership>> {
+    let cookie_choice = crate::orgs::active_org(
+        memberships,
+        &state.cookie_secret,
+        state.cfg.orgs.active_org_cookie_ttl_seconds,
+        headers,
+    );
+    let requested_org_id = requested_org_id.filter(|s| !s.is_empty());
+    // The pin may be an id or a slug; resolve to a canonical id so the org/
+    // groups claims match either form. No membership write here.
+    let canonical_pin = match requested_org_id {
+        Some(raw) => crate::orgs::db::org_by_ref(&state.db, raw)
+            .await?
+            .map(|o| o.id),
+        None => None,
+    };
+    let active = resolve_claim_active_org(
+        canonical_pin.as_deref(),
+        memberships,
+        cookie_choice.as_ref(),
+    );
+    if let Some(req_org) = requested_org_id
+        && active.is_none()
+    {
+        tracing::info!(
+            subject,
+            organization_id = %req_org,
+            "consent: requested organization_id is not a membership; suppressing org claim",
+        );
+    }
+    Ok(active)
 }
 
 /// Resolve the active-org membership for the id_token claims. A pinned
@@ -1506,8 +1673,7 @@ struct ConsentGrant<'a> {
     request_url: &'a str,
     path: GrantPath,
     headers: &'a axum::http::HeaderMap,
-    /// The auth request's `organization_id`, if any; pins the `org`/`groups`
-    /// claims to that org (see `resolve_claim_active_org`).
+    /// The auth request's `organization_id`, if any; see [`active_claim_org`].
     requested_org_id: Option<&'a str>,
     consent_locale: LanguageIdentifier,
     /// Hydra's ids for this consent, recorded so revoking the session can
@@ -1567,51 +1733,33 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
     }
     // What the identity is read for; `release` narrows the result to `grant_scope` and the names.
     let read_scope = effective_scope(&grant_scope, &granted_claims);
-    // Fan out identity + org memberships in parallel; the membership fetch
-    // is skipped unless the grant scope consumes it.
-    let needs_org_claims = read_scope
-        .iter()
-        .any(|s| s == "org" || s == "orgs" || s == "groups");
-    let identity_fut = state.identity.admin_get_identity(subject);
-    let scope_org = claim_org_scope(state, client_id, needs_org_claims).await;
-    let (identity_res, memberships) = if needs_org_claims {
-        // A scoped client filters the full set: capping first could drop the
-        // one membership it is allowed to see.
-        let limit = match scope_org {
-            Some(_) => None,
-            None => Some(crate::orgs::nav::ORGS_CLAIM_CAP as i64 + 1),
-        };
-        let memberships_fut = async {
-            match limit {
-                Some(n) => crate::orgs::list_memberships_limited(&state.db, subject, n).await,
-                None => crate::orgs::list_memberships(&state.db, subject).await,
-            }
-        };
-        let (id_res, mem_res) = tokio::join!(identity_fut, memberships_fut);
-        (id_res, crate::orgs::memberships_or_empty(mem_res))
-    } else {
-        (identity_fut.await, Vec::new())
-    };
-    let memberships: Vec<_> = match scope_org {
-        Some(org_id) => memberships
-            .into_iter()
-            .filter(|m| m.org_id == org_id)
-            .collect(),
-        None => memberships,
-    };
-    let orgs_truncated = memberships.len() > crate::orgs::nav::ORGS_CLAIM_CAP;
-    let memberships = {
-        let mut m = memberships;
-        m.truncate(crate::orgs::nav::ORGS_CLAIM_CAP);
-        m
-    };
-    if orgs_truncated {
-        tracing::warn!(
+    let (identity_res, org_claims) = tokio::join!(
+        state.identity.admin_get_identity(subject),
+        org_claims(
+            state,
+            client_id,
             subject,
-            kept = memberships.len(),
-            "consent: orgs claim truncated to cap"
-        );
-    }
+            &read_scope,
+            headers,
+            requested_org_id,
+        ),
+    );
+    let org_claims = match org_claims {
+        Ok(claims) => claims,
+        Err(e) => {
+            tracing::error!(error = ?e, subject, client_id, "consent: org claims lookup failed; rejecting");
+            return FinalizeOutcome::Rejected {
+                redirect: reject_to_client(
+                    state,
+                    challenge,
+                    "temporarily_unavailable",
+                    "Organization memberships are unavailable.",
+                    &consent_locale,
+                )
+                .await,
+            };
+        }
+    };
     let identity = match identity_res {
         Ok(id) => Some(id),
         Err(e) => {
@@ -1619,37 +1767,6 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
             None
         }
     };
-    let cookie_choice = crate::orgs::cookie::read_active_org_cookie(
-        headers,
-        &state.cookie_secret,
-        state.cfg.orgs.active_org_cookie_ttl_seconds,
-    )
-    .and_then(|id| memberships.iter().find(|m| m.org_id == id).cloned())
-    .or_else(|| memberships.first().cloned());
-    // The pin may be an id or a slug; resolve to a canonical id so the org/
-    // groups claims match either form. No membership write here.
-    let canonical_pin = match requested_org_id.filter(|s| !s.is_empty()) {
-        Some(raw) => crate::orgs::db::org_by_ref(&state.db, raw)
-            .await
-            .ok()
-            .flatten()
-            .map(|o| o.id),
-        None => None,
-    };
-    let active = resolve_claim_active_org(
-        canonical_pin.as_deref(),
-        &memberships,
-        cookie_choice.as_ref(),
-    );
-    if let Some(req_org) = requested_org_id.filter(|s| !s.is_empty())
-        && active.is_none()
-    {
-        tracing::info!(
-            subject,
-            organization_id = %req_org,
-            "consent: requested organization_id is not a membership; suppressing org claim",
-        );
-    }
 
     // Pre-fetch the Forseti-owned profile only when a consuming scope is
     // granted; skips the DB hit otherwise. With the feature off, `profile`
@@ -1667,50 +1784,15 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
         None
     };
 
-    // Team slugs for the `groups` claim, scoped to the active org. Only when
-    // the scope is granted and an active org resolved. A failed lookup fails
-    // the consent: RPs like Forgejo read `groups: []` as "remove from every
-    // group", so an empty claim isn't a safe stand-in.
-    let wants_groups = read_scope.iter().any(|s| s == "groups");
-    let (group_slugs, groups_truncated) = match active.as_ref().filter(|_| wants_groups) {
-        Some(m) => {
-            match crate::orgs::teams::group_slugs_for_identity(&state.db, &m.org_id, subject).await
-            {
-                Ok(raw) => project_group_slugs(&raw, crate::orgs::teams::GROUPS_CLAIM_CAP),
-                Err(e) => {
-                    tracing::error!(error = ?e, subject, "consent: group_slugs fetch failed; rejecting");
-                    return FinalizeOutcome::Rejected {
-                        redirect: reject_to_client(
-                            state,
-                            challenge,
-                            "temporarily_unavailable",
-                            "Group memberships are unavailable.",
-                            &consent_locale,
-                        )
-                        .await,
-                    };
-                }
-            }
-        }
-        None => (Vec::new(), false),
-    };
-    if groups_truncated {
-        tracing::warn!(
-            subject,
-            kept = group_slugs.len(),
-            "consent: groups claim truncated to cap"
-        );
-    }
-
     let all_claims = build_id_token_claims(
         identity.as_ref(),
         &read_scope,
-        &memberships,
-        active.as_ref(),
+        &org_claims.memberships,
+        org_claims.org.as_ref(),
         profile.as_ref(),
-        &group_slugs,
-        groups_truncated,
-        orgs_truncated,
+        &org_claims.groups,
+        org_claims.groups_truncated,
+        org_claims.orgs_truncated,
         &consent_locale,
     );
     let (id_token_session, granted_claims) =
@@ -1719,6 +1801,23 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
     let claim_keys = access_token_claim_keys(state, &grant_audience).await;
     let access_token_session = build_access_token_claims(identity.as_ref(), &claim_keys);
     let granted_names = granted_claims.names.clone();
+
+    // Before the accept: without the row, a later deletion would never reach the app.
+    if !client_id.is_empty()
+        && let Err(e) = super::app_authorizations::record(&state.db, subject, client_id).await
+    {
+        tracing::error!(error = ?e, client_id, "consent: recording the authorized app failed; rejecting");
+        return FinalizeOutcome::Rejected {
+            redirect: reject_to_client(
+                state,
+                challenge,
+                "temporarily_unavailable",
+                "The consent couldn't be recorded.",
+                &consent_locale,
+            )
+            .await,
+        };
+    }
 
     let accepted = state
         .oauth
@@ -1734,6 +1833,27 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
         .await;
     match accepted {
         Ok(redirect) => {
+            // Saving a claim org ends the client's grants, but came too early for this one.
+            if let Some(read) = &org_claims.claim_scope
+                && !matches!(claim_org_scope(state, client_id).await, Ok(scope) if scope == *read)
+            {
+                tracing::warn!(
+                    client_id,
+                    "consent: the claim org changed during the consent; dropping the grant"
+                );
+                if let Some(crid) = consent_request_id
+                    && let Err(e) = state
+                        .oauth
+                        .revoke_consent_sessions_by_request_id(crid)
+                        .await
+                {
+                    tracing::error!(error = ?e, client_id, "consent: dropping the grant failed");
+                }
+                // The accept's redirect stays here, so no code is ever issued.
+                return FinalizeOutcome::Rejected {
+                    redirect: Redirect::to("/error").into_response(),
+                };
+            }
             match (login_session_id, consent_request_id) {
                 (Some(sid), Some(crid)) => {
                     if let Err(e) =
@@ -1752,8 +1872,8 @@ async fn finalize_consent(state: &AppState, grant: ConsentGrant<'_>) -> Finalize
                 redirect: continue_nav::continue_to(&redirect.redirect_to, &consent_locale),
                 scope: grant_scope,
                 claims: granted_names,
-                groups_count: group_slugs.len(),
-                groups_truncated,
+                groups_count: org_claims.groups.len(),
+                groups_truncated: org_claims.groups_truncated,
             }
         }
         Err(e) => {
@@ -1783,14 +1903,12 @@ fn released_for_grant(
     (id_token, GrantedClaims { names, userinfo })
 }
 
-/// Sort, de-dup, and cap team slugs for the `groups` claim. Returns the final
-/// slug list and whether the input exceeded `cap` (drives `groups_truncated`).
-fn project_group_slugs(raw: &[String], cap: usize) -> (Vec<String>, bool) {
-    let mut slugs: Vec<String> = raw.to_vec();
-    slugs.sort();
-    slugs.dedup();
+/// Cap, then sort, the unique team slugs for the `groups` claim: the first `cap` are the ones
+/// kept. Also returns whether the input exceeded `cap` (drives `groups_truncated`).
+fn project_group_slugs(mut slugs: Vec<String>, cap: usize) -> (Vec<String>, bool) {
     let truncated = slugs.len() > cap;
     slugs.truncate(cap);
+    slugs.sort();
     (slugs, truncated)
 }
 
@@ -1910,8 +2028,8 @@ fn released_claims(
 }
 
 /// Fold identity traits into id_token claims, scoped by granted scope through
-/// [`SCOPE_CLAIMS`]. `org` adds the active-org object; `orgs` adds the (capped)
-/// membership list; `groups` adds the active-org team slugs.
+/// [`SCOPE_CLAIMS`]. `org` adds the claim-org object; `orgs` adds the (capped)
+/// membership list; `groups` adds the team slugs.
 #[allow(clippy::too_many_arguments)]
 fn build_id_token_claims(
     identity: Option<&Identity>,
@@ -3317,19 +3435,16 @@ mod tests {
     }
 
     #[test]
-    fn project_group_slugs_sorts_dedups_caps() {
-        let raw = vec!["sre".to_string(), "platform".to_string(), "sre".to_string()];
-        let (out, truncated) = project_group_slugs(&raw, 10);
-        assert_eq!(out, vec!["platform".to_string(), "sre".to_string()]);
+    fn project_group_slugs_keeps_the_first_ones_and_sorts_them() {
+        let slugs = strings(&["sre", "platform"]);
+        let (out, truncated) = project_group_slugs(slugs, 10);
+        assert_eq!(out, ["platform", "sre"]);
         assert!(!truncated);
 
-        let many: Vec<String> = (0..5).map(|i| format!("t{i}")).collect();
-        let (capped, was_trunc) = project_group_slugs(&many, 3);
-        assert_eq!(
-            capped,
-            vec!["t0".to_string(), "t1".to_string(), "t2".to_string()]
-        );
-        assert!(was_trunc);
+        let slugs = strings(&["default/ops", "default/admins", "acme/admins"]);
+        let (capped, truncated) = project_group_slugs(slugs, 2);
+        assert_eq!(capped, ["default/admins", "default/ops"]);
+        assert!(truncated);
     }
 
     #[test]
@@ -3940,6 +4055,338 @@ mod tests {
             serde_json::json!({"email": "x@example.com", "email_verified": true})
         );
         assert!(super::claims_for_scope(m, ["openid"]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod org_claims_tests {
+    use axum::http::{HeaderMap, header};
+
+    use super::{OrgClaims, org_claims};
+    use crate::oauth_client_metadata::{self, CLAIM_ALL_ORGS, source};
+    use crate::orgs::nav::ORGS_CLAIM_CAP;
+    use crate::orgs::test_harness::OrgHarness;
+    use crate::orgs::{self, DEFAULT_ORG_ID, Role, teams};
+
+    const WHO: &str = "mallory";
+    /// Mallory's own org, with a team "Admins".
+    const OWN: &str = "own-id";
+    /// The operator's org, with a team "Staff" mallory is in.
+    const ACME: &str = "acme-id";
+    const CLIENT: &str = "c";
+
+    async fn join(h: &OrgHarness, org: &str) {
+        orgs::db::add_member_race_safe(h.db(), WHO, org, Role::Member)
+            .await
+            .unwrap();
+    }
+
+    async fn add_to_team(h: &OrgHarness, org: &str, name: &str) {
+        let team = teams::create_team(h.db(), org, name, None).await.unwrap();
+        teams::add_member(h.db(), org, &team.id, WHO).await.unwrap();
+    }
+
+    /// Mallory in their own org and in acme, not in Default, and `CLIENT` with this `source`.
+    async fn harness(client_source: &str) -> OrgHarness {
+        let h = OrgHarness::new().await;
+        for (org, slug, team) in [(OWN, "own", "Admins"), (ACME, "acme", "Staff")] {
+            orgs::create_org(h.db(), org, slug, slug, None)
+                .await
+                .unwrap();
+            join(&h, org).await;
+            add_to_team(&h, org, team).await;
+        }
+        let now = chrono::Utc::now();
+        let by = "op@example.com";
+        oauth_client_metadata::insert_form_created(
+            h.db(),
+            CLIENT,
+            by,
+            ACME,
+            None,
+            client_source,
+            now,
+        )
+        .await
+        .unwrap();
+        h
+    }
+
+    async fn bind(h: &OrgHarness, claim_org: &str) {
+        oauth_client_metadata::set_claim_org(h.db(), CLIENT, claim_org, false)
+            .await
+            .unwrap();
+    }
+
+    async fn claims(
+        h: &OrgHarness,
+        client: &str,
+        active: Option<&str>,
+        pin: Option<&str>,
+    ) -> anyhow::Result<OrgClaims> {
+        let mut headers = HeaderMap::new();
+        if let Some(org) = active {
+            let cookie = orgs::cookie::set_active_org_cookie(
+                &h.state.cookie_secret,
+                h.state.cfg.orgs.active_org_cookie_ttl_seconds,
+                org,
+                h.state.cfg.self_.is_https(),
+            );
+            headers.insert(header::COOKIE, cookie.parse().unwrap());
+        }
+        let scope = ["openid", "org", "orgs", "groups"].map(String::from);
+        org_claims(&h.state, client, WHO, &scope, &headers, pin).await
+    }
+
+    fn org_of(c: &OrgClaims) -> Option<&str> {
+        c.org.as_ref().map(|m| m.org_id.as_str())
+    }
+
+    fn orgs_of(c: &OrgClaims) -> Vec<&str> {
+        c.memberships.iter().map(|m| m.org_id.as_str()).collect()
+    }
+
+    /// Active org and `organization_id`, by id and by slug.
+    const CHOICES: [(Option<&str>, Option<&str>); 6] = [
+        (None, None),
+        (Some(OWN), None),
+        (Some(ACME), None),
+        (Some(OWN), Some(OWN)),
+        (Some(OWN), Some("own")),
+        (Some(ACME), Some("acme")),
+    ];
+
+    #[tokio::test]
+    async fn an_unconfirmed_client_gets_no_groups_from_a_strangers_own_org() {
+        let h = harness(source::ADMIN).await;
+        for (active, pin) in CHOICES {
+            let c = claims(&h, CLIENT, active, pin).await.unwrap();
+            assert!(c.groups.is_empty(), "{active:?} {pin:?}: {:?}", c.groups);
+            assert_eq!(org_of(&c), None, "{active:?} {pin:?}");
+            assert_eq!(orgs_of(&c), [ACME, OWN], "{active:?} {pin:?}");
+        }
+
+        join(&h, DEFAULT_ORG_ID).await;
+        add_to_team(&h, DEFAULT_ORG_ID, "Readers").await;
+        for (active, pin) in CHOICES {
+            let c = claims(&h, CLIENT, active, pin).await.unwrap();
+            assert_eq!(c.groups, ["readers"], "{active:?} {pin:?}");
+            assert_eq!(org_of(&c), Some(DEFAULT_ORG_ID), "{active:?} {pin:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bound_client_follows_neither_the_active_org_nor_the_pin() {
+        let h = harness(source::ADMIN).await;
+        bind(&h, ACME).await;
+        for (active, pin) in CHOICES {
+            let c = claims(&h, CLIENT, active, pin).await.unwrap();
+            assert_eq!(c.groups, ["staff"], "{active:?} {pin:?}");
+            assert_eq!(org_of(&c), Some(ACME), "{active:?} {pin:?}");
+            assert_eq!(orgs_of(&c), [ACME, OWN], "{active:?} {pin:?}");
+        }
+        // The team row outlives the membership.
+        h.sql("DELETE FROM organization_members WHERE org_id = 'acme-id'")
+            .await;
+        let c = claims(&h, CLIENT, Some(ACME), None).await.unwrap();
+        assert!(c.groups.is_empty(), "{:?}", c.groups);
+        assert_eq!(org_of(&c), None);
+    }
+
+    #[tokio::test]
+    async fn all_orgs_lists_the_same_groups_whatever_org_is_active() {
+        let h = harness(source::ADMIN).await;
+        bind(&h, CLAIM_ALL_ORGS).await;
+        for (active, pin) in CHOICES {
+            let c = claims(&h, CLIENT, active, pin).await.unwrap();
+            assert_eq!(c.groups, ["acme/staff", "own/admins"], "{active:?} {pin:?}");
+            assert_eq!(orgs_of(&c), [ACME, OWN], "{active:?} {pin:?}");
+            let own = pin.or(active).is_some_and(|o| o.starts_with("own"));
+            let want = if own { OWN } else { ACME };
+            assert_eq!(org_of(&c), Some(want), "{active:?} {pin:?}");
+        }
+        h.sql("DELETE FROM organization_members WHERE org_id = 'acme-id'")
+            .await;
+        let c = claims(&h, CLIENT, None, None).await.unwrap();
+        assert_eq!(c.groups, ["own/admins"]);
+    }
+
+    #[tokio::test]
+    async fn another_orgs_teams_never_push_out_defaults() {
+        let h = harness(source::ADMIN).await;
+        bind(&h, CLAIM_ALL_ORGS).await;
+        join(&h, DEFAULT_ORG_ID).await;
+        add_to_team(&h, DEFAULT_ORG_ID, "Zebras").await;
+        for i in 0..teams::GROUPS_CLAIM_CAP {
+            add_to_team(&h, ACME, &format!("T {i}")).await;
+        }
+        let c = claims(&h, CLIENT, None, None).await.unwrap();
+        assert!(c.groups_truncated);
+        assert_eq!(c.groups.len(), teams::GROUPS_CLAIM_CAP);
+        assert!(c.groups.contains(&"default/zebras".to_string()));
+        assert!(!c.groups.contains(&"own/admins".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_claim_org_past_the_membership_cap_resolves_and_orgs_stays_the_same() {
+        let h = harness(source::ADMIN).await;
+        for i in 0..ORGS_CLAIM_CAP + 5 {
+            let id = format!("org-{i:02}");
+            orgs::create_org(h.db(), &id, &id, &id, None).await.unwrap();
+            join(&h, &id).await;
+        }
+        let last = "last-id";
+        orgs::create_org(h.db(), last, "last", "Last", None)
+            .await
+            .unwrap();
+        join(&h, last).await;
+        add_to_team(&h, last, "Late").await;
+        // What the claim listed for an operator client without a binding.
+        let mut want = orgs::list_memberships_limited(h.db(), WHO, ORGS_CLAIM_CAP as i64 + 1)
+            .await
+            .unwrap();
+        want.truncate(ORGS_CLAIM_CAP);
+        let want: Vec<&str> = want.iter().map(|m| m.org_id.as_str()).collect();
+        assert!(!want.contains(&last));
+        for claim_org in [None, Some(CLAIM_ALL_ORGS), Some(last)] {
+            if let Some(org) = claim_org {
+                bind(&h, org).await;
+            }
+            let c = claims(&h, CLIENT, None, None).await.unwrap();
+            assert_eq!(orgs_of(&c), want, "{claim_org:?}");
+            assert!(c.orgs_truncated, "{claim_org:?}");
+        }
+        let c = claims(&h, CLIENT, Some(OWN), None).await.unwrap();
+        assert_eq!(org_of(&c), Some(last));
+        assert_eq!(c.groups, ["late"]);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_claim_org_yields_no_groups_and_no_org() {
+        let h = harness(source::ADMIN).await;
+        bind(&h, ACME).await;
+        assert!(orgs::db::delete_org(h.db(), ACME).await.unwrap());
+        for (active, pin) in CHOICES {
+            let c = claims(&h, CLIENT, active, pin).await.unwrap();
+            assert!(c.groups.is_empty(), "{active:?} {pin:?}: {:?}", c.groups);
+            assert_eq!(org_of(&c), None, "{active:?} {pin:?}");
+            assert_eq!(orgs_of(&c), [OWN], "{active:?} {pin:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_no_operator_wrote_is_held_to_its_own_org() {
+        for src in [source::ORG, source::CIMD, source::DCR] {
+            let h = harness(src).await;
+            // Ignored on such a client, however it got there.
+            h.sql("UPDATE oauth_client_metadata SET claim_org = '*'")
+                .await;
+            for (active, pin) in CHOICES {
+                let c = claims(&h, CLIENT, active, pin).await.unwrap();
+                assert_eq!(orgs_of(&c), [ACME], "{src} {active:?} {pin:?}");
+                let elsewhere = pin.is_some_and(|p| p.starts_with("own"));
+                let want = (!elsewhere).then_some(ACME);
+                assert_eq!(org_of(&c), want, "{src} {active:?} {pin:?}");
+                let groups: &[&str] = if elsewhere { &[] } else { &["staff"] };
+                assert_eq!(c.groups, groups, "{src} {active:?} {pin:?}");
+            }
+            let c = claims(&h, "rowless", Some(OWN), None).await.unwrap();
+            assert!(c.memberships.is_empty() && c.org.is_none() && c.groups.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_binding_or_membership_lookup_is_an_error() {
+        for table in [
+            "DROP TABLE oauth_client_metadata",
+            "DROP TABLE organization_members",
+            "DROP TABLE org_team_members",
+        ] {
+            let h = harness(source::ADMIN).await;
+            bind(&h, ACME).await;
+            h.sql(table).await;
+            assert!(claims(&h, CLIENT, None, None).await.is_err(), "{table}");
+        }
+    }
+
+    /// The claims and the refusals as Hydra gets them.
+    #[cfg(feature = "oauth-ory")]
+    #[tokio::test]
+    async fn hydra_gets_the_bound_claims_or_a_refusal() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::http::{Method, Uri};
+        use serde_json::{Value, json};
+
+        let acme = json!({ "id": ACME, "slug": "acme", "role": "member", "name": "acme" });
+        for (claim_org, broken, want) in [
+            (None, None, Some(json!({ "groups": [] }))),
+            (
+                Some(ACME),
+                None,
+                Some(json!({ "org": acme, "groups": ["staff"] })),
+            ),
+            (None, Some("DROP TABLE oauth_client_metadata"), None),
+            (None, Some("DROP TABLE organization_members"), None),
+            (None, Some("DROP TABLE app_authorizations"), None),
+        ] {
+            let puts = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+            let seen = puts.clone();
+            let app = axum::Router::new().fallback(
+                move |method: Method, uri: Uri, body: axum::body::Bytes| {
+                    if method == Method::PUT {
+                        let end = uri.path().rsplit('/').next().unwrap().to_string();
+                        let body = serde_json::from_slice(&body).unwrap();
+                        seen.lock().unwrap().push((end, body));
+                    }
+                    async {
+                        axum::Json(json!({
+                            "subject": WHO,
+                            "request_url": "https://hydra.example.com/oauth2/auth?client_id=c\
+                                            &organization_id=own",
+                            "requested_scope": ["openid", "org", "groups"],
+                            "client": { "client_id": CLIENT },
+                            "redirect_to": "https://app.example/cb",
+                        }))
+                    }
+                },
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let h = harness(source::ADMIN).await;
+            if let Some(org) = claim_org {
+                bind(&h, org).await;
+            }
+            if let Some(statement) = broken {
+                h.sql(statement).await;
+            }
+            let mut cfg = crate::config::AppConfig::test_fixture();
+            #[cfg(feature = "identity-ory")]
+            {
+                cfg.kratos.admin_url.clone_from(&base);
+            }
+            cfg.hydra.admin_url = base;
+            let secrets = crate::secrets::Secrets::single(&[0x42; 32]);
+            let identity = crate::backend::build_identity(&cfg, h.db(), &secrets);
+            let state =
+                crate::state::AppState::for_test(cfg, h.db().clone(), identity, &[0x42; 32]);
+            super::allow(&state, "ch", WHO, &["openid", "org", "groups"]).await;
+            let puts = puts.lock().unwrap().clone();
+            assert_eq!(puts.len(), 1, "{puts:?}");
+            let (end, body) = &puts[0];
+            match want {
+                Some(claims) => {
+                    assert_eq!(end, "accept", "{claim_org:?}");
+                    assert_eq!(body["session"]["id_token"], claims, "{claim_org:?}");
+                }
+                None => {
+                    assert_eq!(end, "reject", "{broken:?}");
+                    assert_eq!(body["error"], "temporarily_unavailable", "{broken:?}");
+                }
+            }
+        }
     }
 }
 

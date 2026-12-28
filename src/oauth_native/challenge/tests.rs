@@ -2185,3 +2185,103 @@ async fn accept_consent_refuses_a_claim_not_requested() {
     }
     assert_eq!(grant_count(&o.db, "alice").await, 0);
 }
+
+/// The claims and the refusals of a request with `organization_id` set to the user's own org.
+#[tokio::test]
+async fn a_grant_holds_the_bound_groups_or_the_client_gets_a_refusal() {
+    use crate::oauth_client_metadata::{insert_form_created, set_claim_org, source};
+    use crate::orgs::{self, Role, teams};
+
+    let own = json!({ "id": "own-id", "slug": "own", "role": "owner", "name": "Own" });
+    for (claim_org, broken, want) in [
+        (None, None, Some(json!({ "groups": [] }))),
+        (
+            Some("own-id"),
+            None,
+            Some(json!({ "org": own, "groups": ["admins"] })),
+        ),
+        (None, Some("DROP TABLE oauth_client_metadata"), None),
+        (None, Some("DROP TABLE organization_members"), None),
+        (None, Some("DROP TABLE app_authorizations"), None),
+    ] {
+        let (_, state) = crate::oauth_native::test_support::token_app().await;
+        let (o, db) = (&state.oauth, &state.db);
+        o.create_client(OAuthClient {
+            scope: Some("openid org groups".to_string()),
+            ..client("app")
+        })
+        .await
+        .unwrap();
+        insert_form_created(
+            db,
+            "app",
+            "op@example.com",
+            orgs::DEFAULT_ORG_ID,
+            None,
+            source::ADMIN,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        orgs::create_org(db, "own-id", "own", "Own", None)
+            .await
+            .unwrap();
+        orgs::db::add_member_race_safe(db, "alice", "own-id", Role::Owner)
+            .await
+            .unwrap();
+        let team = teams::create_team(db, "own-id", "Admins", None)
+            .await
+            .unwrap();
+        teams::add_member(db, "own-id", &team.id, "alice")
+            .await
+            .unwrap();
+        if let Some(org) = claim_org {
+            set_claim_org(db, "app", org, false).await.unwrap();
+        }
+
+        let raw = raw_query("app", "&organization_id=own")
+            .replace("scope=openid+email", "scope=openid+org+groups");
+        let s = start_raw(o, &raw, None).await;
+        let consent = to_consent(o, &s, "alice", true).await;
+        if let Some(statement) = broken {
+            let ran: anyhow::Result<usize> = async {
+                Ok(db_interact!(db, |c| {
+                    diesel::sql_query(statement).execute(c)
+                })?)
+            }
+            .await;
+            ran.unwrap();
+        }
+        let scope = ["openid", "org", "groups"];
+        crate::oauth::consent::allow(&state, &consent, "alice", &scope).await;
+
+        let id = s.id.clone();
+        let stored: anyhow::Result<(Vec<String>, Option<String>)> = async {
+            Ok(db_interact!(db, |c| {
+                let grants = oauth_consent_grants::table
+                    .find(&id)
+                    .select(oauth_consent_grants::id_token_claims)
+                    .load(c)?;
+                let error = oauth_authorize_requests::table
+                    .find(&id)
+                    .select(oauth_authorize_requests::error)
+                    .first(c)?;
+                Ok::<_, diesel::result::Error>((grants, error))
+            })?)
+        }
+        .await;
+        let (grants, error) = stored.unwrap();
+        let grants: Vec<serde_json::Value> = grants
+            .iter()
+            .map(|c| serde_json::from_str(c).unwrap())
+            .collect();
+        if let Some(claims) = want {
+            assert_eq!(grants, [claims], "{claim_org:?}");
+            assert_eq!(error, None, "{claim_org:?}");
+        } else {
+            assert!(grants.is_empty(), "{broken:?}: {grants:?}");
+            let error: serde_json::Value = serde_json::from_str(&error.unwrap()).unwrap();
+            assert_eq!(error["error"], "temporarily_unavailable", "{broken:?}");
+        }
+    }
+}

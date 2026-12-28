@@ -113,9 +113,9 @@ Hydra build only; the built-in OAuth build does not read it (see [Built-in OAuth
 
 | Key          | Type   | Default | Description                              |
 |--------------|--------|---------|------------------------------------------|
-| `public_url` | string | —       | Hydra's public URL as reachable from Forseti (token endpoint, JWKS, OAuth2 endpoints). Forseti fetches Hydra's discovery document from here, so when the proxy routes `{issuer}/.well-known/openid-configuration` to Forseti, point this at Hydra directly (e.g. `http://hydra:4444`) and set `issuer` to the browser-facing URL. Through the proxy, the fetch lands on Forseti itself and recurses until it runs out of file descriptors. |
+| `public_url` | string | —       | Hydra's public URL as reachable from Forseti (token endpoint, JWKS, OAuth2 endpoints). Forseti fetches Hydra's discovery document from here, so when the proxy routes `{issuer}/.well-known/openid-configuration` to Forseti, point this at Hydra directly (e.g. `http://hydra:4444`) and set `issuer` to the browser-facing URL. Through the proxy, the fetch lands on Forseti itself and recurses until it runs out of file descriptors. `forseti-config check` warns when it has the origin of `[self].url`. |
 | `admin_url`  | string | —       | Server-only Hydra admin URL. Used to fetch and accept login/consent/logout challenges. |
-| `issuer`     | string | unset (falls back to `public_url`) | Hydra's advertised issuer (`urls.self.issuer` in `hydra.yml`) when it differs from `public_url` — the normal case behind a front proxy, e.g. `https://accounts.example.com/hydra`. Drives the CSP `form-action` origin, the path-insertion well-known discovery routes, and the CIMD shim's redirect base. See [Fronting the issuer](#fronting-the-issuer-front-proxy-vs-haproxy). |
+| `issuer`     | string | unset (falls back to `public_url`) | Hydra's advertised issuer (`urls.self.issuer` in `hydra.yml`) when it differs from `public_url` — the normal case behind a front proxy, e.g. `https://accounts.example.com/hydra`. Drives the CSP `form-action` origin, the path-insertion well-known discovery routes, and the CIMD shim's redirect base. Type it exactly as in `hydra.yml`, trailing slash included: it is signed into [account deletion notices](#account-deletion-notices). See [Fronting the issuer](#fronting-the-issuer-front-proxy-vs-haproxy). |
 | `front_proxy`| bool   | `false` | Reverse-proxy `GET/POST /hydra/{path}` on Forseti's public listener to `public_url`, so Forseti itself owns the issuer origin (single-binary deployments, the dev playground). Keep `false` when an external proxy (haproxy) already routes `/hydra/` to Hydra. |
 
 ### `[self]`
@@ -253,6 +253,33 @@ Outbound webhook signing (today: account-deletion fan-out, signed as RFC 8417 Se
 A value outside its range stops the server at boot.
 
 `webhook_outbox` keeps a delivered row for 30 days after delivery and an aborted row (the account deletion failed) for 30 days after it was queued; a background task deletes older ones every minute. A delivered [flow-hook](./operator-guide-native.md#flow-hooks) call (native build) keeps its row without the body it sent. Dead-lettered rows stay until an admin requeues or discards them on `/admin/webhooks`. The 30 days are fixed, not a config key.
+
+#### Account deletion notices
+
+When an identity is deleted, Forseti sends a signed notice to the `account_deletion_url` of every client the user has authorized and not revoked. Set the URL on the client's page; the Stackpit, Formshive and Sortello templates fill it in. The format and the answers a receiver gives are in the [integration guide](./integration-guide.md#account-deletion-webhooks).
+
+- Disabling the identity, removing its password or ending its sessions also ends grants, but the app is still told when the identity is deleted later. An app goes off the list when the user revokes it at `/settings/authorized-apps` or when you delete the client. That page therefore also lists apps without a live grant.
+- On the Hydra build the notice names the user by `[hydra].issuer` (else `[hydra].public_url`), exactly as you typed it. It must equal `urls.self.issuer` in `hydra.yml`, trailing slash included. If it doesn't, receivers refuse every notice with `access_denied`.
+- Stackpit and Sortello look for Forseti at the origin of their OIDC issuer: `https://accounts.example.com` for the issuer `https://accounts.example.com/hydra`. With Hydra on a subdomain or port of its own they can't receive notices.
+- A dead-lettered notice shows the last HTTP status on `/admin/webhooks`, with the receiver's error code if it sent one, such as `HTTP 400 Bad Request: invalid_audience`. Fix the cause and requeue it, or remove the account in the app by hand and discard it.
+
+#### Third-party apps after a deletion
+
+No free edition of the apps below reacts to a deletion at Forseti, so the account there stays until an admin of the app removes it. A browser that is signed in to Forgejo, GitLab, Grafana or Mattermost stays signed in too, because Forseti has no back-channel logout address to call there.
+
+| App | What stays | How an admin clears it | What the user sees after signing up again with the same address |
+|---|---|---|---|
+| Forgejo 16 | The account, and a signed-in browser | `forgejo admin user delete --username <name>`; `--purge` also deletes the user's repositories, organizations and comments ([command line](https://forgejo.org/docs/latest/admin/command-line/)) | "Link to an existing account", which asks for the old account's password |
+| Gitea (from its documentation) | The account | `gitea admin user delete --username <name>`; `--purge` also deletes the user's repositories, comments, packages, organization memberships and any organization they were the last owner of ([command line](https://docs.gitea.com/administration/command-line)) | A sign-in to the old account before the two are linked, with the default `ACCOUNT_LINKING = login` ([configuration](https://docs.gitea.com/administration/config-cheat-sheet)) |
+| GitLab CE 19.7 | The account, and a signed-in browser | Admin > Instance overview > Users, the user's Account tab: "Delete user" moves the contributions to a ghost user, "Delete user and contributions" deletes them ([delete an account](https://docs.gitlab.com/user/profile/account/delete_account/)) | "An account already exists with the email address", and a sign-in with the old account's credentials to connect the two |
+| Nextcloud 35, user_oidc 8.13 | The account and its files. A signed-in browser is signed out with the built-in OAuth server and stays signed in with Hydra, whose logout token has no `exp` | `occ user:delete <uid>`, with the uid from `occ user:list` ([user commands](https://docs.nextcloud.com/server/stable/admin_manual/occ_users.html)). Comments have to be deleted by hand first ([data subject requests](https://docs.nextcloud.com/server/stable/admin_manual/gdpr/subject_rights.html)) | A new account next to the old one |
+| Grafana 13 | The account, and a signed-in browser | Administration > Users and access > Users, then delete the user ([user management](https://grafana.com/docs/grafana/latest/administration/user-management/server-user-management/)) | "Login failed", with "User sync failed", and no way in |
+| Matrix Synapse | The account, its rooms and messages. Its access tokens end when `backchannel_logout_enabled` is on | `POST /_synapse/admin/v1/deactivate/<user_id>`, with `"erase": true` to hide the messages from people who join later. Uploaded media and the link to the old sign-in stay ([user admin API](https://element-hq.github.io/synapse/latest/admin_api/user_admin_api.html)) | A new account under another Matrix ID |
+| Mattermost 12.2 | The account, and a signed-in browser | Deactivate the user in the System Console ([user management](https://docs.mattermost.com/administration-guide/configure/user-management-configuration-settings)). To delete for good, set `ServiceSettings.EnableAPIUserDeletion` to `true` in `config.json` and call `DELETE /api/v4/users/<id>?permanent=true` ([configuration](https://docs.mattermost.com/administration-guide/configure/environment-configuration-settings)) | "There is already an account associated with that email address", and no way in |
+| Vaultwarden | The account and its vault | Delete the user on the admin page ([admin page](https://github.com/dani-garcia/vaultwarden/wiki/Enabling-admin-page)) | "Existing SSO user with same email", and no way in |
+| Immich 4.0.1 | The account and its library. A signed-in browser is signed out | Administration > Users, delete in the user's menu. The library goes after 7 days by default, or at once with "Queue user and assets for immediate deletion" ([user management](https://docs.immich.app/administration/user-management/)) | "OAuth authentication failed", and no way in |
+
+A new sign-up is a new user, even with the same address: it gets another `sub`, and the old username [stays reserved](#usernames). Don't turn on linking by email or name to get around the messages above, for example `ACCOUNT_LINKING = auto` in Forgejo and Gitea or `oauth_allow_insecure_email_lookup` in Grafana: it hands the old account to whoever holds the address or name.
 
 #### Rotating the webhook signing key
 
@@ -626,6 +653,7 @@ Neither closes the register-to-verify window on its own, because the registratio
 - `skip_consent` is forced off. An org owner can't mint a client that issues tokens to anyone who follows an authorize link without a consent screen.
 - Every `audience` entry must be an enabled resource registered to that same org, so a client can't be pointed at another tenant's resource server.
 - The metadata row is stamped `source = org` rather than `source = admin`. The consent path treats a registered audience as operator policy only for `source = admin`, so an org owner's declared audience is a request, not a policy statement.
+- The `org` claim names that org and no other. `groups` and `orgs` are operator-only scopes, and so is the [organization setting](#organization-for-the-groups-and-org-claims) for the claims. The Stackpit template asks for `orgs` and for the audience `stackpit-web`, so an org owner can't save it as it is: they have to take `orgs` out of the scope, and `stackpit-web` has to be an enabled resource of their org, which an operator registers. Create the client for Stackpit as an operator instead.
 - In a named org, an org owner can't set, change or clear a client's token lifetimes. A client's own lifetimes override the deployment's, so an access token could outlive the lifetime you chose and the user's revocation of the consent. Lifetimes an operator set stay, and saving the client with them unchanged works.
 - The "Added by your organization" label on the consent screen shows only to members of the client's org. Everyone else gets the caution banner, because anyone who can create an org can create a client in it. In an org with external access anyone can join, so there the label only says that the org added the app, not that you know the org. The label doesn't affect a remembered consent.
 - The sign-in and registration cards don't name the app, not even to the org's own members, because nobody is signed in yet at that point.
@@ -656,7 +684,7 @@ The two-tier code lives at `src/admin/mod.rs::require_admin` (Tier 1) and `src/a
 |---------------------------------------|-------------------------------------------------------------------------------------------------|
 | `/admin` → `/admin/status`            | Landing redirect.                                                                               |
 | `/admin/status`                       | Kratos + Hydra health probes, courier queue (pending / failed counts), build versions, and audit-health counters (write failures + the two audit-webhook counters described in the [Kratos guide](./operator-guide-kratos.md#audit-webhook-counters-on-adminstatus)). |
-| `/admin/clients`                      | List Hydra OAuth2 clients, filter by name.                                                      |
+| `/admin/clients`                      | List Hydra OAuth2 clients, filter by name. "Organization not confirmed" marks a client that requests `groups` or `org` and has no [organization](#organization-for-the-groups-and-org-claims) selected. |
 | `/admin/clients/new`                  | Create a new OAuth2 client. Returns to the show page with a one-time secret + registration access token reveal. |
 | `/admin/clients/{id}`                 | View / edit a client. Rotate-secret and delete confirm pages live under here.                   |
 | `/admin/identities`                   | List Kratos identities, filter by email (Kratos `credentials_identifier`).                       |
@@ -686,7 +714,7 @@ The picker at `/admin/clients/new` is always the source of truth, but the bundle
 
 | Category | Apps |
 | --- | --- |
-| First-party | Stackpit, Formshive, Kenning, Liwan |
+| First-party | Stackpit, Formshive, Sortello, Liwan |
 | Git, CI/CD & infrastructure | GitLab, Gitea, Forgejo, Jenkins, Argo CD, Harbor, Rancher, Portainer, Proxmox VE, NetBox |
 | Files, media & knowledge | Nextcloud, Seafile, Immich, Jellyfin, Audiobookshelf, Paperless-ngx, Outline, BookStack, HedgeDoc |
 | Collaboration & productivity | Matrix Synapse, Discourse, Rocket.Chat, Mattermost\*, OpenProject\*, Plane\*, Vikunja, Mealie, Penpot, WordPress |
@@ -700,11 +728,43 @@ The pre-filled URLs use literal placeholders you must replace before saving:
 - `YOUR_DOMAIN` — the app's own hostname (e.g. `git.example.com`), not Forseti's. Several apps embed it in a fixed callback path.
 - `PROVIDER_NAME` — for apps where the callback path includes the provider/auth-source name you configure app-side (Gitea, Forgejo, Vikunja, Paperless-ngx, Jellyfin). Replace it with whatever name you set there; some apps are case-sensitive about it.
 
-Some templates carry a guidance banner on the form (e.g. PROVIDER_NAME notes, audience allow-list reminders) — read it before saving.
+Some templates carry a guidance banner on the form (e.g. PROVIDER_NAME notes, settings the app needs on its side) — read it before saving.
 
 The template choice doesn't change the client's type: the stored `client_type` records the base preset (e.g. `web_app`), so the list filter and detail-page badge are unaffected by which app you started from. The template slug itself is recorded Forseti-side (purely so the app's logo can appear next to the client on the list) — it carries no trust or behaviour, and only clients created from a template after this shipped will show a logo.
 
 After creating a client, its detail page (`/admin/clients/{id}`) shows a "Connection details" card with the issuer and OIDC endpoints (authorization, token, userinfo, JWKS, end-session) plus the client ID — everything you paste into the app's OIDC settings on the other end. The endpoints come from Hydra's discovery document; if Forseti can't reach Hydra at render time the card hides the endpoints and shows a note rather than guessing a (possibly wrong) issuer.
+
+#### Signing out of Grafana
+
+To sign users out of Forseti when they sign out of Grafana, set `signout_redirect_url` in Grafana to the end-session endpoint from the client's page, followed by `?client_id=CLIENT_ID&post_logout_redirect_uri=https%3A%2F%2FYOUR_DOMAIN%2Flogin`. That works on the built-in OAuth server.
+
+With Hydra, leave `client_id` out, add `offline_access` to the scope on the client and in Grafana, add `refresh_token` to the client's grant types and set `use_refresh_token = true` in Grafana. Hydra refuses the redirect without an `id_token_hint`, and Grafana sends one only while its access token is valid. Without these settings, sign-out ends on Forseti's error page once that token has expired.
+
+### Organization for the `groups` and `org` claims
+
+An operator's client gets its `groups` and `org` claims from the organization selected under "Organization for groups and org claims", on the create form and on the client's page:
+
+| Selected | `groups` | `org` |
+|---|---|---|
+| An organization | The user's team slugs there, or `[]` for someone who isn't a member | That organization, left out for someone who isn't a member |
+| All organizations | `organization-slug/team-slug` for every organization the user is in | The one the app names with `organization_id`, else the user's active organization |
+| Not confirmed | As with Default selected | As with Default selected |
+
+- The user's active organization and the app's `organization_id` have no effect while one organization is selected, so nobody can bring in a team `admins` from an organization of their own. `orgs` always lists all of the user's organizations, whatever is selected.
+- Someone who joins a named organization leaves Default, unless they're an allowlisted operator. If the teams your app maps to roles are in a named organization, select that one, or its members get `groups: []`.
+- Select all organizations only for an app whose role mapping uses the full `organization-slug/team-slug` value.
+- The create form starts with Default selected. "Not confirmed" is a client no operator has saved with a selection. `/admin/clients` marks it "Organization not confirmed" when it requests `groups` or `org`. Saving the client page without touching the selection keeps it unconfirmed.
+- Only operators see the setting, and only on clients an operator created. A client made with `hydra create client` gets it once you mark it as verified.
+- If Forseti can't read the setting or the memberships, the sign-in fails with `temporarily_unavailable` instead of issuing wrong claims.
+
+**Saving a new selection ends the client's grants.** A refresh repeats the claims of the original sign-in, so old grants would keep the old groups. Confirming the setting for the first time counts as a new selection, Default included. Refresh tokens stop working, remembered consents are gone, and the users sign in again. Two things outlast it:
+
+- Access tokens are valid until they expire, for whoever checks only their signature.
+- The app gets no logout notice. One that keeps its own session and doesn't refresh tokens keeps the user signed in with the old roles until that session ends. End the sessions in the app if the old roles have to go at once.
+
+On the Hydra build grants are ended account by account, and a consent the user accepted just before the save can still produce tokens with the old claims once, if the sign-in is finished within `ttl.login_consent_request` (30 minutes by default).
+
+If not every grant could be ended, saving shows "Client partly saved" and the client's page keeps a warning. Save the client again: that repeats the step, and the warning goes once all grants have ended.
 
 ### Logging into Tailscale
 
@@ -791,6 +851,8 @@ The `audit_metadata` column is operator-readable but goes through a `SafeMetadat
 Sample events:
 
 - `oauth.client.created` / `oauth.client.deleted` / `oauth.client.secret_rotated` — actor + client_id
+- `oauth.client.claim_org_changed` - actor + client_id + `previous` and `claim_org` (an org id, or `*` for all organizations)
+- `oauth.client.grants_ended` - actor + client_id, after the organization for the claims was saved; marked failed when some grants are left
 - `admin.identity.disabled` / `admin.identity.deleted` — actor + identity_id
 - `admin.session.revoked` — actor + session_id
 - `account.self_deleted` — actor + event_id + webhook_targets count
@@ -1088,7 +1150,7 @@ webfinger:
 
 - `issuer` is the public hostname downstream apps see in `iss` claims and use for OIDC discovery.
 - `login`, `consent`, `logout` redirect the user to Forseti carrying a challenge query parameter. Forseti exchanges the challenge with Hydra's admin API and accepts or rejects it.
-- `error` is where Hydra sends OAuth errors it can't return to the client (unknown client, unregistered redirect URI). `post_logout_redirect` is the landing after a logout that names no registered `post_logout_redirect_uri`; a logout Forseti continues without ending anything (the hinted session is gone and another user is signed in) lands on Forseti's `/` instead. `registration` serves `prompt=create`: Forseti's authorize endpoint rewrites it to Hydra's `prompt=registration`, and Hydra hands the challenge to this URL. Unset, users see Hydra's unbranded fallback pages.
+- `error` is where Hydra sends OAuth errors it can't return to the client (unknown client, unregistered redirect URI). `post_logout_redirect` is the landing after a logout that names no registered `post_logout_redirect_uri`; a logout Forseti continues without ending anything (the hinted session is gone and another user is signed in) lands on Forseti's `/` instead, and `/signed-out` sends a browser that is still signed in there too. Hydra refuses a `post_logout_redirect_uri` without an `id_token_hint`; the refusal goes to `error`. `registration` serves `prompt=create`: Forseti's authorize endpoint rewrites it to Hydra's `prompt=registration`, and Hydra hands the challenge to this URL. Unset, users see Hydra's unbranded fallback pages.
 - `webfinger.oidc_discovery` fills discovery's `scopes_supported` and `claims_supported`. Hydra adds `openid`, `offline` and `offline_access` itself.
 - `forseti-config check` warns when any of these are unset or the three landings aren't on the same origin as `urls.login`.
 
@@ -1548,7 +1610,8 @@ The username field is what downstream apps read as `preferred_username`. Several
 
 - 2 to 39 characters, ASCII letters, digits, `.`, `_`, `-`, starting and ending alphanumeric. No `@`, so a handle can never be confused with an email address.
 - Unique case-insensitively across the deployment, enforced by a unique index rather than an application check.
-- A handle released by a rename stays reserved for its holder, and only they can take it back. Deleting the account removes the reservation, and anyone can then take the handle.
+- A handle released by a rename stays reserved for its holder, and only they can take it back.
+- A deleted account's handle and its earlier ones stay reserved for good, without a link to the account, so the same person can't take them again either. An account that never verified an address is the exception: `unverified-prune` and the claim-email flow free its handles. An account that may have verified an address before changing it keeps them reserved.
 - At most one change per 30 days per user.
 - A short denylist covers role words (`admin`, `root`, `support`, `security`, `postmaster`, …) and the vendor names already denied to self-registered clients.
 
@@ -1795,6 +1858,13 @@ An org owner sets branding on the org's settings page (`/settings/organization/b
 
 The active org's theme white-labels the whole authenticated app, not just the login screen. The Default org is treated like any other org for this resolution — operators who want a single brand for everyone leave the Default org's branding empty.
 
+### Slugs and invites
+
+- An org's slug can be part of the `groups` claim, so a slug given up by a rename or a deletion is never given to another org. The org that renamed itself can take its old slug back; a deleted org's slugs stay reserved. Creating an org with such a slug or renaming one to it is refused.
+- `default` is reserved for the Default org, along with the names of Forseti's own routes (`admin`, `login`, `settings` and so on).
+- Reserved org names (`reserved_names` below) match whole words: "Factory" passes, "Ory Login" doesn't.
+- Accepting an invite deletes the org's other pending invites to the same address. Removing a member deletes the org's pending invites to every verified address of theirs, and is refused while those addresses can't be read. Inviting an address again deletes the older pending invites to it once the new mail is sent, so only the latest link works.
+
 ### `[orgs]` configuration
 
 | Key                              | Type     | Default   | Description                                                                                  |
@@ -1803,7 +1873,7 @@ The active org's theme white-labels the whole authenticated app, not just the lo
 | `invite_ttl_days`                 | i64      | `7`       | How long a minted org invite stays claimable.                                                  |
 | `invites_per_recipient_per_hour`  | usize    | `5`       | Invites to one address per hour, across all orgs. `0` disables the limit. |
 | `invites_per_org_per_hour`        | usize    | `100`     | Invites one org can send per hour. The same number caps what one person sends per hour across all their orgs, invites and domain-verification mails together. `0` disables both. |
-| `reserved_names`                  | string[] | (code-baked set) | Org-name denylist (create + rename), case-insensitive/confusable-folded substring match. When absent, falls back to the built-in operator-brand denylist (`src/orgs/reserved_names.rs`). |
+| `reserved_names`                  | string[] | (code-baked set) | Org-name denylist (create + rename), case-insensitive/confusable-folded match on whole words: `google` matches "Google-Login", not "Googleplex". An entry of several words matches them in sequence. When absent, falls back to the built-in operator-brand denylist (`src/orgs/reserved_names.rs`). |
 | `logo_ip_rate_per_minute`         | u32      | `60`      | Per-IP rate limit on `GET /branding/{slug}/logo`, requests per minute. `0` disables the bucket. |
 | `logo_ip_rate_per_hour`           | u32      | `600`     | Per-IP rate limit on `GET /branding/{slug}/logo`, requests per hour, in parallel with the per-minute bucket. `0` disables the bucket. |
 | `landing_ip_rate_per_minute`      | u32      | `60`      | Per-IP rate limit on `GET /o/{slug}` (the public landing page), requests per minute. `0` disables the bucket. |
@@ -1913,9 +1983,9 @@ Deletion refuses an identity that is the only owner of an organization with othe
 
 **What deletion removes and what it leaves.** Every entry point (the settings page, `/admin/identities/{id}/delete`, this command, the email-reclaim flow and `unverified-prune`) runs one deletion function, so the outcome is the same regardless of who triggered it:
 
-- Removed: the Kratos identity with its credentials and sessions; Hydra login and consent sessions; organization and team memberships; the POSIX account, SSH keys, offline secret and device sessions; the member profile and username history; linked-provider and SAML link rows; pending invites the identity sent; invites addressed to the identity's verified addresses (settings page, admin page and CLI only; reclaim and prune keep them for the address's next owner).
-- Left in place: audit rows naming the identity, which age out under `[audit].audit_retention_days`; organizations, teams, hosts, domains, SAML connections, resources and client verifications the identity created or added, with the `created_by`/`added_by`/`verified_by` reference set to NULL so the objects stay usable by their other members; on the native build also flow-hook calls not delivered yet or dead-lettered, whose body can name the identity (delivery empties it, an admin discards a dead letter on `/admin/webhooks`).
-- Notified, not forced: every OAuth2 client the identity consented to that registered an `account_deletion_url` receives a signed `account-purged` event through the outbox (see [`[webhook]`](#webhook)). Receivers delete their own copy; Forseti never reaches into them.
+- Removed: the Kratos identity with its credentials and sessions; Hydra login and consent sessions; organization and team memberships; the POSIX account, SSH keys, offline secret and device sessions; the member profile; the list of apps it authorized; linked-provider and SAML link rows; pending invites the identity sent; invites addressed to the identity's verified addresses (settings page, admin page and CLI only; reclaim and prune keep them for the address's next owner).
+- Left in place: audit rows naming the identity, which age out under `[audit].audit_retention_days`; its username and earlier ones, reserved without a link to the identity (reclaim and prune free them when the account never verified an address, see [Usernames](#usernames)); organizations, teams, hosts, domains, SAML connections, resources and client verifications the identity created or added, with the `created_by`/`added_by`/`verified_by` reference set to NULL so the objects stay usable by their other members; on the native build also flow-hook calls not delivered yet or dead-lettered, whose body can name the identity (delivery empties it, an admin discards a dead letter on `/admin/webhooks`).
+- Notified, not forced: every OAuth2 client the identity authorized and didn't revoke that registered an `account_deletion_url` receives a signed `account-purged` event through the outbox (see [Account deletion notices](#account-deletion-notices)). Receivers delete their own copy; Forseti never reaches into them. For apps without a receiver, see [Third-party apps after a deletion](#third-party-apps-after-a-deletion).
 
 The output lists what was removed (`removed: ...`; `invites` counts the ones addressed to the identity and the pending ones it sent) and, when a step after the Kratos delete failed, which steps left something behind (`left as orphans: ...`; `oauth_login_sessions` and `oauth_grants` are sessions and grants at the OAuth server). Run the command again with `--yes` to retry them. The audit row is `admin.identity.deleted` at critical severity with actor kind `system`, source `delete-identity`, and `reason = cli`.
 

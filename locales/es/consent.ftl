@@ -9,7 +9,7 @@ consent-scope-offline_access = Mantener la sesión iniciada cuando no esté usan
 consent-scope-address = Su dirección postal
 consent-scope-phone = Su número de teléfono
 consent-scope-groups = Sus membresías de equipo (se usan para asignar roles en la aplicación conectada)
-consent-scope-org = Su organización y rol activos
+consent-scope-org = Su organización y su rol
 consent-scope-orgs = Sus organizaciones y sus roles
 
 consent-card-title = Autorizar { $app }

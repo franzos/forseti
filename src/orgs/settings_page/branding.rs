@@ -378,16 +378,7 @@ pub(super) async fn branding_save(
     };
     let logo_set = logo_opt.is_some();
     let support_email_set = email_opt.is_some();
-    if let Err(e) = orgs::update_branding(
-        &state.db,
-        org_id,
-        &existing.name,
-        &existing.slug,
-        logo_opt,
-        email_opt,
-    )
-    .await
-    {
+    if let Err(e) = orgs::update_branding(&state.db, org_id, logo_opt, email_opt).await {
         tracing::error!(error = ?e, "branding_save: update_branding failed");
         return (StatusCode::INTERNAL_SERVER_ERROR, "save failed").into_response();
     }

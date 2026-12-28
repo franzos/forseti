@@ -2157,6 +2157,17 @@ pub fn set_client_metadata_owner(client_id: &str, source: &str, org_id: &str) {
         .unwrap_or_else(|e| panic!("plant oauth_client_metadata: {e}"));
 }
 
+/// Bind the `org` and `groups` claims of a client planted as an operator's to `claim_org`.
+pub fn set_client_claim_org(client_id: &str, claim_org: &str) {
+    let updated = forseti_db_conn()
+        .execute(
+            "UPDATE oauth_client_metadata SET claim_org = ?1 WHERE client_id = ?2",
+            params![claim_org, client_id],
+        )
+        .unwrap_or_else(|e| panic!("bind claim org: {e}"));
+    assert_eq!(updated, 1, "the client has a metadata row");
+}
+
 /// UPSERT `oauth_client_metadata` as an ORG-created client: verified, but
 /// `source = 'org'`, so the consent badge, auto-grant and handoff banner must
 /// all treat it as vouched-by-the-org rather than reviewed-by-an-operator.
@@ -3389,6 +3400,7 @@ pub fn rows_referencing(identity_id: &str, email: &str) -> Vec<String> {
         ("saml_links", "identity_id"),
         ("hydra_login_sessions", "subject"),
         ("hydra_consent_grants", "subject"),
+        ("app_authorizations", "subject"),
     ] {
         let n = count(
             &format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?1"),

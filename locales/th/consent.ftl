@@ -9,7 +9,7 @@ consent-scope-offline_access = คงการเข้าสู่ระบบ�
 consent-scope-address = ที่อยู่ทางไปรษณีย์ของคุณ
 consent-scope-phone = หมายเลขโทรศัพท์ของคุณ
 consent-scope-groups = การเป็นสมาชิกทีมของคุณ (ใช้เพื่อกำหนดบทบาทในแอปที่เชื่อมต่อ)
-consent-scope-org = องค์กรและบทบาทที่ใช้งานอยู่ของคุณ
+consent-scope-org = องค์กรและบทบาทของคุณ
 consent-scope-orgs = องค์กรและบทบาททั้งหมดของคุณ
 
 consent-card-title = อนุญาต { $app }

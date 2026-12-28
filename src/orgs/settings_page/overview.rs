@@ -277,35 +277,22 @@ pub(super) async fn overview_save(
         }
     }
     let new_slug = orgs::slugify(&form.slug);
-    if new_slug != target.org.slug {
-        // Second slug write-path (after create): guard here too so a rename
-        // can't claim a route-shadowing slug the create path already refuses.
-        if orgs::is_reserved_slug(&new_slug) {
-            return (StatusCode::CONFLICT, "slug is reserved").into_response();
-        }
-        // Reject duplicates loudly (the database UNIQUE constraint would
-        // also catch this, but a friendly error is nicer than a 500).
-        if orgs::org_by_slug(&state.db, &new_slug)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-        {
+    // Second slug write-path (after create): guard here too so a rename
+    // can't claim a reserved slug the create path already refuses.
+    let default_takes_its_own = org_id == orgs::DEFAULT_ORG_ID && new_slug == "default";
+    if new_slug != target.org.slug && orgs::is_reserved_slug(&new_slug) && !default_takes_its_own {
+        return (StatusCode::CONFLICT, "slug is reserved").into_response();
+    }
+    match orgs::rename_org(&state.db, org_id, new_name, &new_slug).await {
+        Ok(true) => {}
+        Ok(false) => return (StatusCode::NOT_FOUND, "unknown organization").into_response(),
+        Err(e) if e.is::<orgs::SlugTaken>() => {
             return (StatusCode::CONFLICT, "slug already in use").into_response();
         }
-    }
-    if let Err(e) = orgs::update_branding(
-        &state.db,
-        org_id,
-        new_name,
-        &new_slug,
-        target.org.logo_url.as_deref(),
-        target.org.support_email.as_deref(),
-    )
-    .await
-    {
-        tracing::error!(error = ?e, "overview_save: update_branding failed");
-        return (StatusCode::INTERNAL_SERVER_ERROR, "save failed").into_response();
+        Err(e) => {
+            tracing::error!(error = ?e, "overview_save: rename_org failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "save failed").into_response();
+        }
     }
     if new_name != target.org.name || new_slug != target.org.slug {
         let _ = audit::log(
@@ -477,6 +464,82 @@ mod tests {
             super::access_mode_change_action(AccessMode::Internal, AccessMode::Internal),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn a_released_slug_reads_like_one_in_use() {
+        use crate::orgs::Role;
+        use crate::orgs::test_harness::{Actor, OrgHarness};
+        use axum::http::StatusCode;
+        let h = OrgHarness::new().await;
+        let owner = Actor::new("ident-owner", "owner@acme.test");
+        for org in ["a", "b", "c"] {
+            orgs::create_org(h.db(), org, org, org, None).await.unwrap();
+            orgs::db::add_member_race_safe(h.db(), &owner.identity_id, org, Role::Owner)
+                .await
+                .unwrap();
+        }
+        assert!(orgs::rename_org(h.db(), "a", "a", "a-new").await.unwrap());
+
+        for uri in [
+            "/settings/organizations/b",
+            "/settings/organizations/create",
+        ] {
+            for slug in ["a", "c"] {
+                let resp = h
+                    .post_form(uri, &owner, &[("name", "B"), ("slug", slug)])
+                    .await;
+                assert_eq!(resp.status, StatusCode::CONFLICT, "{uri} {slug}");
+                assert_eq!(resp.body, "slug already in use", "{uri} {slug}");
+            }
+        }
+        let back = h
+            .post_form(
+                "/settings/organizations/a-new",
+                &owner,
+                &[("name", "a"), ("slug", "a")],
+            )
+            .await;
+        assert_eq!(back.status, StatusCode::SEE_OTHER, "{}", back.body);
+        assert_eq!(h.audit("org.renamed").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_the_default_org_takes_the_default_slug() {
+        use crate::orgs::test_harness::{Actor, OrgHarness};
+        use crate::orgs::{DEFAULT_ORG_ID, Role};
+        use axum::http::StatusCode;
+        let h = OrgHarness::new().await;
+        let owner = Actor::new("ident-owner", "owner@acme.test");
+        orgs::create_org(h.db(), "acme-id", "acme", "Acme", None)
+            .await
+            .unwrap();
+        for org in [DEFAULT_ORG_ID, "acme-id"] {
+            orgs::db::add_member_race_safe(h.db(), &owner.identity_id, org, Role::Owner)
+                .await
+                .unwrap();
+        }
+        for (uri, slug, status) in [
+            ("/settings/organization", "main", StatusCode::SEE_OTHER),
+            (
+                "/settings/organizations/acme",
+                "default",
+                StatusCode::CONFLICT,
+            ),
+            (
+                "/settings/organizations/create",
+                "default",
+                StatusCode::CONFLICT,
+            ),
+            ("/settings/organization", "default", StatusCode::SEE_OTHER),
+        ] {
+            let resp = h
+                .post_form(uri, &owner, &[("name", "Team"), ("slug", slug)])
+                .await;
+            assert_eq!(resp.status, status, "{uri} {slug}: {}", resp.body);
+        }
+        let org = orgs::org_by_id(h.db(), DEFAULT_ORG_ID).await.unwrap();
+        assert_eq!(org.unwrap().slug, "default");
     }
 
     #[tokio::test]

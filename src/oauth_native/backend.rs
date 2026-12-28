@@ -196,6 +196,11 @@ impl OAuthBackend for NativeOAuth {
         grants::revoke_for_client(&self.db, subject, client_id).await
     }
 
+    async fn revoke_consent_sessions_of_client(&self, client_id: &str) -> Result<bool> {
+        grants::revoke_all_of_client(&self.db, client_id).await?;
+        Ok(true)
+    }
+
     /// No back-channel logout is sent.
     async fn revoke_login_sessions_for_subject(&self, subject: &str) -> Result<()> {
         sessions::revoke_for_subject(&self.db, subject).await

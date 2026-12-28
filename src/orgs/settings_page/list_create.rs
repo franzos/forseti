@@ -173,7 +173,7 @@ pub(super) async fn orgs_create(
     if let Err(e) =
         orgs::create_org_with_owner(&state.db, &id, &slug, name, &identity_id, drop_default).await
     {
-        // The pre-check above loses to a concurrent create; the unique index is the real guard.
+        // The pre-check above misses a released slug and loses to a concurrent create.
         if e.downcast_ref::<orgs::SlugTaken>().is_some() {
             return (StatusCode::CONFLICT, "slug already in use").into_response();
         }

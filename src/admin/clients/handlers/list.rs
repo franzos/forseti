@@ -18,6 +18,7 @@ use crate::state::AppState;
 
 use crate::admin::clients::presets::picker_cards;
 use crate::admin::clients::projection::{ClientRow, project_row};
+use crate::admin::clients::scope::is_named_org;
 
 #[derive(askama::Template)]
 #[template(path = "admin/clients_list.html")]
@@ -167,6 +168,11 @@ pub async fn list(
                 .map(|m| &m.org_id == org_id)
                 .unwrap_or(false)
         });
+    }
+    if is_named_org(&scope) {
+        for r in &mut rows {
+            r.claim_org_unconfirmed = false;
+        }
     }
     let has_prev = page_token.is_some();
     // Hydra has no metadata search, so type/verification filter after the

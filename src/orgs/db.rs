@@ -9,9 +9,9 @@ use crate::backend::{IdentityBackend, IdentityImpl};
 use crate::db::{DbPool, lower};
 use crate::db_interact;
 use crate::schema::{
-    host_allowed_groups, org_allowed_domains, org_logos, org_team_members, org_teams,
-    organization_invites, organization_members, organizations, resource_registry, saml_connections,
-    saml_links,
+    host_allowed_groups, org_allowed_domains, org_logos, org_slug_tombstones, org_team_members,
+    org_teams, organization_invites, organization_members, organizations, resource_registry,
+    saml_connections, saml_links,
 };
 
 /// `support_email` + `logo_url` override the global `[brand]` config when set.
@@ -127,6 +127,19 @@ pub async fn list_orgs(db: &DbPool) -> anyhow::Result<Vec<Org>> {
             .load(conn)
     })?;
     Ok(rows)
+}
+
+/// Id, slug and name of every org, uncapped: Default, then by name. A select has to offer them all.
+pub async fn list_org_choices(db: &DbPool) -> anyhow::Result<Vec<(String, String, String)>> {
+    Ok(db_interact!(db, |conn| {
+        organizations::table
+            .order((
+                organizations::id.eq(super::DEFAULT_ORG_ID).desc(),
+                organizations::name.asc(),
+            ))
+            .select((organizations::id, organizations::slug, organizations::name))
+            .load(conn)
+    })?)
 }
 
 pub async fn org_by_id(db: &DbPool, id: &str) -> anyhow::Result<Option<Org>> {
@@ -394,10 +407,10 @@ struct NewOrg<'a> {
     created_by: Option<&'a str>,
 }
 
-/// The `organizations.slug` unique constraint rejected the insert. Carried as
-/// its own error so callers can offer a retry instead of a 500: `suggest_slug`
-/// samples existing slugs rather than proving uniqueness, and two concurrent
-/// creates can pick the same one regardless.
+/// Another org holds the slug or released it. Carried as its own error so
+/// callers can offer a retry instead of a 500: `suggest_slug` samples slugs
+/// rather than proving uniqueness, and two concurrent creates can pick the
+/// same one regardless.
 #[derive(Debug)]
 pub struct SlugTaken;
 
@@ -427,6 +440,46 @@ macro_rules! lock_for_join {
     }};
 }
 
+fn slug_taken_or(e: diesel::result::Error) -> anyhow::Error {
+    match e {
+        diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::UniqueViolation,
+            _,
+        ) => SlugTaken.into(),
+        e => e.into(),
+    }
+}
+
+/// Refuses a slug another org released; the org's own tombstone goes. Call it after the write that
+/// takes the slug: the unique index makes that write wait for a transaction still releasing it.
+macro_rules! check_tombstone {
+    ($c:expr, $slug:expr, $org:expr) => {{
+        let released_by: Option<String> = org_slug_tombstones::table
+            .find($slug)
+            .select(org_slug_tombstones::org_id)
+            .first($c)
+            .optional()?;
+        if let Some(released_by) = released_by {
+            if released_by != *$org {
+                return Err(SlugTaken.into());
+            }
+            diesel::delete(org_slug_tombstones::table.find($slug)).execute($c)?;
+        }
+    }};
+}
+
+macro_rules! release_slug {
+    ($c:expr, $slug:expr, $org:expr) => {
+        diesel::insert_into(org_slug_tombstones::table)
+            .values((
+                org_slug_tombstones::slug.eq($slug),
+                org_slug_tombstones::org_id.eq($org),
+                org_slug_tombstones::released_at.eq(crate::db::now_rfc3339()),
+            ))
+            .execute($c)?
+    };
+}
+
 /// Creates an org together with its owner row, so none exists without an owner.
 pub async fn create_org_with_owner(
     db: &DbPool,
@@ -441,7 +494,7 @@ pub async fn create_org_with_owner(
     let name = name.to_string();
     let owner = owner.to_string();
     let now = crate::db::now_rfc3339();
-    let result = crate::serialized_txn!(db, (), diesel::result::Error, |c| {
+    crate::serialized_txn!(db, (), anyhow::Error, |c| {
         diesel::insert_into(organizations::table)
             .values(NewOrg {
                 id: &id,
@@ -450,7 +503,9 @@ pub async fn create_org_with_owner(
                 created_at: now.clone(),
                 created_by: Some(&owner),
             })
-            .execute(c)?;
+            .execute(c)
+            .map_err(slug_taken_or)?;
+        check_tombstone!(c, &slug, &id);
         lock_for_join!(c, id);
         diesel::insert_into(organization_members::table)
             .values(NewMember {
@@ -470,18 +525,7 @@ pub async fn create_org_with_owner(
             .execute(c)?;
         }
         Ok(())
-    });
-    slug_taken_or(result)
-}
-
-fn slug_taken_or(result: Result<(), diesel::result::Error>) -> anyhow::Result<()> {
-    match result {
-        Err(diesel::result::Error::DatabaseError(
-            diesel::result::DatabaseErrorKind::UniqueViolation,
-            _,
-        )) => Err(SlugTaken.into()),
-        other => Ok(other?),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -497,7 +541,7 @@ pub async fn create_org(
     let name = name.to_string();
     let created_by = created_by.map(str::to_string);
     let now = crate::db::now_rfc3339();
-    let result = db_interact!(db, |conn| {
+    crate::serialized_txn!(db, (), anyhow::Error, |c| {
         diesel::insert_into(organizations::table)
             .values(NewOrg {
                 id: &id,
@@ -506,30 +550,50 @@ pub async fn create_org(
                 created_at: now.clone(),
                 created_by: created_by.as_deref(),
             })
-            .execute(conn)
-            .map(|_| ())
-    });
-    slug_taken_or(result)
+            .execute(c)
+            .map_err(slug_taken_or)?;
+        check_tombstone!(c, &slug, &id);
+        Ok(())
+    })
+}
+
+/// `false` when the org is gone; fails with [`SlugTaken`] when another org holds or released `slug`.
+pub async fn rename_org(db: &DbPool, org_id: &str, name: &str, slug: &str) -> anyhow::Result<bool> {
+    let id = org_id.to_string();
+    let name = name.to_string();
+    let slug = slug.to_string();
+    crate::serialized_txn!(db, bool, anyhow::Error, |c| {
+        if org_lock(id.clone()).execute(c)? == 0 {
+            return Ok(false);
+        }
+        let old_slug: String = organizations::table
+            .find(&id)
+            .select(organizations::slug)
+            .first(c)?;
+        diesel::update(organizations::table.find(&id))
+            .set((organizations::name.eq(&name), organizations::slug.eq(&slug)))
+            .execute(c)
+            .map_err(slug_taken_or)?;
+        if slug != old_slug {
+            check_tombstone!(c, &slug, &id);
+            release_slug!(c, &old_slug, &id);
+        }
+        Ok(true)
+    })
 }
 
 pub async fn update_branding(
     db: &DbPool,
     org_id: &str,
-    name: &str,
-    slug: &str,
     logo_url: Option<&str>,
     support_email: Option<&str>,
 ) -> anyhow::Result<()> {
     let id = org_id.to_string();
-    let name = name.to_string();
-    let slug = slug.to_string();
     let logo_url = logo_url.map(str::to_string);
     let support_email = support_email.map(str::to_string);
     db_interact!(db, |conn| {
         diesel::update(organizations::table.filter(organizations::id.eq(&id)))
             .set((
-                organizations::name.eq(&name),
-                organizations::slug.eq(&slug),
                 organizations::logo_url.eq(logo_url.clone()),
                 organizations::support_email.eq(support_email.clone()),
             ))
@@ -709,6 +773,10 @@ pub async fn delete_org(db: &DbPool, org_id: &str) -> anyhow::Result<bool> {
         if org_lock(id.clone()).execute(c)? == 0 {
             return Ok(false);
         }
+        let slug: String = organizations::table
+            .find(&id)
+            .select(organizations::slug)
+            .first(c)?;
         diesel::delete(organization_members::table.filter(organization_members::org_id.eq(&id)))
             .execute(c)?;
         diesel::delete(organization_invites::table.filter(organization_invites::org_id.eq(&id)))
@@ -742,6 +810,7 @@ pub async fn delete_org(db: &DbPool, org_id: &str) -> anyhow::Result<bool> {
         diesel::delete(resource_registry::table.filter(resource_registry::org_id.eq(&id)))
             .execute(c)?;
         diesel::delete(organizations::table.filter(organizations::id.eq(&id))).execute(c)?;
+        release_slug!(c, &slug, &id);
         Ok(true)
     })?;
     Ok(deleted)
@@ -946,14 +1015,27 @@ macro_rules! member_write_refusal {
     }};
 }
 
-/// Removes the member with their SAML link, team rows and sent pending invites, in this org only.
+/// The org's pending invites to one of the lowercase `$emails`.
+macro_rules! pending_invites_to {
+    ($org:expr, $emails:expr) => {
+        organization_invites::table
+            .filter(organization_invites::org_id.eq($org))
+            .filter(organization_invites::accepted_at.is_null())
+            .filter(lower(organization_invites::email.nullable()).eq_any($emails))
+    };
+}
+
+/// Removes the member with their SAML link, team rows, sent pending invites and the pending
+/// invites to `emails`, their verified addresses, in this org only.
 pub async fn remove_member(
     db: &DbPool,
     org_id: &str,
     identity_id: &str,
+    emails: &[String],
 ) -> anyhow::Result<MemberWrite> {
     let org = org_id.to_string();
     let ident = identity_id.to_string();
+    let emails: Vec<String> = emails.iter().map(|e| e.to_lowercase()).collect();
     let outcome = crate::serialized_txn!(db, MemberWrite, diesel::result::Error, |c| {
         if let Some(refusal) = member_write_refusal!(c, org, ident, false) {
             return Ok(refusal);
@@ -990,6 +1072,7 @@ pub async fn remove_member(
                 .filter(organization_invites::accepted_at.is_null()),
         )
         .execute(c)?;
+        diesel::delete(pending_invites_to!(&org, &emails)).execute(c)?;
         Ok(MemberWrite::Done)
     })?;
     Ok(outcome)
@@ -1270,6 +1353,32 @@ pub async fn delete_invite(db: &DbPool, raw_token: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Delete the pending invites to the same address and org that are older than
+/// the one minted with `raw_token`. Returns the rows removed.
+pub async fn delete_older_invites(db: &DbPool, raw_token: &str) -> anyhow::Result<usize> {
+    let t = invite_token_hash(raw_token);
+    let n = crate::serialized_txn!(db, usize, diesel::result::Error, |c| {
+        let newest: Option<(String, String, String)> = organization_invites::table
+            .filter(organization_invites::token.eq(&t))
+            .select((
+                organization_invites::org_id,
+                organization_invites::email,
+                organization_invites::created_at,
+            ))
+            .first(c)
+            .optional()?;
+        let Some((org, email, created_at)) = newest else {
+            return Ok(0);
+        };
+        diesel::delete(
+            pending_invites_to!(&org, [email.to_lowercase()])
+                .filter(organization_invites::created_at.lt(&created_at)),
+        )
+        .execute(c)
+    })?;
+    Ok(n)
+}
+
 /// Delete `org_id`'s pending invite whose stored token is `stored_hash`.
 /// Returns whether a row was removed.
 pub async fn revoke_invite(db: &DbPool, org_id: &str, stored_hash: &str) -> anyhow::Result<bool> {
@@ -1353,7 +1462,8 @@ pub enum MembershipChange {
     Unchanged,
 }
 
-/// Atomically stamp the invite accepted and write the membership row.
+/// Atomically stamp the invite accepted, write the membership row and delete
+/// the org's other pending invites to the same address.
 /// Returns [`InviteFinalizeOutcome::AlreadyAccepted`] (no state change) when
 /// the invite was already used.
 ///
@@ -1395,6 +1505,11 @@ pub async fn finalize_invite_txn(
         if affected == 0 {
             return Ok(InviteFinalizeOutcome::AlreadyAccepted);
         }
+        let email: String = organization_invites::table
+            .filter(organization_invites::token.eq(&token))
+            .select(organization_invites::email)
+            .first(c)?;
+        diesel::delete(pending_invites_to!(&org, [email.to_lowercase()])).execute(c)?;
 
         let inserted = diesel::insert_into(organization_members::table)
             .values(NewMember {
@@ -1447,8 +1562,10 @@ pub async fn finalize_invite_txn(
 // --- slug helpers --------------------------------------------------------
 
 /// Slugs that would shadow a top-level route (`/o`, `/admin`, ...) if an org
-/// claimed them. Checked at create time; never enforced retroactively.
+/// claimed them, and the Default org's seeded slug, which only that org may
+/// take. Checked on create and rename; never enforced retroactively.
 pub const RESERVED_SLUGS: &[&str] = &[
+    "default",
     "o",
     "admin",
     "login",
@@ -1496,24 +1613,31 @@ pub fn slugify(name: &str) -> String {
     }
 }
 
-/// Suggest a unique slug from `name`, appending `-2`, `-3`, ... on collision.
+/// Suggest a unique slug from `name`, appending `-2`, `-3`, ... when it is held, released or
+/// reserved.
 /// The `LIKE` prefix is safe: `base` comes from `slugify`, so `[a-z0-9-]+`.
 ///
-/// Only the first `MAX_ROWS_PER_LIST` matching slugs are sampled, so this is a
-/// suggestion, not a guarantee: the `organizations.slug` unique constraint is
-/// the real guard, surfaced to the caller as [`SlugTaken`].
+/// Only the first `MAX_ROWS_PER_LIST` held and released slugs are sampled, so
+/// this is a suggestion, not a guarantee: creating the org is the real guard,
+/// surfaced to the caller as [`SlugTaken`].
 pub async fn suggest_slug(db: &DbPool, name: &str) -> anyhow::Result<String> {
     let base = slugify(name);
     let prefix = format!("{base}%");
-    let existing: Vec<String> = db_interact!(db, |conn| {
-        organizations::table
+    let taken: std::collections::HashSet<String> = db_interact!(db, |conn| {
+        let held: Vec<String> = organizations::table
             .filter(organizations::slug.like(&prefix))
             .order(organizations::slug.asc())
             .limit(MAX_ROWS_PER_LIST)
             .select(organizations::slug)
-            .load(conn)
+            .load(conn)?;
+        let released: Vec<String> = org_slug_tombstones::table
+            .filter(org_slug_tombstones::slug.like(&prefix))
+            .order(org_slug_tombstones::slug.asc())
+            .limit(MAX_ROWS_PER_LIST)
+            .select(org_slug_tombstones::slug)
+            .load(conn)?;
+        diesel::QueryResult::Ok(held.into_iter().chain(released).collect())
     })?;
-    let taken: std::collections::HashSet<String> = existing.into_iter().collect();
     if !taken.contains(&base) && !is_reserved_slug(&base) {
         return Ok(base);
     }
@@ -1567,7 +1691,7 @@ mod tests {
                 .unwrap();
         }
 
-        remove_member(&db, "oa", "id1").await.unwrap();
+        remove_member(&db, "oa", "id1", &[]).await.unwrap();
         assert_eq!(link_for(&db, "oa", "u@x.test").await.unwrap(), None);
         assert_eq!(
             link_for(&db, "ob", "u@x.test").await.unwrap(),
@@ -1828,6 +1952,89 @@ mod tests {
         );
     }
 
+    /// Slugs released by `org`, sorted.
+    async fn released(db: &DbPool, org: &str) -> Vec<String> {
+        let org = org.to_string();
+        let rows: anyhow::Result<Vec<String>> = async {
+            Ok(db_interact!(db, |conn| {
+                org_slug_tombstones::table
+                    .filter(org_slug_tombstones::org_id.eq(&org))
+                    .order(org_slug_tombstones::slug.asc())
+                    .select(org_slug_tombstones::slug)
+                    .load(conn)
+            })?)
+        }
+        .await;
+        rows.unwrap()
+    }
+
+    async fn assert_slug_refused(db: &DbPool, org: &str, slug: &str) {
+        let stranger = uuid::Uuid::new_v4().to_string();
+        let created = create_org_with_owner(db, &stranger, slug, "B", "ident-b", false).await;
+        let renamed = rename_org(db, org, "B", slug).await.map(|_| ());
+        for refused in [created, renamed] {
+            let err = refused.expect_err(slug);
+            assert!(err.downcast_ref::<SlugTaken>().is_some(), "{slug}: {err}");
+        }
+        assert!(org_by_id(db, &stranger).await.unwrap().is_none(), "{slug}");
+    }
+
+    async fn released_slugs_stay_with_their_org(db: DbPool) {
+        let id = uuid::Uuid::new_v4();
+        let [a, b] = ["a", "b"].map(|n| format!("org-{n}-{id}"));
+        let [s1, s2, s3, sb] = ["s1", "s2", "s3", "sb"].map(|n| format!("{n}-{id}"));
+        create_org(&db, &a, &s1, "A", None).await.unwrap();
+        create_org(&db, &b, &sb, "B", None).await.unwrap();
+
+        assert!(rename_org(&db, &a, "A", &s2).await.unwrap());
+        assert_eq!(released(&db, &a).await, std::slice::from_ref(&s1));
+        assert_slug_refused(&db, &b, &s1).await;
+
+        assert!(rename_org(&db, &a, "A", &s1).await.unwrap());
+        assert_eq!(released(&db, &a).await, std::slice::from_ref(&s2));
+        assert_slug_refused(&db, &b, &s1).await;
+        assert_slug_refused(&db, &b, &s2).await;
+
+        assert!(rename_org(&db, &a, "A", &s3).await.unwrap());
+        assert!(rename_org(&db, &a, "A2", &s3).await.unwrap());
+        assert_eq!(released(&db, &a).await, [s1.clone(), s2.clone()]);
+
+        assert!(delete_org(&db, &a).await.unwrap());
+        assert_eq!(
+            released(&db, &a).await,
+            [s1.clone(), s2.clone(), s3.clone()]
+        );
+        for slug in [&s1, &s2, &s3] {
+            assert_slug_refused(&db, &b, slug).await;
+        }
+        assert!(released(&db, &b).await.is_empty());
+        assert_eq!(org_by_id(&db, &b).await.unwrap().unwrap().slug, sb);
+        assert!(!rename_org(&db, &a, "A", &s1).await.unwrap());
+        delete_org(&db, &b).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn released_slugs_stay_with_their_org_on_sqlite() {
+        released_slugs_stay_with_their_org(test_pool().await).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    async fn released_slugs_stay_with_their_org_on_postgres() {
+        released_slugs_stay_with_their_org(crate::db::test_postgres_pool().await).await;
+    }
+
+    #[tokio::test]
+    async fn suggest_slug_skips_released_slugs() {
+        let db = test_pool().await;
+        create_org(&db, "o1", "acme", "Acme", None).await.unwrap();
+        rename_org(&db, "o1", "Acme", "acme-2").await.unwrap();
+        assert_eq!(suggest_slug(&db, "Acme").await.unwrap(), "acme-3");
+        delete_org(&db, "o1").await.unwrap();
+        assert_eq!(suggest_slug(&db, "Acme").await.unwrap(), "acme-3");
+        assert_eq!(suggest_slug(&db, "Default").await.unwrap(), "default-2");
+    }
+
     // --- Default floor: single-query facts, atomic add, join+drop, leave ---
 
     async fn in_default(db: &DbPool, ident: &str) -> bool {
@@ -1990,7 +2197,7 @@ mod tests {
         add_member_race_safe(&db, "ident-2", "acme-id", Role::Member)
             .await
             .unwrap();
-        remove_member(&db, "acme-id", "ident-2").await.unwrap();
+        remove_member(&db, "acme-id", "ident-2", &[]).await.unwrap();
 
         let demoted = finalize_invite_txn(&db, &stored, "acme-id", "ident-1", Role::Owner, true)
             .await
@@ -2152,7 +2359,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!in_default(&db, "ident-1").await);
-        remove_member(&db, "acme-id", "ident-1").await.unwrap();
+        remove_member(&db, "acme-id", "ident-1", &[]).await.unwrap();
         add_default_floor_member_txn(&db, "ident-1").await.unwrap();
         assert_eq!(
             crate::orgs::org_role(&db, "ident-1", DEFAULT_ORG_ID).await,
@@ -2171,7 +2378,7 @@ mod tests {
         join_org_race_safe(&db, "ident-1", "b-id", Role::Member, true)
             .await
             .unwrap();
-        remove_member(&db, "a-id", "ident-1").await.unwrap();
+        remove_member(&db, "a-id", "ident-1", &[]).await.unwrap();
         add_default_floor_member_txn(&db, "ident-1").await.unwrap();
         assert!(!in_default(&db, "ident-1").await);
     }
@@ -2390,7 +2597,7 @@ mod tests {
         let db = test_pool().await;
         acme_with(&db, &[("a", Role::Owner), ("m", Role::Member)]).await;
         let role = async |who: &str, to: Role| update_role(&db, "acme-id", who, to).await.unwrap();
-        let remove = async |who: &str| remove_member(&db, "acme-id", who).await.unwrap();
+        let remove = async |who: &str| remove_member(&db, "acme-id", who, &[]).await.unwrap();
 
         assert_eq!(role("a", Role::Member).await, MemberWrite::LastOwner);
         assert_eq!(remove("a").await, MemberWrite::LastOwner);
@@ -2415,7 +2622,7 @@ mod tests {
             ("gone", "a", MemberWrite::OrgGone),
         ] {
             assert_eq!(update_role(&db, org, who, Role::Owner).await.unwrap(), want);
-            assert_eq!(remove_member(&db, org, who).await.unwrap(), want);
+            assert_eq!(remove_member(&db, org, who, &[]).await.unwrap(), want);
         }
     }
 
@@ -2467,10 +2674,85 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pending(&db, "acme-id").await, ["a-member", "b-owner"]);
-        remove_member(&db, "acme-id", "a").await.unwrap();
+        remove_member(&db, "acme-id", "a", &[]).await.unwrap();
         assert_eq!(pending(&db, "acme-id").await, ["b-owner"]);
         assert_eq!(pending(&db, "other-id").await, ["a-other"]);
         assert!(fetch_invite(&db, "a-used").await.unwrap().is_some());
+    }
+
+    async fn live(db: &DbPool, tokens: &[String]) -> Vec<bool> {
+        let mut out = Vec::new();
+        for token in tokens {
+            let invite = fetch_invite(db, token).await.unwrap();
+            out.push(invite.is_some_and(|i| !i.is_accepted()));
+        }
+        out
+    }
+
+    async fn stale_invites_die(db: DbPool) {
+        let id = uuid::Uuid::new_v4();
+        let [org, other_org, ident] = ["org", "other", "ident"].map(|n| format!("{n}-{id}"));
+        for o in [&org, &other_org] {
+            create_org(&db, o, o, "Acme", None).await.unwrap();
+        }
+        let tokens = ["old", "mid", "new", "bob", "elsewhere"].map(|n| format!("{n}-{id}"));
+        let [old, mid, new, bob, elsewhere] = &tokens;
+        let send = async |token: &str, org: &str, email: &str| {
+            assert!(
+                insert_invite(&db, token, org, email, Role::Member, None, 7)
+                    .await
+                    .unwrap()
+            );
+        };
+        send(bob, &org, "bob@acme.test").await;
+        send(elsewhere, &other_org, "u@acme.test").await;
+        send(old, &org, "U@Acme.test").await;
+        send(mid, &org, "u@acme.test").await;
+        send(new, &org, "u@acme.test").await;
+
+        assert_eq!(delete_older_invites(&db, "unknown").await.unwrap(), 0);
+        assert_eq!(delete_older_invites(&db, mid).await.unwrap(), 1);
+        assert_eq!(live(&db, &tokens).await, [false, true, true, true, true]);
+
+        let accept = async |token: &str, role: Role| {
+            finalize_invite_txn(&db, &invite_token_hash(token), &org, &ident, role, true)
+                .await
+                .unwrap()
+        };
+        assert_eq!(
+            accept(mid, Role::Member).await,
+            InviteFinalizeOutcome::Accepted(MembershipChange::Added)
+        );
+        assert_eq!(live(&db, &tokens).await, [false, false, false, true, true]);
+        assert_eq!(
+            accept(new, Role::Owner).await,
+            InviteFinalizeOutcome::AlreadyAccepted
+        );
+
+        send(old, &org, "u@acme.test").await;
+        send(new, &org, "second@acme.test").await;
+        let emails = ["U@acme.test", "second@acme.test"].map(str::to_string);
+        assert_eq!(
+            remove_member(&db, &org, &ident, &emails).await.unwrap(),
+            MemberWrite::Done
+        );
+        assert_eq!(live(&db, &tokens).await, [false, false, false, true, true]);
+        assert!(fetch_invite(&db, mid).await.unwrap().is_some());
+
+        for o in [&org, &other_org] {
+            delete_org(&db, o).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_invites_die_on_sqlite() {
+        stale_invites_die(test_pool().await).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    async fn stale_invites_die_on_postgres() {
+        stale_invites_die(crate::db::test_postgres_pool().await).await;
     }
 
     #[tokio::test]
@@ -2513,7 +2795,7 @@ mod tests {
                 teams::add_member(&db, org, &team.id, who).await.unwrap();
             }
         }
-        remove_member(&db, "oa", "m").await.unwrap();
+        remove_member(&db, "oa", "m", &[]).await.unwrap();
         let orgs_of = async |who: &str| -> Vec<String> {
             let teams = teams::teams_for_identity_any_org(&db, who).await.unwrap();
             teams.into_iter().map(|t| t.org_id).collect()
@@ -2794,6 +3076,58 @@ mod tests {
 
             assert!(!joined);
             assert_eq!(members, 0);
+        }
+
+        #[tokio::test]
+        #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+        async fn a_slug_taken_during_its_release_is_refused() {
+            for (deletes, creates) in [(false, false), (false, true), (true, false), (true, true)] {
+                let (one, two, org, _) = two_pools_and_an_org().await;
+                let other = format!("{org}-b");
+                if !creates {
+                    create_org(&one, &other, &other, "B", None).await.unwrap();
+                }
+                // The uncommitted tombstone stops the release after it gave up the slug.
+                let mut gate = Gate::hold(&format!(
+                    "INSERT INTO org_slug_tombstones (slug, org_id, released_at) \
+                     VALUES ('{org}', '', '')"
+                ));
+                let release = {
+                    let (db, org) = (one.clone(), org.clone());
+                    tokio::spawn(async move {
+                        if deletes {
+                            delete_org(&db, &org).await
+                        } else {
+                            rename_org(&db, &org, "A", &format!("{org}-new")).await
+                        }
+                    })
+                };
+                gate.until_blocked(1, || false).await;
+                let take = {
+                    let (db, slug, other) = (two.clone(), org.clone(), other.clone());
+                    tokio::spawn(async move {
+                        if creates {
+                            create_org_with_owner(&db, &other, &slug, "B", "ident-b", false).await
+                        } else {
+                            rename_org(&db, &other, "B", &slug).await.map(|_| ())
+                        }
+                    })
+                };
+                gate.until_blocked(2, || take.is_finished()).await;
+                gate.release();
+                let released = release.await.unwrap().unwrap();
+                let taken = take.await.unwrap();
+                let holder = org_by_slug(&one, &org).await.unwrap();
+                for id in [&org, &other] {
+                    delete_org(&one, id).await.unwrap();
+                }
+
+                let case = format!("deletes: {deletes}, creates: {creates}");
+                assert!(released, "{case}");
+                let err = taken.expect_err(&case);
+                assert!(err.downcast_ref::<SlugTaken>().is_some(), "{case}: {err}");
+                assert!(holder.is_none(), "{case}");
+            }
         }
 
         #[tokio::test]

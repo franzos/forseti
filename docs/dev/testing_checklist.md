@@ -152,7 +152,7 @@ Run these first. If any of them fail, stop and triage before touching the browse
 
 ### 4.6 Authorized apps (`/settings/authorized-apps`) — NEW
 
-- [ ] List shows every OAuth2 client the user has consented to
+- [ ] List shows every OAuth2 client the user has consented to and not revoked, one whose grants ended through "Revoke all others" or an admin disable included (without scopes)
 - [ ] Each row: client name, optional logo (never for a CIMD or DCR client), scopes as chips with descriptions, "granted Nd ago" + tooltip with absolute timestamp
 - [ ] Verified vs unverified badge renders correctly
 - [ ] CIMD grant: the client_id host is the title with "Calls itself “<client_name>”" under it; the badge shows once an operator verifies the client
@@ -184,17 +184,19 @@ Needs a row with self-service set up against the playground `mock-oidc` issuer (
 - [ ] Landing page renders without privileged-session check: an "Export your data" card above the "Delete account" card
 - [ ] **Export:** click "Download my data" → the browser follows the Kratos settings-flow init and saves `forseti-export-YYYY-MM-DD.json` (`Content-Disposition: attachment`, `Cache-Control: no-store`)
 - [ ] Export parses as JSON with `format: "gofranz-account-export"`, `format_version: 1`, `product: "forseti"`, and the top-level keys `exported_at`, `account`, `identities`, `sessions`, `billing` (null), `audit`, `data`
-- [ ] `data` carries `hydra_consents`, `hydra_local`, `orgs`, `profile`, `username_history`, `oidc_links`, `saml_links`, `posix`, `offline_secret`; no password hash, TOTP secret, token or client secret anywhere in the file (`grep -i 'hashed_password\|totp_url\|secret'`)
+- [ ] `data` carries `hydra_consents`, `hydra_local`, `app_authorizations`, `orgs`, `profile`, `username_history`, `oidc_links`, `saml_links`, `posix`, `offline_secret`; no password hash, TOTP secret, token or client secret anywhere in the file (`grep -i 'hashed_password\|totp_url\|secret'`)
 - [ ] Audit row: `account.exported`
 - [ ] Anonymous `GET /settings/account/export` → redirected to `/login`
-- [ ] Delete card text lists what goes: login, sessions, 2FA and recovery codes, profile and username, linked providers, SSH keys, POSIX account, offline passphrase, org and team memberships, invites to the email, apps told to delete their copy
-- [ ] Confirm page lists `notified_apps` — every client the user has OAuth-consented to — with the note that apps are notified but can't be forced to delete
-- [ ] User without any consent grants → "No third-party apps have copies of your data"
-- [ ] Confirm page shows the "What we keep" card: audit entries for `[audit].audit_retention_days` days, created organizations/teams/hosts/domains stay with the name removed, apps keep what they hold until they act
+- [ ] Delete card text lists what goes: login, sessions, 2FA and recovery codes, profile, linked providers, SSH keys, POSIX account, offline passphrase, org and team memberships, invites to the email, apps told to delete their copy
+- [ ] Confirm page lists `notified_apps` — every client with a deletion URL that the user authorized and hasn't revoked — with the note that apps are notified but can't be forced to delete
+- [ ] User without any such client → "No third-party apps have copies of your data"
+- [ ] Confirm page shows the "What we keep" card: audit entries for `[audit].audit_retention_days` days, created organizations/teams/hosts/domains stay with the name removed, the username and earlier ones stay reserved, apps keep what they hold until they act
+- [ ] Self-delete, then register again with the same address → the old username and an earlier one are refused as not available; an account that never verified an address and went through `unverified-prune` or `/claim-email` frees its username
+- [ ] Authorize an app with a deletion URL, disable and enable the identity, delete it → the app still gets one notice; revoke the app first → it gets none
 - [ ] Privileged-session refresh enforced before delete proceeds
 - [ ] Self-delete → Kratos identity gone, `webhook_outbox` rows inserted in `PENDING`, worker drains to `CONFIRMED` with `attempts=1` + `delivered_at` set
-- [ ] Self-delete leaves no rows for the identity in `member_profiles`, `oidc_links`, `offline_secrets`, `device_sessions`, `posix_accounts`, `organization_members`, `org_team_members`, and no pending `organization_invites` to its email or sent by it; `created_by`/`added_by`/`invited_by` columns that pointed at it are NULL
-- [ ] Audit row: `account.self_deleted` (critical) with `webhook_targets: N` matching the consent-grant count, `event_id`, `orphan_count`
+- [ ] Self-delete leaves no rows for the identity in `member_profiles`, `oidc_links`, `offline_secrets`, `device_sessions`, `posix_accounts`, `organization_members`, `org_team_members`, `app_authorizations`, and no pending `organization_invites` to its email or sent by it; `created_by`/`added_by`/`invited_by` columns that pointed at it are NULL
+- [ ] Audit row: `account.self_deleted` (critical) with `webhook_targets: N` matching the number of apps on the confirm page, `event_id`, `orphan_count`
 - [ ] Lands on `/login` with the Kratos session cookie cleared (`ory_kratos_session`, or `__Host-ory_kratos_session` where the Kratos config sets it; DevTools → Application → Cookies)
 
 ## 5. OAuth2 / OIDC bridge
@@ -226,6 +228,9 @@ Needs a row with self-service set up against the playground `mock-oidc` issuer (
 
 - [ ] RP-initiated logout flow from Hydra → Forseti confirm page → session cleared, redirected back to client
 - [ ] The same from a browser that is signed in but hasn't done its second factor → signed out, back at the client, and the browser's other apps get their back-channel logout
+- [ ] Built-in server: `/oauth2/sessions/logout?client_id=<id>&post_logout_redirect_uri=<registered>&state=x` without a hint → confirm page → back at the client with `state`; an unregistered URI, an unknown client or no `client_id` → error page; without a Forseti sign-in → `/signed-out`
+- [ ] Hydra build: a `post_logout_redirect_uri` without `id_token_hint` → error page
+- [ ] `/signed-out` while signed in → `/`
 - [ ] Audit row: `auth.logout`
 - [ ] Saving a client with an `http` post-logout redirect URI on a host other than `localhost`, `127.0.0.1` or `[::1]` is refused
 
@@ -297,6 +302,8 @@ The playground's `playground` provider signs in at the mock on `:8092` (any user
 - [ ] Last-owner removal attempt: confirm the page comes back with a sensible message, member still listed
 - [ ] Invite member: `POST /settings/organization/members/invite` → mail in Mailcrab → `/invite/accept?token=...` flow
 - [ ] Invite redeems → new member joins as the role specified in the invite
+- [ ] Invite the same address twice → only the second link works; accept it → no pending invite to that address is left
+- [ ] Remove a member who has another pending invite to one of their verified addresses → that link is dead too
 - [ ] `/invite/finalize` step renders for a redeeming user that isn't logged in yet (or however the flow chains login → finalize) — no infinite loop
 - [ ] Invite accepted by a user that is already a member of the target org → friendly "already a member" message, no duplicate row
 - [ ] Expired invite token (>7d) rejected
@@ -318,11 +325,15 @@ The playground's `playground` provider signs in at the mock on `:8092` (any user
 - [ ] Admin scope `?org=<slug>` for non-Default → upsell page if license is `Locked`
 - [ ] Activate a paid license (see §8) → multi-org pages unlock
 - [ ] Create new org → slug generated, owner = creator
+- [ ] Rename org A's slug, then create or rename org B to the old one → `409`; A takes it back; delete A → its slugs stay refused
+- [ ] Org names "Factory" and "Mallory Inc" pass, "Google Login" is refused; slug `default` is refused
 - [ ] Switch active org via `/orgs/switch` POST → signed cookie set, dropdown reflects new active org
 - [ ] Org branding shows on its own login/registration page (when accessed via per-org flow)
 - [ ] Hard-delete an org (not Default) → all memberships, invites, clients cascaded
 - [ ] Default org is non-deletable (the delete POST refuses)
 - [ ] OIDC `orgs` claim appears in `id_token` for licensed deployments
+- [ ] `groups` and `org` follow the org selected on the client: a user whose active org is their own, with a team "Admins" they are in, gets `groups: []` and no `org` from an operator client set to Default, with and without `organization_id=<own org>`
+- [ ] Client set to "All organizations" → `groups` holds `org-slug/team-slug`, the same whatever org is active; `org` follows the active org
 
 ### 6.4 Org-scoped admin
 
@@ -370,7 +381,11 @@ All admin pages require AAL2 + Forseti-admin allowlist or org ownership.
 - [ ] Verify / Unverify of a CIMD client with `?org=default` → admin error page "Only a Forseti operator can verify or unverify a CIMD client", verification unchanged; without `?org` it goes through
 - [ ] Delete with confirm → row gone, `oauth_client_metadata` cascade clean
 - [ ] CSRF on all destructive POSTs
-- [ ] Audit rows: `oauth.client.created`, `.updated`, `.deleted`, `.secret_rotated`, `.verified`, `.unverified`
+- [ ] A client with `groups` or `org` in scope and no selected organization shows "Organization not confirmed" in the list; an edit that leaves the select alone keeps the mark
+- [ ] Select an organization and save → mark gone, an old refresh token answers `invalid_grant`, the next sign-in has the new claims; saving it again unchanged ends nothing
+- [ ] As an org owner with `?org=<slug>`: no organization select, and a crafted `claim_org` in the POST is refused
+- [ ] Templates pre-fill Stackpit (audience `stackpit-web`, post-logout and deletion URL), Sortello (deletion URL), Grafana (post-logout URI), Immich (back-channel URI), Nextcloud and Mattermost (`client_secret_post`)
+- [ ] Audit rows: `oauth.client.created`, `.updated`, `.deleted`, `.secret_rotated`, `.verified`, `.unverified`, `.claim_org_changed`, `.grants_ended`
 
 ### 7.3 Resource registry (`/admin/resources`)
 
@@ -491,7 +506,8 @@ These are all anonymous GETs — fine to drive with `curl`, this section is veri
 - [ ] Content-Type is `application/json`; pretty-printing or compact, both fine
 - [ ] `GET /.well-known/webhook-jwks.json` → 200 JSON; the signing key first: with the default `[webhook].signing_alg` one key with `kty=OKP`, `crv=Ed25519`, `use=sig`, `alg=EdDSA`, `kid` set; with `signing_alg = "ES384"` `kty=EC`, `crv=P-384`, `alg=ES384`. Any keys from `verification_jwks_path` follow it
 - [ ] Trigger an account-deletion event (re-use the §7.8 setup) → captured webhook payload is a compact JWS; header has `typ=secevent+jwt`, `alg` equal to the signing key's (`EdDSA` or `ES384`), `kid` matches the first JWKS key
-- [ ] Decoded payload is a RFC 8417 SET: `iss`, `iat`, `jti`, `events` map with the RISC `account-purged` URI, `subject_type=email` or `iss-sub`, `subject.sub` matches the deleted identity id
+- [ ] Decoded payload is a RFC 8417 SET: `iss` equal to the `issuer` of `/.well-known/forseti-configuration` (no trailing slash), `aud`, `iat`, `jti`, `events` with the RISC `account-purged` URI mapped to `{}`, `sub_id` with `format=iss_sub`, `iss` equal to the OIDC issuer's discovery `issuer` byte for byte, `sub` matching the deleted identity id
+- [ ] The request carries `Content-Type: application/secevent+jwt`, `Accept: application/json` and `X-Forseti-Event: <jti>`; a receiver that answers `400` with `{"err": "invalid_key"}` until the row is dead-lettered shows `HTTP 400 Bad Request: invalid_key` on `/admin/webhooks`
 - [ ] Signature verifies against the JWKS key (use `jose`, `step crypto jwt verify`, or equivalent)
 - [ ] OIDC `.well-known/openid-configuration` (served by Hydra at `:4444`) reachable; `issuer` matches the value Forseti advertises in `id_token`
 

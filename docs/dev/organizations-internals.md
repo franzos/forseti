@@ -17,7 +17,7 @@ Three tables, defined once and mirrored across `migrations/sqlite/` and `migrati
 | Column | Notes |
 |---|---|
 | `id` | TEXT PK. Opaque. Default org is the literal `"default"`. |
-| `slug` | TEXT UNIQUE. URL-safe, lowercase. Auto-generated via `slugify()` (`src/orgs/db.rs`). |
+| `slug` | TEXT UNIQUE. URL-safe, lowercase. Auto-generated via `slugify()` (`src/orgs/db.rs`). See [Released slugs](#released-slugs). |
 | `name` | TEXT. Human label. |
 | `logo_url` | TEXT NULL. Per-org branding; overrides global `[brand]` when set. |
 | `support_email` | TEXT NULL. Per-org branding. |
@@ -25,6 +25,12 @@ Three tables, defined once and mirrored across `migrations/sqlite/` and `migrati
 | `access_mode` | TEXT. `"internal"` (default) or `"external"`. See [Access modes](#access-modes). |
 
 The Default row is inserted by the migration itself (`migrations/postgres/20260517000000_initial_schema/up.sql`), so it always exists on a fresh install.
+
+#### Released slugs
+
+`org_slug_tombstones` (`slug` PK, `org_id`, `released_at`) holds every slug an org gave up. `rename_org` and `delete_org` (`src/orgs/db.rs`) write the row in the transaction that releases the slug; `create_org_with_owner`, `create_org` and `rename_org` check it with `check_tombstone!` after the write that takes the slug, so the unique index makes a competing create wait for the release. A slug released by another org fails with `SlugTaken` (`409`); the org's own tombstone is deleted when it takes the slug back. There is no foreign key: a deleted org's slugs stay reserved, because apps may match on `org-slug/team-slug`. `suggest_slug` skips held, released and reserved slugs. `RESERVED_SLUGS` holds the route names and `default`, which only the Default org may take.
+
+`reserved_name_hit` (`src/orgs/reserved_names.rs`) checks org names against the denylist by whole words, after folding lookalikes. It reads the words twice, split before and after the folding, since `|` separates words in "Google|Login" and is an `l` in "Goog|e".
 
 ### `organization_members`
 
@@ -94,7 +100,7 @@ Both live in `src/orgs/settings_page/members.rs`, owner-gated and license-gated.
 | `NotMember`, `OrgGone` | `404`, no audit row. |
 | database error | `500`, no audit row. |
 
-A removal deletes the member row, the SAML link for that org, the person's team rows in it and the pending invites they sent. A demotion to member deletes only the pending owner invites they sent. The last-owner guard is application-layer, not a DB constraint: nothing stops a direct `DELETE` of the final owner row.
+A removal deletes the member row, the SAML link for that org, the person's team rows in it, the pending invites they sent and the org's pending invites to their verified addresses. The handler reads the addresses first (`identity_verified_emails`, `src/identity/delete.rs`): a failed lookup answers `500` and removes nobody, an identity that no longer exists counts as no addresses. A demotion to member deletes only the pending owner invites they sent. The last-owner guard is application-layer, not a DB constraint: nothing stops a direct `DELETE` of the final owner row.
 
 Identity deletion (`identity::delete::delete_identity`, `src/identity/delete.rs`) applies the same guard up front through `orgs_where_sole_owner_with_other_members()` (`src/orgs/db.rs`): the settings page, the admin page, `forseti delete-identity` and `forseti unverified-prune` refuse to delete the sole owner of an org that still has other members, naming the orgs. `forseti delete-identity --force` proceeds anyway; the org is left with no owner and the names land in the output and in the audit row's `orgs_left_without_owner`. A refused prune counts as failed in the run's summary. Email reclaim skips the guard. After the Kratos delete, `remove_member_everywhere()` strips all of the identity's memberships and team memberships, and `identity::pseudonymise::null_references()` deletes the pending invites the identity sent, then sets `organizations.created_by`, `org_teams.created_by`, `organization_members.added_by`, `org_allowed_domains.added_by` and the invite `invited_by`/`accepted_by` columns pointing at it to NULL; the orgs, teams, domains, accepted invites and other members' invites themselves stay. Neither takes the org lock, so on Postgres an invite committed by the same person while the deletion runs can survive it.
 
@@ -106,13 +112,13 @@ The cookie is never trusted on its own. `active_org()` (`src/orgs/mod.rs:137-153
 
 1. Read + verify the signed cookie. If valid **and** the identity is still a member of that org → use it.
 2. Otherwise fall back to the first membership in the list.
-3. Empty membership list → `None`. This is now a valid transient state: a freshly-registered identity can hit a handler before the Default floor middleware has added its row, so callers must tolerate `None` (claim emission suppresses the `org` claim rather than defaulting).
+3. Empty membership list → `None`. This is now a valid transient state: a freshly-registered identity can hit a handler before the Default floor middleware has added its row, so callers must tolerate `None` (claim emission leaves out `org` and sends `groups: []` rather than defaulting).
 
 The cookie is only *written* by `POST /orgs/switch` (`src/orgs/settings_page/switch.rs`) — a CSRF-protected target behind the nav dropdown that re-verifies membership before emitting the `Set-Cookie`. Default TTL is 30 days (`[orgs].active_org_cookie_ttl_seconds`).
 
 Downstream apps can also pin the active org at auth time with the `organization_id=<ref>` parameter on the `/oauth2/auth` URL, where `<ref>` is either the canonical org id or its slug (`org_by_ref()`, `src/orgs/db.rs`, tries id first, then slug). What happens next depends on the subject's membership:
 
-- **Member of the pinned org** — the active-org cookie is set for it at `/oauth/login`, so the `org`/`groups` claims and the nav match without a manual `/orgs/switch`.
+- **Member of the pinned org** — the active-org cookie is set for it at `/oauth/login`, so the nav matches without a manual `/orgs/switch`. Only a client with `claim_org = '*'` also gets its `org` claim from the pin.
 - **Non-member, org is `external` + `public_login_enabled = 1`** — `/oauth/login` redirects to a one-time `/join/confirm` interstitial instead of accepting the login challenge outright, so the app-scoped context is offered before the flow completes. See [Join interstitial for the OAuth pin](#join-interstitial-for-the-oauth-pin) below.
 - **Non-member, org is `internal` or has public login disabled, or the ref doesn't resolve** — the pin is silently ignored (no error UX), same as before: a stale link from a deactivated member, a typo, or a private org just falls through to plain login.
 
@@ -134,18 +140,18 @@ Private orgs, and external orgs with public login disabled, are never eligible f
 
 ### Claim resolution is point-in-time
 
-`finalize_consent()` (`src/oauth/consent.rs`) re-resolves the pin independently of `/oauth/login`, via the same `org_by_ref()` id-or-slug lookup, to a canonical org id. If the subject is (by then) a member of that org, `org`/`groups` claims are pinned to it for this token; otherwise they fall back to the active-org cookie, then the first membership, then are suppressed entirely if the subject has none. This resolution happens once, at authorize/consent time — a later join, leave, or role change doesn't retroactively change an already-issued token; the subject gets the current picture on their next authorization.
+For a client with `claim_org = '*'` and for one that isn't operator-written, `active_claim_org()` (`src/oauth/consent.rs`), called from `finalize_consent()`, re-resolves the pin independently of `/oauth/login`, via the same `org_by_ref()` id-or-slug lookup, to a canonical org id. If the subject is (by then) a member of that org, the `org` claim is pinned to it for this token; if not, `org` is omitted. Without a pin, or with one that names no org, it falls back to the active-org cookie, then the first membership. A client bound to one org skips all of this (see [OIDC claim construction](#oidc-claim-construction)). This resolution happens once, at authorize/consent time — a later join, leave, or role change doesn't retroactively change an already-issued token; the subject gets the current picture on their next authorization.
 
 ## Invites
 
 Full flow in `src/orgs/invite.rs`. Owner-only, and (for named orgs) license-gated.
 
-1. **Mint** — an owner POSTs the members page (`/settings/organization/members/invite` for Default, `/settings/organizations/{slug}/members/invite` for named). The handler checks owner role + CSRF + the license gate (a named org needs `Allowed`; in grace it redirects to the members page with the `org-invite-license-grace` flash) and that the owner's address is verified (else a redirect to `/verification?return_to=<members page>`), charges the hourly quotas of the sender, the org and the recipient, inserts a 48-hex token row, and sends the invite email via Forseti's own SMTP transport (`src/mailer.rs`) — **not** Kratos's courier. `insert_invite()` takes the [org lock](#the-org-lock) and writes nothing when the org is gone or the sender is no longer an owner of it; the handler answers `403`.
+1. **Mint** — an owner POSTs the members page (`/settings/organization/members/invite` for Default, `/settings/organizations/{slug}/members/invite` for named). The handler checks owner role + CSRF + the license gate (a named org needs `Allowed`; in grace it redirects to the members page with the `org-invite-license-grace` flash) and that the owner's address is verified (else a redirect to `/verification?return_to=<members page>`), charges the hourly quotas of the sender, the org and the recipient, inserts a 48-hex token row, and sends the invite email via Forseti's own SMTP transport (`src/mailer.rs`) — **not** Kratos's courier. `insert_invite()` takes the [org lock](#the-org-lock) and writes nothing when the org is gone or the sender is no longer an owner of it; the handler answers `403`. Once the mail is sent, `delete_older_invites()` deletes the org's older pending invites to the address; a failed send deletes the new row and leaves the older ones alone.
 2. **Accept** — the invitee opens `GET /invite/accept?token=…`, which branches three ways:
    - anonymous → bounce through Kratos registration with `return_to=/invite/finalize`,
    - signed in with the matching email → render a CSRF-protected accept form,
    - signed in with the *wrong* email → a form that posts to `/accounts/switch` with an empty `identity_id` and `return_to=/invite/accept?token=…`, so the invitee signs in and lands back on the invite.
-3. **Finalize** — `POST /invite/accept` runs `finalize_invite_txn()`: it takes the [org locks](#the-org-lock) (`OrgGone` when the org was deleted), then `UPDATE … WHERE accepted_at IS NULL`; zero rows affected → the token was already redeemed (`AlreadyAccepted`) and nothing else is written. Then it inserts the membership (idempotent on duplicate). On an existing row, an owner invite raises a member to owner; a member invite never downgrades an owner. The result is `Accepted(Added | Upgraded | Unchanged)`. Every accept logs `org.invite.accepted`; `Added` also logs `org.member.added`, `Upgraded` logs `org.member.role_changed` with `via=invite`, `new_role=owner`. `GET /invite/finalize` has no side effects — it just bounces back to the accept GET.
+3. **Finalize** — `POST /invite/accept` runs `finalize_invite_txn()`: it takes the [org locks](#the-org-lock) (`OrgGone` when the org was deleted), then `UPDATE … WHERE accepted_at IS NULL`; zero rows affected → the token was already redeemed (`AlreadyAccepted`) and nothing else is written. Then it inserts the membership (idempotent on duplicate). On an existing row, an owner invite raises a member to owner; a member invite never downgrades an owner. The same transaction deletes the org's other pending invites to that address. The result is `Accepted(Added | Upgraded | Unchanged)`. Every accept logs `org.invite.accepted`; `Added` also logs `org.member.added`, `Upgraded` logs `org.member.role_changed` with `via=invite`, `new_role=owner`. `GET /invite/finalize` has no side effects — it just bounces back to the accept GET.
 
 Only **verified** emails can accept — the finalize path checks the identity's Kratos `verifiable_addresses`. Invite TTL defaults to 7 days (`[orgs].invite_ttl_days`); the bound `{ org_id, email, role, expires_at }` lives on the row, so a leaked URL can't be replayed after the row expires.
 
@@ -181,13 +187,25 @@ The Default org's `?org=default` scope additionally requires an allowlisted oper
 
 All three scopes surface org-derived data into OIDC tokens. All three are built in `build_id_token_claims()`, and the membership fetch is skipped entirely unless the grant includes one of them, so OSS deployments and plain `openid email` grants pay nothing.
 
-What "every membership" means depends on the requesting client (`claim_org_scope`, `src/oauth/consent.rs`). An operator-written client (`oauth_client_metadata.source = admin`) sees all of the subject's memberships. Every other client, rowless ones included, sees only its own org's membership (rowless: Default). The filter runs before active-org resolution, so an `organization_id=` pin to another org finds no membership and the `org`/`groups` claims are suppressed rather than leaking that org's teams.
+Which orgs they draw on depends on the requesting client. `claim_org_scope` (`src/oauth/consent.rs`) reads its `oauth_client_metadata` row and returns one of three:
+
+| `ClaimOrgScope` | Client | `orgs` | `org` | `groups` |
+|---|---|---|---|---|
+| `Bound(org)` | `source = admin`, `claim_org` an org id, or `NULL` for Default | every membership | the membership in that org, else omitted | bare team slugs of that org, `[]` without a membership |
+| `AllOrgs` | `source = admin`, `claim_org = '*'` (`CLAIM_ALL_ORGS`) | every membership | the pin or the active org (`active_claim_org`) | `org-slug/team-slug` across all memberships (`teams::qualified_group_slugs_for_identity`) |
+| `OwnOrg(org)` | any other `source`, rowless ones included (rowless: Default) | that org's membership only | the pin or the active org within that one membership | bare team slugs of the org in `org` |
+
+`org_claims` builds all three claims from it. A bound org is looked up in the uncapped membership list, so one past the 32nd membership still resolves, and `groups` needs the membership, not only a team row. For `OwnOrg` the filter runs before active-org resolution, so an `organization_id=` pin to another org finds no membership and the claims are suppressed rather than leaking that org's teams.
+
+`claim_org` is written by `oauth_client_metadata::set_claim_org` alone and is unrelated to the row's `org_id`, which means admin ownership. `may_set_claim_org` (`src/admin/clients/scope.rs`) allows it to an operator, on a `source = admin` row. Saving a new value also sets `grants_outdated` to a fresh UUID; `end_outdated_grants` then ends the client's grants and `clear_grants_outdated` removes only the mark it read, so a save in between keeps its own. While the mark is set, saving the stored value again counts as a change and repeats the step. `finalize_consent` reads the scope a second time after the accept and drops the grant when it changed in between.
 
 | Scope | Claim |
 |---|---|
-| `org` | A single object for the **active** org: `{ id, slug, role, name }`. The active org is resolved from the `forseti_active_org` cookie at consent time, falling back to the first membership. |
-| `orgs` | An array of `{ id, slug, role, name }` for **every** membership, capped at 32 entries (`ORGS_CLAIM_CAP`, `src/orgs/nav.rs`). |
-| `groups` | A flat array of the user's **team** slugs in the active org (sourced from `org_teams` via `teams::group_slugs_for_identity`), for downstream group-to-role mapping. Sorted, de-duped, capped at 200 (`GROUPS_CLAIM_CAP`) with a `groups_truncated` flag, present-but-empty when the user has no teams. |
+| `org` | A single object: `{ id, slug, role, name }`, omitted without a membership. |
+| `orgs` | An array of `{ id, slug, role, name }`, capped at 32 entries (`ORGS_CLAIM_CAP`, `src/orgs/nav.rs`). |
+| `groups` | A flat array of the user's **team** slugs (sourced from `org_teams` via `teams::group_slugs_for_identity` or its qualified variant), for downstream group-to-role mapping. De-duped, capped at 200 (`GROUPS_CLAIM_CAP`) with a `groups_truncated` flag, then sorted; with all orgs, Default's teams are kept first. Present-but-empty when the user has no teams or no membership. |
+
+A failed lookup of the row or the memberships rejects the consent with `temporarily_unavailable`: some RPs read `groups: []` as "remove from every group".
 
 Entries with an unparseable role are dropped with a `warn!` rather than emitting a malformed claim. These claims also appear at the `userinfo` endpoint. The app-facing reference lives in the [integration guide's scope reference](../integration-guide.md#scope-reference).
 

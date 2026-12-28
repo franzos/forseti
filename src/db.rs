@@ -717,6 +717,291 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_claim_org_migration_goes_down_and_up_on_sqlite() {
+        let mut c = SqliteConnection::establish(":memory:").unwrap();
+        index_migration_round_trip!(
+            SqliteConnection,
+            &mut c,
+            SQLITE_MIGRATIONS,
+            "20261228000000",
+            "SELECT COALESCE(group_concat(name, ','), '') FROM \
+             pragma_table_info('oauth_client_metadata') WHERE name = 'claim_org'",
+            "claim_org",
+            ""
+        );
+    }
+
+    #[test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    fn the_claim_org_migration_goes_down_and_up_on_postgres() {
+        let url = std::env::var("FORSETI_TEST_POSTGRES_URL").expect("FORSETI_TEST_POSTGRES_URL");
+        let mut c = PgConnection::establish(&url).unwrap();
+        index_migration_round_trip!(
+            PgConnection,
+            &mut c,
+            POSTGRES_MIGRATIONS,
+            "20261228000000",
+            "SELECT COALESCE(string_agg(column_name, ','), '') FROM information_schema.columns \
+             WHERE table_name = 'oauth_client_metadata' AND column_name = 'claim_org'",
+            "claim_org",
+            ""
+        );
+    }
+
+    #[test]
+    fn the_slug_tombstones_migration_goes_down_and_up_on_sqlite() {
+        let mut c = SqliteConnection::establish(":memory:").unwrap();
+        index_migration_round_trip!(
+            SqliteConnection,
+            &mut c,
+            SQLITE_MIGRATIONS,
+            "20261228000001",
+            "SELECT COALESCE(group_concat(name, ','), '') FROM sqlite_master \
+             WHERE type = 'table' AND name = 'org_slug_tombstones'",
+            "org_slug_tombstones",
+            ""
+        );
+    }
+
+    #[test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    fn the_slug_tombstones_migration_goes_down_and_up_on_postgres() {
+        let url = std::env::var("FORSETI_TEST_POSTGRES_URL").expect("FORSETI_TEST_POSTGRES_URL");
+        let mut c = PgConnection::establish(&url).unwrap();
+        index_migration_round_trip!(
+            PgConnection,
+            &mut c,
+            POSTGRES_MIGRATIONS,
+            "20261228000001",
+            "SELECT COALESCE(string_agg(tablename, ','), '') FROM pg_tables \
+             WHERE tablename = 'org_slug_tombstones'",
+            "org_slug_tombstones",
+            ""
+        );
+    }
+
+    const APP_AUTHORIZATION_INDEXES: &str =
+        "'idx_app_authorizations_client_id', 'idx_hydra_consent_grants_client_id'";
+
+    #[test]
+    fn the_app_authorizations_migration_goes_down_and_up_on_sqlite() {
+        let mut c = SqliteConnection::establish(":memory:").unwrap();
+        index_migration_round_trip!(
+            SqliteConnection,
+            &mut c,
+            SQLITE_MIGRATIONS,
+            "20261228000002",
+            format!(
+                "SELECT ({}) || (SELECT COALESCE(group_concat(name, ','), '') FROM \
+                 pragma_table_info('oauth_client_metadata') WHERE name = 'grants_outdated')",
+                sqlite_indexes_among(APP_AUTHORIZATION_INDEXES)
+            ),
+            "idx_app_authorizations_client_id,idx_hydra_consent_grants_client_idgrants_outdated",
+            ""
+        );
+    }
+
+    #[test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    fn the_app_authorizations_migration_goes_down_and_up_on_postgres() {
+        let url = std::env::var("FORSETI_TEST_POSTGRES_URL").expect("FORSETI_TEST_POSTGRES_URL");
+        let mut c = PgConnection::establish(&url).unwrap();
+        index_migration_round_trip!(
+            PgConnection,
+            &mut c,
+            POSTGRES_MIGRATIONS,
+            "20261228000002",
+            format!(
+                "SELECT ({}) || (SELECT COALESCE(string_agg(column_name, ','), '') FROM \
+                 information_schema.columns WHERE table_name = 'oauth_client_metadata' \
+                 AND column_name = 'grants_outdated')",
+                postgres_indexes_among(APP_AUTHORIZATION_INDEXES)
+            ),
+            "idx_app_authorizations_client_id,idx_hydra_consent_grants_client_idgrants_outdated",
+            ""
+        );
+    }
+
+    /// Runs `20261228000003_logout_request_hinted` down and up again on `$conn` with requests
+    /// written before it.
+    macro_rules! logout_request_hinted_backfill {
+        ($conn:ty, $c:expr, $migrations:expr) => {{
+            let c: &mut $conn = $c;
+            c.run_pending_migrations($migrations).unwrap();
+            let all = MigrationSource::<<$conn as Connection>::Backend>::migrations(&$migrations)
+                .unwrap();
+            let m = all
+                .iter()
+                .find(|m| m.name().to_string().starts_with("20261228000003"))
+                .expect("logout_request_hinted migration");
+            c.revert_migration(&**m).unwrap();
+            let hinted = "SELECT hinted FROM oauth_logout_requests";
+            assert!(diesel::sql_query(hinted).execute(c).is_err());
+            let suffix = uuid::Uuid::new_v4();
+            for (id, client_id) in [("app", "'app'"), ("own", "NULL")] {
+                diesel::sql_query(format!(
+                    "INSERT INTO oauth_logout_requests (id, challenge_hash, client_id, sid, \
+                     subject, created_at, expires_at) VALUES ('{id}-{suffix}', '{id}-{suffix}', \
+                     {client_id}, 's', 'ann', 't', 't')"
+                ))
+                .execute(c)
+                .unwrap();
+            }
+            c.run_migration(&**m).unwrap();
+            for (id, expected) in [("app", 1), ("own", 0)] {
+                let got: i32 =
+                    diesel::select(diesel::dsl::sql::<diesel::sql_types::Integer>(&format!(
+                        "(SELECT hinted FROM oauth_logout_requests WHERE id = '{id}-{suffix}')"
+                    )))
+                    .get_result(c)
+                    .unwrap();
+                assert_eq!(got, expected, "{id}");
+            }
+            diesel::sql_query(format!(
+                "DELETE FROM oauth_logout_requests WHERE id LIKE '%-{suffix}'"
+            ))
+            .execute(c)
+            .unwrap();
+        }};
+    }
+
+    #[test]
+    fn the_logout_request_hinted_migration_goes_down_and_up_on_sqlite() {
+        let mut c = SqliteConnection::establish(":memory:").unwrap();
+        logout_request_hinted_backfill!(SqliteConnection, &mut c, SQLITE_MIGRATIONS);
+    }
+
+    #[test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    fn the_logout_request_hinted_migration_goes_down_and_up_on_postgres() {
+        let url = std::env::var("FORSETI_TEST_POSTGRES_URL").expect("FORSETI_TEST_POSTGRES_URL");
+        let mut c = PgConnection::establish(&url).unwrap();
+        logout_request_hinted_backfill!(PgConnection, &mut c, POSTGRES_MIGRATIONS);
+    }
+
+    /// Runs `20261228000004_sortello_template_slug` down and up again on `$conn` with clients
+    /// written before it.
+    macro_rules! sortello_template_slug_round_trip {
+        ($conn:ty, $c:expr, $migrations:expr) => {{
+            let c: &mut $conn = $c;
+            c.run_pending_migrations($migrations).unwrap();
+            let all = MigrationSource::<<$conn as Connection>::Backend>::migrations(&$migrations)
+                .unwrap();
+            let m = all
+                .iter()
+                .find(|m| m.name().to_string().starts_with("20261228000004"))
+                .expect("sortello_template_slug migration");
+            c.revert_migration(&**m).unwrap();
+            let suffix = uuid::Uuid::new_v4();
+            for slug in ["kenning", "stackpit"] {
+                diesel::sql_query(format!(
+                    "INSERT INTO oauth_client_metadata (client_id, verification, source, \
+                     created_at, org_id, template_slug) VALUES ('{slug}-{suffix}', 'verified', \
+                     'admin', 't', 'default', '{slug}')"
+                ))
+                .execute(c)
+                .unwrap();
+            }
+            let slug = |c: &mut $conn, client: &str| -> String {
+                diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(&format!(
+                    "(SELECT template_slug FROM oauth_client_metadata \
+                     WHERE client_id = '{client}-{suffix}')"
+                )))
+                .get_result(c)
+                .unwrap()
+            };
+            c.run_migration(&**m).unwrap();
+            assert_eq!(slug(c, "kenning"), "sortello");
+            assert_eq!(slug(c, "stackpit"), "stackpit");
+            c.revert_migration(&**m).unwrap();
+            assert_eq!(slug(c, "kenning"), "kenning");
+            assert_eq!(slug(c, "stackpit"), "stackpit");
+            c.run_migration(&**m).unwrap();
+            diesel::sql_query(format!(
+                "DELETE FROM oauth_client_metadata WHERE client_id LIKE '%-{suffix}'"
+            ))
+            .execute(c)
+            .unwrap();
+        }};
+    }
+
+    #[test]
+    fn the_sortello_slug_migration_goes_down_and_up_on_sqlite() {
+        let mut c = SqliteConnection::establish(":memory:").unwrap();
+        sortello_template_slug_round_trip!(SqliteConnection, &mut c, SQLITE_MIGRATIONS);
+    }
+
+    #[test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    fn the_sortello_slug_migration_goes_down_and_up_on_postgres() {
+        let url = std::env::var("FORSETI_TEST_POSTGRES_URL").expect("FORSETI_TEST_POSTGRES_URL");
+        let mut c = PgConnection::establish(&url).unwrap();
+        sortello_template_slug_round_trip!(PgConnection, &mut c, POSTGRES_MIGRATIONS);
+    }
+
+    /// Runs `20261228000002_app_authorizations` down and up again on `$conn` with grants written
+    /// before it.
+    macro_rules! app_authorizations_backfill {
+        ($conn:ty, $c:expr, $migrations:expr) => {{
+            let c: &mut $conn = $c;
+            c.run_pending_migrations($migrations).unwrap();
+            let all = MigrationSource::<<$conn as Connection>::Backend>::migrations(&$migrations)
+                .unwrap();
+            let m = all
+                .iter()
+                .find(|m| m.name().to_string().starts_with("20261228000002"))
+                .expect("app_authorizations migration");
+            c.revert_migration(&**m).unwrap();
+            let client = format!("c-{}", uuid::Uuid::new_v4());
+            let mut statements = vec![format!(
+                "INSERT INTO oauth_clients (client_id, token_endpoint_auth_method, extra, \
+                 created_at, updated_at) VALUES ('{client}', 'none', '{{}}', 't', 't')"
+            )];
+            for (n, subject, at) in [(1, "ann", "t2"), (2, "ann", "t1"), (3, "bob", "t3")] {
+                statements.push(format!(
+                    "INSERT INTO oauth_consent_grants (id, client_id, subject, session_id, \
+                     scope, audience, id_token_claims, access_token_claims, remember, skipped, \
+                     handled_at) VALUES ('{client}-{n}', '{client}', '{subject}', 'sid', '[]', \
+                     '[]', '{{}}', '{{}}', 0, 0, '{at}')"
+                ));
+            }
+            for statement in statements {
+                diesel::sql_query(statement).execute(c).unwrap();
+            }
+            c.run_migration(&**m).unwrap();
+            for (subject, first) in [("ann", "t1"), ("bob", "t3")] {
+                let at: String =
+                    diesel::select(diesel::dsl::sql::<diesel::sql_types::Text>(&format!(
+                        "(SELECT authorized_at FROM app_authorizations \
+                         WHERE client_id = '{client}' AND subject = '{subject}')"
+                    )))
+                    .get_result(c)
+                    .unwrap();
+                assert_eq!(at, first, "{subject}");
+            }
+            for table in ["app_authorizations", "oauth_clients"] {
+                diesel::sql_query(format!("DELETE FROM {table} WHERE client_id = '{client}'"))
+                    .execute(c)
+                    .unwrap();
+            }
+        }};
+    }
+
+    #[test]
+    fn the_app_authorizations_migration_copies_the_grants_on_sqlite() {
+        let mut c = SqliteConnection::establish(":memory:").unwrap();
+        app_authorizations_backfill!(SqliteConnection, &mut c, SQLITE_MIGRATIONS);
+    }
+
+    #[test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    fn the_app_authorizations_migration_copies_the_grants_on_postgres() {
+        let url = std::env::var("FORSETI_TEST_POSTGRES_URL").expect("FORSETI_TEST_POSTGRES_URL");
+        let mut c = PgConnection::establish(&url).unwrap();
+        app_authorizations_backfill!(PgConnection, &mut c, POSTGRES_MIGRATIONS);
+    }
+
     #[tokio::test]
     #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
     async fn a_terminated_postgres_connection_is_replaced_before_use() {

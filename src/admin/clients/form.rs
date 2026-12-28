@@ -192,6 +192,9 @@ pub(crate) struct ClientForm {
     /// `client.metadata.forseti.account_deletion_url`. Empty string clears it.
     #[serde(default)]
     pub(super) account_deletion_url: String,
+    /// Org id or `*`, saved in `oauth_client_metadata`. Empty leaves the setting alone.
+    #[serde(default)]
+    pub(super) claim_org: String,
     /// Hidden picker input: preset slug ("mcp" etc.), stamped into
     /// `metadata.forseti.client_type`. Empty on legacy edits.
     #[serde(default)]
@@ -448,6 +451,7 @@ mod tests {
             require_pkce: None,
             skip_consent: None,
             account_deletion_url: String::new(),
+            claim_org: String::new(),
             client_type: String::new(),
             template: String::new(),
         }

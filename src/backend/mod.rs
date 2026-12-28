@@ -302,6 +302,8 @@ pub trait OAuthBackend: Send + Sync + 'static {
         subject: &str,
         client_id: &str,
     ) -> Result<()>;
+    /// End every grant to a client; `false` when the server can only do so per subject.
+    async fn revoke_consent_sessions_of_client(&self, client_id: &str) -> Result<bool>;
     async fn revoke_login_sessions_for_subject(&self, subject: &str) -> Result<()>;
     async fn revoke_login_session_by_sid(&self, sid: &str) -> Result<()>;
 

@@ -75,9 +75,9 @@ pub(super) fn raw_query(client_id: &str, extra: &str) -> String {
     )
 }
 
-pub(super) struct Started {
-    pub(super) id: String,
-    pub(super) challenge: String,
+pub(crate) struct Started {
+    pub(crate) id: String,
+    pub(crate) challenge: String,
 }
 
 /// Validates and stores a request with the raw query `raw`.
@@ -247,8 +247,32 @@ pub(super) async fn finish(
     }
 }
 
+/// A request of `client_id` for `scope` that `subject` signed in to: it and its consent challenge.
+pub(crate) async fn consent_for(
+    o: &NativeOAuth,
+    client_id: &str,
+    scope: &[&str],
+    subject: &str,
+) -> (Started, String) {
+    let raw = raw_query(client_id, "").replace("openid+email", &scope.join("+"));
+    let started = start_raw(o, &raw, None).await;
+    let consent = to_consent(o, &started, subject, true).await;
+    (started, consent)
+}
+
+/// Follows `target`, the resume URL of the consented `s`: the code.
+pub(crate) async fn code_at(o: &NativeOAuth, s: &Started, target: &str) -> String {
+    let r = RedirectTo {
+        redirect_to: target.to_string(),
+    };
+    match resume(o, s, &r).await.unwrap() {
+        Resumed::Code { code, .. } => code,
+        other => panic!("expected a code, got {other:?}"),
+    }
+}
+
 /// [`client`] registered for the `refresh_token` grant as well.
-pub(super) fn offline_client(id: &str) -> OAuthClient {
+pub(crate) fn offline_client(id: &str) -> OAuthClient {
     OAuthClient {
         grant_types: Some(strings(&["authorization_code", "refresh_token"])),
         ..client(id)
@@ -357,7 +381,7 @@ pub(super) async fn token_app_with(
 }
 
 /// `req` from a fixed peer address, which the per-IP rate limits key on.
-pub(super) fn with_peer(
+pub(crate) fn with_peer(
     mut req: axum::http::Request<axum::body::Body>,
 ) -> axum::http::Request<axum::body::Body> {
     let addr: std::net::SocketAddr = "192.0.2.7:443".parse().unwrap();

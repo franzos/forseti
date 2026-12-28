@@ -10,6 +10,7 @@ use crate::audit::{self, AuditCtx, AuditEvent, action, target_kind};
 use crate::audit_metadata;
 use crate::csrf::CsrfForm;
 use crate::extractors::{Csrf, RequireSession};
+use crate::identity::delete::identity_verified_emails;
 use crate::orgs::{self, MemberWrite, Org, Role};
 use crate::page_chrome::{PageChrome, ThemedChrome};
 use crate::render::render;
@@ -526,7 +527,11 @@ pub(super) async fn members_remove(
     {
         return r;
     }
-    let written = orgs::remove_member(&state.db, org_id, &target_identity).await;
+    let written = async {
+        let emails = identity_verified_emails(&state.identity, &target_identity).await?;
+        orgs::remove_member(&state.db, org_id, &target_identity, &emails).await
+    }
+    .await;
     if let Some(refusal) = refused_member_write(written, "cannot remove the last owner") {
         return refusal;
     }
@@ -644,7 +649,7 @@ mod members_page_tests {
 
     #[tokio::test]
     async fn changing_a_non_member_is_a_404_that_leaves_no_trace() {
-        let h = OrgHarness::new().await;
+        let h = OrgHarness::with_identities(&[]).await;
         let owner = acme(&h).await;
         for verb in ["role", "remove"] {
             assert_eq!(
@@ -662,7 +667,7 @@ mod members_page_tests {
 
     #[tokio::test]
     async fn the_last_owner_stays_and_a_second_one_can_go() {
-        let h = OrgHarness::new().await;
+        let h = OrgHarness::with_identities(&[]).await;
         let owner = acme(&h).await;
         for verb in ["role", "remove"] {
             assert_eq!(
@@ -692,7 +697,7 @@ mod members_page_tests {
 
     #[tokio::test]
     async fn a_member_change_in_a_deleted_org_is_a_404() {
-        let h = OrgHarness::new().await;
+        let h = OrgHarness::with_identities(&[]).await;
         let owner = acme(&h).await;
         orgs::db::add_member_race_safe(h.db(), "ident-2", "acme-id", Role::Member)
             .await
@@ -710,7 +715,7 @@ mod members_page_tests {
 
     #[tokio::test]
     async fn a_failed_member_change_is_a_500() {
-        let h = OrgHarness::new().await;
+        let h = OrgHarness::with_identities(&[]).await;
         let owner = acme(&h).await;
         orgs::db::add_member_race_safe(h.db(), "ident-2", "acme-id", Role::Member)
             .await
@@ -732,6 +737,77 @@ mod members_page_tests {
                 "{verb}"
             );
         }
+        assert_eq!(member_audit_rows(&h).await, 0);
+    }
+
+    async fn invited_member(h: &OrgHarness) -> Actor {
+        let owner = acme(h).await;
+        orgs::db::add_member_race_safe(h.db(), "ident-2", "acme-id", Role::Member)
+            .await
+            .unwrap();
+        for (token, email) in [("own", "two@acme.test"), ("bob", "bob@acme.test")] {
+            orgs::insert_invite(h.db(), token, "acme-id", email, Role::Owner, None, 7)
+                .await
+                .unwrap();
+        }
+        owner
+    }
+
+    async fn pending(h: &OrgHarness) -> Vec<String> {
+        let invites = orgs::list_org_invites(h.db(), "acme-id").await.unwrap();
+        let mut emails: Vec<String> = invites.into_iter().map(|i| i.email).collect();
+        emails.sort();
+        emails
+    }
+
+    #[tokio::test]
+    async fn removal_ends_the_invites_to_the_members_verified_addresses() {
+        for (verified, left) in [
+            (true, vec!["bob@acme.test"]),
+            (false, vec!["bob@acme.test", "two@acme.test"]),
+        ] {
+            let h = OrgHarness::with_identities(&[("ident-2", "Two@acme.test", verified)]).await;
+            let owner = invited_member(&h).await;
+            let status = change(&h, &owner, "ident-2", "remove").await;
+            assert_eq!(status, StatusCode::SEE_OTHER);
+            assert_eq!(orgs::org_role(h.db(), "ident-2", "acme-id").await, None);
+            assert_eq!(pending(&h).await, left);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_member_without_an_identity_can_be_removed() {
+        let h = OrgHarness::with_identities(&[]).await;
+        let owner = invited_member(&h).await;
+        let status = change(&h, &owner, "ident-2", "remove").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(orgs::org_role(h.db(), "ident-2", "acme-id").await, None);
+        assert_eq!(pending(&h).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn removal_is_refused_while_the_addresses_cant_be_read() {
+        #[cfg(feature = "identity-ory")]
+        let h = {
+            let mut cfg = AppConfig::test_fixture();
+            cfg.kratos.admin_url = "http://127.0.0.1:1".into();
+            OrgHarness::with_config(cfg).await
+        };
+        #[cfg(feature = "identity-native")]
+        let h = {
+            let h = OrgHarness::new().await;
+            h.sql("ALTER TABLE identities RENAME TO identities_gone")
+                .await;
+            h
+        };
+        let owner = invited_member(&h).await;
+        let status = change(&h, &owner, "ident-2", "remove").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            orgs::org_role(h.db(), "ident-2", "acme-id").await,
+            Some(Role::Member)
+        );
+        assert_eq!(pending(&h).await.len(), 2);
         assert_eq!(member_audit_rows(&h).await, 0);
     }
 

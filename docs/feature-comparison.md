@@ -95,6 +95,8 @@ This page lists the known differences. When a gap closes, its row changes in the
 | Revoking an access token | Ends every refresh and access token of its grant; a resource server that validates the JWT locally accepts it until `exp` | Denies its `jti` at `/userinfo` and introspection and deletes the grant's refresh tokens; the grant's other access tokens stay in force, and a resource server that validates the JWT locally accepts it until `exp` |
 | Introspection | Hydra's admin API | Internal listener, confidential clients only |
 | Logout | RP-initiated, back-channel, front-channel | The same; the back-channel token has `typ: logout+jwt` and `exp` |
+| `post_logout_redirect_uri` without `id_token_hint` | Refused | Accepted with a `client_id` that registers it, after the user confirms |
+| Issuer in an account deletion notice (`sub_id.iss`) | `[hydra].issuer` as typed, which has to equal Hydra's `urls.self.issuer` | `[self].url`, no trailing slash |
 | Signing keys | Hydra's JWKS; import and HSM possible | Generated on first boot, sealed in the database; `forseti rotate-oauth-key` and `remove-oauth-key` |
 | Per-client token lifespans | Yes | Yes, same field names |
 | CORS on the token, device authorization, revocation and userinfo endpoints | Off by default; with `serve.public.cors` enabled, for its `allowed_origins` and, except on device authorization, the client's `allowed_cors_origins` | `Access-Control-Allow-Origin: *`, always on, without credentials |

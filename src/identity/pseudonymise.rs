@@ -378,8 +378,8 @@ mod tests {
                 .unwrap();
         }
         for (token, by) in [("pending", GONE), ("used", GONE), ("kept", KEPT)] {
-            let email = "x@example.com";
-            orgs_db::insert_invite(&db, token, "org", email, Role::Owner, Some(by), 7)
+            let email = format!("{token}@example.com");
+            orgs_db::insert_invite(&db, token, "org", &email, Role::Owner, Some(by), 7)
                 .await
                 .unwrap();
         }

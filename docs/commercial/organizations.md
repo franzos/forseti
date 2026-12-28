@@ -30,6 +30,8 @@ Every membership is one of two roles:
 - **Owner** — runs governance for the org: rename it, edit branding, invite and remove members, change member roles, delete the org, and use the [org-scoped admin surface](#org-scoped-admin) for it.
 - **Member** — belongs to the org and gets it in their OIDC claims, but has read-only access to org-scoped resources.
 
+An owner can change the org's name and its slug, the short name in URLs. Nobody else can take a slug your org gave up, not even after the org is deleted, because apps may give roles by it. Your own org can take its old slug back. `default` and names like `admin` or `login` aren't available. A name that contains a reserved word such as "Google" is refused; the word has to stand on its own, so "Factory" is fine although "ory" is reserved.
+
 ## Membership
 
 Placement is never silent. There are three explicit ways into an org, plus one automatic "home" org for people who belong to none:
@@ -56,7 +58,7 @@ Owners add people to a named org by inviting them:
 
 Only **verified** email addresses can accept an invite — the invitee must have confirmed their email with Forseti before they can join. A leaked or forwarded invite link can't be replayed once it's expired or already been accepted.
 
-Owners see pending invites, with the role each grants, on the members page and can revoke any of them before it's accepted. Removing a person from the org also cancels the pending invites they sent; making an owner a member cancels the pending owner invites they sent. Deleting a person's account cancels every pending invite they sent, in all orgs.
+Owners see pending invites, with the role each grants, on the members page and can revoke any of them before it's accepted. Only the latest invite to an address works: inviting it again cancels the older ones once the new email is sent, and accepting one cancels the rest. Removing a person from the org cancels the pending invites to their verified addresses, so an old link doesn't bring them back, and the pending invites they sent; making an owner a member cancels the pending owner invites they sent. Deleting a person's account cancels every pending invite they sent, in all orgs.
 
 ## Teams
 
@@ -97,7 +99,7 @@ Both the public landing page and the registration flow are per-IP and globally r
 
 ### Routing app logins into a specific org
 
-An app wiring its OIDC login against Forseti can send its users straight into one of your orgs by adding `organization_id=<id-or-slug>` to its authorize request: hand the app's developer the org's id or slug and they do the rest; there's nothing to configure on your side. What happens next depends on the org's access mode:
+An app wiring its OIDC login against Forseti can send its users straight into one of your orgs by adding `organization_id=<id-or-slug>` to its authorize request: hand the app's developer the org's id or slug and they do the rest; there's nothing to configure on your side. The parameter decides which org the user lands in, not which org's teams and role the app gets; that's a [setting on the app's client](#oidc-claims). What happens next depends on the org's access mode:
 
 - **Public org** (external, public login on): a returning member is placed straight into that org, no prompt. A non-member, including someone signing up for the first time through that app, sees a one-time "Join `<Org>`?" confirmation before their login completes, so joining always happens as an explicit step, never silently. Once they've joined, they're never asked again.
 - **Private org** (internal, or public login off): the pin has no effect for a non-member: they log in with whatever context they already have, and the only ways into the org remain an invite or (if enabled) domain auto-join. A private org can't be self-serve-joined through this parameter, regardless of what an app sends.
@@ -110,7 +112,7 @@ An org owner gets a scoped slice of the admin surface for **their own org** with
 
 Owners open it at `/admin/clients?org=<slug>`; the org settings don't link to it, so hand them the address. Identities and sessions are operator-only, because an account can belong to several orgs; owners manage people on their org's members page. The Forseti operator continues to see the full, unfiltered surface.
 
-**What the audit trail shows an owner.** `/admin/audit?org=<slug>` lists changes to the org's settings, branding, domains, members, invites and teams, resources registered to it, turned on or off, or deleted, undelivered webhooks an owner requeued or discarded, and every change to one of its OAuth clients, including one your operator made. The rows leave out what isn't the org's to know:
+**What the audit trail shows an owner.** `/admin/audit?org=<slug>` lists changes to the org's settings, branding, domains, members, invites and teams, resources registered to it, turned on or off, or deleted, undelivered webhooks an owner requeued or discarded, and every change to one of its OAuth clients, including one your operator made. Which org an operator selected for a client's claims isn't listed, only that its users' grants ended. The rows leave out what isn't the org's to know:
 
 - No IP hash, user agent or request id, not even for the owner's own actions.
 - The person who acted is named only while they're a member of the org. For an operator, or for someone who has left, that field is empty.
@@ -122,12 +124,20 @@ Owners open it at `/admin/clients?org=<slug>`; the org settings don't link to it
 
 ## OIDC claims
 
-Two OIDC scopes surface org membership to your apps:
+Three OIDC scopes surface org membership to your apps:
 
-- **`org`** — a single object describing the user's currently active org: its id, slug, role, and name.
+- **`org`** — a single object describing one org the user belongs to: its id, slug, role, and name.
 - **`orgs`** — an array of every org the user belongs to, each with id, slug, role, and name. Request this when an app needs a tenant picker.
+- **`groups`** — the user's team slugs, for apps that map group names to roles.
 
-Both also appear at the `userinfo` endpoint. Apps that don't request either scope get nothing extra, so plain `openid email` logins are unaffected. The full app-facing reference — including how to pin the active org at login and example tokens — is in the [integration guide's scope reference](../integration-guide.md#scope-reference).
+Which org `org` and `groups` come from is set per app by the operator, on the client's page:
+
+- **One org** (Default until the operator selects another): both claims only ever name that org. A user who isn't a member gets no teams and no `org`. The org a user switched to in Forseti makes no difference, so a team of the same name in somebody else's org gives no rights in the app.
+- **All orgs**: `groups` holds `org-slug/team-slug` for every org the user is in, and `org` follows the user's active org.
+
+Changing the setting ends the app's existing sign-ins with Forseti, so its users sign in again. A client an owner created for their own org gets `org` for that org and can't ask for `orgs` or `groups`. The steps are in the [operator guide](../operator-guide.md#organization-for-the-groups-and-org-claims).
+
+All three also appear at the `userinfo` endpoint. Apps that don't request any of these scopes get nothing extra, so plain `openid email` logins are unaffected. The full app-facing reference — including `organization_id` and example tokens — is in the [integration guide's scope reference](../integration-guide.md#scope-reference).
 
 **A membership claim is not identity proof.** A user can be in the Default home org without a verified email, and on the Kratos build a member who changes their address stays a member while the new one is unverified, so relying apps must never treat an `org` claim (least of all `org.id = "default"`) as evidence of who the user is, and must never authorize on `email` without checking `email_verified`. See the [integration guide](../integration-guide.md#membership-and-verification-are-not-the-same).
 

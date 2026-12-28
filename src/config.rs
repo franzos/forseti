@@ -1801,7 +1801,7 @@ pub struct OrgsConfig {
     #[serde(default)]
     pub logo_ip_rate_per_hour: Option<u32>,
     /// Org-name denylist (create + rename). Case-insensitive, confusable-folded
-    /// substring match against the submitted name. `None` falls back to
+    /// whole-word match against the submitted name. `None` falls back to
     /// `crate::orgs::reserved_names::RESERVED_NAMES_DEFAULT`.
     #[serde(default)]
     pub reserved_names: Option<Vec<String>>,

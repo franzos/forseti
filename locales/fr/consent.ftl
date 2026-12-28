@@ -9,7 +9,7 @@ consent-scope-offline_access = Rester connecté lorsque vous n'utilisez pas acti
 consent-scope-address = Votre adresse postale
 consent-scope-phone = Votre numéro de téléphone
 consent-scope-groups = Vos appartenances aux équipes (utilisées pour attribuer des rôles dans l'application connectée)
-consent-scope-org = Votre organisation active et votre rôle
+consent-scope-org = Votre organisation et votre rôle
 consent-scope-orgs = Vos organisations et vos rôles
 
 consent-card-title = Autoriser { $app }

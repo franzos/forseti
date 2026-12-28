@@ -492,6 +492,9 @@ pub(crate) fn init(args: &InitArgs) -> i32 {
 
     println!();
     println!("Verify with: forseti-config check --kratos {kratos_out} --hydra {hydra_out}");
+    println!();
+    println!("Next, in Forseti's config.toml: point [hydra].public_url at Hydra directly, e.g.");
+    println!("http://hydra:4444, and set [hydra].issuer to the public issuer URL in {hydra_out}.");
     0
 }
 

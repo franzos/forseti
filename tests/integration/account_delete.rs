@@ -311,8 +311,8 @@ async fn webhook_jwks_endpoint_serves_well_formed_ed25519_key() {
 ///    Assert the resulting claims carry `iss == portal_self_url`,
 ///    `aud == client_id`, the RISC URI
 ///    `https://schemas.openid.net/secevent/risc/event-type/account-purged`
-///    is present in `events`, and `events[..].subject.sub` equals the
-///    deleted identity id. Also assert the `X-Portal-Event` header
+///    is present in `events`, and `sub_id` is `iss_sub` with `sub` equal to
+///    the deleted identity id. Also assert the `X-Portal-Event` header
 ///    matches `claims.jti`.
 ///
 /// Putting this in place: maybe 200 lines including the mock receiver

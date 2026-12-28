@@ -39,7 +39,7 @@ mod revocation;
 pub(crate) mod routes;
 mod sessions;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 mod token_endpoint;
 mod tokens;
 pub(crate) mod trusted_issuers;

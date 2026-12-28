@@ -63,6 +63,9 @@ pub async fn delete(
             if let Err(e) = crate::oauth_client_metadata::delete(&state.db, &id).await {
                 tracing::warn!(error = ?e, id, "admin: client metadata cleanup after delete failed");
             }
+            if let Err(e) = crate::oauth::app_authorizations::forget_client(&state.db, &id).await {
+                tracing::warn!(error = ?e, id, "admin: app authorization cleanup after delete failed");
+            }
             let _ = audit::log(
                 &state.db,
                 ctx.audit_event(action::ADMIN_CLIENT_DELETED, &actx)

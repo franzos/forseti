@@ -258,16 +258,16 @@ async fn run_delete_saga(
     render_delete_failure(state, locale, &crate::i18n::lookup(locale, failure_key))
 }
 
-/// For the confirm-page card list (names only). A Hydra failure yields an
+/// For the confirm-page card list (names only). A failed lookup yields an
 /// empty list here; the write path refuses instead.
 async fn list_apps_to_notify(state: &AppState, user_id: &str) -> Vec<NotifiedApp> {
-    match notified_clients(&state.oauth, user_id).await {
+    match notified_clients(&state.db, &state.oauth, user_id).await {
         Ok(clients) => clients
             .into_iter()
             .map(|c| NotifiedApp { name: c.name })
             .collect(),
         Err(e) => {
-            tracing::warn!(error = %e, user_id, "could not list consent sessions");
+            tracing::warn!(error = %e, user_id, "could not list the apps to notify");
             Vec::new()
         }
     }

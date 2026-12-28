@@ -260,5 +260,17 @@ pub(super) async fn revoke_for_client(db: &DbPool, subject: &str, client_id: &st
     Ok(())
 }
 
+/// Every grant to `client_id`; their codes and refresh tokens go with them.
+pub(super) async fn revoke_all_of_client(db: &DbPool, client_id: &str) -> Result<()> {
+    let client_id = client_id.to_string();
+    db_interact!(db, |c| {
+        diesel::delete(
+            oauth_consent_grants::table.filter(oauth_consent_grants::client_id.eq(client_id)),
+        )
+        .execute(c)
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;

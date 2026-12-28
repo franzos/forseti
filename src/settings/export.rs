@@ -115,6 +115,9 @@ pub(crate) async fn build_export(state: &AppState, identity_id: &str) -> anyhow:
     let hydra_local = crate::oauth::op_sessions::rows_for_subject(db, identity_id)
         .await
         .context("hydra local rows")?;
+    let app_authorizations = crate::oauth::app_authorizations::for_subject(db, identity_id)
+        .await
+        .context("app authorizations")?;
     let memberships = memberships(db, identity_id).await.context("memberships")?;
     let teams = crate::orgs::teams::team_memberships_for_identity(db, identity_id)
         .await
@@ -163,6 +166,7 @@ pub(crate) async fn build_export(state: &AppState, identity_id: &str) -> anyhow:
         "data": {
             "hydra_consents": project_consents(consents),
             "hydra_local": hydra_local,
+            "app_authorizations": app_authorizations,
             "orgs": {
                 "memberships": memberships,
                 "teams": teams.iter().map(|(t, source, added_at)| json!({

@@ -42,6 +42,9 @@ pub mod verification {
     pub const UNVERIFIED: &str = "unverified";
 }
 
+/// The [`Row::claim_org`] value for all orgs.
+pub const CLAIM_ALL_ORGS: &str = "*";
+
 /// Full row projection for the read paths. `verification` stays a string to
 /// match the column; bool-only callers use [`Row::is_verified`].
 // Selects every column to stay in lockstep with the table; several columns
@@ -78,6 +81,11 @@ pub struct Row {
     /// the shim's warm path skips the admin write while it still matches.
     /// `None` on a CIMD row means no registration is known to have finished.
     pub cimd_doc_hash: Option<String>,
+    /// The org the `org` and `groups` claims of an operator client come from: an org id or
+    /// [`CLAIM_ALL_ORGS`]. `None` is not confirmed and acts as Default.
+    pub claim_org: Option<String>,
+    /// Set while grants issued under an earlier `claim_org` may be left; unique to the save.
+    pub grants_outdated: Option<String>,
 }
 
 impl Row {
@@ -218,6 +226,49 @@ pub async fn set_cimd_doc_hash(db: &DbPool, client_id: &str, hash: &str) -> anyh
             .set(ocm::cimd_doc_hash.eq(Some(h.clone())))
             .execute(conn)
             .map(|_| ())
+    })?;
+    Ok(())
+}
+
+/// Set the claim org of an operator client, marking its grants outdated if it `has_grants`: the
+/// value it had before. Fails for any other client.
+pub async fn set_claim_org(
+    db: &DbPool,
+    client_id: &str,
+    claim_org: &str,
+    has_grants: bool,
+) -> anyhow::Result<Option<String>> {
+    let id = client_id.to_string();
+    let value = claim_org.to_string();
+    let mark = has_grants.then(|| uuid::Uuid::new_v4().to_string());
+    let prior = crate::serialized_txn!(db, Option<String>, diesel::result::Error, |c| {
+        let prior: Option<String> = ocm::table
+            .filter(ocm::client_id.eq(&id))
+            .filter(ocm::source.eq(source::ADMIN))
+            .select(ocm::claim_org)
+            .first(c)?;
+        diesel::update(ocm::table.filter(ocm::client_id.eq(&id)))
+            .set((
+                ocm::claim_org.eq(Some(value.clone())),
+                ocm::grants_outdated.eq(mark.clone()),
+            ))
+            .execute(c)?;
+        Ok(prior)
+    })?;
+    Ok(prior)
+}
+
+/// Clear `mark`, a [`Row::grants_outdated`] value; one set since stays.
+pub async fn clear_grants_outdated(db: &DbPool, client_id: &str, mark: &str) -> anyhow::Result<()> {
+    let (id, mark) = (client_id.to_string(), mark.to_string());
+    db_interact!(db, |conn| {
+        diesel::update(
+            ocm::table
+                .filter(ocm::client_id.eq(&id))
+                .filter(ocm::grants_outdated.eq(&mark)),
+        )
+        .set(ocm::grants_outdated.eq(None::<String>))
+        .execute(conn)
     })?;
     Ok(())
 }
@@ -498,6 +549,55 @@ mod tests {
             .expect("deleting a missing row is Ok");
     }
 
+    #[tokio::test]
+    async fn the_claim_org_is_set_on_operator_clients_only() {
+        let db = crate::db::test_pool().await;
+        for (id, src) in [("op", source::ADMIN), ("own", source::ORG)] {
+            insert_form_created(&db, id, "a@example.com", "acme", None, src, Utc::now())
+                .await
+                .unwrap();
+        }
+        let claim_org = async |id: &str| get(&db, id).await.unwrap().unwrap().claim_org;
+        assert_eq!(claim_org("op").await, None);
+        assert_eq!(set_claim_org(&db, "op", "acme", false).await.unwrap(), None);
+        let prior = set_claim_org(&db, "op", CLAIM_ALL_ORGS, false)
+            .await
+            .unwrap();
+        assert_eq!(prior.as_deref(), Some("acme"));
+        assert_eq!(claim_org("op").await.as_deref(), Some("*"));
+
+        assert!(set_claim_org(&db, "own", "acme", false).await.is_err());
+        assert!(set_claim_org(&db, "missing", "acme", false).await.is_err());
+        assert_eq!(claim_org("own").await, None);
+    }
+
+    #[tokio::test]
+    async fn only_the_latest_save_clears_its_mark() {
+        let db = crate::db::test_pool().await;
+        insert_form_created(
+            &db,
+            "op",
+            "a@x.test",
+            "acme",
+            None,
+            source::ADMIN,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let mark = async || get(&db, "op").await.unwrap().unwrap().grants_outdated;
+        set_claim_org(&db, "op", "acme", false).await.unwrap();
+        assert_eq!(mark().await, None);
+        set_claim_org(&db, "op", "acme", true).await.unwrap();
+        let first = mark().await.unwrap();
+        set_claim_org(&db, "op", "acme", true).await.unwrap();
+        clear_grants_outdated(&db, "op", &first).await.unwrap();
+        let second = mark().await.unwrap();
+        assert_ne!(first, second);
+        clear_grants_outdated(&db, "op", &second).await.unwrap();
+        assert_eq!(mark().await, None);
+    }
+
     fn row(src: &str, verified: bool) -> Row {
         Row {
             client_id: "c".to_string(),
@@ -520,6 +620,8 @@ mod tests {
             org_id: crate::orgs::DEFAULT_ORG_ID.to_string(),
             template_slug: None,
             cimd_doc_hash: None,
+            claim_org: None,
+            grants_outdated: None,
         }
     }
 

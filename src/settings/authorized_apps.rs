@@ -1,6 +1,7 @@
 //! `/settings/authorized-apps` — list and revoke OAuth2 consent grants the
 //! user has given to downstream apps. Forseti-owned (no Kratos settings flow);
-//! reads from Hydra's consent-session API and revokes per-client.
+//! reads the OAuth server's consent sessions and `app_authorizations`, and
+//! revokes per client.
 
 use askama::Template;
 use axum::extract::State;
@@ -10,9 +11,11 @@ use axum::response::{IntoResponse, Response};
 use crate::audit::{self, AuditCtx, AuditEvent, action, target_kind};
 use crate::audit_metadata;
 use crate::backend::OAuthBackend;
+use crate::backend::oauth::{ConsentRequest, ConsentSession};
 use crate::csrf::CsrfForm;
 use crate::flash;
 use crate::format::humanise_timestamp;
+use crate::oauth::app_authorizations;
 use crate::page_chrome::{PageChrome, ThemedChrome};
 use crate::render::render;
 use crate::render_error_boundary;
@@ -70,10 +73,10 @@ pub(crate) async fn settings_authorized_apps(
         .into_response();
     }
 
-    let sessions = match state.oauth.list_consent_sessions_by_subject(&subject).await {
+    let sessions = match authorizations(&state, &subject).await {
         Ok(s) => s,
         Err(e) => {
-            tracing::error!(error = ?e, "list_consent_sessions failed");
+            tracing::error!(error = ?e, "listing the authorized apps failed");
             return render_error_boundary(
                 &state,
                 &locale,
@@ -99,6 +102,37 @@ pub(crate) async fn settings_authorized_apps(
         referrer_banner: banner.0,
     });
     flash::attach_set_cookie(body, clear_flash)
+}
+
+/// The live consents, and a bare one for each recorded app without any, since a deletion tells
+/// that app too.
+async fn authorizations(state: &AppState, subject: &str) -> anyhow::Result<Vec<ConsentSession>> {
+    let mut sessions = state
+        .oauth
+        .list_consent_sessions_by_subject(subject)
+        .await?;
+    let listed = sessions
+        .iter()
+        .filter_map(|s| {
+            s.consent_request
+                .as_ref()?
+                .client
+                .as_ref()?
+                .client_id
+                .clone()
+        })
+        .collect();
+    let recorded =
+        app_authorizations::unlisted_clients(&state.db, &state.oauth, subject, &listed).await?;
+    sessions.extend(recorded.into_iter().map(|(client, at)| ConsentSession {
+        consent_request: Some(ConsentRequest {
+            client: Some(client),
+            ..ConsentRequest::default()
+        }),
+        handled_at: Some(at),
+        ..ConsentSession::default()
+    }));
+    Ok(sessions)
 }
 
 /// Overlay Forseti's metadata rows: the badge, and for a URL-shaped client_id
@@ -141,7 +175,7 @@ fn apply_metadata(
 fn collapse_sessions_to_apps(
     state: &AppState,
     locale: &crate::locale::LanguageIdentifier,
-    sessions: Vec<crate::backend::oauth::ConsentSession>,
+    sessions: Vec<ConsentSession>,
 ) -> Vec<AuthorizedAppView> {
     use std::collections::BTreeMap;
 
@@ -238,17 +272,20 @@ pub(crate) async fn settings_authorized_apps_revoke(
     let actor_id = sess.identity_id;
     let actor_email = sess.email;
 
-    let (msg, ok) = match state
-        .oauth
-        .revoke_consent_sessions_for_client(&actor_id, &client_id)
-        .await
-    {
+    let revoked = async {
+        state
+            .oauth
+            .revoke_consent_sessions_for_client(&actor_id, &client_id)
+            .await?;
+        app_authorizations::forget(&state.db, &actor_id, &client_id).await
+    };
+    let (msg, ok) = match revoked.await {
         Ok(()) => (
             crate::i18n::lookup(&locale, "flash-app-access-revoked"),
             true,
         ),
         Err(e) => {
-            tracing::error!(error = ?e, client_id, "revoke_consent_for_client failed");
+            tracing::error!(error = ?e, client_id, "revoking an authorized app failed");
             (
                 crate::i18n::lookup(&locale, "flash-app-access-revoke-failed"),
                 false,
@@ -421,6 +458,8 @@ mod tests {
             org_id: crate::orgs::DEFAULT_ORG_ID.to_string(),
             template_slug: None,
             cimd_doc_hash: None,
+            claim_org: None,
+            grants_outdated: None,
         }
     }
 

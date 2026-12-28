@@ -516,7 +516,9 @@ async fn a_former_member_leaves_no_address_in_an_org_scope() {
     let detail = format!("/admin/audit/{id}?org=acme");
     assert_shows(&f.h.get(&detail, &f.owner).await, &[who, email], true);
 
-    let removed = orgs::remove_member(f.h.db(), ORG_ID, who).await.unwrap();
+    let removed = orgs::remove_member(f.h.db(), ORG_ID, who, &[])
+        .await
+        .unwrap();
     assert!(matches!(removed, orgs::MemberWrite::Done));
     let page = f.h.get(&detail, &f.owner).await;
     assert_shows(&page, &[who, email, "Guest@else.test"], false);
@@ -564,6 +566,72 @@ async fn an_org_owner_cannot_create_a_client_with_a_token_lifetime() {
     assert!(f.h.audit(action::ADMIN_CLIENT_CREATED).await.is_empty());
 }
 
+const CLAIM_ORG_SELECT: &str = r#"name="claim_org""#;
+
+#[tokio::test]
+async fn only_an_operator_sets_the_claim_org_and_only_on_an_operators_client() {
+    for (client_source, uri, by_owner) in [
+        (source::ADMIN, "/admin/clients/client-1?org=acme", true),
+        (source::ORG, "/admin/clients/client-1?org=acme", true),
+        (source::ADMIN, "/admin/clients?org=acme", true),
+        (source::ORG, "/admin/clients/client-1", false),
+    ] {
+        for value in ["default", "*", ORG_ID] {
+            let f = Fixture::new(client_source).await;
+            let actor = if by_owner { &f.owner } else { &f.operator };
+            let form = client_form(&[("claim_org", value)]);
+            let resp = f.h.post_form(uri, actor, &form).await;
+            let what = format!("{client_source} {uri} {value}: {}", resp.body);
+            assert!(resp.location().is_none(), "{what}");
+            assert!(resp.body.contains("Only a Forseti operator"), "{what}");
+            assert_eq!(f.row().await.claim_org, None, "{what}");
+            for act in [
+                action::ADMIN_CLIENT_CREATED,
+                action::ADMIN_CLIENT_UPDATED,
+                action::ADMIN_CLIENT_UNVERIFIED,
+                action::ADMIN_CLIENT_CLAIM_ORG_CHANGED,
+            ] {
+                assert!(f.h.audit(act).await.is_empty(), "{act} {what}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_create_form_offers_the_claim_org_to_operators_only() {
+    let f = Fixture::new(source::ADMIN).await;
+    for uri in [
+        "/admin/clients/new?type=web_app",
+        "/admin/clients/new?template=gitlab",
+    ] {
+        let page = f.h.get(uri, &f.operator).await;
+        assert_eq!(chosen_claim_org(&page.body), "default", "{uri}");
+        for option in [ORG_ID, "*"] {
+            let option = format!(r#"<option value="{option}""#);
+            assert!(page.body.contains(&option), "{uri}: {}", page.body);
+        }
+        let page = f.h.get(&format!("{uri}&org=acme"), &f.owner).await;
+        assert_eq!(page.status, StatusCode::OK, "{uri}");
+        assert!(!page.body.contains(CLAIM_ORG_SELECT), "{uri}");
+    }
+}
+
+/// The value of the claim org select's one selected option.
+fn chosen_claim_org(html: &str) -> &str {
+    let select = html
+        .split_once(CLAIM_ORG_SELECT)
+        .and_then(|(_, rest)| rest.split_once("</select>"))
+        .expect("the claim org select")
+        .0;
+    let mut selected = select.split("<option value=\"").skip(1).filter(|o| {
+        o.split_once('>')
+            .is_some_and(|(tag, _)| tag.ends_with("selected"))
+    });
+    let chosen = selected.next().expect("a selected option");
+    assert!(selected.next().is_none(), "{select}");
+    chosen.split_once('"').unwrap().0
+}
+
 #[cfg(feature = "oauth-native")]
 mod native {
     use super::*;
@@ -593,6 +661,126 @@ mod native {
             let kept = oauth.get_client(CLIENT).await.unwrap();
             assert_eq!(kept.extra[LIFESPAN], stored, "{text:?}");
         }
+    }
+
+    async fn save_claim_org(f: &Fixture, value: &str) -> TestResponse {
+        let form = client_form(&[("claim_org", value), ("scope", "openid groups")]);
+        f.h.post_form("/admin/clients/client-1", &f.operator, &form)
+            .await
+    }
+
+    #[tokio::test]
+    async fn saving_the_claim_org_audits_the_old_and_the_new_value() {
+        let f = Fixture::new(source::ADMIN).await;
+        for (value, stored, audited) in [
+            ("", None, 0),
+            ("default", Some("default"), 1),
+            ("default", Some("default"), 1),
+            (ORG_ID, Some(ORG_ID), 2),
+            ("*", Some("*"), 3),
+            ("", Some("*"), 3),
+        ] {
+            let resp = save_claim_org(&f, value).await;
+            assert!(resp.location().is_some(), "{value:?}: {}", resp.body);
+            assert_eq!(f.row().await.claim_org.as_deref(), stored, "{value:?}");
+            let audit = f.h.audit(action::ADMIN_CLIENT_CLAIM_ORG_CHANGED).await;
+            assert_eq!(audit.len(), audited, "{value:?}");
+        }
+        assert_eq!(f.row().await.org_id, ORG_ID);
+        let audit = f.h.audit(action::ADMIN_CLIENT_CLAIM_ORG_CHANGED).await;
+        let mut changes: Vec<serde_json::Value> = audit
+            .iter()
+            .map(|r| serde_json::from_str(&r.metadata).unwrap())
+            .collect();
+        changes.sort_by_key(|c| c["claim_org"].to_string());
+        assert_eq!(
+            changes,
+            [
+                serde_json::json!({"previous": ORG_ID, "claim_org": "*"}),
+                serde_json::json!({"previous": "default", "claim_org": ORG_ID}),
+                serde_json::json!({"previous": null, "claim_org": "default"}),
+            ]
+        );
+        assert!(audit.iter().all(|r| {
+            r.target_id.as_deref() == Some(CLIENT)
+                && r.actor_email.as_deref() == Some(OPERATOR)
+                && r.org_id.is_none()
+        }));
+        let owners = f.h.get("/admin/audit?org=acme", &f.owner).await;
+        assert_shows(&owners, &[action::ADMIN_CLIENT_UPDATED], true);
+        assert_shows(&owners, &[action::ADMIN_CLIENT_CLAIM_ORG_CHANGED], false);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_claim_org_is_refused_and_a_deleted_one_stays_selected() {
+        let f = Fixture::new(source::ADMIN).await;
+        let resp = save_claim_org(&f, "no-such-org").await;
+        assert!(resp.body.contains("doesn&#39;t exist"), "{}", resp.body);
+        assert_eq!(f.row().await.claim_org, None);
+
+        let gone = "gone-org-id";
+        orgs::create_org(f.h.db(), gone, "gone", "Gone", None)
+            .await
+            .unwrap();
+        save_claim_org(&f, gone).await;
+        assert!(orgs::db::delete_org(f.h.db(), gone).await.unwrap());
+        let page = f.h.get("/admin/clients/client-1", &f.operator).await;
+        assert_eq!(chosen_claim_org(&page.body), gone);
+        assert!(page.body.contains("Unknown organization"), "{}", page.body);
+        let resp = save_claim_org(&f, gone).await;
+        assert!(resp.location().is_some(), "{}", resp.body);
+        assert_eq!(f.row().await.claim_org.as_deref(), Some(gone));
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_claim_org_is_marked_until_an_operator_saves_it() {
+        const BADGE: &str = "Organization not confirmed";
+        let f = Fixture::new(source::ADMIN).await;
+        save_claim_org(&f, "").await;
+        let show = "/admin/clients/client-1";
+        let page = f.h.get(show, &f.operator).await;
+        assert_eq!(chosen_claim_org(&page.body), "");
+        assert_shows(
+            &f.h.get("/admin/clients", &f.operator).await,
+            &[BADGE],
+            true,
+        );
+
+        let owners = f.h.get("/admin/clients?org=acme", &f.owner).await;
+        assert_shows(&owners, &["client-1"], true);
+        assert_shows(&owners, &[BADGE], false);
+        let page = f.h.get("/admin/clients/client-1?org=acme", &f.owner).await;
+        assert_shows(&page, &[CLAIM_ORG_SELECT, "groups and org claims"], false);
+
+        save_claim_org(&f, "default").await;
+        let page = f.h.get(show, &f.operator).await;
+        assert_eq!(chosen_claim_org(&page.body), "default");
+        assert_shows(
+            &f.h.get("/admin/clients", &f.operator).await,
+            &[BADGE],
+            false,
+        );
+    }
+
+    #[tokio::test]
+    async fn a_created_client_stores_the_claim_org() {
+        let f = Fixture::new(source::ADMIN).await;
+        let form = client_form(&[("claim_org", ORG_ID)]);
+        let resp = f.h.post_form("/admin/clients", &f.operator, &form).await;
+        assert!(resp.location().is_some(), "{}", resp.body);
+        let id = f.h.audit(action::ADMIN_CLIENT_CREATED).await[0]
+            .target_id
+            .clone()
+            .unwrap();
+        let row = ocm::get(f.h.db(), &id).await.unwrap().unwrap();
+        assert_eq!(row.claim_org.as_deref(), Some(ORG_ID));
+        assert_eq!(row.org_id, orgs::DEFAULT_ORG_ID);
+
+        let form = client_form(&[("claim_org", "no-such-org")]);
+        let resp = f.h.post_form("/admin/clients", &f.operator, &form).await;
+        assert!(resp.body.contains("doesn&#39;t exist"), "{}", resp.body);
+        assert_eq!(chosen_claim_org(&resp.body), "no-such-org");
+        assert_eq!(f.h.audit(action::ADMIN_CLIENT_CREATED).await.len(), 1);
     }
 
     #[tokio::test]

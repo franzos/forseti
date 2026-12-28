@@ -11,7 +11,7 @@
 
 use std::fmt;
 
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 
 use crate::audit::{self, AuditCtx, AuditEvent, SafeMetadata, action, target_kind};
@@ -20,7 +20,9 @@ use crate::backend::identity::Identity;
 use crate::backend::{IdentityBackend, IdentityImpl, OAuthBackend, OAuthImpl};
 use crate::config::AppConfig;
 use crate::db::DbPool;
+use crate::oauth::app_authorizations;
 use crate::oauth::op_sessions::{end_op_sessions_before_deletion, forget_subject};
+use crate::profiles::Handles;
 use crate::state::AppState;
 use crate::webhook::{self, SetIssuers, SigningKey, WebhookTarget};
 
@@ -31,9 +33,9 @@ pub struct DeleteEnv<'a> {
     pub identity: &'a IdentityImpl,
     pub oauth: &'a OAuthImpl,
     pub signing_key: &'a SigningKey,
-    /// Envelope `iss` of the SET: Forseti's own URL.
+    /// Forseti's own URL, the SET's envelope `iss`.
     pub self_url: &'a str,
-    /// `iss` of the `iss-sub` subject: the OIDC issuer.
+    /// The OIDC issuer, the SET's `sub_id.iss`.
     pub issuer: &'a str,
 }
 
@@ -108,6 +110,12 @@ impl DeleteReason {
             DeleteReason::SelfService | DeleteReason::Admin | DeleteReason::Cli
         )
     }
+
+    /// Throwaway sign-ups must not reserve names for good, so these free the
+    /// handles of an identity that is also [`never_verified`].
+    fn frees_unverified_handles(self) -> bool {
+        matches!(self, DeleteReason::Reclaim | DeleteReason::Prune)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +146,7 @@ pub struct Removed {
     pub username_history: usize,
     pub oidc_links: usize,
     pub op_session_rows: bool,
+    pub app_authorizations: usize,
     /// Invites to the identity's addresses plus pending ones it sent.
     pub invites: usize,
     pub references_nulled: usize,
@@ -161,6 +170,7 @@ impl Removed {
         if self.op_session_rows {
             parts.push("op session rows".to_string());
         }
+        parts.push(format!("app authorizations {}", self.app_authorizations));
         parts.push(format!("invites {}", self.invites));
         parts.push(format!("references nulled {}", self.references_nulled));
         parts.join(", ")
@@ -189,7 +199,7 @@ pub struct DeletionReport {
 /// Which read of the collect step failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CollectStep {
-    /// Hydra consent sessions (the webhook targets).
+    /// The consents and the recorded authorizations (the webhook targets).
     Consents,
     /// The Kratos identity (its verified addresses).
     Identity,
@@ -236,7 +246,7 @@ impl fmt::Display for DeleteError {
 
 impl std::error::Error for DeleteError {}
 
-/// A consented client that registered a deletion URL that passes the SSRF
+/// An authorized client that registered a deletion URL that passes the SSRF
 /// guard. Hydra's RFC 7592 endpoint writes client metadata without the admin
 /// form, so the save-time check is re-applied on every read.
 pub(crate) struct NotifiedClient {
@@ -245,24 +255,34 @@ pub(crate) struct NotifiedClient {
     pub url: String,
 }
 
+/// The clients with a live consent, then the recorded ones; a client that no
+/// longer exists is skipped, a failed lookup is an error.
 pub(crate) async fn notified_clients(
+    db: &DbPool,
     oauth: &OAuthImpl,
     user_id: &str,
 ) -> anyhow::Result<Vec<NotifiedClient>> {
-    let sessions = oauth.list_consent_sessions_by_subject(user_id).await?;
     let mut seen: std::collections::HashSet<String> = Default::default();
-    let mut out = Vec::new();
-    for sess in sessions {
-        let Some(req) = sess.consent_request else {
+    let mut clients = Vec::new();
+    for sess in oauth.list_consent_sessions_by_subject(user_id).await? {
+        let Some(client) = sess.consent_request.and_then(|r| r.client) else {
             continue;
         };
-        let Some(client) = req.client else { continue };
+        if client
+            .client_id
+            .as_ref()
+            .is_some_and(|id| seen.insert(id.clone()))
+        {
+            clients.push(client);
+        }
+    }
+    let recorded = app_authorizations::unlisted_clients(db, oauth, user_id, &seen).await?;
+    clients.extend(recorded.into_iter().map(|(client, _)| client));
+    let mut out = Vec::new();
+    for client in clients {
         let Some(client_id) = client.client_id else {
             continue;
         };
-        if !seen.insert(client_id.clone()) {
-            continue;
-        }
         let Some(url) = deletion_url_from_metadata(client.metadata.as_ref()) else {
             continue;
         };
@@ -311,8 +331,23 @@ pub(crate) fn verified_emails(identity: &Identity) -> Vec<String> {
     emails
 }
 
+/// Whether the identity never proved an address. Kratos stores a changed
+/// address as a new unverified row, so one younger than the identity may have
+/// replaced a verified one; a missing timestamp counts as that.
+fn never_verified(identity: &Identity) -> bool {
+    let at = |s: &Option<String>| DateTime::parse_from_rfc3339(s.as_deref()?).ok();
+    let Some(created) = at(&identity.created_at) else {
+        return false;
+    };
+    let addrs = identity.verifiable_addresses.as_deref().unwrap_or_default();
+    !addrs.is_empty()
+        && addrs.iter().all(|a| {
+            !a.verified && at(&a.created_at).is_some_and(|t| t - created <= Duration::seconds(5))
+        })
+}
+
 /// A missing identity yields an empty set.
-async fn identity_verified_emails(
+pub(crate) async fn identity_verified_emails(
     identity: &IdentityImpl,
     id: &str,
 ) -> anyhow::Result<Vec<String>> {
@@ -359,7 +394,7 @@ pub async fn delete_identity(
     // Reads before any write: a Hydra outage here is a clean refusal, while
     // an empty target list after the delete would leave integrators with a
     // copy nobody told them to drop.
-    let targets: Vec<WebhookTarget> = notified_clients(env.oauth, id)
+    let targets: Vec<WebhookTarget> = notified_clients(env.db, env.oauth, id)
         .await
         .map_err(|e| DeleteError::Collect(CollectStep::Consents, e))?
         .into_iter()
@@ -368,9 +403,18 @@ pub async fn delete_identity(
             url: c.url,
         })
         .collect();
-    let emails = identity_verified_emails(env.identity, id)
+    let identity = env
+        .identity
+        .admin_get_identity_full_optional(id)
         .await
         .map_err(|e| DeleteError::Collect(CollectStep::Identity, e))?;
+    let emails = identity.as_ref().map(verified_emails).unwrap_or_default();
+    let handles =
+        if reason.frees_unverified_handles() && identity.as_ref().is_some_and(never_verified) {
+            Handles::Free
+        } else {
+            Handles::Keep
+        };
     if reason == DeleteReason::Prune && !emails.is_empty() {
         return Err(DeleteError::Verified);
     }
@@ -469,7 +513,7 @@ pub async fn delete_identity(
         Ok(()) => removed.posix = true,
         Err(e) => orphan("posix", e),
     }
-    match crate::profiles::delete_for_identity(env.db, id).await {
+    match crate::profiles::delete_for_identity(env.db, id, handles).await {
         Ok((profile, history)) => {
             removed.profile = profile;
             removed.username_history = history;
@@ -483,6 +527,10 @@ pub async fn delete_identity(
     match forget_subject(env.db, id).await {
         Ok(()) => removed.op_session_rows = true,
         Err(e) => orphan("op_sessions", e),
+    }
+    match app_authorizations::forget_subject(env.db, id).await {
+        Ok(n) => removed.app_authorizations = n,
+        Err(e) => orphan("app_authorizations", e),
     }
     if reason.removes_email_rows() && !emails.is_empty() {
         match crate::orgs::db::delete_invites_for_emails(env.db, &emails).await {
@@ -656,11 +704,46 @@ mod tests {
         ] {
             assert!(r.guards_sole_owner());
             assert!(r.removes_email_rows());
+            assert!(!r.frees_unverified_handles());
         }
         assert!(!DeleteReason::Reclaim.guards_sole_owner());
         assert!(DeleteReason::Prune.guards_sole_owner());
         for r in [DeleteReason::Reclaim, DeleteReason::Prune] {
             assert!(!r.removes_email_rows());
+            assert!(r.frees_unverified_handles());
         }
+    }
+
+    #[test]
+    fn a_changed_address_may_have_been_verified_before() {
+        use crate::backend::identity::VerifiableAddress;
+        const SIGN_UP: &str = "2026-11-20T21:08:30.657411Z";
+        let identity = |created_at: Option<&str>, addrs: &[(bool, Option<&str>)]| Identity {
+            created_at: created_at.map(str::to_string),
+            verifiable_addresses: Some(
+                addrs
+                    .iter()
+                    .map(|(verified, at)| VerifiableAddress {
+                        verified: *verified,
+                        created_at: at.map(str::to_string),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let original = (false, Some("2026-11-20T21:08:30.65851Z"));
+        let changed = (false, Some("2026-11-20T21:08:37.079789Z"));
+        assert!(never_verified(&identity(Some(SIGN_UP), &[original])));
+        for (case, addrs) in [
+            ("verified", vec![(true, original.1)]),
+            ("changed", vec![changed]),
+            ("one of two changed", vec![original, changed]),
+            ("no address age", vec![(false, None)]),
+            ("no address", vec![]),
+        ] {
+            assert!(!never_verified(&identity(Some(SIGN_UP), &addrs)), "{case}");
+        }
+        assert!(!never_verified(&identity(None, &[original])));
     }
 }

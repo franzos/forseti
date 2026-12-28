@@ -230,6 +230,9 @@ async fn post_invite_for(
         }
         return back_to_members(&state, &org_id, &send_failed).await;
     }
+    if let Err(e) = orgs::db::delete_older_invites(&state.db, &token).await {
+        tracing::error!(error = ?e, org_id = %org_id, "deleting the replaced invites failed");
+    }
 
     let _ = audit::log(
         &state.db,
@@ -1362,6 +1365,86 @@ mod invite_post_tests {
             )
             .await;
         assert_eq!(resp.status, StatusCode::FORBIDDEN, "{}", resp.body);
+    }
+
+    /// Mail goes to an SMTP server that accepts everything.
+    async fn accepting_mail() -> AppConfig {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.split();
+                    let mut lines = BufReader::new(read).lines();
+                    let mut in_body = false;
+                    write.write_all(b"220 stub\r\n").await.unwrap();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if in_body && line != "." {
+                            continue;
+                        }
+                        in_body = line == "DATA";
+                        let reply: &[u8] = if in_body {
+                            b"354 go\r\n"
+                        } else {
+                            b"250 ok\r\n"
+                        };
+                        if write.write_all(reply).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let mut cfg = unreachable_mail();
+        let email = serde_json::json!({
+            "from_address": "noreply@forseti.test",
+            "provider": "smtp",
+            "host": "127.0.0.1",
+            "port": port,
+            "tls": "none",
+        });
+        cfg.email = Some(serde_json::from_value(email).unwrap());
+        cfg
+    }
+
+    #[tokio::test]
+    async fn a_reinvite_replaces_the_older_link_once_its_mail_is_sent() {
+        for (cfg, mailed) in [(accepting_mail().await, true), (unreachable_mail(), false)] {
+            let h = OrgHarness::with_config(cfg).await;
+            let owner = owned_org(&h, "org-re", "re").await;
+            let invitee = Actor::new("ident-new", "new@re.test");
+            orgs::insert_invite(
+                h.db(),
+                "raw-old",
+                "org-re",
+                &invitee.email,
+                Role::Owner,
+                None,
+                7,
+            )
+            .await
+            .unwrap();
+            let resp = h
+                .post_form(
+                    "/settings/organizations/re/members/invite",
+                    &owner,
+                    &[("email", " New@re.test"), ("role", "member")],
+                )
+                .await;
+            assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+
+            let pending = orgs::list_org_invites(h.db(), "org-re").await.unwrap();
+            let roles: Vec<&str> = pending.iter().map(|i| i.role.as_str()).collect();
+            assert_eq!(roles, [if mailed { "member" } else { "owner" }]);
+            let page = h.get("/invite/accept?token=raw-old", &invitee).await;
+            assert_eq!(
+                page.body.contains("Invite not found"),
+                mailed,
+                "{}",
+                page.body
+            );
+        }
     }
 
     #[tokio::test]

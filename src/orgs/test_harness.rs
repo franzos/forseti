@@ -49,6 +49,7 @@ impl Actor {
         Session {
             id: format!("sess-{}", self.identity_id),
             active: Some(true),
+            authenticated_at: Some(crate::db::now_rfc3339()),
             authenticator_assurance_level: self.aal2.then_some(Aal::Aal2),
             identity: Some(Box::new(Identity {
                 id: self.identity_id.clone(),
@@ -129,6 +130,75 @@ impl OrgHarness {
         Self::with_license(cfg, license).await
     }
 
+    /// The identity store holds exactly these `(id, email, verified)`.
+    pub(crate) async fn with_identities(known: &[(&'static str, &'static str, bool)]) -> Self {
+        let known = known.to_vec();
+        #[cfg(feature = "identity-ory")]
+        {
+            use axum::extract::Path;
+            use axum::response::IntoResponse as _;
+            let app = Router::new().route(
+                "/admin/identities/{id}",
+                axum::routing::get(move |Path(id): Path<String>| async move {
+                    let Some((id, email, verified)) = known.iter().find(|k| k.0 == id) else {
+                        const GONE: &str =
+                            include_str!("../ory/fixtures/kratos/error_identity_not_found.json");
+                        return (StatusCode::NOT_FOUND, GONE).into_response();
+                    };
+                    axum::Json(serde_json::json!({
+                        "id": id,
+                        "schema_id": "default",
+                        "schema_url": "",
+                        "traits": { "email": email },
+                        "verifiable_addresses": [{
+                            "value": email,
+                            "verified": verified,
+                            "via": "email",
+                            "status": "completed",
+                        }],
+                    }))
+                    .into_response()
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut cfg = AppConfig::test_fixture();
+            cfg.kratos.admin_url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self::with_config(cfg).await
+        }
+        #[cfg(feature = "identity-native")]
+        {
+            use crate::schema::identities;
+            use diesel::prelude::*;
+            let h = Self::new().await;
+            let now = crate::db::now_rfc3339();
+            let planted: anyhow::Result<()> = async {
+                Ok(crate::db_interact!(h.db(), |conn| {
+                    for (id, email, verified) in known {
+                        let verified_at = verified.then_some(&now);
+                        diesel::insert_into(identities::table)
+                            .values((
+                                identities::id.eq(id),
+                                identities::email.eq(email),
+                                identities::email_norm.eq(email.to_lowercase()),
+                                identities::email_verified_at.eq(verified_at),
+                                identities::first_verified_at.eq(verified_at),
+                                identities::state.eq("active"),
+                                identities::state_changed_at.eq(&now),
+                                identities::created_at.eq(&now),
+                                identities::updated_at.eq(&now),
+                            ))
+                            .execute(conn)?;
+                    }
+                    diesel::QueryResult::Ok(())
+                })?)
+            }
+            .await;
+            planted.unwrap();
+            h
+        }
+    }
+
     pub(crate) async fn with_license(cfg: AppConfig, license: LicenseHandle) -> Self {
         let db = crate::db::test_pool().await;
         let identity = crate::backend::build_identity(
@@ -150,6 +220,10 @@ impl OrgHarness {
             .merge(super::domain_prompt::router())
             .merge(crate::accounts::router())
             .merge(crate::admin::router())
+            .merge(crate::settings::router(&state.cfg));
+        #[cfg(feature = "identity-native")]
+        let router = router.merge(crate::identity_native::routes::router(&state.cfg));
+        let router = router
             .route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 crate::csrf::middleware,
@@ -341,6 +415,10 @@ impl OrgHarness {
         };
         req.extensions_mut()
             .insert(CachedWhoami(std::sync::Arc::new(whoami)));
+        // The per-IP rate limits key on it.
+        let peer: std::net::SocketAddr = "192.0.2.7:443".parse().expect("an address");
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
         let resp = self
             .router
             .clone()

@@ -111,11 +111,11 @@ test('admin delete confirm page lists what is removed and what stays', async ({ 
   await expect(page.getByRole('heading', { name: `Delete identity ${targetId}?` })).toBeVisible();
   const body = page.locator('h1 + p');
   await expect(body).toContainText(
-    'credentials, sessions, 2FA and recovery codes, profile and username, linked providers, SSH keys, POSIX account, offline passphrase, organization and team memberships, and invites to its email',
+    'credentials, sessions, 2FA and recovery codes, profile, linked providers, SSH keys, POSIX account, offline passphrase, organization and team memberships, and invites to its email',
   );
   await expect(body).toContainText('Apps holding a copy of the data are told to delete it.');
   await expect(body).toContainText(
-    'Audit entries stay for the retention period; organizations, teams, hosts and domains it created stay with the name removed.',
+    'Audit entries stay for the retention period; organizations, teams, hosts and domains it created stay with the name removed, and its usernames stay reserved without a link to it.',
   );
   await expect(page.locator('input[name="confirm"][value="yes"]')).toHaveCount(1);
   await expect(page.getByRole('button', { name: 'Delete identity' })).toBeVisible();

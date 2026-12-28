@@ -1,0 +1,13 @@
+{% if !claim_org_options.is_empty() %}
+    <label class="flex flex-col gap-1">
+      <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-claim-org") }}</span>
+      <select name="claim_org"
+              class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2">
+        {% for o in claim_org_options %}
+        <option value="{{ o.value }}" {% if o.selected %}selected{% endif %}>{{ o.label }}</option>
+        {% endfor %}
+      </select>
+      <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-field-claim-org-hint") }}</span>
+      <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-field-claim-org-sign-out") }}</span>
+    </label>
+{% endif %}

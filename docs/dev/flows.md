@@ -629,7 +629,7 @@ sequenceDiagram
 Steps:
 
 1. Verify Forseti's own double-submit CSRF token (`csrf::verify_csrf`, `src/csrf.rs`). 403 on mismatch.
-2. Forward the cookies to Kratos's `/self-service/logout/browser` (`fetch_logout_url`, `src/ory/kratos.rs:944`). Kratos returns `{ logout_url: "...&logout_token=..." }` — the URL embeds a single-use token.
+2. Forward the cookies to Kratos's `/self-service/logout/browser` (`fetch_logout_url`, `src/ory/kratos.rs:1180`). Kratos returns `{ logout_url: "...&logout_token=..." }` — the URL embeds a single-use token.
 3. End the Hydra login sessions this browser signed in to, best-effort (`op_sessions::end_op_sessions_for_browser`, `src/oauth/op_sessions.rs`). `/oauth/login` records each accepted Hydra `sid` against the subject and the Kratos session in `hydra_login_sessions`, because Hydra only sends back-channel logout when a login session is revoked by `sid` and has no API to list a subject's sessions. Each recorded `sid` is revoked at Hydra, or at the built-in OAuth server, which notifies every client with a `backchannel_logout_uri`; the subject's sessions in other browsers and its consent grants stay, so offline refresh tokens survive a plain logout (Back-Channel Logout 1.0 §2.7). Logout then sweeps the subject's `sid`s whose recorded Kratos session is no longer active, such as one the browser rotated away from (`op_sessions::sweep_dead_browser_sessions`); a failed Kratos lookup skips the sweep. The account switcher (both the switcher and the consent-screen "not you?") ends one Kratos session's `sid`s the same way.
 
    A security event ends `sid`s and also revokes their grants (RFC 9700 §4.14.2): single-session revoke and revoke-others on the Sessions page, the admin single-session revoke, and a password change (which spares the current browser). `/oauth/consent` records each accepted consent request against its `sid` in `hydra_consent_grants`, and ending a `sid` this way revokes each recorded grant at Hydra by `consent_request_id`, falling back to Hydra's consent listing by login session when none is recorded. Admin disable, identity delete and account self-deletion end every recorded `sid` of the subject, then revoke the subject's login and consent sessions as a backstop for sessions recorded before the table existed; those subject-wide revokes kill the grants but send no back-channel logout.
@@ -903,14 +903,18 @@ Flash messages are cookie-based one-shots (`flash::store_flash` /
 ### Authorized apps
 
 `GET /settings/authorized-apps` — handler `settings_authorized_apps`
-(`src/settings/authorized_apps.rs:48`), template
+(`src/settings/authorized_apps.rs:55`), template
 `templates/settings_authorized_apps.html`. Forseti-owned (no Kratos settings
-flow); reads directly from Hydra.
+flow); reads Hydra's consent sessions and Forseti's `app_authorizations`.
 
-Renders one row per OAuth2 client the user has granted access to. Hydra
+Renders one row per OAuth2 client the user has granted access to.
+`authorizations` (`src/settings/authorized_apps.rs:109`) adds a bare row,
+without scopes, for each app in `app_authorizations` that has no live consent,
+because a deletion tells that app too; a client that no longer exists is left
+out, and a failed lookup renders the error page. Hydra
 returns one row per consent *session* (the user may have re-consented or
 granted from multiple browser sessions); `collapse_sessions_to_apps`
-(`src/settings/authorized_apps.rs:116`) folds them by `client_id`, keeping
+(`src/settings/authorized_apps.rs:175`) folds them by `client_id`, keeping
 the newest `handled_at` and the union of granted scopes. Each row shows the
 client name, the `logo_uri` image (or a placeholder), client URI, scope chips (using the
 descriptions configured in `oauth.scope_descriptions`), the relative grant
@@ -932,20 +936,27 @@ left out when a grant has none.
 Ory calls:
 
 - `kratos::whoami`
-- `HydraBackend::list_consent_sessions_by_subject` (`src/ory/hydra.rs:816`)
+- `HydraBackend::list_consent_sessions_by_subject` (`src/ory/hydra.rs:941`)
 
 `POST /settings/authorized-apps/{client_id}/revoke` —
-`settings_authorized_apps_revoke` (`src/settings/authorized_apps.rs:196`).
+`settings_authorized_apps_revoke` (`src/settings/authorized_apps.rs:264`).
 Verifies CSRF, re-checks the session, calls
-`HydraBackend::revoke_consent_sessions_for_client` (`src/ory/hydra.rs:916`) — which
+`HydraBackend::revoke_consent_sessions_for_client` (`src/ory/hydra.rs:1041`) — which
 hits Hydra's `DELETE /admin/oauth2/auth/sessions/consent?subject=…&client=…` —
-and 303s back to the list with a flash. Audited as
-`action::OAUTH_CONSENT_REVOKED` (`src/audit/mod.rs:111`) with the client
+deletes the app's `app_authorizations` row (`app_authorizations::forget`), and
+303s back to the list with a flash. Audited as
+`action::OAUTH_CONSENT_REVOKED` (`src/audit/mod.rs:116`) with the client
 ID as the target and `reason=settings_self_serve` in metadata.
 
 **Hydra constraint:** revocation is per-client, not per-scope. The user
 can't narrow a grant from this page — to drop a scope they revoke and let
 the app re-prompt with the smaller scope set on next sign-in.
+
+**`app_authorizations`** (`subject`, `client_id`, `authorized_at`; `src/oauth/app_authorizations.rs`) lists the apps a user authorized and hasn't revoked. A row outlives the grant, so a deletion still tells an app whose grants a disable, a password removal or a session revoke ended.
+
+- Written by `record` in `finalize_consent` before the accept; a failed write rejects the consent with `temporarily_unavailable`. `record_live` copies the live consents before Forseti ends them: in `end_op_sessions_for_browser` and `end_op_sessions_for_subject` (`src/oauth/op_sessions.rs`), best-effort there, and per subject when a saved claim org ends a client's grants on Hydra.
+- Removed when the user revokes the app, when the client is deleted on `/admin/clients` (`forget_client`), and at the end of an identity deletion (`forget_subject`).
+- Hydra doesn't list consents given under `skip_consent`, so `record_live` can't see those; the write in `finalize_consent` covers them.
 
 ### Resource claims (`/settings/resource-claims`)
 
@@ -1071,21 +1082,22 @@ gated to the user (or an operator via `/admin/identities` or
 `forseti delete-identity`).
 
 `GET /settings/account` — handler `settings_account`
-(`src/settings/account.rs:60`), template `templates/settings_account.html`.
+(`src/settings/account.rs:61`), template `templates/settings_account.html`.
 Just the danger-zone landing page; only requires an active Kratos
 session.
 
 `GET /settings/account/delete` — handler `settings_account_delete`
-(`src/settings/account.rs:80`), template
+(`src/settings/account.rs:73`), template
 `templates/settings_account_delete_confirm.html`. Gated behind
 `fetch_settings_subpage` (same `?refresh=true` flow as
 `/settings/password`) so landing here means the user has freshly
 re-authenticated within the privileged window. Renders the list of
-apps that will be notified — pulled from Hydra's consent sessions and
+apps that will be notified: `notified_clients` (`src/identity/delete.rs:260`),
+the union of the live consent sessions and `app_authorizations`,
 filtered by `client.metadata.forseti.account_deletion_url`.
 
 `POST /settings/account/delete` — handler
-`settings_account_delete_submit` (`src/settings/account.rs:106`). Saga:
+`settings_account_delete_submit` (`src/settings/account.rs:119`). Saga:
 
 ```mermaid
 sequenceDiagram
@@ -1102,10 +1114,12 @@ sequenceDiagram
     Forseti->>Forseti: verify CSRF, privileged session, email match
     Forseti->>DB: sole-owner guard (orgs_where_sole_owner_with_other_members)
     Forseti->>Hydra: list_consent_sessions_by_subject(user_id)
-    alt Hydra reachable
+    Forseti->>DB: app_authorizations of user_id
+    Forseti->>Hydra: get_client per recorded app without a live consent (404 skipped)
+    alt every lookup answered
         Hydra-->>Forseti: clients + metadata.forseti.account_deletion_url
-    else Hydra unreachable
-        Hydra--xPortal: error
+    else a lookup failed
+        Hydra--xForseti: error
         Forseti-->>User: error page; identity untouched, no outbox rows
     end
     Forseti->>DB: enqueue PENDING outbox row per (client, URL) with signed SET as payload
@@ -1117,17 +1131,17 @@ sequenceDiagram
     alt deleted, or the lookup finds no identity
         Forseti->>DB: PENDING → CONFIRMED for event_id
         Forseti->>Hydra: revoke the subject's login sessions again, then its consent sessions
-        Forseti->>DB: delete memberships, POSIX, profile, OIDC links, invites; NULL created_by/added_by references (best-effort, orphans reported)
+        Forseti->>DB: delete memberships, POSIX, profile, OIDC links, app authorizations, invites, keep the usernames reserved, NULL created_by/added_by references (best-effort, orphans reported)
         Forseti->>DB: audit row account.self_deleted, critical (audit_fallback stderr on Err)
         Forseti-->>User: 303 /login?msg=account_deleted + Set-Cookie clearing ory_kratos_session
         Worker->>DB: drain CONFIRMED rows where next_attempt_at ≤ now
-        Worker->>App: POST <url> with compact JWS body (application/secevent+jwt) + X-Forseti-Event header
+        Worker->>App: POST <url> with compact JWS body (application/secevent+jwt), Accept application/json + X-Forseti-Event header
         alt 2xx
-            App-->>Worker: 200 OK
+            App-->>Worker: 202 Accepted
             Worker->>DB: delivered_at = now
         else failure
-            App-->>Worker: 5xx / transport error
-            Worker->>DB: attempts +=1, next_attempt_at = backoff(...)
+            App-->>Worker: 400 {err, description} / 5xx / transport error
+            Worker->>DB: attempts +=1, last_error = status and err, next_attempt_at = backoff(...)
             note over Worker,DB: After 12 attempts OR 72h: state = DEAD
         end
     else the lookup finds the identity
@@ -1151,7 +1165,7 @@ Key invariants (`TODO.md` §1):
   If the identity is gone, flip to `CONFIRMED`; if it still exists, flip to
   `ABORTED`; without an answer they stay `PENDING`.
 - A delivered row keeps `state = 'CONFIRMED'` with `delivered_at` set. `idx_webhook_outbox_drain` indexes `(state, next_attempt_at) WHERE delivered_at IS NULL`, so the drain, `reconcile_pending`, `dead_letter_count` and `list_dead` filter on `delivered_at IS NULL` to use it. `prune_finished` (`src/webhook/outbox.rs`), on the 60 s tick of `spawn_reconcile`, deletes rows delivered and `ABORTED` rows created more than `RETENTION_DAYS` (30) ago; `DEAD` rows stay.
-- The outbox `payload` column stores a compact JWS: an RFC 8417 Security Event Token signed EdDSA (Ed25519, RFC 8037) or ES384 (P-384) by the Forseti-owned key loaded at boot (`webhook::SigningKey::load_or_generate`, `src/webhook/signing.rs`). Claims follow Google's Cross-Account Protection / RISC convention: `iss` = Forseti self URL, `aud` = receiver client_id, `jti` = event_id UUID, and a single entry under `events` at the RISC URI `https://schemas.openid.net/secevent/risc/event-type/account-purged` carrying the deleted subject. Header `typ` is `secevent+jwt` per RFC 8417 §2.3 and `kid` is deterministic (Ed25519: base64url(SHA-256(public key))[..16]; P-384: the RFC 7638 thumbprint) so receivers' JWKS caches survive Forseti restarts.
+- The outbox `payload` column stores a compact JWS: an RFC 8417 Security Event Token signed EdDSA (Ed25519, RFC 8037) or ES384 (P-384) by the Forseti-owned key loaded at boot (`webhook::SigningKey::load_or_generate`, `src/webhook/signing.rs`). Claims (`sign_set`): `iss` = Forseti's self URL without a trailing slash (`discovery::issuer`, the same value as the `issuer` of `/.well-known/forseti-configuration`), `aud` = receiver client_id, `jti` = event_id UUID, `sub_id` = `{ "format": "iss_sub", "iss", "sub" }` naming the deleted subject (SSF 1.0 section 3.1, RFC 9493), and a single empty object under `events` at the RISC URI `https://schemas.openid.net/secevent/risc/event-type/account-purged`. `sub_id.iss` is `OAuthBackend::issuer` as configured (`[hydra].issuer`, else `public_url`; the built-in server's issuer), signed untouched because receivers compare it byte for byte with their id_tokens. There is no `exp`. Header `typ` is `secevent+jwt` per RFC 8417 §2.3 and `kid` is deterministic (Ed25519: base64url(SHA-256(public key))[..16]; P-384: the RFC 7638 thumbprint) so receivers' JWKS caches survive Forseti restarts.
 - Receivers verify against the JWKS published at `GET /.well-known/webhook-jwks.json` (handler `webhook::jwks_endpoint`): the signing key first, then any verification-only keys from `[webhook].verification_jwks_path` (`webhook::load_verification_jwks`, `src/webhook/jwks.rs`). Cache-Control is set to a day; with the deterministic `kid`, a Forseti restart doesn't invalidate any caches.
 - Each delivery carries one Forseti-specific header,
   `X-Forseti-Event: <event_id>`, for body-less dedupe across
@@ -1167,10 +1181,14 @@ Key invariants (`TODO.md` §1):
 - Retry: `1m * 2^attempt` with ±25 % jitter, capped at 6 h. Max 12
   attempts or 72 h max age, whichever fires first → `DEAD`.
 - The same worker drains operator flow hook rows (`kind = 'hook'`, native build, queued `CONFIRMED` by `NativeBackend::enqueue_hook` in `src/identity_native/hooks/deliver.rs`). It branches on `kind` in `deliver` (`src/webhook/worker.rs`): a hook row goes through the unguarded `outbound::client(true)` without `validate_webhook_url`, with the stored method and body, `Content-Type: application/json`, `Ory-Webhook-Trigger-Id` (the row's `event_id`) and a new `Ory-Webhook-Request-Id` per attempt, and no `X-Forseti-Event`. Static and auth headers come from the configured hook the row's `hook_ref` names (`NativeBackend::hook_resolver`, handed to `spawn_worker`); a row whose `hook_ref` no longer resolves, or any hook row on the Ory build, goes to `DEAD` at once with `hook is no longer configured`. Retries, the 10 s timeout and `DEAD` follow the SET rules above. Delivery empties a hook row's `payload` (`record_outcome`), which can hold identity traits; a SET row keeps its own.
-- Empty consent-grant set → no outbox writes; only the Kratos delete
+- On a refusal the worker reads at most 4 KiB of the body and stores the RFC 8935
+  `err` code behind the status in `last_error` (`refusal_code`, `src/webhook/worker.rs`),
+  only when it is 1 to 64 characters of `[a-z_]`, since the text is untrusted
+  and rendered on `/admin/webhooks`. A `400` is retried like any other failure.
+- No client with an `account_deletion_url` → no outbox writes; only the Kratos delete
   runs.
-- Hydra `list_consent_sessions_by_subject` failure aborts the saga
-  *before* the destructive call. Silently proceeding with an empty
+- A failed `list_consent_sessions_by_subject`, `app_authorizations` read or client lookup aborts the saga
+  *before* the destructive call; a client that is gone (404) is skipped. Silently proceeding with an empty
   target list would destroy the Kratos identity while every integrator
   retained a stale copy with no notification — a compliance regression.
   The read-only confirm page (`list_apps_to_notify`) still degrades
@@ -1196,7 +1214,7 @@ Key invariants (`TODO.md` §1):
 
 Admin observability:
 
-- `/admin/webhooks` — `webhooks::show` (`src/admin/webhooks.rs:51`),
+- `/admin/webhooks` — `webhooks::show` (`src/admin/webhooks.rs:129`),
   template `templates/admin/webhooks.html`. Lists DEAD rows with
   per-row requeue (back to `CONFIRMED`, attempts=0, `created_at` = now, so
   the row gets its full `max_age_hours` again) and discard
@@ -1340,9 +1358,9 @@ sequenceDiagram
 
 **Device flow** (`src/oauth_native/device.rs`). `POST /oauth2/device/auth` (`device::authorize`, `:386`) authenticates the client, refuses `audience` and `resource` with `invalid_target` (RFC 8707 section 2; the row has no column for them), checks the device grant and scope, and stores an `oauth_device_codes` row (device code hashed, user code `XXXX-XXXX`, 600 s, interval 5 s, at most 1000 `pending` rows per client); the POSIX module calls the same code in process (`device::start`, `poll_token`). A device row is `pending` until one of its requests settles it as `approved` or `denied`. On `/oauth/device` confirm, `NativeOAuth::accept_user_code_in_browser` normalises the typed code (`device::accept_user_code`) and `challenge::accept_user_code` (`src/oauth_native/challenge.rs:405`) stores a flow row with `response_mode = device` for the pending, unexpired row and leaves the row as it is; the flow's `redirect_uri` holds the device code hash (`FlowRow::device_code_hash`), and the flow expires with the device code. It returns the flow id and the login URL; the 303 to it carries a `forseti_flow` binding for that flow (plus `forseti_browser` when the browser has none), as the authorization endpoint sets one. A refused code sets no cookie. Each confirmation of a pending code, in any browser, starts a flow of its own, so a code confirmed and abandoned (closed tab, lost cookie, another account) can be confirmed again. Their number is bounded by the per-IP limit on `/oauth/device`, the signed-in session it needs and the device code's 600 s. Login and consent run unforked, but consent skip is never consulted and `accept_consent` refuses an automatic accept. Every resume of a device flow, a rejected one included, needs the binding like a code flow's (the login URL of a confirmed code doesn't complete in another browser, so the RFC 8628 section 3.3.1 confirmation can't be skipped) and sets no `forseti_op`; a flow whose code is no longer `pending` ends at `to_consent` (`:1003`) on `/oauth/device/done?error=1` instead of a consent screen. `approve_device` (`:1181`) locks the flow's login session as `issue_code` does, moves the device row from `pending` to `approved` with a conditional `UPDATE` naming the flow in `flow_id`, then stores a code row keyed by the device code hash, in one transaction. When the login session is gone it deletes the flow's consent grant, leaves the device row `pending` and ends on `/oauth/device/done?error=1`. `deny_device` (`:1262`) moves it to `denied` the same way only for a denial at the consent screen (`access_denied`); any other rejected flow, a login rejection or a server-side failure, ends on the error page and leaves the row `pending` for the code's other flows. The first approval or denial of any of a code's flows wins: a later one finds no `pending` row, stores nothing, drops the consent grant its flow wrote and ends on `/oauth/device/done?error=1`, as does an expired row. A denial at the consent screen that settled the row answers `/oauth/device/done?cancelled=1`, an approval `/oauth/device/done`; each clears the binding. Anyone signed in who holds the code can deny it, as the PAM cancel path lets a non-target deny a PAM session. The poll at the token endpoint answers `authorization_pending` while the row is `pending` and redeems an approved one once through `redeem_device_code`; RFC 8628 errors, with `slow_down` raising the interval by 5 s. `/oauth/device` approves a PAM code only for the account its POSIX `device_sessions` row names, and any other client's code through the backend (see [Browser verification leg](#browser-verification-leg)).
 
-**Logout** (`src/oauth_native/logout.rs`). `GET|POST /oauth2/sessions/logout` (`get`, `post`, `:102`, `:115`) parses the parameters (`Params::parse`, `:68`: 16 KiB cap, `state` up to 2048 bytes, no repeats) and `open` (`:161`) stores an `oauth_logout_requests` row: with an `id_token_hint` (`NativeOAuth::verify_hint`, signature, issuer and `typ`, `exp` ignored) the hint's `aud`, `sid` and `sub`, a matching `client_id`, a registered http(s) `post_logout_redirect_uri`, and as `browser_sid` the `forseti_op` session when it is another session of the hint's `sub`; without one the `forseti_op` session and no redirect URI. Every refusal is a 303 to `/error?error=invalid_request` with a fixed `error_description` (`Refused::description`), a failed lookup a plain `/error`, a request with no session to end a 303 to `/signed-out`, success a 303 to `/oauth/logout?logout_challenge=...`. The shared `/oauth/logout` POST calls `accept_logout_request` (`:343`), which ends the session, then `browser_sid` if it still belongs to the request's subject, consumes the row once, and returns the redirect URI with `state` if still registered, else `/signed-out`, with the front-channel logout URLs of both session ends joined, exact duplicates removed. A stale hint (see [OAuth Client Logout](#oauth-client-logout-rp-initiated)) calls `reject_logout_request` (`:314`) instead, which consumes the row and ends no session. `continue_nav::continue_after_logout` (`src/oauth/continue_nav.rs:76`) renders the continue page with one hidden iframe per http(s) URL and a 3 s refresh delay when there is at least one; the Hydra adapter returns no URLs, since Hydra renders its own.
+**Logout** (`src/oauth_native/logout.rs`). `GET|POST /oauth2/sessions/logout` (`get`, `post`, `:129`, `:142`) parses the parameters (`Params::parse`, `:95`: 16 KiB cap, `state` up to 2048 bytes, no repeats) and `open` (`:194`) stores an `oauth_logout_requests` row: with an `id_token_hint` (`NativeOAuth::verify_hint`, signature, issuer and `typ`, `exp` ignored) the hint's `aud`, `sid` and `sub`, a matching `client_id`, a registered http(s) `post_logout_redirect_uri`, and as `browser_sid` the `forseti_op` session when it is another session of the hint's `sub`; without one the `forseti_op` session, and with a `client_id` a redirect URI that client registers (`check_redirect`, `:281`). A redirect URI with neither is refused, a `client_id` without a redirect URI ignored. The row's `hinted` column says whether a hint named the session: `get_logout_request` reports it as `rp_initiated`, so a request by `client_id` follows the browser-session rules of `ending` (`src/oauth/logout.rs:253`), where another signed-in user is refused and never counts as a stale hint. Every refusal is a 303 to `/error?error=invalid_request` with a fixed `error_description` (`Refused::description`), a failed lookup a plain `/error`, a request with no session to end a 303 to `/signed-out`, success a 303 to `/oauth/logout?logout_challenge=...`. The shared `/oauth/logout` POST calls `accept_logout_request` (`:383`), which ends the session, then `browser_sid` if it still belongs to the request's subject, consumes the row once, and returns the redirect URI with `state` if still registered, else `/signed-out`, with the front-channel logout URLs of both session ends joined, exact duplicates removed. A stale hint (see [OAuth Client Logout](#oauth-client-logout-rp-initiated)) calls `reject_logout_request` (`:354`) instead, which consumes the row and ends no session. `continue_nav::continue_after_logout` (`src/oauth/continue_nav.rs:76`) renders the continue page with one hidden iframe per http(s) URL and a 3 s refresh delay when there is at least one; the Hydra adapter returns no URLs, since Hydra renders its own.
 
-**Back-channel logout.** `revoke_login_session_by_sid` (`src/oauth_native/backend.rs:211`) is `logout::end_session` (`src/oauth_native/logout.rs:499`) with its front-channel URLs discarded: it reads the session and the clients with a grant under the `sid` and a `backchannel_logout_uri` or `frontchannel_logout_uri` (`recipients`, `:446`), deletes the session (`sessions::revoke_by_sid`), and only if that call deleted the row spawns one delivery per back-channel recipient into a tracked `JoinSet` (`spawn_deliveries`, `:514`) and returns the front-channel URLs, each with `iss` and `sid` appended (`frontchannel_url`, `:487`). `Delivery::send` (`:572`) checks the target with `outbound::check_target`, signs a `logout+jwt` (`jwt::logout_token_claims`, `src/oauth_native/jwt.rs:132`: `iss`, `aud`, `iat`, `exp` 120 s, `jti`, `sub`, `sid`, `events`) and POSTs `logout_token=` with a 3 s timeout; a failure logs the client id and host and audits `oauth.backchannel_logout.failed`, without retry. `drain_deliveries` (`src/oauth_native/mod.rs:184`) waits up to 5 s for them at server shutdown and before `delete-identity` and `unverified-prune` exit. `revoke_login_sessions_for_subject` sends none.
+**Back-channel logout.** `revoke_login_session_by_sid` (`src/oauth_native/backend.rs:211`) is `logout::end_session` (`src/oauth_native/logout.rs:505`) with its front-channel URLs discarded: it reads the session and the clients with a grant under the `sid` and a `backchannel_logout_uri` or `frontchannel_logout_uri` (`recipients`, `:452`), deletes the session (`sessions::revoke_by_sid`), and only if that call deleted the row spawns one delivery per back-channel recipient into a tracked `JoinSet` (`spawn_deliveries`, `:520`) and returns the front-channel URLs, each with `iss` and `sid` appended (`frontchannel_url`, `:493`). `Delivery::send` (`:578`) checks the target with `outbound::check_target`, signs a `logout+jwt` (`jwt::logout_token_claims`, `src/oauth_native/jwt.rs:142`: `iss`, `aud`, `iat`, `exp` 120 s, `jti`, `sub`, `sid`, `events`) and POSTs `logout_token=` with a 3 s timeout; a failure logs the client id and host and audits `oauth.backchannel_logout.failed`, without retry. `drain_deliveries` (`src/oauth_native/mod.rs:241`) waits up to 5 s for them at server shutdown and before `delete-identity` and `unverified-prune` exit. `revoke_login_sessions_for_subject` sends none.
 
 ```mermaid
 sequenceDiagram
@@ -1352,9 +1370,12 @@ sequenceDiagram
     participant L as Forseti (/oauth/logout)
     participant C as Clients' backchannel_logout_uri
     participant FC as Clients' frontchannel_logout_uri
-    RP->>B: redirect to /oauth2/sessions/logout?id_token_hint=...&post_logout_redirect_uri=...&state=...
+    RP->>B: redirect to /oauth2/sessions/logout?id_token_hint=... (or client_id=...)&post_logout_redirect_uri=...&state=...
     B->>F: GET
-    F->>F: verify_hint, check client and redirect URI, store request
+    F->>F: verify_hint or read the forseti_op session, check client and redirect URI, store request
+    opt no hint and no live forseti_op session
+        F->>B: 303 /signed-out, or on to / while signed in to Forseti
+    end
     F->>B: 303 /oauth/logout?logout_challenge=...
     B->>L: GET, confirm, POST
     L->>F: accept_logout_request (in process): end_session(sid), end_session(browser_sid)
@@ -1555,9 +1576,9 @@ page posts to Forseti's own flow, which hops to the provider (see
 ### Consent
 
 `GET /oauth/consent?consent_challenge=...` — handler `oauth_consent`
-(`src/oauth/consent.rs:111`), template `templates/consent.html`.
+(`src/oauth/consent.rs:118`), template `templates/consent.html`.
 
-`POST /oauth/consent` — `oauth_consent_submit` (`src/oauth/consent.rs:483`).
+`POST /oauth/consent` — `oauth_consent_submit` (`src/oauth/consent.rs:566`).
 
 Two paths through this handler:
 
@@ -1594,7 +1615,7 @@ auto-granting or rendering the page, the handler verifies the Kratos session
 subject matches Hydra's claimed subject — without this check a crafted
 consent link bound to identity A could be auto-granted while identity B is
 signed in, or show A's email and requested scopes to whoever holds the
-challenge. Mismatch (`reject_unless_session_subject`, `src/oauth/consent.rs:746`) → 302 to `/error` with a warning log; the challenge is left untouched, so its owner can still decide it, and on the Hydra build the client gets no `access_denied` (the request expires at Hydra if nobody decides). Same on both builds.
+challenge. Mismatch (`reject_unless_session_subject`, `src/oauth/consent.rs:939`) → 302 to `/error` with a warning log; the challenge is left untouched, so its owner can still decide it, and on the Hydra build the client gets no `access_denied` (the request expires at Hydra if nobody decides). Same on both builds.
 
 **Audience check before an auto-grant** (`audience_already_approved`, `src/oauth/consent.rs`). Hydra's `skip` compares scopes and never the audience, and the built-in server's is computed before the consent handler reads the registry, so a resource can be enabled in between. On both builds an auto-grant that rests on a remembered consent also needs every audience the page would show to be approved. The client's own id is never shown, so it needs no approval. An audience is approved when one of the following holds:
 
@@ -1635,7 +1656,7 @@ cannot add a name. The auto-grant path grants every extra name.
 
 **CIMD client identity**: when the metadata row has `source = 'cimd'`,
 the client_id URL's host renders as the primary identity line
-(`cimd::cimd_host`, `src/oauth/cimd.rs:199`) with the document's
+(`cimd::cimd_host`, `src/oauth/cimd.rs:208`) with the document's
 self-asserted `client_name` demoted to a secondary line. An unverified
 row gets the caution banner; a verified one (`is_reviewed_cimd`) gets the
 "Reviewed by your administrator" checkmark instead, and stays manual:
@@ -1647,7 +1668,7 @@ Submission decisions: the handler fetches the consent request once and
 checks the session subject owns it before acting on any decision, deny
 included, so a deny posted from another account's browser hits the subject
 gate (`/error`, request untouched) and is never recorded as the owner's
-decision. `switch_account` (`src/oauth/consent.rs:946`, both entry points)
+decision. `switch_account` (`src/oauth/consent.rs:984`, both entry points)
 runs the same gate before the session teardown, the audit event and the
 restart redirect, since the restart URL carries the owner's authorize
 parameters. On a device flow or for the PAM client (`may_switch_account`)
@@ -1657,16 +1678,17 @@ failed fetch answers `/error` and rejects nothing.
 
 - `decision = deny` → `OAuthBackend::reject_consent_request` with
   `access_denied`. RP gets an OAuth2 error redirect.
-- `decision = accept` → `finalize_consent` (`src/oauth/consent.rs:1307`).
+- `decision = accept` → `finalize_consent` (`src/oauth/consent.rs:1692`).
   Resolves the audience policy (below), fetches the identity, folds
   traits into id_token claims by granted scope
-  (`build_id_token_claims`, `src/oauth/consent.rs:1649`), copies the
+  (`build_id_token_claims`, `src/oauth/consent.rs:2034`), copies the
   `metadata_admin` keys named by the registry rows of the granted audiences
   into `session.access_token` (`access_token_claim_keys`,
-  `build_access_token_claims`), then
+  `build_access_token_claims`), records the app in `app_authorizations`
+  (a failed write rejects with `temporarily_unavailable`), then
   `OAuthBackend::accept_consent_request` with the granted audiences and
   `GrantPath::Interactive { remember: form.remember == "true" }`; the
-  auto-grant passes `GrantPath::Auto` (`src/backend/oauth.rs:141`). Hydra
+  auto-grant passes `GrantPath::Auto` (`src/backend/oauth.rs:210`). Hydra
   sends `path.remember()` as `remember`, which is true for `Auto`; the
   built-in build stores the path on the grant. With granted claim names,
   the identity is read for `effective_scope(grant_scope, names)` and
@@ -1678,7 +1700,9 @@ failed fetch answers `/error` and rejects nothing.
   checks each name against the flow's request (`ClaimNotRequested`) and
   writes them to `oauth_consent_grants.granted_claims` and
   `userinfo_claims`, which `/userinfo` adds whatever the token's scope.
-  Once the accept succeeds, the consent
+  After the accept, a client whose claim org changed since the claims were
+  built has the grant revoked again and the browser goes to `/error`, so no
+  code is issued. Otherwise the consent
   request is recorded against its login session (`op_sessions::record_consent`,
   `hydra_consent_grants`) so a security event ending that `sid` can revoke
   the grant (see [Logout](#logout)). The auto-grant path records it the same
@@ -1687,21 +1711,21 @@ failed fetch answers `/error` and rejects nothing.
 Audience resolution (both grant paths go through `finalize_consent`, so
 neither can miss it):
 
-- `resolve_granted_audience` (`src/oauth/consent.rs:889`) unions both
+- `resolve_granted_audience` (`src/oauth/consent.rs:1098`) unions both
   carriers — Hydra's `requested_access_token_audience` (its non-standard
   `audience=` parameter) and RFC 8707 `resource=` values parsed off the
   challenge's `request_url` — and default-denies anything that is not on
   one of two arms, comparing verbatim first and canonically second.
 - The `allowed` arm is the enabled **resource registry** rows
   (`resource_registry::list_enabled`, fetched lazily at
-  `src/oauth/consent.rs:915` only when an audience was actually
+  `src/oauth/consent.rs:1163` only when an audience was actually
   requested; an unreadable registry fails closed and denies everything).
 - The `registered` arm is the client's own registered `audience`, but
   only when `oauth_client_metadata.source = 'admin'`
-  (`operator_written_audiences`, `src/oauth/consent.rs:766`) — CIMD/DCR
+  (`read_client_audience`, `src/oauth/consent.rs:1299`) — CIMD/DCR
   rows and row-less clients never count.
 - Granted audiences are then healed onto the client record on both paths
-  (`OAuthBackend::add_client_audiences`, `src/ory/hydra.rs:898` on Hydra,
+  (`OAuthBackend::add_client_audiences`, `src/ory/hydra.rs:909` on Hydra,
   deduplicated, capped at 20; a no-op on the built-in build, which stores
   the audience with the grant) because fosite re-validates the granted
   audience against the client record on the **refresh** grant, not the code
@@ -1710,7 +1734,7 @@ neither can miss it):
   then also on the `registered` arm.
 - Scopes are then downscoped to the granted audience
   (`downscope_for_audience` / `downscope_registry`,
-  `src/oauth/consent.rs:1193`, RFC 8707 section 2.2): a scope listed only
+  `src/oauth/consent.rs:1436`, RFC 8707 section 2.2): a scope listed only
   by registry rows (not base, supported, `scope_descriptions` or
   `client_scope_extra`) stays only when a counted row in the granted
   audience lists it. Scopes in no registry list pass through. An
@@ -1732,7 +1756,8 @@ id_token claim mapping (`build_id_token_claims`):
   matching the traits email is verified)
 - `profile` → `name` (flattening `{first, last}` if structured), plus
   `given_name` / `family_name` when separable
-- `groups` → the active org's team slugs. A failed lookup rejects the consent
+- `org`, `orgs`, `groups` → from `org_claims` (`src/oauth/consent.rs:1530`), scoped by the
+  client's claim org (see [OIDC org claims](#oidc-org--orgs--groups-claims)). A failed lookup rejects the consent
   with `temporarily_unavailable` instead of issuing `groups: []`, which some
   RPs (Forgejo) read as "remove from every group"
 
@@ -1780,7 +1805,12 @@ sequenceDiagram
             P->>H: reject_consent_request(access_denied)
         else decision=accept
             P->>K: admin_get_identity(subject)
+            P->>P: org claims by the client's claim org, record the app in app_authorizations
             P->>H: accept_consent_request(c2, grant_scope, audience, Interactive{remember}, id_token_claims)
+            opt claim org changed meanwhile
+                P->>H: revoke the consent
+                P-->>U: 303 → /error
+            end
             P->>P: record consent_request_id against the sid
         end
         H-->>U: 302 → RP (with code or error)
@@ -1857,14 +1887,14 @@ sequenceDiagram
 
 Code references:
 
-- Forseti's login+consent handlers are unchanged for MCP — `src/oauth/login.rs:23` and `src/oauth/consent.rs:79`. The audience decision is the consent-time resolution documented in the [Consent](#consent) section (`resolve_granted_audience`, `src/oauth/consent.rs:710`, fed by `resource_registry::list_enabled`).
+- Forseti's login+consent handlers are unchanged for MCP — `src/oauth/login.rs:32` and `src/oauth/consent.rs:118`. The audience decision is the consent-time resolution documented in the [Consent](#consent) section (`resolve_granted_audience`, `src/oauth/consent.rs:1098`, fed by `resource_registry::list_enabled`).
 - The Hydra config that makes this work (PKCE enforcement, DCR off) is in `infra/hydra/hydra.yml`. See [`operator-guide.md#mcp-support`](../operator-guide.md#mcp-support).
 - The admin UI's MCP preset (pre-registered non-CIMD clients) lives in `src/admin/clients/` — `Preset::Mcp`.
 
 Edge cases worth knowing:
 
 - **No `aud` binding.** If the requested resource has no enabled `resource_registry` row (and isn't on an admin-created client's registered audience), consent drops it — the issued token has no `aud`. The MCP server must reject tokens with missing/mismatched `aud`, otherwise any Hydra-issued token works at it.
-- **The refresh leg.** fosite re-validates the granted audience against the *client record* on the refresh grant only, which is why `finalize_consent` heals granted audiences onto the record (`add_client_audiences`, `src/ory/hydra.rs:969`). Without it a client gets one working access token and then `invalid_request` on every refresh — the failure mode a naive E2E test misses.
+- **The refresh leg.** fosite re-validates the granted audience against the *client record* on the refresh grant only, which is why `finalize_consent` heals granted audiences onto the record (`add_client_audiences`, `src/ory/hydra.rs:909`). Without it a client gets one working access token and then `invalid_request` on every refresh — the failure mode a naive E2E test misses.
 - **JWT vs opaque.** Default is JWT with a 5m TTL (`strategies.access_token: jwt`, `ttl.access_token: 5m` in `hydra.yml`) — RSes validate locally against JWKS, revocation lag is bounded to 5 minutes. Operators can flip to `opaque` for true immediate revocation, but introspection then requires admin-API reach (`/admin/oauth2/introspect` on `:4445`, **private network only**). Forseti doesn't choose; the operator does.
 - **Scope spelling.** Hydra emits granted scopes as a `scp` JSON array, not RFC 9068's `scope` string; resource servers must accept either.
 
@@ -2101,9 +2131,9 @@ org-scoped admin's Verify or Unverify of a `cimd` row is refused, as is a
 Verify of any row with a source other than `org` from a named org's scope
 (`set_verification`, `src/admin/clients/handlers/verify.rs`). The review is keyed on the
 client_id, so a document change keeps it.
-A `cimd` row never satisfies `operator_written_audiences`; the client
+A `cimd` row never counts as operator policy in `read_client_audience`; the client
 record is not policy. The always-render guarantee is hard: the auto-grant
-guard (`src/oauth/consent.rs:169`) excludes `source = 'cimd'` outright, so
+guard (`consent_policy`, `src/oauth/consent.rs:823`) excludes `source = 'cimd'` outright, so
 even a row an operator verified through `/admin/clients/{id}/verify` never
 skips the screen. The admin list's "Self-registered" pill covers both
 `'dcr'` (historical) and `'cimd'` rows.
@@ -2145,7 +2175,7 @@ POST path:
      its own cookie when the logout completes), and an RP-initiated one
      only when the Kratos session recorded against the request's `sid` is
      already gone - the same rule `/oauth/login` applies to a stale
-     remembered sid (`stale_sid_is_abandoned`, `src/oauth/login.rs:745`).
+     remembered sid (`stale_sid_is_abandoned`, `src/oauth/login.rs:760`).
      No `sid` → refused.
 
    A refusal, a failed lookup, or an error in the check → 303 to `/error`.
@@ -2165,11 +2195,11 @@ POST path:
    (`stale_target`, `src/oauth/logout.rs:89`), otherwise 303 to `/`, since
    the browser is still signed in. On the Hydra build the URI and `state`
    come from the query string of Hydra's `request_url`
-   (`lift_logout_params`, `src/ory/hydra.rs:253`), so a logout started
+   (`lift_logout_params`, `src/ory/hydra.rs:256`), so a logout started
    with a POST form lands on `/`.
 3. Best-effort Kratos session teardown — if the cookie's present, fetch
    the Kratos logout URL via `kratos::fetch_logout_url`
-   (`src/ory/kratos.rs:944`) and hit it server-side. We don't follow Kratos's
+   (`src/ory/kratos.rs:1180`) and hit it server-side. We don't follow Kratos's
    post-logout redirect because Hydra's redirect is authoritative for
    this flow.
 4. `HydraBackend::accept_logout_request` → returns the RP-specified
@@ -2183,9 +2213,14 @@ POST path:
 
 The confirmation page says an app asked to sign the user out only when the
 logout request names a client; a bare `/oauth2/sessions/logout` with no
-`id_token_hint` or `client_id` gets neutral copy. A logout with no
+`id_token_hint` or `client_id` gets neutral copy, and so does one with a
+`client_id` but no `post_logout_redirect_uri` on the built-in OAuth build. A logout with no
 registered `post_logout_redirect_uri` ends on Forseti's `/signed-out` page
 (Hydra's `urls.post_logout_redirect`), not Hydra's unbranded fallback.
+`signed_out` (`src/auth/logout.rs:29`) sends a browser that still has a
+session, at any AAL, to `/`, since a request that found no login session to end
+lands there too. Hydra refuses a `post_logout_redirect_uri` without
+`id_token_hint` before Forseti sees the request.
 
 Edge cases:
 
@@ -2487,38 +2522,40 @@ the action handler verifies both before proceeding via `ConfirmForm`
 
 ### Clients
 
-`/admin/clients/*` — `src/admin/clients.rs`. Hydra OAuth2 client CRUD via
+`/admin/clients/*` — `src/admin/clients/`. Hydra OAuth2 client CRUD via
 the Hydra admin API.
 
 | Route | Method | Handler | File:line |
 | --- | --- | --- | --- |
-| `/admin/clients` | GET | `list` | `src/admin/clients.rs:152` |
-| `/admin/clients` | POST | `create` | `src/admin/clients.rs:338` |
-| `/admin/clients/new` | GET | `new` | `src/admin/clients.rs:238` |
-| `/admin/clients/{id}` | GET | `show` | `src/admin/clients.rs:416` |
-| `/admin/clients/{id}` | POST | `update` | `src/admin/clients.rs:481` |
-| `/admin/clients/{id}/rotate-secret` | GET | `rotate_confirm` | `src/admin/clients.rs:534` |
-| `/admin/clients/{id}/rotate-secret` | POST | `rotate` | `src/admin/clients.rs:561` |
-| `/admin/clients/{id}/delete` | GET | `delete_confirm` | `src/admin/clients.rs:613` |
-| `/admin/clients/{id}/delete` | POST | `delete` | `src/admin/clients.rs:640` |
+| `/admin/clients` | GET | `list` | `src/admin/clients/handlers/list.rs:74` |
+| `/admin/clients` | POST | `create` | `src/admin/clients/handlers/create.rs:353` |
+| `/admin/clients/new` | GET | `new` | `src/admin/clients/handlers/create.rs:300` |
+| `/admin/clients/{id}` | GET | `show` | `src/admin/clients/handlers/show.rs:177` |
+| `/admin/clients/{id}` | POST | `update` | `src/admin/clients/handlers/show.rs:425` |
+| `/admin/clients/{id}/rotate-secret` | GET | `rotate_confirm` | `src/admin/clients/handlers/secret.rs:22` |
+| `/admin/clients/{id}/rotate-secret` | POST | `rotate` | `src/admin/clients/handlers/secret.rs:42` |
+| `/admin/clients/{id}/delete` | GET | `delete_confirm` | `src/admin/clients/handlers/delete.rs:19` |
+| `/admin/clients/{id}/delete` | POST | `delete` | `src/admin/clients/handlers/delete.rs:39` |
 
 Templates: `clients_list.html`, `client_form.html`, `client_show.html`,
 `confirm.html`.
 
 Ory calls (all `HydraBackend` methods):
 
-- `list_clients_page(limit=50, page_token, filter_name)` — `src/ory/hydra.rs:783`
-- `get_client(id)` — `src/ory/hydra.rs:725`
-- `create_client(payload)` — `src/ory/hydra.rs:740`
-- `update_client(id, payload)` — `src/ory/hydra.rs:754`
-- `rotate_client_secret(id)` — `src/ory/hydra.rs:802`
-- `delete_client(id)` — `src/ory/hydra.rs:766`
+- `list_clients_page(limit=50, page_token, filter_name)` — `src/ory/hydra.rs:808`
+- `get_client(id)` — `src/ory/hydra.rs:841`
+- `create_client(payload)` — `src/ory/hydra.rs:856`
+- `update_client(id, payload)` — `src/ory/hydra.rs:879`
+- `rotate_client_secret(id)` — `src/ory/hydra.rs:927`
+- `delete_client(id)` — `src/ory/hydra.rs:891`
 
 Edit semantics: on update, an empty form field means "leave alone"
 (`parse_list` / `parse_string` in `ClientForm::to_oauth2_client`,
-`src/admin/clients.rs:281`). Without this, saving the show page after
+`src/admin/clients/form.rs:231`). Without this, saving the show page after
 editing only the name would wipe `grant_types`, `scope`, etc.
 `skip_consent` is a checkbox — absence always means "off".
+
+**Claim org** (`claim_org` on the form, `src/admin/clients/scope.rs`). The select (`claim_org_options`, `:193`) lists every org, Default first, plus "All organizations", and only for an operator on a `source = 'admin'` client (`may_set_claim_org`, `:181`). A new client starts with Default selected; an unconfirmed one gets an extra empty option, so an unrelated save keeps it unconfirmed. `claim_org_change` (`:235`) refuses a value posted by anyone else and an unknown org, and returns nothing for an unchanged value. On `update` the client is saved first, then `save_claim_org` (`:275`) stores and audits the value and `end_outdated_grants` (`:300`) ends the grants: by client on the built-in server, and on Hydra, which has no revoke by client, per subject for every identity plus the subjects in `app_authorizations` and `hydra_consent_grants`, 16 at a time, with one retry per failed subject. A failure renders "Client partly saved" and leaves `grants_outdated` set, which shows the warning on the client's page until another save ends all grants. No back-channel logout is sent. The list marks an unconfirmed client with `groups` or `org` in its scope (`claim_org_unconfirmed`, `src/admin/clients/projection.rs`).
 
 The `token_lifespans` textarea holds one `field=value` per line, each field
 one of `LIFESPAN_FIELDS` (`src/backend/oauth.rs`). It is rendered with the
@@ -2568,6 +2605,7 @@ sequenceDiagram
     A->>P: POST /admin/clients (form)
     P->>H: create_client(payload)
     H-->>P: {client_id, client_secret, registration_access_token}
+    P->>P: insert oauth_client_metadata, save claim_org (operator only)
     P->>P: flash::store_secret_reveal → token
     P-->>A: 302 → /admin/clients/{id}?reveal=<token>
     A->>P: GET /admin/clients/{id}?reveal=<token>
@@ -2578,8 +2616,8 @@ sequenceDiagram
 
 App templates: `GET /admin/clients/new?template=<slug>` pre-fills the form
 for a known app via `seed_form_from_template`
-(`src/admin/clients/handlers/create.rs:240`) — it layers app-specific
-overrides (concrete `YOUR_DOMAIN/…` redirect URIs, scope, auth method,
+(`src/admin/clients/handlers/create.rs:250`) — it layers app-specific
+overrides (concrete `YOUR_DOMAIN/…` redirect URIs, scope, audience, auth method,
 PKCE, logout/webhook URLs) on top of the base preset, then renders the same
 `client_form.html`. `client_type` still stamps the base preset slug into
 the Hydra client metadata; the chosen template slug is recorded separately
@@ -2594,9 +2632,9 @@ The picker's "Popular apps" group is built from `app_template_cards()`
 
 Connection-details card: `client_show.html` shows the issuer + OIDC
 endpoints the integrator needs for the other end, sourced from
-`AppState::openid_configuration()` (`src/state.rs:75`), which fetches Hydra's
+`AppState::openid_configuration()` (`src/state.rs:138`), which fetches Hydra's
 `/.well-known/openid-configuration` via `fetch_discovery`
-(`src/ory/hydra.rs:988`) and caches it with a TTL. On a cold fetch failure
+(`src/ory/hydra.rs:1119`) and caches it with a TTL. On a cold fetch failure
 the resolver returns an empty doc + `discovery_ok = false`; the card's
 per-row `is_empty()` guards then hide every endpoint, so a wrong issuer is
 never shown — the operator sees a "couldn't reach Hydra" note plus the
@@ -2935,7 +2973,7 @@ Filters (query string):
 
 Rows are sorted newest-first by `created_at`. Limit clamped to `[1, 200]`.
 
-**Org tag.** `build_row` sets `org_id` from `AuditEvent::org`, else from an `org` target, else from `metadata.org_id`. The admin client handlers pass `client_org`, the org on the client's `oauth_client_metadata` row, so an operator's edit without `?org=` is tagged too. The dead-letter page tags a requeue or discard with the org of the request's scope. `saml.*` and `admin.saml.*` rows are never tagged, because SAML rows can name people from outside the org.
+**Org tag.** `build_row` sets `org_id` from `AuditEvent::org`, else from an `org` target, else from `metadata.org_id`. The admin client handlers pass `client_org`, the org on the client's `oauth_client_metadata` row, so an operator's edit without `?org=` is tagged too. `oauth.client.claim_org_changed` is the exception and never tagged, because its values name orgs the client's owner may not see; the `oauth.client.grants_ended` row after it is. The dead-letter page tags a requeue or discard with the org of the request's scope. `saml.*` and `admin.saml.*` rows are never tagged, because SAML rows can name people from outside the org.
 
 **Org-scoped view.** `redact_for_scope` (`src/admin/audit.rs`) runs on the rows of both pages before they are rendered. It blanks `ip_hash`, `user_agent` and `request_id` on every row, and `actor_id` and `actor_email` unless the actor is a member of the org at that moment (`orgs::db::members_among`; a failed lookup counts as no members). With the actor go the metadata values equal to their id or email, such as the `email` of `org.invite.accepted`. `resolve_target_label` looks up an identity target for members only; any other keeps its raw id. Neither page links to `/admin/identities/*`, which an org owner can't open.
 
@@ -3095,7 +3133,7 @@ sequenceDiagram
 
 `?page=<n>` selects the page, clamped to the existing pages; the prev/next links carry only `page`. A failed count or page query renders an error banner instead of an empty list.
 
-Owners can update roles (`POST .../members/{id}/role`) and remove members (`POST .../members/{id}/remove`). Both answer `409` when the change would leave the org without an owner, `404` when the target isn't a member or the org is gone, and `500` on a database error; only a change that was written is audited. A removal also deletes the person's team rows, SAML link and pending invites in that org, a demotion their pending owner invites. Details in [organizations-internals.md § Removing members / changing roles](organizations-internals.md#removing-members--changing-roles).
+Owners can update roles (`POST .../members/{id}/role`) and remove members (`POST .../members/{id}/remove`). Both answer `409` when the change would leave the org without an owner, `404` when the target isn't a member or the org is gone, and `500` on a database error; only a change that was written is audited. A removal also deletes the person's team rows and SAML link in that org, the pending invites they sent and those to any of their verified addresses; when the addresses can't be read it answers `500` and changes nothing. A demotion deletes their pending owner invites. Details in [organizations-internals.md § Removing members / changing roles](organizations-internals.md#removing-members--changing-roles).
 
 The listing is **visibility-filtered**: a signed-in non-member (and non-admin) gets a `404`, and each row of the loaded page is passed through the `visible(...)` predicate so a non-owner only sees the members the org's `member_visibility` policy permits (a filtered page can hold fewer than 100 rows) (the Default org is `admins_only`, so a non-owner sees only themselves). Owners additionally set the policy (`POST .../members/visibility`) and members toggle their own directory opt-out (`POST .../members/{id}/hidden`). The same predicate also gates the public profile view `GET /users/{id}`. Full model in [organizations-internals.md § Member visibility](organizations-internals.md#member-visibility).
 
@@ -3114,7 +3152,7 @@ The AAL2 admin POSIX detail page (`/admin/posix/{id}`, `src/admin/posix.rs`) mir
 
 Token shape: a 24-byte hex random, mailed raw and stored as its SHA-256 in `organization_invites` with `{ org_id, email, role, expires_at, accepted_at }`. Default TTL 7 days.
 
-Order in `post_invite_for`: owner and license gates, the owner's own address verified (else a redirect to `/verification?return_to=<members page>`), email validation, refusal when `[email]` is off (`Transport::is_enabled`), the per-sender, the per-org and then the per-recipient quota, the insert, the send. The org and the sender are two keys of one limiter (`limits.invite_org`, `[orgs].invites_per_org_per_hour`), so the sender's count runs across orgs; adding a domain with the email method (`domains_add`) charges the sender's key too, before the pending row is written, and answers `429` over the limit. `insert_invite` writes under the org lock and returns `false` when the org is gone or the sender is no longer an owner of it, which answers `403`. A send error deletes the row (`orgs::db::delete_invite`). `org.invite.created` is audited only after the send succeeds. Every other refusal after the verification check is a flash on the members page (`state.flash_redirect`), shown once.
+Order in `post_invite_for`: owner and license gates, the owner's own address verified (else a redirect to `/verification?return_to=<members page>`), email validation, refusal when `[email]` is off (`Transport::is_enabled`), the per-sender, the per-org and then the per-recipient quota, the insert, the send. The org and the sender are two keys of one limiter (`limits.invite_org`, `[orgs].invites_per_org_per_hour`), so the sender's count runs across orgs; adding a domain with the email method (`domains_add`) charges the sender's key too, before the pending row is written, and answers `429` over the limit. `insert_invite` writes under the org lock and returns `false` when the org is gone or the sender is no longer an owner of it, which answers `403`. A send error deletes the row (`orgs::db::delete_invite`); after a successful send `orgs::db::delete_older_invites` deletes the org's older pending invites to the address. `org.invite.created` is audited only after the send succeeds. Every other refusal after the verification check is a flash on the members page (`state.flash_redirect`), shown once.
 
 `POST .../members/invite/revoke` (both route families) takes the stored hash the members page lists as `id`, deletes the pending row matching that hash and the org (`orgs::db::revoke_invite`), and audits `org.invite.revoked`. Owner and license gates match the invite POST. The hash is not an accept credential: `/invite/accept` hashes the token it is given.
 
@@ -3142,6 +3180,7 @@ sequenceDiagram
         Forseti->>DB: DELETE organization_invites
         Forseti-->>Owner: 303 members page, flash "Invite email could not be sent"
     end
+    Forseti->>DB: DELETE older pending invites to the address in this org
     Mail->>Recipient: email
     Recipient->>Forseti: GET /invite/accept?token=...
     alt no Kratos session
@@ -3154,6 +3193,7 @@ sequenceDiagram
         Forseti-->>Recipient: 200 accept.html with the confirm form
         Recipient->>Forseti: POST /invite/accept (token)
         Forseti->>DB: UPDATE organization_invites SET accepted_at=... WHERE accepted_at IS NULL
+        Forseti->>DB: DELETE the org's other pending invites to that address
         Forseti->>DB: INSERT organization_members, or raise an existing member to owner on an owner invite
     else session doesn't match
         Forseti-->>Recipient: 200 accept.html with the "Sign out and continue as Y" form
@@ -3257,20 +3297,32 @@ CIMD-registered clients (the `/oauth2/authorize` shim) are always attributed to 
 1. CSRF check.
 2. `state.license.feature(Feature::Orgs)` — Locked → render upsell.
 3. `state.license.status().license().limits.max_orgs.under(current)` — quota check; over-cap → render upsell.
-4. Slug auto-derive via `slugify(name)` with `-2`, `-3`, ... suffixes on collision.
-5. INSERT org + owner-role membership for the creator.
+4. Slug auto-derive via `slugify(name)` with `-2`, `-3`, ... suffixes when the slug is held, released by another org or reserved (`suggest_slug`, `src/orgs/db.rs:1623`). A submitted slug that is reserved, held or released answers `409`.
+5. INSERT org + owner-role membership for the creator, then the check against `org_slug_tombstones`, in one transaction (`create_org_with_owner`).
 
-### OIDC `org` / `orgs` claims
+### OIDC `org` / `orgs` / `groups` claims
 
-`build_id_token_claims` in `src/oauth/consent.rs:494` folds the user's memberships into the id_token when the granted scope contains `org` (active org as `{ id, slug, role, name }`) or `orgs` (the full membership list, capped at `crate::orgs::nav::ORGS_CLAIM_CAP` = 32).
+`org_claims` (`src/oauth/consent.rs:1530`) reads what the three claims are built from, and `build_id_token_claims` (`src/oauth/consent.rs:2034`) folds it into the id_token for the granted scopes: `org` as one `{ id, slug, role, name }`, `orgs` as the membership list (capped at `crate::orgs::nav::ORGS_CLAIM_CAP` = 32), `groups` as team slugs (capped at 200).
 
-`finalize_consent` resolves the active org as the first membership (the consent runs out-of-band from the browser request, so the active-org cookie isn't available — first-membership is the pragmatic fallback).
+`claim_org_scope` (`src/oauth/consent.rs:1499`) picks the orgs by client: the org in `oauth_client_metadata.claim_org` for an operator's client (`NULL` acts as Default), all of the user's orgs for `claim_org = '*'`, and the client's own org for every other `source`. The active-org cookie and `organization_id` count only for the last two (`active_claim_org`, `:1608`: pin, then cookie, then first membership). The table is in [organizations-internals.md § OIDC claim construction](organizations-internals.md#oidc-claim-construction).
+
+```mermaid
+flowchart TD
+    A["finalize_consent: org, orgs or groups granted"] --> B{claim_org_scope}
+    B -->|"lookup fails"| X["reject: temporarily_unavailable"]
+    B -->|"admin client, one org or NULL"| C["Bound: org and groups from that org, needs a membership"]
+    B -->|"admin client, claim_org = '*'"| D["AllOrgs: org from pin, cookie or first membership, groups as org-slug/team-slug"]
+    B -->|"any other source"| E["OwnOrg: memberships cut to the client's org first"]
+    C --> F["orgs: every membership"]
+    D --> F
+    E --> G["orgs: that one membership"]
+```
 
 ### `organization_id=<id>` auth-request parameter
 
 Downstream apps that want to pin a specific org on a re-authentication include `organization_id=<id>` on `/oauth2/auth`. Hydra surfaces the full original URL verbatim on `oauth2_login_request.request_url`; `crate::oauth::login::parse_organization_id_param` (`src/oauth/login.rs`) extracts it.
 
-When the user is a member of the named org, Forseti writes the active-org cookie before accepting the login challenge. When they're not a member, the param is silently ignored (per spec — no error UX).
+When the user is a member of the named org, Forseti writes the active-org cookie before accepting the login challenge. When they're not a member, the param is silently ignored (per spec — no error UX), except that a joinable public org shows the join page first (see [organizations-internals.md § Join interstitial for the OAuth pin](organizations-internals.md#join-interstitial-for-the-oauth-pin)). It doesn't change the claims of a client bound to one org.
 
 ## POSIX resolver API (Linux integration)
 
@@ -3835,7 +3887,9 @@ The `POST` entry points run under `web::detached_writes` (`src/web.rs`), the out
 
 The internal listener has no such layer, because it would read a body before the caller's credential is checked. Its handlers call `web::run_detached` themselves: `kratos_webhook::receive` for the audit insert and the revokes after a password change, once the token and the payload are checked, and `device_init` and `device_poll` (`src/posix/device.rs`) for everything after the host credential and the body. `/posix/v1/offline_audit` writes its batch in one insert and stops with its caller.
 
-Order: the sole-owner guard (`orgs::db::orgs_where_sole_owner_with_other_members`); the reads (consented clients with an `account_deletion_url`, the identity's verified addresses); for `Prune` a verified address refuses here (`DeleteError::Verified`, skipped by the prune and not counted as failed); the outbox rows as PENDING; end the subject's OP sessions (`end_op_sessions_before_deletion`, grants kept, so a retry still finds the apps to notify; a failure aborts the rows and stops here unless `force`); `admin_delete_identity` (the point of no return); confirm the outbox; revoke the subject's login sessions a second time and then its consents, which covers a sign-in or grant made since the first revoke; then best-effort removal of the rows the Kratos cascade never reaches (`orgs::db::remove_member_everywhere`, `posix::db::delete_account_rows`, `profiles::delete_for_identity`, `settings::oidc_links_db::delete_for_identity`, `oauth::op_sessions::forget_subject`, `orgs::db::delete_invites_for_emails`) and `identity::pseudonymise::null_references`, which deletes the pending invites the identity sent and sets `created_by`/`added_by`/`invited_by`/`accepted_by`/`verified_by` columns pointing at the identity (by id, and by verified email where the column holds an email) to NULL; one audit row at critical severity. A step failing after the Kratos delete is reported in `DeletionReport.orphans` and the audit metadata, not returned as an error. Errors before the Kratos delete (`DeleteError::Verified`, `SoleOwner`, `Guard`, `Collect`, `Outbox`, `OpSessions`) leave the identity intact.
+Order: the sole-owner guard (`orgs::db::orgs_where_sole_owner_with_other_members`); the reads (`notified_clients`: the clients with an `account_deletion_url` out of the live consents and `app_authorizations`; the identity with its verified addresses); for `Prune` a verified address refuses here (`DeleteError::Verified`, skipped by the prune and not counted as failed); the outbox rows as PENDING; end the subject's OP sessions (`end_op_sessions_before_deletion`, grants kept, so a retry still finds the apps to notify; a failure aborts the rows and stops here unless `force`); `admin_delete_identity` (the point of no return); confirm the outbox; revoke the subject's login sessions a second time and then its consents, which covers a sign-in or grant made since the first revoke; then best-effort removal of the rows the Kratos cascade never reaches (`orgs::db::remove_member_everywhere`, `posix::db::delete_account_rows`, `profiles::delete_for_identity`, `settings::oidc_links_db::delete_for_identity`, `oauth::op_sessions::forget_subject`, `oauth::app_authorizations::forget_subject`, `orgs::db::delete_invites_for_emails`) and `identity::pseudonymise::null_references`, which deletes the pending invites the identity sent and sets `created_by`/`added_by`/`invited_by`/`accepted_by`/`verified_by` columns pointing at the identity (by id, and by verified email where the column holds an email) to NULL; one audit row at critical severity. A step failing after the Kratos delete is reported in `DeletionReport.orphans` and the audit metadata, not returned as an error. Errors before the Kratos delete (`DeleteError::Verified`, `SoleOwner`, `Guard`, `Collect`, `Outbox`, `OpSessions`) leave the identity intact.
+
+`profiles::delete_for_identity` deletes the profile row and, with `Handles::Keep`, moves the live handle and the earlier ones in `member_username_history` to an empty `identity_id`: `set_username` refuses them for everyone, and nothing links them to the deleted identity. `Handles::Free` deletes the history instead. It applies only to `Reclaim` and `Prune`, and only when `never_verified` holds: every address is unverified and none is more than 5 seconds younger than the identity, because Kratos replaces a changed address with a new unverified row, so a younger one may stand for an address that was verified. A missing timestamp or address counts as possibly verified.
 
 When `admin_delete_identity` fails, `admin_get_identity_optional` is asked once. No identity counts as deleted and the sequence carries on, so deleting an id that doesn't exist removes what still names that id, on every entry point; its addresses are unknown then, so invites to them and references matched by email stay. Only Kratos's own 404 (a JSON body with `error.code` 404, `find_identity` in `src/ory/kratos.rs`) counts as no identity. An identity that is still there aborts the outbox rows and returns `DeleteError::Kratos`. When the lookup fails too, `DeleteError::Kratos` is returned and the rows stay PENDING for `reconcile_pending`; a failed critical audit row and a log line naming `forseti delete-identity <id> --yes` record it, and the grants and local rows stay until the deletion is run again.
 

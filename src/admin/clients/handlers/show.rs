@@ -28,7 +28,9 @@ use crate::admin::clients::projection::{
     ClientRow, project_row, read_client_type, read_require_pkce,
 };
 use crate::admin::clients::scope::{
-    RequireClientInScope, client_org, constrain_org_scoped_client, drop_operator_mark,
+    ClaimOrgOption, RequireClientInScope, claim_org_change, claim_org_options, client_org,
+    constrain_org_scoped_client, drop_operator_mark, end_outdated_grants, may_set_claim_org,
+    save_claim_org,
 };
 
 /// Provider-wide OIDC endpoints shown on the "Connection details" card.
@@ -105,6 +107,9 @@ struct ClientShowTemplate {
     /// with its own RSA key (see `src/webhook.rs`); no per-client
     /// secret to mint.
     account_deletion_url: String,
+    /// Empty when the actor may not set the client's claim org.
+    claim_org_options: Vec<ClaimOrgOption>,
+    grants_outdated: bool,
     /// Scopes registered on this client that have no entry in
     /// `config.oauth.scope_descriptions`. Shown as a warning banner so
     /// the operator knows the consent screen will fall back to the raw
@@ -151,6 +156,13 @@ impl ClientShowTemplate {
     fn auth_method_unlisted(&self) -> bool {
         !lists_auth_method(&self.token_endpoint_auth_method)
     }
+
+    fn claim_org(&self) -> Option<&str> {
+        self.claim_org_options
+            .iter()
+            .find(|o| o.selected)
+            .map(|o| o.label.as_str())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -195,6 +207,21 @@ pub async fn show(
         }
     };
 
+    let grants_outdated = meta
+        .as_ref()
+        .is_some_and(|m| m.grants_outdated.is_some() && may_set_claim_org(&scope, Some(&m.source)));
+    let claim_org_options = match &meta {
+        Some(m) if may_set_claim_org(&scope, Some(&m.source)) => {
+            claim_org_options(
+                &state,
+                &ctx.locale,
+                m.claim_org.as_deref().unwrap_or_default(),
+            )
+            .await
+        }
+        _ => Vec::new(),
+    };
+
     let reveal = match query.reveal.as_deref().filter(|s| !s.is_empty()) {
         Some(token) => {
             flash::take_secret_reveal(&state.db, state.cfg.flash.reveal_ttl_seconds, token).await
@@ -224,6 +251,8 @@ pub async fn show(
         disc,
         discovery_ok,
         has_logo,
+        claim_org_options,
+        grants_outdated,
     );
     let resp = render(&tpl);
     attach_set_cookie(resp, clear_flash)
@@ -244,6 +273,8 @@ fn build_show_view(
     discovery: crate::backend::oauth::OidcDiscovery,
     discovery_ok: bool,
     has_logo: bool,
+    claim_org_options: Vec<ClaimOrgOption>,
+    grants_outdated: bool,
 ) -> ClientShowTemplate {
     // Lift provenance off the metadata row before `project_row` discards it;
     // the show page is the only consumer.
@@ -376,6 +407,8 @@ fn build_show_view(
         token_lifespans: lifespans_text(&client),
         require_pkce,
         account_deletion_url,
+        claim_org_options,
+        grants_outdated,
         missing_scope_descriptions,
         secret_revealed,
         registration_access_token,
@@ -405,6 +438,29 @@ pub async fn update(
             &format!("The webhook URL was not accepted: {e}"),
         );
     }
+
+    let meta = match oauth_client_metadata::get(&state.db, &id).await {
+        Ok(meta) => meta,
+        Err(e) => {
+            tracing::error!(error = ?e, id, "admin: oauth_client_metadata lookup for update failed");
+            return render_scoped_error(
+                &state,
+                &scope,
+                "Client unavailable",
+                "We couldn't load that client's settings. Please try again in a moment.",
+            );
+        }
+    };
+    let may_set = may_set_claim_org(&scope, meta.as_ref().map(|m| m.source.as_str()));
+    // With grants left to end, the stored value counts as a change and is saved again.
+    let stored = meta
+        .as_ref()
+        .filter(|m| m.grants_outdated.is_none())
+        .and_then(|m| m.claim_org.as_deref());
+    let claim_org = match claim_org_change(&state, may_set, &form.claim_org, stored).await {
+        Ok(claim_org) => claim_org,
+        Err(msg) => return render_scoped_error(&state, &scope, "Client not saved", &msg),
+    };
 
     // Round-trip the current client so we don't blow away unrelated fields.
     let existing = match state.oauth.get_client(&id).await {
@@ -494,6 +550,30 @@ pub async fn update(
                     .metadata(audit_metadata!("client_type" => client_type)),
             )
             .await;
+            if let Some(claim_org) = &claim_org {
+                if let Err(e) = save_claim_org(&state, &ctx, &actx, &id, claim_org, true).await {
+                    tracing::error!(error = ?e, id, "admin: saving the client's claim org failed");
+                    return render_scoped_error(
+                        &state,
+                        &scope,
+                        "Client partly saved",
+                        "The organization for the groups and org claims wasn't saved. The other \
+                         changes were. Please try again in a moment.",
+                    );
+                }
+                // After the store, or a consent in between leaves a grant with the old claims.
+                if let Err(e) = end_outdated_grants(&state, &ctx, &actx, &id).await {
+                    tracing::error!(error = ?e, id, "admin: ending the client's grants failed");
+                    return render_scoped_error(
+                        &state,
+                        &scope,
+                        "Client partly saved",
+                        "The client was saved, but not all of its users were signed out. They may \
+                         keep groups and org claims from the previous organization. Save the \
+                         client again to finish.",
+                    );
+                }
+            }
             Redirect::to(&with_org(
                 &format!("/admin/clients/{}", crate::web::urlencode(&id)),
                 &scope,

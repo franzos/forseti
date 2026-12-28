@@ -33,6 +33,9 @@ pub(super) struct ClientRow {
     pub verified_by: String,
     /// RFC 3339 timestamp of the verification. Empty when unset.
     pub verified_at: String,
+    /// True when an operator client requests `groups` or `org` and no operator has confirmed the
+    /// org they come from.
+    pub claim_org_unconfirmed: bool,
     /// App-template logo filename (cosmetic), resolved from the stamped
     /// `template_slug`. None → no logo tile on the row.
     pub logo: Option<&'static str>,
@@ -86,6 +89,13 @@ pub(super) fn project_row(
         ),
         None => (false, false, String::new(), String::new()),
     };
+    let claim_org_unconfirmed = meta
+        .is_some_and(|m| m.source == oauth_client_metadata::source::ADMIN && m.claim_org.is_none())
+        && c.scope
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .any(|s| s == "groups" || s == "org");
     let (logo, logo_dark) = meta
         .and_then(|m| m.template_slug.as_deref())
         .and_then(crate::admin::clients::app_templates::AppTemplate::from_slug)
@@ -104,6 +114,7 @@ pub(super) fn project_row(
         verified,
         verified_by,
         verified_at,
+        claim_org_unconfirmed,
         logo,
         logo_dark,
     }
@@ -118,12 +129,9 @@ mod tests {
         assert!(!super::project_row(&locale, &client, None).verified);
     }
 
-    #[test]
-    fn verified_reflects_operator_review_of_admin_and_cimd_rows_only() {
-        use crate::oauth_client_metadata::{Row, source, verification};
-        let locale: crate::locale::LanguageIdentifier = "en".parse().unwrap();
-        let client = super::OAuthClient::default();
-        let row = |src: &str| Row {
+    fn row(src: &str) -> crate::oauth_client_metadata::Row {
+        use crate::oauth_client_metadata::{Row, verification};
+        Row {
             client_id: "c".to_string(),
             verification: verification::VERIFIED.to_string(),
             verified_by: None,
@@ -139,7 +147,51 @@ mod tests {
             org_id: crate::orgs::DEFAULT_ORG_ID.to_string(),
             template_slug: None,
             cimd_doc_hash: None,
-        };
+            claim_org: None,
+            grants_outdated: None,
+        }
+    }
+
+    #[test]
+    fn the_template_slug_picks_the_logo_and_an_unknown_one_shows_none() {
+        let locale: crate::locale::LanguageIdentifier = "en".parse().unwrap();
+        let client = super::OAuthClient::default();
+        for (slug, want) in [("sortello", Some("sortello.svg")), ("kenning", None)] {
+            let mut meta = row(crate::oauth_client_metadata::source::ADMIN);
+            meta.template_slug = Some(slug.to_string());
+            let got = super::project_row(&locale, &client, Some(&meta)).logo;
+            assert_eq!(got, want, "{slug}");
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_claim_org_shows_where_groups_or_org_is_in_scope() {
+        use crate::oauth_client_metadata::source;
+        let locale: crate::locale::LanguageIdentifier = "en".parse().unwrap();
+        for (src, scope, claim_org, want) in [
+            (source::ADMIN, "openid groups", None, true),
+            (source::ADMIN, "org openid", None, true),
+            (source::ADMIN, "openid orgs", None, false),
+            (source::ADMIN, "openid groups", Some("default"), false),
+            (source::ADMIN, "openid groups", Some("*"), false),
+            (source::ORG, "openid org", None, false),
+        ] {
+            let client = super::OAuthClient {
+                scope: Some(scope.to_string()),
+                ..Default::default()
+            };
+            let mut meta = row(src);
+            meta.claim_org = claim_org.map(str::to_string);
+            let got = super::project_row(&locale, &client, Some(&meta)).claim_org_unconfirmed;
+            assert_eq!(got, want, "{src} {scope} {claim_org:?}");
+        }
+    }
+
+    #[test]
+    fn verified_reflects_operator_review_of_admin_and_cimd_rows_only() {
+        use crate::oauth_client_metadata::source;
+        let locale: crate::locale::LanguageIdentifier = "en".parse().unwrap();
+        let client = super::OAuthClient::default();
         for (src, want) in [
             (source::ADMIN, true),
             (source::CIMD, true),

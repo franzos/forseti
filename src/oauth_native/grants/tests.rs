@@ -109,7 +109,7 @@ async fn a_one_off_grant_is_notified_on_deletion_and_revocable_per_client() {
     o.create_client(notified).await.unwrap();
     finish(&o, "notified", "alice", false).await;
 
-    let targets = crate::identity::delete::notified_clients(&o, "alice")
+    let targets = crate::identity::delete::notified_clients(&o.db, &o, "alice")
         .await
         .unwrap();
     let ids: Vec<&str> = targets.iter().map(|t| t.client_id.as_str()).collect();

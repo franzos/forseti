@@ -24,8 +24,12 @@ struct SignedOutTemplate {
 
 /// `GET /signed-out`: the landing Hydra's `urls.post_logout_redirect` points
 /// at, so an RP-initiated logout without a `post_logout_redirect_uri` ends on
-/// a page that says so instead of the sign-in form.
-pub(crate) async fn signed_out(Chrome(chrome): Chrome) -> Response {
+/// a page that says so instead of the sign-in form. A browser with a live session, at any AAL,
+/// goes to the portal: a logout request that finds no OP session lands here and ends nothing.
+pub(crate) async fn signed_out(session: OptionalSession, Chrome(chrome): Chrome) -> Response {
+    if !matches!(session, OptionalSession::None) {
+        return Redirect::to("/").into_response();
+    }
     render(&SignedOutTemplate { chrome })
 }
 
@@ -103,5 +107,49 @@ pub(crate) async fn logout(
             )
             .into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use tower::ServiceExt as _;
+
+    use super::*;
+    use crate::backend::identity::WhoamiOutcome;
+    use crate::config::AppConfig;
+    use crate::orgs::middleware::CachedWhoami;
+
+    async fn signed_out_as(whoami: WhoamiOutcome) -> Response {
+        let cfg = AppConfig::test_fixture();
+        let db = crate::db::test_pool().await;
+        let secrets = crate::secrets::Secrets::single(&[0x42; 32]);
+        let identity = crate::backend::build_identity(&cfg, &db, &secrets);
+        let app = axum::Router::new()
+            .route("/signed-out", axum::routing::get(signed_out))
+            .with_state(AppState::for_test(cfg, db, identity, &[0x42; 32]));
+        let mut req = Request::get("/signed-out").body(Body::empty()).unwrap();
+        req.extensions_mut()
+            .insert(CachedWhoami(std::sync::Arc::new(whoami)));
+        app.oneshot(req).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_signed_out_page_sends_a_live_session_to_the_portal() {
+        for whoami in [
+            WhoamiOutcome::Ok(Box::default()),
+            WhoamiOutcome::InsufficientAal,
+        ] {
+            let resp = signed_out_as(whoami.clone()).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{whoami:?}");
+            assert_eq!(resp.headers()[header::LOCATION], "/", "{whoami:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_signed_out_page_renders_without_a_session() {
+        let resp = signed_out_as(WhoamiOutcome::None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

@@ -13,7 +13,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use futures_util::StreamExt;
-use reqwest::header::{CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue};
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::IdentityImpl;
@@ -256,6 +256,8 @@ pub fn spawn_worker(
 /// Whole-request budget for one delivery attempt.
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
+const REFUSAL_BODY_LIMIT: usize = 4 * 1024;
+
 const DRAIN_BATCH: usize = 32;
 
 /// What one drain pass saw.
@@ -398,26 +400,51 @@ async fn deliver_set(http: &reqwest::Client, row: &OutboxRow) -> DeliveryOutcome
             );
             DeliveryOutcome::Failure(format!("rejected target URL: {reason}"))
         }
-        Ok(()) => {
-            // The payload column already holds the compact JWS minted at
-            // enqueue time. `iat` inside the SET is bound to *that* moment, not
-            // delivery time — RFC 8417 doesn't require recomputation on retry,
-            // and re-signing per retry would invalidate any receiver-side
-            // dedupe that hashed the body.
-            let req = http
-                .post(&row.url)
-                .timeout(DELIVERY_TIMEOUT)
-                .header("Content-Type", "application/secevent+jwt")
-                .header("X-Forseti-Event", &row.event_id)
-                .body(row.payload.clone());
-
-            match req.send().await {
-                Ok(resp) if resp.status().is_success() => DeliveryOutcome::Success,
-                Ok(resp) => DeliveryOutcome::Failure(format!("HTTP {}", resp.status())),
-                Err(e) => DeliveryOutcome::Failure(format!("transport: {e}")),
-            }
-        }
+        Ok(()) => post_set(http, row, DELIVERY_TIMEOUT).await,
     }
+}
+
+/// `timeout` covers the whole attempt, the body of a refusal included.
+async fn post_set(http: &reqwest::Client, row: &OutboxRow, timeout: Duration) -> DeliveryOutcome {
+    // The payload column already holds the compact JWS minted at
+    // enqueue time. `iat` inside the SET is bound to *that* moment, not
+    // delivery time — RFC 8417 doesn't require recomputation on retry,
+    // and re-signing per retry would invalidate any receiver-side
+    // dedupe that hashed the body.
+    let req = http
+        .post(&row.url)
+        .timeout(timeout)
+        .header(CONTENT_TYPE, "application/secevent+jwt")
+        .header(ACCEPT, "application/json")
+        .header("X-Forseti-Event", &row.event_id)
+        .body(row.payload.clone());
+
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => DeliveryOutcome::Success,
+        Ok(resp) => {
+            let status = resp.status();
+            DeliveryOutcome::Failure(match refusal_code(resp).await {
+                Some(code) => format!("HTTP {status}: {code}"),
+                None => format!("HTTP {status}"),
+            })
+        }
+        Err(e) => DeliveryOutcome::Failure(format!("transport: {e}")),
+    }
+}
+
+/// The `err` code of an RFC 8935 section 2.3 error body. The receiver's text is untrusted and
+/// ends up on `/admin/webhooks`, so only 1 to 64 characters of `[a-z_]` count as a code.
+async fn refusal_code(resp: reqwest::Response) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Refusal {
+        err: String,
+    }
+    let body = crate::outbound::read_capped(resp, REFUSAL_BODY_LIMIT)
+        .await
+        .ok()?;
+    let Refusal { err } = serde_json::from_slice(&body).ok()?;
+    ((1..=64).contains(&err.len()) && err.bytes().all(|b| b == b'_' || b.is_ascii_lowercase()))
+        .then_some(err)
 }
 
 /// An operator hook row, sent to its configured target as stored: the hook URLs are operator
@@ -726,6 +753,126 @@ mod tests {
         let delivered = find_by_id(&db, &set.id).await.unwrap().unwrap();
         assert!(delivered.delivered_at.is_some());
         assert_eq!(delivered.payload, set.payload);
+    }
+
+    /// A fresh confirmed SET row for `url`.
+    async fn set_row(db: &DbPool, url: &str) -> OutboxRow {
+        let issuers = super::super::SetIssuers {
+            set: "https://forseti.example.com",
+            subject: "https://forseti.example.com/hydra",
+        };
+        let target = super::super::WebhookTarget {
+            client_id: "rp".into(),
+            url: url.into(),
+        };
+        let event = uuid::Uuid::new_v4();
+        let key = super::super::SigningKey::ephemeral();
+        let ids =
+            super::super::enqueue_pending(db, &key, issuers, event, "u-1", Utc::now(), &[target])
+                .await
+                .unwrap();
+        super::super::confirm_event(db, event).await.unwrap();
+        find_by_id(db, &ids[0]).await.unwrap().unwrap()
+    }
+
+    /// [`post_set`] with the unguarded client, since the guarded one refuses a loopback target.
+    async fn post_and_record(db: &DbPool, row: &OutboxRow, timeout: Duration) -> OutboxRow {
+        let outcome = post_set(crate::outbound::client(true), row, timeout).await;
+        let cfg = crate::config::WebhookConfig::default();
+        record_outcome(db, row, outcome, &cfg).await.unwrap();
+        find_by_id(db, &row.id).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_refused_set_is_retried_with_the_receivers_code_as_last_error() {
+        let refusal = r#"{"err":"invalid_key","description":"no key fits"}"#;
+        let receiver = Receiver::start(vec![Reply::status(400).body(refusal)]).await;
+        let db = crate::db::test_pool().await;
+        let row = set_row(&db, &receiver.url("/purged")).await;
+        let row = post_and_record(&db, &row, DELIVERY_TIMEOUT).await;
+        assert_eq!(
+            (row.state.as_str(), row.attempts, row.last_error.as_deref()),
+            (
+                state::CONFIRMED,
+                1,
+                Some("HTTP 400 Bad Request: invalid_key")
+            )
+        );
+
+        let received = receiver.received();
+        let [r] = &received[..] else {
+            panic!("one request: {received:?}");
+        };
+        let header = |name: &str| r.headers.get(name).and_then(|v| v.to_str().ok());
+        assert_eq!(header("accept"), Some("application/json"));
+        assert_eq!(header("content-type"), Some("application/secevent+jwt"));
+        assert_eq!(header("x-forseti-event"), Some(row.event_id.as_str()));
+        assert_eq!(r.body, row.payload);
+
+        let row = post_and_record(&db, &row, DELIVERY_TIMEOUT).await;
+        assert!(row.delivered_at.is_some());
+        assert_eq!(row.last_error, None);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_without_a_usable_code_keeps_the_plain_status() {
+        let err = |code: &str| serde_json::json!({ "err": code }).to_string();
+        let longest = "a".repeat(64);
+        let oversized = serde_json::json!({
+            "err": "invalid_key",
+            "description": "x".repeat(REFUSAL_BODY_LIMIT),
+        });
+        let db = crate::db::test_pool().await;
+        for (body, code) in [
+            (err(&longest), Some(longest.as_str())),
+            (err(&"a".repeat(65)), None),
+            (err(""), None),
+            (err("Invalid_Key"), None),
+            (err("invalid-key"), None),
+            (err("<b>invalid_key</b>"), None),
+            (err("invalid_key\n"), None),
+            (r#"{"err":400}"#.to_string(), None),
+            (r#"{"error":"invalid_key"}"#.to_string(), None),
+            ("<html>nope</html>".to_string(), None),
+            (String::new(), None),
+            (oversized.to_string(), None),
+        ] {
+            let receiver = Receiver::start(vec![Reply::status(400).body(&body)]).await;
+            let row = set_row(&db, &receiver.url("/purged")).await;
+            let row = post_and_record(&db, &row, DELIVERY_TIMEOUT).await;
+            let expected = match code {
+                Some(code) => format!("HTTP 400 Bad Request: {code}"),
+                None => "HTTP 400 Bad Request".to_string(),
+            };
+            assert_eq!(row.last_error, Some(expected), "{body}");
+            assert_eq!((row.state.as_str(), row.attempts), (state::CONFIRMED, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_whose_body_stalls_ends_with_the_timeout() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/purged", listener.local_addr().unwrap());
+        let stalled = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let _ = conn.read(&mut [0; 4096]).await.unwrap();
+            conn.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 99\r\n\r\n{\"err\":")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let db = crate::db::test_pool().await;
+        let row = set_row(&db, &url).await;
+        let row = tokio::time::timeout(
+            Duration::from_secs(8),
+            post_and_record(&db, &row, Duration::from_secs(1)),
+        )
+        .await
+        .expect("the attempt ends with its timeout");
+        stalled.abort();
+        assert_eq!(row.last_error.as_deref(), Some("HTTP 400 Bad Request"));
+        assert_eq!((row.state.as_str(), row.attempts), (state::CONFIRMED, 1));
     }
 
     #[tokio::test]

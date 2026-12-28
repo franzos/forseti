@@ -117,7 +117,7 @@ mod tests {
             Some(Role::Member)
         );
 
-        db::remove_member(&state.db, DEFAULT_ORG_ID, "ident-1")
+        db::remove_member(&state.db, DEFAULT_ORG_ID, "ident-1", &[])
             .await
             .unwrap();
         super::floor_once(&state, &session).await;

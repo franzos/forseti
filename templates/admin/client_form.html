@@ -126,6 +126,8 @@
       <span class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-field-scope-hint") }}</span>
     </label>
 
+    {% include "admin/_claim_org_select.html" %}
+
     <label class="flex flex-col gap-1">
       <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-redirect-uris") }}</span>
       <textarea name="redirect_uris"

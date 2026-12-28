@@ -61,7 +61,7 @@ kratos.accounts.example.com    (server-to-server from Forseti; browser hits weba
   /...
 ```
 
-No path rewrites. Each upstream serves at its own root. Wildcard TLS cert (`*.accounts.example.com`) covers all three names.
+No path rewrites. Each upstream serves at its own root. Wildcard TLS cert (`*.accounts.example.com`) covers all three names. Stackpit and Sortello can't receive [account deletion notices](./operator-guide.md#account-deletion-notices) in this shape or the next one, because they look for Forseti at the issuer's origin.
 
 ### Example (3) — single host, distinct ports
 

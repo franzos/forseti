@@ -9,7 +9,7 @@ consent-scope-offline_access = Оставаться в системе, когд�
 consent-scope-address = Ваш почтовый адрес
 consent-scope-phone = Ваш номер телефона
 consent-scope-groups = Ваше членство в командах (используется для назначения ролей в подключённом приложении)
-consent-scope-org = Ваша активная организация и роль
+consent-scope-org = Ваша организация и роль
 consent-scope-orgs = Ваши организации и ваши роли
 
 consent-card-title = Авторизовать { $app }

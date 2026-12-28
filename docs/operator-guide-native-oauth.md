@@ -246,10 +246,10 @@ Device authorization (`POST /oauth2/device/auth`, RFC 8628) and the device code 
 `GET` or `POST /oauth2/sessions/logout` (RP-Initiated Logout 1.0) takes `id_token_hint`, `client_id`, `post_logout_redirect_uri` and `state`, and ignores `logout_hint` and `ui_locales`.
 
 - With an `id_token_hint`, the hint names the session and the client. It must be an ID token this server signed (its `exp` isn't checked), with one audience and a `sid` and `sub`. A `client_id`, if sent, must be that audience. The session the hint names ends, and so does the browser's current session when it is another session of the same user; a browser session of another user is left alone.
-- Without a hint, the `forseti_op` cookie names the session, and a `post_logout_redirect_uri` is refused.
+- Without a hint, the `forseti_op` cookie names the session. A `post_logout_redirect_uri` then needs a `client_id`, and is checked against that client; without the URI, `client_id` is ignored. A browser signed in to Forseti as another user than the session's can't confirm the request and goes to the error page.
 - A `post_logout_redirect_uri` must be an `http` or `https` URI registered on the client, byte for byte. `state` may be up to 2048 bytes and is appended to it.
-- A request with neither a hint nor a cookie naming a live session has nothing to end and redirects to `/signed-out`.
-- Everything else goes to Forseti's error page, which names the reason, and never to the client: a request over 16 KiB, a longer `state`, a repeated parameter, an invalid hint, a mismatched `client_id`, and an unregistered or non-web redirect URI, or one sent without a hint.
+- A request with neither a hint nor a cookie naming a live session has nothing to end and redirects to `/signed-out`, never to the client. `/signed-out` sends a browser that is still signed in to Forseti on to `/`.
+- Everything else goes to Forseti's error page, which names the reason, and never to the client: a request over 16 KiB, a longer `state`, a repeated parameter, an invalid hint, a mismatched `client_id`, and an unregistered or non-web redirect URI, or one sent with neither a hint nor a `client_id`.
 
 A valid request lands on the confirmation page (`/oauth/logout`), which the user has 30 minutes to confirm. Confirming ends those login sessions, signs the browser out of Forseti and ends every other login session the user started from that browser, then redirects to the `post_logout_redirect_uri` with `state` if the client still registers it, or to `/signed-out`. Grants stay, so refresh tokens keep working. Submitting the same confirmation again lands on `/signed-out`.
 

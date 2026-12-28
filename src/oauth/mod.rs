@@ -12,6 +12,7 @@ use crate::config::{OAuthConfig, ProxyConfig};
 use crate::rate_limit;
 use crate::state::AppState;
 
+pub(crate) mod app_authorizations;
 pub(crate) mod cimd;
 pub(crate) mod cimd_fetch;
 #[cfg(feature = "oauth-ory")]
@@ -49,7 +50,7 @@ pub(crate) fn default_scope_description(scope: &str) -> Option<&'static str> {
         "address" => "Your postal address",
         "phone" => "Your phone number",
         "groups" => "Your team memberships (used to assign roles in the connected app)",
-        "org" => "Your active organization and role",
+        "org" => "Your organization and role",
         "orgs" => "Your organizations and your roles",
         _ => return None,
     })

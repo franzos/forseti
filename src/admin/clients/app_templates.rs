@@ -36,6 +36,8 @@ pub(super) struct AppTemplate {
     pub(super) require_pkce: bool,
     /// Force the audience textarea visible (Hydra `audience` allow-list quirk).
     pub(super) audience_visible: bool,
+    /// Pre-filled audience allow-list; needs `audience_visible`.
+    pub(super) audience: &'static [&'static str],
     /// After creation, add the client's own client_id to its audience
     /// allow-list (rusty-common `audience=client_id` pattern). The id is
     /// Hydra-generated, so this happens via a follow-up update.
@@ -94,21 +96,20 @@ impl AppTemplate {
             client_name: "Stackpit",
             grant_types: &["authorization_code", "refresh_token"],
             redirect_uris: &["https://YOUR_DOMAIN/web/auth/callback"],
-            post_logout_redirect_uris: &[],
+            post_logout_redirect_uris: &["https://YOUR_DOMAIN/web/login"],
             backchannel_logout_uri: Some("https://YOUR_DOMAIN/web/auth/backchannel-logout"),
             scope: "openid email profile orgs offline_access",
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: true,
             audience_visible: true,
+            audience: &["stackpit-web"],
             self_audience: false,
-            account_deletion_url: None,
+            account_deletion_url: Some("https://YOUR_DOMAIN/web/auth/account-deletion"),
             note: Some(
-                "Add Stackpit's web audience (e.g. stackpit-web) to the audience allow-list below — it must match auth.oauth.web_audience.",
+                "Set web_audience = \"stackpit-web\" under [auth.oauth] in Stackpit; it must match the audience allow-list below.",
             ),
             logout_note: None,
-            post_create_note: Some(
-                "Before logging in, add Stackpit's web audience to this client's audience allow-list (edit form below) — auth fails without it.",
-            ),
+            post_create_note: None,
             logo: Some("stackpit.svg"),
             logo_dark: None,
         },
@@ -119,12 +120,13 @@ impl AppTemplate {
             client_name: "Formshive",
             grant_types: &["authorization_code", "refresh_token"],
             redirect_uris: &["https://YOUR_DOMAIN/v1/auth/oidc/callback"],
-            post_logout_redirect_uris: &[],
+            post_logout_redirect_uris: &["https://YOUR_DOMAIN/"],
             backchannel_logout_uri: Some("https://YOUR_DOMAIN/v1/auth/oidc/backchannel-logout"),
             scope: "openid email profile offline_access",
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: true,
             audience_visible: true,
+            audience: &[],
             self_audience: true,
             account_deletion_url: Some("https://YOUR_DOMAIN/v1/auth/oidc/account-deletion-webhook"),
             note: Some(
@@ -138,10 +140,10 @@ impl AppTemplate {
             logo_dark: None,
         },
         AppTemplate {
-            slug: "kenning",
-            label: "Kenning",
+            slug: "sortello",
+            label: "Sortello",
             base_preset: Preset::WebApp,
-            client_name: "Kenning",
+            client_name: "Sortello",
             grant_types: &["authorization_code", "refresh_token"],
             redirect_uris: &["https://YOUR_DOMAIN/auth/callback"],
             post_logout_redirect_uris: &["https://YOUR_DOMAIN/auth/logged-out"],
@@ -150,14 +152,15 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: true,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
-            account_deletion_url: None,
+            account_deletion_url: Some("https://YOUR_DOMAIN/auth/account-deletion"),
             note: Some(
-                "KENNING_OIDC_SCOPES must include offline_access, otherwise Forseti issues no refresh token.",
+                "SORTELLO_OIDC_SCOPES must include offline_access, otherwise Forseti issues no refresh token.",
             ),
             logout_note: None,
             post_create_note: None,
-            logo: Some("kenning.svg"),
+            logo: Some("sortello.svg"),
             logo_dark: None,
         },
         AppTemplate {
@@ -173,6 +176,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: true,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: None,
@@ -194,10 +198,11 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
-                "Add 'groups' to the scope if you map GitLab roles from a groups claim. Forseti populates it from the user's active-org teams.",
+                "Add 'groups' to the scope if you map GitLab roles from a groups claim. It holds the team slugs of the organization selected on this form (Default unless changed), or organization-slug/team-slug with all organizations.",
             ),
             logout_note: None,
             post_create_note: None,
@@ -219,10 +224,11 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
-                "Synapse needs a user_mapping_provider with at least localpart_template; the back-channel URI only applies when backchannel_logout_enabled: true.",
+                "Leave localpart_template out of Synapse's user_mapping_provider: Synapse then asks for the username at the first sign-in. With localpart_template: \"{{ user.preferred_username }}\", a user without a username at Forseti gets an error page instead. The back-channel URI only applies when backchannel_logout_enabled: true.",
             ),
             logout_note: Some(
                 "Back-channel logout is supported but opt-in: the URI below is pre-filled, but you must set backchannel_logout_enabled: true for the provider in Synapse. Front-channel logout isn't supported.",
@@ -244,9 +250,10 @@ impl AppTemplate {
                 "https://YOUR_DOMAIN/apps/user_oidc/backchannel-logout/PROVIDER_NAME",
             ),
             scope: "openid email profile",
-            token_endpoint_auth_method: "client_secret_basic",
+            token_endpoint_auth_method: "client_secret_post",
             require_pkce: true,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -266,16 +273,17 @@ impl AppTemplate {
             client_name: "Grafana",
             grant_types: &["authorization_code"],
             redirect_uris: &["https://YOUR_DOMAIN/login/generic_oauth"],
-            post_logout_redirect_uris: &[],
+            post_logout_redirect_uris: &["https://YOUR_DOMAIN/login"],
             backchannel_logout_uri: None,
             scope: "openid email profile",
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
-                "Grafana requires an email claim. For refresh tokens, add 'offline_access' to the scope here AND add refresh_token to the grant types, then set use_refresh_token=true in Grafana.",
+                "Grafana requires an email claim. To sign users out of Forseti too, set signout_redirect_url in Grafana to the end-session endpoint from this client's page, followed by ?client_id=CLIENT_ID&post_logout_redirect_uri=https%3A%2F%2FYOUR_DOMAIN%2Flogin. With Ory Hydra, leave client_id out, add offline_access to the scope here and in Grafana, add refresh_token to the grant types and set use_refresh_token = true in Grafana; otherwise sign-out ends on an error page once Grafana's access token has expired.",
             ),
             logout_note: None,
             post_create_note: None,
@@ -295,10 +303,11 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: true,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
-                "Add 'groups' to the scope for OAuth role management. Forseti populates the groups claim from the user's active-org teams.",
+                "Add 'groups' to the scope for OAuth role management. The groups claim holds the team slugs of the organization selected on this form (Default unless changed), or organization-slug/team-slug with all organizations.",
             ),
             logout_note: Some(
                 "Back-channel logout is supported: the URI below is pre-filled, but you must set ENABLE_OAUTH_BACKCHANNEL_LOGOUT=true in Open WebUI. Front-channel logout isn't supported.",
@@ -320,6 +329,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_post",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -346,11 +356,12 @@ impl AppTemplate {
                 "https://YOUR_DOMAIN/api/oauth/mobile-redirect",
             ],
             post_logout_redirect_uris: &[],
-            backchannel_logout_uri: None,
+            backchannel_logout_uri: Some("https://YOUR_DOMAIN/api/oauth/backchannel-logout"),
             scope: "openid email profile",
             token_endpoint_auth_method: "client_secret_post",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -374,6 +385,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some("The double auth/auth is intentional (Devise mount + strategy name)."),
@@ -395,10 +407,11 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
-                "The 'groups' claim drives RBAC and is populated by Forseti from the user's active-org teams. The CLI needs a separate public client at http://localhost:8085/auth/callback.",
+                "The 'groups' claim drives RBAC. It holds the team slugs of the organization selected on this form (Default unless changed), or organization-slug/team-slug with all organizations. The CLI needs a separate public client at http://localhost:8085/auth/callback.",
             ),
             logout_note: None,
             post_create_note: None,
@@ -418,10 +431,11 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
-                "Configure Parseable with P_OIDC_ISSUER, P_OIDC_CLIENT_ID, P_OIDC_CLIENT_SECRET, and P_ORIGIN_URI; the redirect is <P_ORIGIN_URI>/api/v1/o/code. The 'groups' claim is populated by Forseti from the user's active-org team slugs; create a role in Parseable whose name matches each team slug you want to grant.",
+                "Configure Parseable with P_OIDC_ISSUER, P_OIDC_CLIENT_ID, P_OIDC_CLIENT_SECRET, and P_ORIGIN_URI; the redirect is <P_ORIGIN_URI>/api/v1/o/code. The 'groups' claim holds the team slugs of the organization selected on this form (Default unless changed), or organization-slug/team-slug with all organizations; create a role in Parseable with the same name for each value you want to grant.",
             ),
             logout_note: None,
             post_create_note: None,
@@ -441,10 +455,11 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
-                "offline_access is needed for the Docker/Helm CLI secret to keep working past ID-token expiry. The groups claim is populated by Forseti from the user's active-org teams.",
+                "offline_access is needed for the Docker/Helm CLI secret to keep working past ID-token expiry. The groups claim holds the team slugs of the organization selected on this form (Default unless changed), or organization-slug/team-slug with all organizations.",
             ),
             logout_note: None,
             post_create_note: None,
@@ -464,6 +479,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: None,
@@ -485,6 +501,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: true,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: None,
@@ -506,10 +523,11 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_post",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
-                "The redirect is Portainer's web UI base URL (no trailing slash, no callback path); it must match the Redirect URL field in Portainer's OAuth settings exactly. Portainer sends credentials in the request body (client_secret_post). 'groups' (team sync) is populated by Forseti from the user's active-org teams.",
+                "The redirect is Portainer's web UI base URL (no trailing slash, no callback path); it must match the Redirect URL field in Portainer's OAuth settings exactly. Portainer sends credentials in the request body (client_secret_post). 'groups' (team sync) holds the team slugs of the organization selected on this form (Default unless changed), or organization-slug/team-slug with all organizations.",
             ),
             logout_note: None,
             post_create_note: None,
@@ -530,10 +548,11 @@ impl AppTemplate {
             // Proxmox uses a plain code flow (no code_challenge) — don't require PKCE.
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
-                "Redirect is the PVE web UI base (port 8006 by default; adjust if proxied on 443). Sources disagree on the trailing slash; if login fails with redirect_uri_mismatch, try adding one. 'groups' is populated by Forseti from the user's active-org teams for permission sync.",
+                "Redirect is the PVE web UI base (port 8006 by default; adjust if proxied on 443). Sources disagree on the trailing slash; if login fails with redirect_uri_mismatch, try adding one. 'groups' (permission sync) holds the team slugs of the organization selected on this form (Default unless changed), or organization-slug/team-slug with all organizations.",
             ),
             logout_note: None,
             post_create_note: None,
@@ -554,6 +573,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -577,6 +597,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: true,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -600,6 +621,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -623,6 +645,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -646,10 +669,11 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_post",
             require_pkce: true,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
-                "Uses the third-party jellyfin-plugin-sso. Replace PROVIDER_NAME with the provider name set in the plugin (case-sensitive). The groups claim (for role mapping) is populated by Forseti from the user's active-org teams.",
+                "Uses the third-party jellyfin-plugin-sso. Replace PROVIDER_NAME with the provider name set in the plugin (case-sensitive). The groups claim (for role mapping) holds the team slugs of the organization selected on this form (Default unless changed), or organization-slug/team-slug with all organizations.",
             ),
             logout_note: None,
             post_create_note: None,
@@ -669,6 +693,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_post",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -693,6 +718,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: true,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -716,6 +742,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -739,6 +766,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -765,6 +793,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_post",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -788,6 +817,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -811,6 +841,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_post",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -835,6 +866,7 @@ impl AppTemplate {
             // oic-auth has PKCE off by default — match that; enable it both sides to opt in.
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -858,6 +890,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_post",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -881,6 +914,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -904,6 +938,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: true,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -930,6 +965,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: true,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -956,6 +992,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: true,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -981,6 +1018,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_post",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -1004,6 +1042,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: true,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -1030,6 +1069,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -1055,6 +1095,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -1075,9 +1116,10 @@ impl AppTemplate {
             post_logout_redirect_uris: &[],
             backchannel_logout_uri: None,
             scope: "openid profile email",
-            token_endpoint_auth_method: "client_secret_basic",
+            token_endpoint_auth_method: "client_secret_post",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -1101,6 +1143,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -1125,6 +1168,7 @@ impl AppTemplate {
             token_endpoint_auth_method: "client_secret_basic",
             require_pkce: false,
             audience_visible: false,
+            audience: &[],
             self_audience: false,
             account_deletion_url: None,
             note: Some(
@@ -1308,6 +1352,31 @@ mod tests {
                 .logo
                 .unwrap_or_else(|| panic!("{} missing a logo", t.slug));
             assert!(logo.ends_with(".svg"), "{} logo not an svg: {logo}", t.slug);
+            for file in [Some(logo), t.logo_dark].into_iter().flatten() {
+                let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("static/logos")
+                    .join(file);
+                assert!(path.is_file(), "{} logo missing: {file}", t.slug);
+            }
+        }
+    }
+
+    #[test]
+    fn notes_do_not_mention_the_active_org() {
+        for t in AppTemplate::ALL {
+            for note in [t.note, t.logout_note, t.post_create_note]
+                .into_iter()
+                .flatten()
+            {
+                assert!(!note.contains("active-org"), "{}: {note}", t.slug);
+            }
+        }
+    }
+
+    #[test]
+    fn an_audience_is_pre_filled_only_where_the_field_shows() {
+        for t in AppTemplate::ALL {
+            assert!(t.audience.is_empty() || t.audience_visible, "{}", t.slug);
         }
     }
 

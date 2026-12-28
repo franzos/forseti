@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::db::DbPool;
 use crate::db_interact;
-use crate::schema::{org_team_members, org_teams};
+use crate::schema::{org_team_members, org_teams, organization_members, organizations};
 
 pub const MAX_ROWS_PER_LIST: i64 = 500;
 
@@ -303,6 +303,40 @@ pub async fn group_slugs_for_identity(
     })?)
 }
 
+/// `org-slug/team-slug` of the subject's teams in every org they are a member of, up to
+/// `GROUPS_CLAIM_CAP + 1` rows. Default's teams come first, so a cap never drops them for another
+/// org's.
+pub async fn qualified_group_slugs_for_identity(
+    db: &DbPool,
+    identity_id: &str,
+) -> anyhow::Result<Vec<String>> {
+    let id = identity_id.to_string();
+    let limit = (GROUPS_CLAIM_CAP + 1) as i64;
+    let rows: Vec<(String, String)> = db_interact!(db, |conn| {
+        org_teams::table
+            .inner_join(org_team_members::table.on(org_team_members::team_id.eq(org_teams::id)))
+            .inner_join(organizations::table.on(organizations::id.eq(org_teams::org_id)))
+            .inner_join(
+                organization_members::table.on(organization_members::org_id
+                    .eq(org_teams::org_id)
+                    .and(organization_members::identity_id.eq(org_team_members::identity_id))),
+            )
+            .filter(org_team_members::identity_id.eq(&id))
+            .order((
+                org_teams::org_id.eq(super::DEFAULT_ORG_ID).desc(),
+                organizations::slug.asc(),
+                org_teams::slug.asc(),
+            ))
+            .limit(limit)
+            .select((organizations::slug, org_teams::slug))
+            .load(conn)
+    })?;
+    Ok(rows
+        .into_iter()
+        .map(|(org, team)| format!("{org}/{team}"))
+        .collect())
+}
+
 pub async fn add_member(
     db: &DbPool,
     org_id: &str,
@@ -573,6 +607,43 @@ mod tests {
 
         let none = group_slugs_for_identity(&db, "org1", "bob").await.unwrap();
         assert!(none.is_empty());
+    }
+
+    async fn qualified_slugs_put_default_first_and_need_a_membership(db: &DbPool) {
+        use crate::orgs::{DEFAULT_ORG_ID, Role, db as orgs_db};
+        let tag = Uuid::new_v4().simple().to_string();
+        let who = format!("alice-{tag}");
+        // Sorts before `default`.
+        let (joined, left) = (format!("aaa-{tag}"), format!("bbb-{tag}"));
+        for org in [&joined, &left] {
+            orgs_db::create_org(db, org, org, org, None).await.unwrap();
+        }
+        let ops = format!("Ops {tag}");
+        for org in [DEFAULT_ORG_ID, &joined, &left] {
+            let team = create_team(db, org, &ops, None).await.unwrap();
+            add_member(db, org, &team.id, &who).await.unwrap();
+        }
+        for org in [DEFAULT_ORG_ID, &joined] {
+            orgs_db::add_member_race_safe(db, &who, org, Role::Member)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            qualified_group_slugs_for_identity(db, &who).await.unwrap(),
+            [format!("default/ops-{tag}"), format!("{joined}/ops-{tag}")]
+        );
+    }
+
+    #[tokio::test]
+    async fn qualified_slugs_put_default_first_and_need_a_membership_on_sqlite() {
+        qualified_slugs_put_default_first_and_need_a_membership(&temp_pool().await).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs FORSETI_TEST_POSTGRES_URL"]
+    async fn qualified_slugs_put_default_first_and_need_a_membership_on_postgres() {
+        let db = crate::db::test_postgres_pool().await;
+        qualified_slugs_put_default_first_and_need_a_membership(&db).await;
     }
 
     #[tokio::test]

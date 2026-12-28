@@ -145,6 +145,9 @@ pub mod action {
     pub const ADMIN_CLIENT_SECRET_ROTATED: &str = "oauth.client.secret_rotated";
     pub const ADMIN_CLIENT_VERIFIED: &str = "oauth.client.verified";
     pub const ADMIN_CLIENT_UNVERIFIED: &str = "oauth.client.unverified";
+    pub const ADMIN_CLIENT_CLAIM_ORG_CHANGED: &str = "oauth.client.claim_org_changed";
+    /// The grants of a client ended because its claim org was saved.
+    pub const ADMIN_CLIENT_GRANTS_ENDED: &str = "oauth.client.grants_ended";
     pub const ADMIN_CLIENT_LOGO_UPLOADED: &str = "oauth.client.logo_uploaded";
     pub const ADMIN_CLIENT_LOGO_REMOVED: &str = "oauth.client.logo_removed";
     pub const ADMIN_RESOURCE_CREATED: &str = "admin.resource.created";

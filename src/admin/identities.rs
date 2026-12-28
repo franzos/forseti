@@ -895,7 +895,7 @@ pub async fn delete_confirm(Path(id): Path<String>, admin: RequireAdmin, csrf: C
         chrome,
         admin_active: AdminSection::Identities,
         title: format!("Delete identity {id}?"),
-        body: "This permanently removes the identity with its credentials, sessions, 2FA and recovery codes, profile and username, linked providers, SSH keys, POSIX account, offline passphrase, organization and team memberships, and invites to its email. Apps holding a copy of the data are told to delete it. Audit entries stay for the retention period; organizations, teams, hosts and domains it created stay with the name removed. The action cannot be undone.".to_string(),
+        body: "This permanently removes the identity with its credentials, sessions, 2FA and recovery codes, profile, linked providers, SSH keys, POSIX account, offline passphrase, organization and team memberships, and invites to its email. Apps holding a copy of the data are told to delete it. Audit entries stay for the retention period; organizations, teams, hosts and domains it created stay with the name removed, and its usernames stay reserved without a link to it. The action cannot be undone.".to_string(),
         action_url,
         cancel_url,
         submit_label: "Delete identity".to_string(),

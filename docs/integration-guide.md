@@ -107,7 +107,7 @@ The operator sets the defaults, and a client registration can override them per 
 
 **Access tokens follow RFC 9068.** The header `typ` is `at+jwt`. A validator that pins `typ` to `JWT` (the right setting for the Hydra build) rejects every token here, so accept `at+jwt`. The payload has `iss`, `sub`, `aud` (an array), `client_id`, `iat`, `nbf`, `exp`, `jti` and the granted scopes twice: RFC 9068's space-separated `scope` and Hydra's `scp` array. `ext` carries the consent-time access-token claims as on the Hydra build, `acr` is set when known, and `gid` is a private claim naming the consent grant. A validator written for the Hydra build works unchanged once it accepts `at+jwt`.
 
-**`aud` is never empty.** It holds the audience granted at consent (a `resource` or `audience` the operator allows), and when nothing was granted it holds the issuer, `["https://accounts.example.com"]`, as RFC 9068 section 3 requires. On the Hydra build such a token has `aud: []`. For an app that signs in through this server and never asks for an audience, Stackpit and Kenning among them, that is the one difference in the access token; a resource server that checks `aud` against its own resource URI is unaffected, and one that expected an empty `aud` has to accept the issuer.
+**`aud` is never empty.** It holds the audience granted at consent (a `resource` or `audience` the operator allows), and when nothing was granted it holds the issuer, `["https://accounts.example.com"]`, as RFC 9068 section 3 requires. On the Hydra build such a token has `aud: []`. For an app that signs in through this server and never asks for an audience, Sortello among them, that is the one difference in the access token; a resource server that checks `aud` against its own resource URI is unaffected, and one that expected an empty `aud` has to accept the issuer.
 
 ```json
 {
@@ -233,7 +233,7 @@ curl -u "$CLIENT_ID:$CLIENT_SECRET" https://accounts.example.com/oauth2/token \
 
 ### Logout, revocation, introspection, device grant, CIMD
 
-- **RP-initiated logout** works as in [Global logout via RP-initiated logout](#global-logout-via-rp-initiated-logout), at `/oauth2/sessions/logout` on Forseti's origin. Send `id_token_hint`: without one, `post_logout_redirect_uri` is refused. The hint's session ends, and so does every other session the user signed in to from that browser. `post_logout_redirect_uri` must be an `http` or `https` URI registered on your client, byte for byte, and `state` may be up to 2048 bytes. A request without a hint from a browser with no live Forseti session has nothing to end and lands on Forseti's `/signed-out` page. When the hint's user has already signed out of Forseti and the browser is signed in as someone else, nothing ends and the browser still returns to your redirect URI with `state`, or to Forseti's `/` when the request named none or your client no longer registers it. Anything wrong with the request ends on Forseti's error page; neither goes to your redirect URI. Your grants survive, so refresh tokens keep working.
+- **RP-initiated logout** works as in [Global logout via RP-initiated logout](#global-logout-via-rp-initiated-logout), at `/oauth2/sessions/logout` on Forseti's origin. Send `id_token_hint`, or your `client_id` when you no longer have the ID token: a `post_logout_redirect_uri` with neither is refused. Forseti asks the user to confirm in both cases. With a hint, the hint's session ends; with `client_id` alone, the session the browser is signed in to does. Every other session the user signed in to from that browser ends as well. `post_logout_redirect_uri` must be an `http` or `https` URI registered on your client, byte for byte, and `state` may be up to 2048 bytes. A request without a hint from a browser with no live Forseti session has nothing to end and lands on Forseti's `/signed-out` page, not at your redirect URI. When the hint's user has already signed out of Forseti and the browser is signed in as someone else, nothing ends and the browser still returns to your redirect URI with `state`, or to Forseti's `/` when the request named none or your client no longer registers it. Anything wrong with the request ends on Forseti's error page; neither goes to your redirect URI. Your grants survive, so refresh tokens keep working.
 - **Back-channel logout** reaches your `backchannel_logout_uri` when a login session that holds a grant of yours ends by `sid`: RP-initiated logout, the user signing out of Forseti, or a session ended on the sessions pages. It is one `POST` of `logout_token=<jwt>` with a 3 second timeout and no retry; answer `2xx`. The token has header `typ: logout+jwt` and claims `iss`, `aud` (your `client_id`), `iat`, `exp` (120 seconds after `iat`), `jti`, `sub`, `sid` and the `events` member, never `nonce`. Hydra's token has no `exp` and `typ: JWT`, so accept both if you face either build. An admin disable or an account deletion ends each recorded session by `sid` first, which sends tokens as above; the subject-wide revoke that follows as a backstop sends none. Delivery goes to `https` URIs on public addresses only, unless the operator runs a development install.
 - **Front-channel logout** loads your `frontchannel_logout_uri` in a hidden iframe on the page Forseti shows after an RP-initiated logout, for the hint's session and the browser's current one if they hold a grant of yours, and continues 3 seconds later. Older sessions of the same browser that end with them send back-channel logout only. `iss` and `sid` are always appended to your URI's query, with or without `frontchannel_logout_session_required`. Browsers that block third-party cookies don't send your cookies to that frame, so don't rely on it alone. Session ends without a browser page (the user signing out of Forseti, a session ended on the sessions pages, an admin disable, a password change) send back-channel logout only.
 - **Revocation** at `/oauth2/revoke` (RFC 7009) authenticates your client as the token endpoint does; discovery lists the methods in `revocation_endpoint_auth_methods_supported`, except [`private_key_jwt`](#client-assertions-private_key_jwt), which works here too. A public client sends its `client_id`. Unknown tokens and other clients' tokens answer `200` and change nothing. Revoking a refresh token ends it, every refresh token of the same authorization, and the grant's access tokens at `/userinfo` and introspection. Revoking an access token ends it there too and deletes every refresh token of its authorization; the authorization's other access tokens stay active. Since a public client authenticates with its `client_id` alone, anyone holding one of its access tokens can end that authorization's refresh tokens (RFC 7009 section 5). A resource server that validates JWTs locally against the JWKS still accepts those access tokens until `exp`, by default at most 5 minutes.
@@ -455,7 +455,7 @@ Forseti applies restrictions the spec doesn't require, because apps key on the v
 
 - 2 to 39 characters, ASCII letters, digits, `.`, `_` and `-`, starting and ending alphanumeric. No `@`, so a handle can never be mistaken for an email address.
 - Unique, case-insensitively, across the deployment.
-- **Never reassigned.** A released handle is tombstoned and only its previous holder can reclaim it.
+- **Never reassigned.** A handle released by a rename stays reserved, and only its previous holder can take it back. A deleted account's handles stay reserved for everyone, so someone who signs up again needs a new one. The exception is an account that never verified an address: when it's pruned or its address is reclaimed, its handle is free again.
 - Changeable at most once every 30 days, with a `profile.username_changed` audit row recording the old and new value.
 
 `updated_at` moves whenever any portal-owned profile field changes, so it is a drift signal rather than a username-change signal. Both claims are snapshotted into the consent session, so a change only reaches you at the next authorization — see [Freshness cheatsheet](#freshness-cheatsheet).
@@ -464,10 +464,10 @@ Forseti applies restrictions the spec doesn't require, because apps key on the v
 
 | Claim              | Type     | Description                                                                                       |
 |--------------------|----------|---------------------------------------------------------------------------------------------------|
-| `groups`           | string[] | Slugs of the teams the user belongs to in their active org. Empty array when the user has no teams. Always present when the scope is granted: if Forseti can't read the memberships, the authorization fails with `temporarily_unavailable` rather than issuing an empty list. |
+| `groups`           | string[] | Slugs of the user's teams in the org the operator selected for your client, Default until they select one, or `org-slug/team-slug` when they selected all orgs. Empty array when the user has no teams there or isn't a member. Always present when the scope is granted: if Forseti can't read the memberships or the selected org, the authorization fails with `temporarily_unavailable` rather than issuing an empty list. |
 | `groups_truncated` | boolean  | Present and `true` only when the user is in more than 200 teams and the list was capped.          |
 
-`groups` is scoped to the user's active org (the same org the `org` claim resolves to). It reflects state as of the user's last authorization and is not re-resolved on a refresh-token grant. See the [scope reference](#scope-reference).
+`groups` doesn't depend on the user's active org or on `organization_id` (see [Which org the claims come from](#which-org-the-org-and-groups-claims-come-from)). It reflects state as of the user's last authorization and is not re-resolved on a refresh-token grant. See the [scope reference](#scope-reference).
 
 ### Example decoded payload
 
@@ -723,6 +723,8 @@ https://hydra.example.com/oauth2/sessions/logout
 ```
 
 Hydra forwards the user to Forseti's `/oauth/logout`, which destroys the Kratos session, then redirects back to your `post_logout_redirect_uri`. The URL must be registered on the client at creation time (see [Registering your app](#registering-your-app)).
+
+Hydra refuses a `post_logout_redirect_uri` without `id_token_hint`, and the user ends on Forseti's error page, so keep the ID token for as long as the user can sign out of your app. On the built-in OAuth server `client_id` works in place of the hint. A logout that sends no `post_logout_redirect_uri` ends on Forseti's `/signed-out` page, which sends a browser that is still signed in on to the portal.
 
 If the hint's user has already signed out of Forseti and the browser is now signed in as someone else, confirming ends nothing: that user stays signed in, no client is notified, and the browser still comes back to your `post_logout_redirect_uri` with `state`. Without that URI, or with one not registered on your client byte for byte, the browser lands on Forseti's `/` instead. Forseti reads the URI and `state` from the query string of the logout request, so a logout started with a POST form also lands on `/` in this case. A hint whose user is still signed in sends another user's browser to Forseti's error page. A browser that is signed in but still owes its second factor is signed out by confirming, also when it ends on that page.
 
@@ -1190,19 +1192,21 @@ Further reading:
 
 ## Account deletion webhooks
 
-If you store a local copy of user data keyed by the `sub` claim, Forseti will tell you when a user self-deletes so you can clear your copy.
+If you store a local copy of user data keyed by the `sub` claim, Forseti will tell you when an account is deleted so you can clear your copy.
 
 ### How it works
 
-When a signed-in user deletes their account from `/settings/account/delete`, Forseti:
+When an account is deleted, by its user at `/settings/account/delete` or by an operator, Forseti:
 
-1. Enumerates every OAuth2 client they have an active consent grant with.
+1. Lists every OAuth2 client the user has authorized and not revoked. A client stays on the list when its grants ended for another reason, such as an operator disabling the account first.
 2. For each client whose `metadata.forseti.account_deletion_url` is set, Forseti POSTs an RFC 8417 [Security Event Token](https://datatracker.ietf.org/doc/html/rfc8417) (a signed JWT, EdDSA / Ed25519 per [RFC 8037](https://datatracker.ietf.org/doc/html/rfc8037) by default, or ES384 / P-384 when the operator sets `[webhook].signing_alg = "ES384"`) carrying a single RISC `account-purged` event to that URL.
 3. Retries on failure with exponential backoff (`1m × 2^attempt`, ±25 % jitter, capped at 6 h). Up to 12 attempts or 72 h total — whichever fires first marks the row dead-lettered.
 
 Direction is one-way: portal → app. Apps cannot initiate identity deletion; only the user (from Forseti) or an operator (via `/admin/identities`) can.
 
-The wire format and event vocabulary match Google's [Cross-Account Protection](https://developers.google.com/identity/protocols/risc) — if you already verify RISC events from Google, you can point the same handler at Forseti and the only thing that changes is the issuer URL on the JWT and the JWKS to verify against.
+The event type is from RISC 1.0, the subject follows SSF 1.0 section 3.1 (a top-level `sub_id`, RFC 9493), and delivery follows [RFC 8935](https://www.rfc-editor.org/rfc/rfc8935.html). A handler written for Google's [Cross-Account Protection](https://developers.google.com/identity/protocols/risc) doesn't fit: Google puts the `subject` inside the event and has no `account-purged`. Here the event is an empty object and the subject is in `sub_id`, so a handler that looks for `subject` finds nothing.
+
+For a Rust app, `oidc-relying-party` 0.6 has the receiver in its `security_event` module: it fetches the keys, runs the checks below and returns the error body to answer with.
 
 ### Registering a deletion endpoint
 
@@ -1210,7 +1214,7 @@ The wire format and event vocabulary match Google's [Cross-Account Protection](h
 2. Stand up an HTTPS endpoint that:
    - Accepts POSTs from Forseti's egress address. Forseti validates `account_deletion_url` at save time — `http://`, hostnames that resolve to loopback / link-local / RFC1918 / IMDS addresses, and anything reachable only via redirect through such ranges are rejected.
    - Reads the body as a compact JWS (`Content-Type: application/secevent+jwt`), verifies the signature against Forseti's JWKS, and validates the claims (see below).
-   - Returns 2xx on success. Anything else triggers a retry. 3xx responses are not followed — the worker disables redirects.
+   - Answers within 10 seconds, as described under [Answering](#answering). 3xx responses are not followed — the worker disables redirects.
 
 There's no shared secret to mint or exchange. Forseti owns one signing key per installation (Ed25519, or P-384 with ES384); receivers verify with the matching public JWK, exactly like Hydra-issued id_tokens. Accept both `EdDSA` and `ES384` so an algorithm change on the operator's side needs nothing from you.
 
@@ -1232,21 +1236,22 @@ Decoded claims:
   "aud": "<receiver client_id>",
   "iat": 1747824225,
   "jti": "f0c8a9e2-3b5d-4e1c-8f9a-1234567890ab",
+  "sub_id": {
+    "format": "iss_sub",
+    "iss": "https://portal.example.com/hydra",
+    "sub": "f8c9d0e1-2345-6789-abcd-ef0123456789"
+  },
   "events": {
-    "https://schemas.openid.net/secevent/risc/event-type/account-purged": {
-      "subject": {
-        "subject_type": "iss-sub",
-        "iss": "<your OIDC issuer, e.g. https://portal.example.com/hydra>",
-        "sub": "<kratos identity id, matches `sub` in id_tokens>"
-      }
-    }
+    "https://schemas.openid.net/secevent/risc/event-type/account-purged": {}
   }
 }
 ```
 
-Two issuers appear here and they are not the same value when Forseti front-proxies Hydra. The top-level `iss` is Forseti's own externally reachable URL, because Forseti issued the SET and that is the identity you pin when verifying the signature. The `iss` inside `subject` is your OIDC issuer, the one on your id_tokens, because it names who minted the `sub`. Together they are the `(iss, sub)` pair you already store for a user, so you can look the account up directly.
+Two issuers appear here, and on the Hydra build they are not the same value. The top-level `iss` is Forseti's own externally reachable URL without a trailing slash, the `issuer` of the [Forseti discovery document](#forseti-discovery-document), because Forseti issued the SET and that is the identity you pin when verifying the signature. `sub_id.iss` is your OIDC issuer, the one on your id_tokens with or without its trailing slash, because it names who minted the `sub`. `sub_id.iss` and `sub_id.sub` are the `(iss, sub)` pair you already store for a user, so you can look the account up directly. On the built-in OAuth server both issuers are Forseti's URL.
 
 `aud` is your client_id, so you can validate it with the same value you already pin for token verification.
+
+There is no `exp`. A retry sends the same token hours or days after its `iat`, so don't refuse an old `iat`.
 
 ### Validating the SET
 
@@ -1258,8 +1263,37 @@ On each delivery:
    - `iss` equals Forseti's URL you've configured (pin this string; don't trust the JWT body to tell you who it's from).
    - `aud` equals your OAuth2 client_id.
    - `events` carries the key `https://schemas.openid.net/secevent/risc/event-type/account-purged`.
-   - `events[..].subject.iss` equals your OIDC issuer, and `events[..].subject.sub` is the subject you want to purge. Match on the pair, not on `sub` alone.
+   - `sub_id.format` is `iss_sub`, `sub_id.iss` equals your OIDC issuer byte for byte, and `sub_id.sub` is the subject you want to purge. Match on the pair, not on `sub` alone, and never on an email address.
 4. Dedupe on `jti` — it's the event id, stable across retries.
+
+### Answering
+
+| Answer | When | What Forseti does |
+|---|---|---|
+| `202`, empty body | The account is gone, was never there, or the `jti` was handled before | Marks the notice delivered. Any `2xx` counts |
+| `400` with a JSON body | You refuse the notice | Records the `err` code and retries |
+| `503` | You can't decide yet: Forseti's keys or your database are out of reach | Retries |
+
+A `400` carries `err` and `description` (RFC 8935 section 2.3):
+
+```http
+HTTP/1.1 400 Bad Request
+Content-Type: application/json
+Content-Language: en
+
+{"err": "invalid_audience", "description": "aud is not this client"}
+```
+
+| `err` | Use it when |
+|---|---|
+| `invalid_request` | The body isn't a SET, or `typ`, `jti`, `events` or `sub_id` is missing or malformed |
+| `invalid_key` | The `alg` isn't one of the two, or the `kid` isn't in Forseti's JWKS |
+| `authentication_failed` | The signature doesn't verify |
+| `invalid_issuer` | `iss` isn't Forseti's URL |
+| `invalid_audience` | `aud` isn't your client_id |
+| `access_denied` | `sub_id.iss` isn't your OIDC issuer |
+
+The operator sees the code next to the HTTP status on `/admin/webhooks` once the notice is dead-lettered. Forseti keeps only `err`, and only when it is 1 to 64 characters of `a-z` and `_`.
 
 ### Verifying the SET (Node example)
 
@@ -1269,6 +1303,7 @@ Use a library. The example below uses [`jose`](https://github.com/panva/jose), w
 import * as jose from "jose";
 
 const PORTAL = "https://portal.example.com";
+const OIDC_ISSUER = "https://portal.example.com/hydra";
 const AUDIENCE = "<your-client-id>";
 const ACCOUNT_PURGED =
   "https://schemas.openid.net/secevent/risc/event-type/account-purged";
@@ -1284,33 +1319,36 @@ export async function handleAccountPurged(req, body) {
     typ: "secevent+jwt",
     algorithms: ["EdDSA", "ES384"],
   });
-  const event = payload.events?.[ACCOUNT_PURGED];
-  if (!event) throw new Error("not an account-purged SET");
-  const sub = event.subject?.sub;
-  if (!sub) throw new Error("missing subject.sub");
+  if (!payload.events?.[ACCOUNT_PURGED]) throw new Error("not an account-purged SET");
+  const { format, iss, sub } = payload.sub_id ?? {};
+  if (format !== "iss_sub" || !sub) throw new Error("missing sub_id");
+  if (iss !== OIDC_ISSUER) throw new Error("sub_id.iss is not our issuer");
   // Dedupe on jti — same event_id repeats across retries.
-  if (await alreadyProcessed(payload.jti)) return 200;
-  await purgeUser(sub);
+  if (await alreadyProcessed(payload.jti)) return 202;
+  await purgeUser(iss, sub);
   await recordProcessed(payload.jti);
-  return 200;
+  return 202;
 }
 ```
 
-Every other ecosystem has a comparable library — Python's [`PyJWT`](https://pyjwt.readthedocs.io/) with `PyJWKClient`, Go's [`github.com/golang-jwt/jwt`](https://github.com/golang-jwt/jwt) plus a JWKS fetcher, Java's `nimbus-jose-jwt`. Match the same shape: fetch JWKS by URL, cache by `kid`, select the key by the header's `kid`, verify with `EdDSA` (Ed25519) or `ES384` (P-384) and nothing else, validate `iss` + `aud` + the RISC event URI.
+Turn what it throws into the `400` and `503` answers above.
+
+Every other ecosystem has a comparable library — Python's [`PyJWT`](https://pyjwt.readthedocs.io/) with `PyJWKClient`, Go's [`github.com/golang-jwt/jwt`](https://github.com/golang-jwt/jwt) plus a JWKS fetcher, Java's `nimbus-jose-jwt`. Match the same shape: fetch JWKS by URL, cache by `kid`, select the key by the header's `kid`, verify with `EdDSA` (Ed25519) or `ES384` (P-384) and nothing else, validate `iss` + `aud` + `sub_id` + the RISC event URI.
 
 ### Headers
 
-Each delivery carries one portal-specific header:
+Each delivery is sent with `Content-Type: application/secevent+jwt` and `Accept: application/json`, and carries one portal-specific header:
 
-- `X-Portal-Event: <jti>` — for body-less dedupe across retries, mirrors the `jti` claim inside the SET. Use whichever is more convenient.
+- `X-Forseti-Event: <jti>` — for body-less dedupe across retries, mirrors the `jti` claim inside the SET. Use whichever is more convenient.
 
 The body itself is the compact JWS; there's no separate transport-level signature. Replay protection lives inside the SET (signature binds `iat` + `jti`).
 
 ### Idempotency and retries
 
 - `jti` is a UUIDv4 unique per delete event, repeated across retries of that same event. Dedupe on it server-side.
-- Receivers should be idempotent: if you've seen the `jti` before, return 2xx immediately.
-- Forseti retries until it gets a 2xx, exhausts attempts, or hits the 72 h max age.
+- Receivers should be idempotent: if you've seen the `jti` before, answer `202` like the first time.
+- Record the `jti` in the same transaction as the removal, or after it. Recorded before, a removal that fails is never tried again, because the next delivery looks like a duplicate.
+- Forseti retries until it gets a 2xx, exhausts attempts, or hits the 72 h max age. With the default settings the 12 attempts take a little over a day. An operator can requeue a dead-lettered notice, which sends the same token again.
 
 ### Signing key rotation
 
@@ -1345,13 +1383,29 @@ Forseti is not a single point of failure if your app degrades gracefully.
 | `email`   | Adds `email` and `email_verified` claims.                                 |
 | `profile` | Adds `name`, `given_name`, `family_name` (if present in the identity), plus `preferred_username` and `updated_at` when the user set a handle. |
 | `offline_access` | Adds a `refresh_token` to the token response. Hydra also accepts the bare `offline` alias for back-compat — prefer `offline_access` (OIDC Core 1.0 §11). |
-| `org`     | Adds an `org` claim — `{ id, slug, role, name }`. When the auth request carries `organization_id=<id>`, the claim is pinned to that org (or omitted entirely if the user isn't a member — see below); otherwise it reflects the user's currently-active org (the signed `active_org` cookie, else their first membership). |
+| `org`     | Adds an `org` claim, `{ id, slug, role, name }`, for the org the operator selected for your client. Omitted when the user isn't a member of it. See [below](#which-org-the-org-and-groups-claims-come-from). |
 | `orgs`    | Adds an `orgs` claim — an array of `{ id, slug, role, name }` — listing every org the user belongs to. Capped at 32 entries. Apps that show a tenant picker request this. |
-| `groups`  | Adds a `groups` claim, a flat array of the user's team slugs in their active org, for apps that map group names to roles (Parseable, Grafana, Argo CD). Empty array when the user has no teams. Capped at 200 with a `groups_truncated` flag. Scoped to the active org. |
+| `groups`  | Adds a `groups` claim, a flat array of the user's team slugs in the org the operator selected for your client, for apps that map group names to roles (Parseable, Grafana, Argo CD). Empty array when the user has no teams there. Capped at 200 with a `groups_truncated` flag. See [below](#which-org-the-org-and-groups-claims-come-from). |
 | `profile` (extended) | When `[profiles].enabled = true` on Forseti, `profile` additionally surfaces `picture` (avatar URL) and `website` from the user's portal-owned profile. Standard OIDC slots — apps already requesting `profile` pick these up with no client-side change. Missing/empty fields are simply omitted, and `picture` is only sent when it's an `https` URL on a public host. |
 | `extended_profile` | Portal-owned non-standard claims: `bio`, `pronouns`, and `links` (array of `{label, url}`). Only added when `[profiles].enabled` is on AND the user filled the fields. Request alongside `profile` when you want the full profile block. Revocation is whole-grant — see `/settings/authorized-apps`. |
 
 On the built-in OAuth server a `claims` request can ask for one claim of these scopes without the scope, for example `name` without the rest of `profile`; your client still needs the scope registered (see [Authorization requests and responses](#authorization-requests-and-responses)).
+
+#### Which org the `org` and `groups` claims come from
+
+An operator selects it on the client's page in Forseti; the request can't change it. A client nobody has set up gets the Default org.
+
+| Selected for your client | `groups` | `org` |
+|---|---|---|
+| One org | The user's team slugs in that org, `["platform", "sre"]`. `[]` if they aren't a member | That org. Omitted if the user isn't a member |
+| All orgs | `org-slug/team-slug` for every org the user is in, `["acme/platform", "globex/sre"]` | The org named by `organization_id`, else the user's active org, else their first membership |
+
+- With one org selected, neither the org the user last switched to nor `organization_id` changes the claims.
+- With all orgs selected, `groups` is the same whatever org is active. Match the whole value and never cut the prefix off: anyone who can create an org can create a team called `admins` in it. If the list is capped at 200, teams of the Default org are kept first.
+- `orgs` doesn't depend on the selection and lists every org the user belongs to, up to its cap of 32.
+- A client an org owner registered for their own org gets `org` for that org only, and can't request `orgs` or `groups`. A client created outside Forseti gets the Default org in all three claims until an operator verifies it.
+
+An org's slug is never given to another org, not even after a rename or a deletion, so a role you mapped to `acme/platform` can't be reached from a different org that took the name. Renaming an org's slug or a team does change the value.
 
 #### Active-org selection (`org` scope)
 
@@ -1359,13 +1413,13 @@ When a downstream app needs to scope an authentication to a specific org, it inc
 
 What happens next depends on the signed-in subject's membership in the pinned org:
 
-1. **Already a member**: the `org` (and `groups`) claim is pinned to that org for this token, and the login step pre-selects it via the signed `active_org` cookie, regardless of which org the user last switched to in the portal. No extra step, no prompt.
-2. **Not a member, and the org is public** (access mode `external` with public login enabled): before the login completes, Forseti shows a one-time "Join `<Org>`?" confirmation page. The user can confirm (they join as a member, then the login finishes with the `org` claim pinned to that org) or continue without joining (the login finishes with no `org`/`groups` claim for that org). This also covers a brand-new registrant who followed a pinned link: they land in the Default org first, then hit this same confirmation on their way back into the flow. Once a user has joined, they're never prompted again for that org.
+1. **Already a member**: the login step makes that org the user's active org via the signed `active_org` cookie, regardless of which org they last switched to in the portal. No extra step, no prompt. For a client with all orgs selected, the `org` claim is pinned to it.
+2. **Not a member, and the org is public** (access mode `external` with public login enabled): before the login completes, Forseti shows a one-time "Join `<Org>`?" confirmation page. The user can confirm (they join as a member, then the login finishes) or continue without joining (the login finishes with no `org`/`groups` claim for that org). This also covers a brand-new registrant who followed a pinned link: they land in the Default org first, then hit this same confirmation on their way back into the flow. Once a user has joined, they're never prompted again for that org.
 3. **Not a member, and the org is private (invite-only) or the reference doesn't resolve**: the pin is silently ignored, no error UX, no interstitial, login proceeds with no `org`/`groups` claim for that org. Placement into a private org still only happens via invite acceptance or domain auto-join, unaffected by this parameter.
 
-With no `organization_id` on the request, the claim reflects the user's currently-active org (the `active_org` cookie, else their first membership).
+For a client with one org selected, the pin affects the user's active org and the join prompt but not the claims. To get `groups` from another org, ask the operator to select that org for your client.
 
-**When to pin, and when not to.** The pin only sets the singular `org`/`groups` (active-org) claim and can trigger the join interstitial. It does **not** narrow the plural `orgs` claim, which always carries the user's full membership list. So the pin is the right tool for a **single-tenant** app, or an app deployed once per tenant, where every login should be scoped to one org and new users funneled into it. It is the **wrong** tool for a **multi-tenant** app that reads the full `orgs` list and manages org context itself (its own org switcher, per-workspace routing, and so on): there the pin does nothing useful for the app (the app derives memberships from the full `orgs` claim and picks the active org its own way), and it actively adds friction, since every user who is not already a member of the pinned org sees a one-time "Join `<Org>`?" prompt on login, and if they accept, they are moved out of their Default org. Such apps should omit `organization_id` and consume the `orgs` list. If you build a client library or SDK that sets this parameter, default it to unset and document it as a single-tenant knob.
+**When to pin, and when not to.** The pin sets the user's active org, can trigger the join interstitial, and sets the singular `org` claim of a client with all orgs selected. It does **not** narrow the plural `orgs` claim, which always carries the user's full membership list. So the pin is the right tool for a **single-tenant** app, or an app deployed once per tenant, where every login should be scoped to one org and new users funneled into it. It is the **wrong** tool for a **multi-tenant** app that reads the full `orgs` list and manages org context itself (its own org switcher, per-workspace routing, and so on): there the pin does nothing useful for the app (the app derives memberships from the full `orgs` claim and picks the active org its own way), and it actively adds friction, since every user who is not already a member of the pinned org sees a one-time "Join `<Org>`?" prompt on login, and if they accept, they are moved out of their Default org. Such apps should omit `organization_id` and consume the `orgs` list. If you build a client library or SDK that sets this parameter, default it to unset and document it as a single-tenant knob.
 
 Example auth URL:
 
@@ -1379,7 +1433,7 @@ https://hydra.example.com/oauth2/auth?\
   &state=...
 ```
 
-The resulting `id_token` carries:
+For a client with Acme or all orgs selected, the resulting `id_token` carries:
 
 ```json
 {
@@ -1399,7 +1453,7 @@ Apps that need the full picker (e.g. "switch tenant" dropdown) request `org orgs
 
 #### Group-based roles (`groups` scope)
 
-Apps that derive roles from group membership (Parseable, Grafana, Argo CD, Kubernetes) request `groups`. Forseti emits a flat array of the user's team slugs in the active org:
+Apps that derive roles from group membership (Parseable, Grafana, Argo CD, Kubernetes) request `groups`. Forseti emits a flat array of the user's team slugs in the org selected for the client:
 
 ```json
 {
@@ -1407,7 +1461,7 @@ Apps that derive roles from group membership (Parseable, Grafana, Argo CD, Kuber
 }
 ```
 
-Create teams in Forseti (Organizations, then Teams) and a matching role per slug in the downstream app. The claim is scoped to the active org, so a `groups`-only token carries no org discriminator; request `org` alongside it if the app needs to know which org the slugs belong to. Slugs are unique only within an org, not globally, so for a user in multiple orgs the same slug can map to different teams in different orgs. An app that derives roles from bare slugs should request `org` and key its role mapping on the (org, slug) pair, or restrict the client to a single org. Group changes propagate on the user's next sign-in or app authorization; they are not refreshed mid-session via the refresh-token grant.
+Create the teams in that org (Organizations, then Teams) and a matching role per slug in the downstream app. Bare slugs always come from the one org the operator selected, so a team of the same name in another org gives nobody a role. An app that serves several orgs needs all orgs selected and role mappings on the full `org-slug/team-slug` value (see [above](#which-org-the-org-and-groups-claims-come-from)). Group changes propagate on the user's next sign-in or app authorization; they are not refreshed mid-session via the refresh-token grant.
 
 ### Custom scopes
 

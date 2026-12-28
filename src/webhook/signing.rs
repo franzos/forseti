@@ -8,8 +8,8 @@
 //! served from `/.well-known/webhook-jwks.json` — same library + pattern
 //! they already use for id_token validation.
 //!
-//! The claims set follows the Google Cross-Account Protection / RISC
-//! convention so integrators can reuse existing RISC handlers. The JWS
+//! The event type is RISC 1.0's `account-purged`; the subject is a top-level
+//! `sub_id` in the `iss_sub` format (SSF 1.0 section 3.1, RFC 9493). The JWS
 //! header carries `typ: "secevent+jwt"` (RFC 8417 §2.3) and a `kid`
 //! deterministically derived from SHA-256(public_key) so receivers
 //! can cache JWKS by `kid` across Forseti restarts.
@@ -306,11 +306,11 @@ pub struct SetIssuers<'a> {
     /// Envelope `iss`: Forseti's own externally reachable URL. It issued the
     /// SET, which is what RFC 8417 §2 asks the envelope `iss` to name, and it
     /// is the value a receiver pins to verify against Forseti's webhook JWKS.
+    /// Signed as [`crate::discovery::issuer`] of this value.
     pub set: &'a str,
-    /// `iss` inside the `iss-sub` subject identifier: the OIDC issuer. An
-    /// RFC 9493 §3.2.1 `iss-sub` identifier has to name the issuer that minted
-    /// the `sub`, and receivers key their users on the `iss`/`sub` pair from
-    /// the id_token, which Hydra issues.
+    /// `sub_id.iss`: the OIDC issuer. An RFC 9493 §3.2.1 `iss_sub` identifier
+    /// has to name the issuer that minted the `sub`, and receivers compare it
+    /// byte for byte with the `iss` of their id_tokens, so it is signed as given.
     pub subject: &'a str,
 }
 
@@ -326,24 +326,22 @@ pub fn sign_set(
 ) -> anyhow::Result<String> {
     let SetIssuers { set, subject } = issuers;
     let claims = json!({
-        "iss": set,
+        "iss": crate::discovery::issuer(set),
         "aud": audience_client_id,
         "iat": issued_at.timestamp(),
         "jti": event_id.to_string(),
-        "events": {
-            event_type::ACCOUNT_PURGED: {
-                "subject": {
-                    "subject_type": "iss-sub",
-                    "iss": subject,
-                    "sub": subject_kratos_id,
-                }
-            }
-        }
+        "sub_id": {
+            "format": "iss_sub",
+            "iss": subject,
+            "sub": subject_kratos_id,
+        },
+        "events": { event_type::ACCOUNT_PURGED: {} },
     });
     key.sign(&claims)
 }
 
-/// Pull `events.<account-purged>.subject.sub` out of an outbox payload.
+/// Pull the deleted identity's id out of an outbox payload: `sub_id.sub`, or
+/// `events.<account-purged>.subject.sub` in a payload without `sub_id`.
 /// Decode the middle JWS segment as base64url JSON without verifying the
 /// signature — we wrote it ourselves and the only field we need is the
 /// kratos identity id we already trusted on enqueue.
@@ -356,13 +354,14 @@ pub(super) fn extract_subject_from_jws(compact: &str) -> Option<String> {
         .decode(middle)
         .ok()?;
     let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    claims
-        .get("events")?
-        .get(event_type::ACCOUNT_PURGED)?
-        .get("subject")?
-        .get("sub")?
-        .as_str()
-        .map(str::to_string)
+    let subject = match claims.get("sub_id") {
+        Some(sub_id) => sub_id,
+        None => claims
+            .get("events")?
+            .get(event_type::ACCOUNT_PURGED)?
+            .get("subject")?,
+    };
+    subject.get("sub")?.as_str().map(str::to_string)
 }
 
 #[cfg(test)]
@@ -424,31 +423,39 @@ mod tests {
     }
 
     #[test]
-    fn sign_set_claims_match_risc_shape() {
+    fn sign_set_claims_name_the_account_in_a_top_level_sub_id() {
         let key = test_key();
         let evt = Uuid::parse_str("12345678-1234-1234-1234-1234567890ab").unwrap();
         let when = DateTime::parse_from_rfc3339("2026-05-21T10:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let jws = sign_set(key, ISSUERS, evt, "kratos-user-id", "client-abc", when).expect("sign");
+        let slashed = SetIssuers {
+            set: "https://forseti.example.com/",
+            subject: "https://forseti.example.com/hydra/",
+        };
+        let jws = sign_set(key, slashed, evt, "kratos-user-id", "client-abc", when).expect("sign");
         let payload_b64 = jws.split('.').nth(1).unwrap();
         let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(payload_b64)
             .expect("base64url payload");
         let claims: serde_json::Value = serde_json::from_slice(&payload_bytes).expect("claims");
-        assert_eq!(claims["iss"], ISSUERS.set);
-        assert_eq!(claims["aud"], "client-abc");
-        assert_eq!(claims["jti"], "12345678-1234-1234-1234-1234567890ab");
-        assert_eq!(claims["iat"], when.timestamp());
-        let event = &claims["events"][event_type::ACCOUNT_PURGED];
-        assert!(event.is_object(), "event object present at RISC URI key");
-        assert_eq!(event["subject"]["subject_type"], "iss-sub");
         assert_eq!(
-            event["subject"]["iss"], ISSUERS.subject,
-            "the iss-sub identifier names the OIDC issuer that minted the sub, \
-             not the SET issuer"
+            claims,
+            json!({
+                "iss": "https://forseti.example.com",
+                "aud": "client-abc",
+                "iat": when.timestamp(),
+                "jti": "12345678-1234-1234-1234-1234567890ab",
+                "sub_id": {
+                    "format": "iss_sub",
+                    "iss": "https://forseti.example.com/hydra/",
+                    "sub": "kratos-user-id",
+                },
+                "events": {
+                    "https://schemas.openid.net/secevent/risc/event-type/account-purged": {},
+                },
+            })
         );
-        assert_eq!(event["subject"]["sub"], "kratos-user-id");
     }
 
     #[test]
@@ -464,6 +471,30 @@ mod tests {
             Utc::now(),
         )
         .expect("sign");
+        assert_eq!(
+            extract_subject_from_jws(&jws),
+            Some("kratos-user-42".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_subject_from_jws_reads_the_subject_type_shape() {
+        let claims = json!({
+            "iss": "https://forseti.example.com/",
+            "aud": "client-abc",
+            "iat": 1_779_357_600,
+            "jti": "12345678-1234-1234-1234-1234567890ab",
+            "events": {
+                event_type::ACCOUNT_PURGED: {
+                    "subject": {
+                        "subject_type": "iss-sub",
+                        "iss": "https://forseti.example.com/hydra",
+                        "sub": "kratos-user-42",
+                    }
+                }
+            }
+        });
+        let jws = test_key().sign(&claims).expect("sign");
         assert_eq!(
             extract_subject_from_jws(&jws),
             Some("kratos-user-42".to_string())
@@ -633,10 +664,7 @@ mod tests {
         let decoding = jsonwebtoken::DecodingKey::from_jwk(&jwk).unwrap();
         let data = jsonwebtoken::decode::<serde_json::Value>(&jws, &decoding, &validation)
             .expect("verifies with the published JWK");
-        assert_eq!(
-            data.claims["events"][event_type::ACCOUNT_PURGED]["subject"]["sub"],
-            "user-1"
-        );
+        assert_eq!(data.claims["sub_id"]["sub"], "user-1");
 
         let reloaded = SigningKey::load_or_generate(&path, WebhookSigningAlg::Es384).unwrap();
         assert_eq!(reloaded.kid, key.kid);

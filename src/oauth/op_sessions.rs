@@ -362,6 +362,17 @@ async fn revoke_sids(
     all
 }
 
+/// Best-effort: a failure must not stop a sign-out.
+async fn keep_apps_on_record(db: &DbPool, oauth: &OAuthImpl, subject: &str) {
+    if let Err(e) = super::app_authorizations::record_live(db, oauth, subject).await {
+        tracing::error!(
+            error = format!("{e:#}"),
+            subject,
+            "recording the apps of ending grants failed; a later deletion may not reach them"
+        );
+    }
+}
+
 /// End the app sessions one browser's Kratos session signed in to. The
 /// subject's sessions in other browsers stay, and so do its grants unless
 /// `grants` says otherwise. `false` when the lookup or any login-session or
@@ -373,6 +384,9 @@ pub(crate) async fn end_op_sessions_for_browser(
     kratos_session_id: &str,
     grants: GrantRevocation,
 ) -> bool {
+    if grants == GrantRevocation::Revoke {
+        keep_apps_on_record(db, oauth, subject).await;
+    }
     match sids_for_browser(db, subject, kratos_session_id).await {
         Ok(sids) => revoke_sids(db, oauth, sids, grants).await,
         Err(e) => {
@@ -444,6 +458,9 @@ pub(crate) async fn end_op_sessions_for_subject(
     except_kratos_session: Option<&str>,
     grants: GrantRevocation,
 ) -> bool {
+    if grants == GrantRevocation::Revoke || except_kratos_session.is_none() {
+        keep_apps_on_record(db, oauth, subject).await;
+    }
     let mut all = end_sids_for_subject(db, oauth, subject, except_kratos_session, grants).await;
     if except_kratos_session.is_some() {
         return all;

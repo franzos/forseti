@@ -1049,6 +1049,12 @@ impl OAuthBackend for HydraBackend {
             .map_err(|e| anyhow::anyhow!("hydra revoke_consent_sessions_for_client failed: {e}"))
     }
 
+    /// Hydra has no revoke by client alone: `DELETE /admin/oauth2/tokens?client_id=` leaves the
+    /// refresh tokens, and the consent endpoint refuses `client` without `subject`.
+    async fn revoke_consent_sessions_of_client(&self, _client_id: &str) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Revoke every Hydra login session (the OP skip/remember state) for a subject.
     /// Subject-keyed revocation fires no front/back-channel logout; pair it with
     /// `revoke_consent_sessions_for_subject` to invalidate the RPs' grants.

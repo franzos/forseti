@@ -82,13 +82,13 @@ Forseti can fold the caller's org membership into the ID token and userinfo, so 
 
 | Scope | Claim shape | Covers | Standardized? | Reach for it when |
 | --- | --- | --- | --- | --- |
-| `groups` | Flat array of team slugs | The **active** org's teams | De-facto (widely implemented) | Wiring a third-party app (ArgoCD, Grafana, Harbor, Proxmox, …) that maps a `groups` claim to its own roles |
-| `org` | One object: active org + your role | The **active** org | Forseti-specific | An app that only cares about the currently-selected tenant |
+| `groups` | Flat array of team slugs | Teams of the **org you select for the client** | De-facto (widely implemented) | Wiring a third-party app (ArgoCD, Grafana, Harbor, Proxmox, …) that maps a `groups` claim to its own roles |
+| `org` | One object: org + the user's role in it | The **org you select for the client** | Forseti-specific | An app that only cares about one tenant |
 | `orgs` | Array of `{id, slug, role, name}` | **Every** org you belong to | Forseti-specific | A multi-tenant app (e.g. Stackpit) that renders an org switcher and enforces per-org roles |
 
 `groups` is the portable path: it's in no RFC, but enough apps read a `groups` claim that it's become the lingua franca for role mapping, which is why the app templates use it. `org`/`orgs` are richer and self-describing (they carry the role explicitly) but only an app written against Forseti's shape can consume them. No off-the-shelf IdP emits `orgs`, and no generic app reads it.
 
-One thing to keep in mind: `groups` reflects the active org only, while `orgs` spans all memberships, so for a multi-tenant app the two can look like they disagree. That's by design, not a bug.
+One thing to keep in mind: `groups` and `org` come from the org an operator selects on the client (Default until then), while `orgs` spans all memberships, so for a multi-tenant app the two can look like they disagree. That's by design, not a bug: otherwise anyone could create an org with a team called `admins` and become admin in your apps. With all orgs selected, `groups` holds `org-slug/team-slug` instead. [Details →](docs/operator-guide.md#organization-for-the-groups-and-org-claims)
 
 ## OSS vs commercial
 

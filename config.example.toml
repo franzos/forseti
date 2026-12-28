@@ -272,7 +272,7 @@ support_email = "support@example.com"
 # profile          = "View your basic profile (name, avatar, website)"
 # offline          = "Stay signed in by issuing refresh tokens"
 # extended_profile = "View your bio, pronouns, and personal links"
-# "org"  = "Your active organization and role"
+# "org"  = "Your organization and role"
 # "orgs" = "Your organizations and your roles"
 #
 # MCP scope convention: `<app>:<resource>:<verb>`. The keys also put a scope
@@ -612,8 +612,10 @@ support_email = "support@example.com"
 # before it expires (default 7 days).
 #
 # `reserved_names` is the org-name denylist (create + rename), matched
-# case-insensitively/confusable-folded against the submitted name. When
-# omitted, falls back to the built-in operator-brand denylist.
+# case-insensitively/confusable-folded against the whole words of the
+# submitted name: "google" matches "Google-Login", not "Googleplex". An entry
+# of several words matches them in sequence. When omitted, falls back to the
+# built-in operator-brand denylist.
 #
 # `logo_ip_rate_per_minute` / `logo_ip_rate_per_hour` cap requests to
 # `GET /branding/{slug}/logo` from a single IP. Defaults are 60/min and

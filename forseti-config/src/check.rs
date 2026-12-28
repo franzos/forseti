@@ -1212,6 +1212,25 @@ pub(crate) fn check_forseti_cimd_private_targets(doc: &DocumentMut) -> Vec<Findi
     )]
 }
 
+/// WARN when `[hydra].public_url` has the origin of `[self].url`. No finding without both.
+pub(crate) fn check_forseti_hydra_public_url(doc: &DocumentMut) -> Vec<Finding> {
+    let read = |table: &str, key: &str| doc.get(table)?.get(key)?.as_str();
+    let (Some(public), Some(own)) = (read("hydra", "public_url"), read("self", "url")) else {
+        return Vec::new();
+    };
+    let key = "hydra.public_url";
+    let origin = |u: &str| url::Url::parse(u).ok().map(|u| u.origin());
+    if origin(public).is_none() || origin(public) != origin(own) {
+        return vec![Finding::ok(key, public)];
+    }
+    vec![Finding::warn(
+        key,
+        public,
+        "Hydra's own address, e.g. http://hydra:4444, with [hydra].issuer set to the public issuer URL",
+        "same origin as [self].url: Forseti's own requests to Hydra go back through the proxy, and the one for Hydra's discovery document can land on Forseti itself and recurse until it runs out of file descriptors.",
+    )]
+}
+
 /// Walk every string and integer in a TOML document, building dotted paths.
 pub(crate) fn walk_toml(
     item: &toml_edit::Item,
@@ -1410,6 +1429,7 @@ fn run_check(
                     let mut findings = check_forseti_placeholders(&doc);
                     findings.extend(check_forseti_webhook_length(&doc));
                     findings.extend(check_forseti_cimd_private_targets(&doc));
+                    findings.extend(check_forseti_hydra_public_url(&doc));
                     write_findings(out, &findings, &mut total_warn, &mut total_fail)?;
                     Some(doc)
                 }
@@ -1995,6 +2015,75 @@ webhook_token = "0f3b8c1d9a2e4f7b6c5d8e9a0b1c2d3e"
         for flag in [None, Some(false)] {
             let doc = cimd_private_targets_doc(flag, "https://forseti.example.com");
             assert!(check_forseti_cimd_private_targets(&doc).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_hydra_public_url_on_forsetis_origin_is_warn() {
+        for (own, public, want) in [
+            (
+                "https://id.example.com",
+                "https://id.example.com/hydra",
+                Some(Severity::Warn),
+            ),
+            (
+                "https://id.example.com/",
+                "https://ID.example.com:443/hydra",
+                Some(Severity::Warn),
+            ),
+            (
+                "https://id.example.com",
+                "http://hydra:4444",
+                Some(Severity::Ok),
+            ),
+            (
+                "https://id.example.com",
+                "https://hydra.id.example.com",
+                Some(Severity::Ok),
+            ),
+            (
+                "http://localhost:3000",
+                "http://localhost:4444",
+                Some(Severity::Ok),
+            ),
+        ] {
+            let doc: DocumentMut =
+                format!("[self]\nurl = \"{own}\"\n\n[hydra]\npublic_url = \"{public}\"\n")
+                    .parse()
+                    .expect("test toml parses");
+            let findings = check_forseti_hydra_public_url(&doc);
+            assert_eq!(severity_of(&findings, "hydra.public_url"), want, "{public}");
+        }
+        let native: DocumentMut = "[self]\nurl = \"https://id.example.com\"\n"
+            .parse()
+            .expect("test toml parses");
+        assert!(check_forseti_hydra_public_url(&native).is_empty());
+    }
+
+    #[test]
+    fn check_warns_on_a_looping_hydra_public_url_only() {
+        for (label, public, summary) in [
+            (
+                "hydra-loop",
+                "https://id.example.com/hydra",
+                "0 FAIL, 1 WARN",
+            ),
+            ("hydra-direct", "http://hydra:4444", "0 FAIL, 0 WARN"),
+        ] {
+            let path = write_forseti_toml(
+                label,
+                &format!(
+                    "[self]\nurl = \"https://id.example.com\"\n\n[hydra]\n\
+                     public_url = \"{public}\"\nissuer = \"https://id.example.com/hydra\"\n"
+                ),
+            );
+            let (code, out) = run_check_captured(
+                absent("Kratos", "--kratos", ENV_KRATOS),
+                absent("Hydra", "--hydra", ENV_HYDRA),
+                Some(&path),
+            );
+            assert_eq!(code, 0, "{out}");
+            assert!(out.contains(summary), "{out}");
         }
     }
 

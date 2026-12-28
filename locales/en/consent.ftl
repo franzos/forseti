@@ -9,7 +9,7 @@ consent-scope-offline_access = Stay signed in when you're not actively using the
 consent-scope-address = Your postal address
 consent-scope-phone = Your phone number
 consent-scope-groups = Your team memberships (used to assign roles in the connected app)
-consent-scope-org = Your active organization and role
+consent-scope-org = Your organization and role
 consent-scope-orgs = Your organizations and your roles
 
 consent-card-title = Authorize { $app }

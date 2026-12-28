@@ -27,7 +27,8 @@ use crate::admin::clients::form::{
 };
 use crate::admin::clients::presets::{ClientTypeCard, Preset, picker_cards};
 use crate::admin::clients::scope::{
-    client_org, constrain_org_scoped_client, resolve_create_target_org,
+    ClaimOrgOption, claim_org_change, claim_org_options, client_org, constrain_org_scoped_client,
+    may_set_claim_org, resolve_create_target_org, save_claim_org,
 };
 
 /// Step-1 picker shown by `GET /admin/clients/new` (no `?type=`). Five
@@ -96,6 +97,8 @@ struct ClientFormTemplate {
     /// `client.metadata.forseti.account_deletion_url`: where to POST a signed
     /// delete notification on account self-deletion.
     account_deletion_url: String,
+    /// Empty for an actor who may not set the claim org.
+    claim_org_options: Vec<ClaimOrgOption>,
     /// Preset slug ("mcp" etc.) carried through the form as a hidden
     /// input so create() can stamp it into metadata. Empty when the
     /// operator hits the form without choosing a preset (legacy edits).
@@ -137,6 +140,7 @@ impl ClientFormTemplate {
         form: &ClientForm,
         preset: Option<Preset>,
         template: Option<&AppTemplate>,
+        claim_org_options: Vec<ClaimOrgOption>,
         error_message: String,
     ) -> Self {
         let defaults = preset.map(|p| p.defaults());
@@ -185,6 +189,7 @@ impl ClientFormTemplate {
             token_lifespans: form.token_lifespans.clone(),
             require_pkce: form.require_pkce_flag(),
             account_deletion_url: form.account_deletion_url.clone(),
+            claim_org_options,
             preset_slug: form.client_type.clone(),
             preset_label: preset.map(|p| p.label().to_string()).unwrap_or_default(),
             template_slug: template.map(|t| t.slug.to_string()).unwrap_or_default(),
@@ -232,6 +237,7 @@ fn seed_form_from_preset(preset: Preset) -> ClientForm {
         require_pkce: defaults.require_pkce.then(|| "on".to_string()),
         skip_consent: None,
         account_deletion_url: String::new(),
+        claim_org: crate::orgs::DEFAULT_ORG_ID.to_string(),
         client_type: preset.slug().to_string(),
         template: String::new(),
     }
@@ -252,8 +258,29 @@ fn seed_form_from_template(t: &AppTemplate) -> ClientForm {
     form.post_logout_redirect_uris = t.post_logout_joined();
     form.backchannel_logout_uri = t.backchannel_logout_uri.unwrap_or_default().to_string();
     form.account_deletion_url = t.account_deletion_url.unwrap_or_default().to_string();
+    form.audience = t.audience.join("\n");
     form.template = t.slug.to_string();
     form
+}
+
+/// The metadata `source` of a client created in `scope`.
+fn created_source(scope: &crate::orgs::AdminScope) -> &'static str {
+    match scope {
+        crate::orgs::AdminScope::Org { .. } => oauth_client_metadata::source::ORG,
+        crate::orgs::AdminScope::Forseti => oauth_client_metadata::source::ADMIN,
+    }
+}
+
+async fn create_claim_org_options(
+    state: &AppState,
+    ctx: &crate::admin::AdminCtx,
+    scope: &crate::orgs::AdminScope,
+    form: &ClientForm,
+) -> Vec<ClaimOrgOption> {
+    if !may_set_claim_org(scope, Some(created_source(scope))) {
+        return Vec::new();
+    }
+    claim_org_options(state, &ctx.locale, &form.claim_org).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -271,6 +298,7 @@ pub(crate) struct NewQuery {
 /// `GET /admin/clients/new` — picker (no `?type=`), pre-filled form
 /// (recognised `?type=`), or redirect to the picker (unknown `?type=`).
 pub async fn new(
+    State(state): State<AppState>,
     Query(query): Query<NewQuery>,
     admin: crate::extractors::RequireAdminScoped,
     csrf: Csrf,
@@ -288,6 +316,7 @@ pub async fn new(
                     &seed,
                     Some(t.base_preset),
                     Some(t),
+                    create_claim_org_options(&state, &ctx, &scope, &seed).await,
                     String::new(),
                 ))
             }
@@ -310,6 +339,7 @@ pub async fn new(
                     &seed,
                     Some(preset),
                     None,
+                    create_claim_org_options(&state, &ctx, &scope, &seed).await,
                     String::new(),
                 ))
             }
@@ -334,7 +364,7 @@ pub async fn create(
 
     // Re-render preserving every typed field so a validation/Hydra error
     // doesn't wipe the operator's input.
-    let rerender = |error_message: String| -> Response {
+    let rerender = async |error_message: String| -> Response {
         let chrome = ctx.chrome(&csrf);
         let preset = Preset::from_slug(&form.client_type);
         let template = AppTemplate::from_slug(&form.template);
@@ -343,6 +373,7 @@ pub async fn create(
             &form,
             preset,
             template,
+            create_claim_org_options(&state, &ctx, &scope, &form).await,
             error_message,
         ))
     };
@@ -352,7 +383,8 @@ pub async fn create(
             &ctx.locale,
             "flash-client-account-deletion-url-rejected",
             &e,
-        ));
+        ))
+        .await;
     }
 
     let client_name = form.name.clone();
@@ -364,12 +396,19 @@ pub async fn create(
                 &ctx.locale,
                 "flash-client-token-lifespans-rejected",
                 &line,
-            ));
+            ))
+            .await;
         }
     };
     if let Err(msg) = constrain_org_scoped_client(&state, &scope, &mut payload, None).await {
-        return rerender(msg);
+        return rerender(msg).await;
     }
+    let source = created_source(&scope);
+    let may_set = may_set_claim_org(&scope, Some(source));
+    let claim_org = match claim_org_change(&state, may_set, &form.claim_org, None).await {
+        Ok(claim_org) => claim_org,
+        Err(msg) => return rerender(msg).await,
+    };
     // The native store checks the keys and redirect URIs itself.
     if cfg!(feature = "oauth-ory")
         && let Err(e) = check_keys(&payload, None).and_then(|()| {
@@ -380,7 +419,8 @@ pub async fn create(
             &ctx.locale,
             "flash-client-create-failed",
             e,
-        ));
+        ))
+        .await;
     }
     match state.oauth.create_client(payload).await {
         Ok(mut new) => {
@@ -415,10 +455,6 @@ pub async fn create(
             // an operator verifies it, which creates the row.
             if !id.is_empty() {
                 let target_org = resolve_create_target_org(&state, &headers, &ctx, &scope).await;
-                let source = match scope {
-                    crate::orgs::AdminScope::Org { .. } => oauth_client_metadata::source::ORG,
-                    crate::orgs::AdminScope::Forseti => oauth_client_metadata::source::ADMIN,
-                };
                 if let Err(e) = oauth_client_metadata::insert_form_created(
                     &state.db,
                     &id,
@@ -437,6 +473,15 @@ pub async fn create(
                         client_id = %id,
                         "admin: create_client succeeded but Forseti metadata INSERT failed — \
                          client stays unverified until an operator verifies it",
+                    );
+                } else if let Some(claim_org) = &claim_org
+                    && let Err(e) = save_claim_org(&state, &ctx, &actx, &id, claim_org, false).await
+                {
+                    tracing::error!(
+                        error = ?e,
+                        client_id = %id,
+                        "admin: create_client succeeded but its claim org was not saved — \
+                         client acts as Default until an operator confirms it",
                     );
                 }
             }
@@ -522,6 +567,7 @@ pub async fn create(
                 "flash-client-create-failed",
                 &e.to_string(),
             ))
+            .await
         }
     }
 }
@@ -612,7 +658,8 @@ mod template_seed_tests {
         );
         let mut form = seed_form_from_preset(Preset::WebApp);
         form.token_endpoint_auth_method = "tls_client_auth\"><b>".to_string();
-        let page = ClientFormTemplate::from_form(chrome, &form, None, None, String::new());
+        let page =
+            ClientFormTemplate::from_form(chrome, &form, None, None, Vec::new(), String::new());
         let html = askama::Template::render(&page).unwrap();
         let select = html
             .split("name=\"token_endpoint_auth_method\"")
@@ -629,6 +676,97 @@ mod template_seed_tests {
             "{select}"
         );
         assert!(!select.contains("<b>"), "{select}");
+    }
+
+    #[test]
+    fn templates_seed_the_app_endpoints() {
+        let form = |slug: &str| seed_form_from_template(AppTemplate::from_slug(slug).unwrap());
+        for slug in ["nextcloud", "mattermost"] {
+            assert_eq!(
+                form(slug).token_endpoint_auth_method,
+                "client_secret_post",
+                "{slug}"
+            );
+        }
+        for (slug, uri) in [
+            ("stackpit", "https://YOUR_DOMAIN/web/login"),
+            ("formshive", "https://YOUR_DOMAIN/"),
+            ("sortello", "https://YOUR_DOMAIN/auth/logged-out"),
+            ("grafana", "https://YOUR_DOMAIN/login"),
+        ] {
+            assert_eq!(form(slug).post_logout_redirect_uris, uri, "{slug}");
+        }
+        for (slug, url) in [
+            ("stackpit", "https://YOUR_DOMAIN/web/auth/account-deletion"),
+            ("sortello", "https://YOUR_DOMAIN/auth/account-deletion"),
+        ] {
+            assert_eq!(form(slug).account_deletion_url, url, "{slug}");
+        }
+        assert_eq!(form("stackpit").audience, "stackpit-web");
+        assert_eq!(
+            form("immich").backchannel_logout_uri,
+            "https://YOUR_DOMAIN/api/oauth/backchannel-logout"
+        );
+    }
+
+    fn filled_in(t: &AppTemplate) -> ClientForm {
+        let mut form = seed_form_from_template(t);
+        for field in [
+            &mut form.redirect_uris,
+            &mut form.post_logout_redirect_uris,
+            &mut form.backchannel_logout_uri,
+            &mut form.account_deletion_url,
+        ] {
+            *field = field
+                .replace("YOUR_DOMAIN", "app.example.com")
+                .replace("PROVIDER_NAME", "forseti");
+        }
+        form
+    }
+
+    /// Hydra refuses a post-logout URI whose origin no redirect URI has.
+    #[test]
+    fn every_template_saves_with_only_the_placeholders_replaced() {
+        for t in AppTemplate::ALL {
+            let form = filled_in(t);
+            crate::webhook::validate_webhook_url(&form.account_deletion_url)
+                .unwrap_or_else(|e| panic!("{}: {e}", t.slug));
+            let client = form.to_oauth2_client(None).unwrap();
+            check_keys(&client, None).unwrap();
+            check_redirect_uris(&client, false).unwrap_or_else(|e| panic!("{}: {e}", t.slug));
+            let origins = |uris: &Option<Vec<String>>| -> Vec<url::Origin> {
+                uris.iter()
+                    .flatten()
+                    .map(|u| url::Url::parse(u).unwrap().origin())
+                    .collect()
+            };
+            let redirects = origins(&client.redirect_uris);
+            for origin in origins(&client.post_logout_redirect_uris) {
+                assert!(redirects.contains(&origin), "{}: {origin:?}", t.slug);
+            }
+        }
+    }
+
+    #[cfg(feature = "oauth-native")]
+    #[tokio::test]
+    async fn every_template_creates_on_native() {
+        use crate::backend::OAuthBackend as _;
+        let cfg = crate::config::AppConfig::test_fixture();
+        let db = crate::db::test_pool().await;
+        let oauth =
+            crate::backend::build_oauth(&cfg, &db, &crate::secrets::Secrets::single(&[0x42; 32]));
+        for t in AppTemplate::ALL {
+            let created = oauth
+                .create_client(filled_in(t).to_oauth2_client(None).unwrap())
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", t.slug));
+            assert_eq!(
+                created.audience.unwrap_or_default(),
+                t.audience,
+                "{}",
+                t.slug
+            );
+        }
     }
 
     #[test]

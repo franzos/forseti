@@ -61,6 +61,8 @@ diesel::table! {
         org_id -> Text,
         template_slug -> Nullable<Text>,
         cimd_doc_hash -> Nullable<Text>,
+        claim_org -> Nullable<Text>,
+        grants_outdated -> Nullable<Text>,
     }
 }
 
@@ -82,6 +84,14 @@ diesel::table! {
         has_logo -> Integer,
         access_mode -> Text,
         domain_join_policy -> Text,
+    }
+}
+
+diesel::table! {
+    org_slug_tombstones (slug) {
+        slug -> Text,
+        org_id -> Text,
+        released_at -> Text,
     }
 }
 
@@ -307,6 +317,14 @@ diesel::table! {
         subject -> Text,
         client_id -> Text,
         created_at -> Text,
+    }
+}
+
+diesel::table! {
+    app_authorizations (subject, client_id) {
+        subject -> Text,
+        client_id -> Text,
+        authorized_at -> Text,
     }
 }
 
@@ -651,6 +669,7 @@ diesel::table! {
         accepted_at -> Nullable<Text>,
         created_at -> Text,
         expires_at -> Text,
+        hinted -> Integer,
     }
 }
 
@@ -741,6 +760,8 @@ diesel::joinable!(org_allowed_domains -> organizations (org_id));
 diesel::allow_tables_to_appear_in_same_query!(organizations, organization_members);
 diesel::allow_tables_to_appear_in_same_query!(organizations, saml_connections);
 diesel::allow_tables_to_appear_in_same_query!(organizations, org_allowed_domains);
+diesel::allow_tables_to_appear_in_same_query!(organizations, org_teams);
+diesel::allow_tables_to_appear_in_same_query!(organizations, org_team_members);
 diesel::joinable!(identity_credentials -> identities (identity_id));
 diesel::joinable!(identity_sessions -> identities (identity_id));
 diesel::joinable!(identity_oidc_links -> identities (identity_id));
@@ -755,6 +776,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     identity_auth_failures
 );
 diesel::allow_tables_to_appear_in_same_query!(posix_group_members, posix_accounts);
+diesel::allow_tables_to_appear_in_same_query!(app_authorizations, hydra_consent_grants);
 diesel::allow_tables_to_appear_in_same_query!(oauth_consent_grants, oauth_refresh_tokens);
 diesel::allow_tables_to_appear_in_same_query!(oauth_consent_grants, oauth_login_sessions);
 diesel::allow_tables_to_appear_in_same_query!(oauth_consent_grants, oauth_authorization_codes);

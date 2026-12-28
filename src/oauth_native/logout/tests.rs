@@ -121,6 +121,16 @@ fn with_hint(hint: &str) -> Params {
     }
 }
 
+/// `client_id` and [`POST_LOGOUT`] with a `state`, no hint.
+fn by_client_id(client_id: &str) -> Params {
+    Params {
+        client_id: Some(client_id.to_string()),
+        post_logout_redirect_uri: Some(POST_LOGOUT.to_string()),
+        state: Some("s 1&x".to_string()),
+        ..Params::default()
+    }
+}
+
 async fn opened(o: &NativeOAuth, params: &Params, cookie_sid: Option<&str>) -> String {
     open(o, params, cookie_sid).await.unwrap().unwrap()
 }
@@ -322,11 +332,19 @@ async fn client_id_must_be_the_hints_audience() {
         refused(&o, &named("other"), None).await,
         Refused::ClientMismatch
     );
+    let with_uri = Params {
+        id_token_hint: Some(hint.clone()),
+        ..by_client_id("other")
+    };
+    assert_eq!(
+        refused(&o, &with_uri, Some(&sid)).await,
+        Refused::ClientMismatch
+    );
     opened(&o, &named("app"), None).await;
 }
 
 #[tokio::test]
-async fn post_logout_redirect_uri_is_honoured_only_with_a_hint_and_while_registered() {
+async fn post_logout_redirect_uri_needs_a_hint_or_a_client_id_and_is_honoured_while_registered() {
     let o = hatched().await;
     register_with(&o, "app", None).await;
     let sid = signed_in(&o, "alice", &["app"]).await;
@@ -397,6 +415,147 @@ async fn a_post_logout_redirect_uri_of_a_deleted_client_is_not_honoured() {
         refused(&o, &params, None).await,
         Refused::UnregisteredRedirect
     );
+}
+
+#[tokio::test]
+async fn a_client_id_without_a_hint_returns_to_its_registered_uri_with_state() {
+    let o = hatched().await;
+    register_with(&o, "app", None).await;
+    let sid = signed_in(&o, "alice", &["app"]).await;
+    let other = signed_in(&o, "alice", &["app"]).await;
+    let challenge = opened(&o, &by_client_id("app"), Some(&sid)).await;
+    let req = o.get_logout_request(&challenge).await.unwrap();
+    assert_eq!(req.client.unwrap().client_id.as_deref(), Some("app"));
+    assert_eq!(req.rp_initiated, Some(false));
+    assert_eq!(req.sid.as_deref(), Some(sid.as_str()));
+    assert_eq!(req.subject.as_deref(), Some("alice"));
+    assert_eq!(req.state.as_deref(), Some("s 1&x"));
+    assert!(sessions::find(&o.db, &sid).await.unwrap().is_some());
+
+    let r = o.accept_logout_request(&challenge).await.unwrap();
+    assert_eq!(r.redirect_to, format!("{POST_LOGOUT}?state=s+1%26x"));
+    assert!(sessions::find(&o.db, &sid).await.unwrap().is_none());
+    assert!(sessions::find(&o.db, &other).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_client_id_without_a_hint_is_refused_unless_it_registers_the_uri() {
+    let o = hatched().await;
+    register_with(&o, "app", None).await;
+    o.create_client(OAuthClient {
+        post_logout_redirect_uris: Some(vec!["app.example:/bye".to_string()]),
+        ..client("scheme")
+    })
+    .await
+    .unwrap();
+    let sid = signed_in(&o, "alice", &["app"]).await;
+    let to = |client_id: &str, uri: &str| Params {
+        post_logout_redirect_uri: Some(uri.to_string()),
+        ..by_client_id(client_id)
+    };
+    let trailing = format!("{POST_LOGOUT}/");
+    for (params, reason) in [
+        (
+            to("app", "https://evil.example/"),
+            Refused::UnregisteredRedirect,
+        ),
+        (to("app", &trailing), Refused::UnregisteredRedirect),
+        (to("unknown", POST_LOGOUT), Refused::UnregisteredRedirect),
+        (to("scheme", POST_LOGOUT), Refused::UnregisteredRedirect),
+        (to("scheme", "app.example:/bye"), Refused::RedirectScheme),
+    ] {
+        for cookie in [Some(sid.as_str()), None] {
+            assert_eq!(refused(&o, &params, cookie).await, reason, "{params:?}");
+        }
+    }
+    assert_eq!(
+        refused(&o, &by_client_id("app"), None).await,
+        Refused::NoSession
+    );
+    assert_eq!(logout_rows(&o.db).await, 0);
+}
+
+#[tokio::test]
+async fn a_client_ids_uri_is_checked_again_at_accept() {
+    let o = hatched().await;
+    register_with(&o, "app", None).await;
+    let signed_out = format!("{}/signed-out", o.issuer);
+
+    let sid = signed_in(&o, "alice", &["app"]).await;
+    let challenge = opened(&o, &by_client_id("app"), Some(&sid)).await;
+    o.update_client(
+        "app",
+        OAuthClient {
+            post_logout_redirect_uris: Some(vec![]),
+            ..client("app")
+        },
+    )
+    .await
+    .unwrap();
+    let r = o.accept_logout_request(&challenge).await.unwrap();
+    assert_eq!(r.redirect_to, signed_out, "removed before accept");
+
+    register_with(&o, "gone", None).await;
+    let sid = signed_in(&o, "alice", &["gone"]).await;
+    let challenge = opened(&o, &by_client_id("gone"), Some(&sid)).await;
+    o.delete_client("gone").await.unwrap();
+    let r = o.accept_logout_request(&challenge).await.unwrap();
+    assert_eq!(r.redirect_to, signed_out, "deleted before accept");
+}
+
+#[tokio::test]
+async fn a_client_id_logout_waits_for_the_confirmation_of_the_sessions_own_user() {
+    let (app, state) = token_app().await;
+    let o = &state.oauth;
+    register_with(o, "app", None).await;
+    let open_as = async |sid: &str| {
+        let cookie = sessions::set_op_cookie(&o.cookie_secret, sid, 3600, true);
+        let uri = format!(
+            "{LOGOUT_PATH}?client_id=app&post_logout_redirect_uri={}&state=xyz",
+            crate::web::urlencode(POST_LOGOUT)
+        );
+        let req = Request::get(uri)
+            .header(header::COOKIE, cookie.split(';').next().unwrap())
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(with_peer(req)).await.unwrap();
+        let location = resp.headers()[header::LOCATION].to_str().unwrap();
+        location
+            .strip_prefix(&format!("{ISSUER}/oauth/logout?logout_challenge="))
+            .unwrap_or_else(|| panic!("{location}"))
+            .to_string()
+    };
+
+    let alice = signed_in(o, "alice", &["app"]).await;
+    let challenge = open_as(&alice).await;
+    let page = axum::Router::new()
+        .route(
+            "/oauth/logout",
+            axum::routing::get(crate::oauth::logout::oauth_logout),
+        )
+        .with_state(state.clone())
+        .oneshot(
+            Request::get(format!("/oauth/logout?logout_challenge={challenge}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(page.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body.contains(&format!("href=\"{POST_LOGOUT}\"")), "{body}");
+    assert!(sessions::find(&o.db, &alice).await.unwrap().is_some());
+    assert_eq!(confirm(&state, &challenge).await, StatusCode::OK);
+    assert!(sessions::find(&o.db, &alice).await.unwrap().is_none());
+
+    let bob = signed_in(o, "bob", &["app"]).await;
+    let challenge = open_as(&bob).await;
+    assert_eq!(confirm(&state, &challenge).await, StatusCode::SEE_OTHER);
+    assert!(sessions::find(&o.db, &bob).await.unwrap().is_some());
+    o.get_logout_request(&challenge).await.unwrap();
 }
 
 #[tokio::test]
@@ -1165,14 +1324,20 @@ async fn no_hint_and_no_session_redirects_to_signed_out() {
         .unwrap();
     assert_eq!(send(post).await, signed_out);
 
-    // Without a hint there is no client to check a redirect URI against.
+    let by_client_id = format!(
+        "client_id=basic&post_logout_redirect_uri={}&state=xyz",
+        crate::web::urlencode(POST_LOGOUT)
+    );
+    assert_eq!(send(get(&by_client_id, None)).await, signed_out);
+
+    // Without a hint or a client_id there is no client to check a redirect URI against.
     let unverified = format!(
         "post_logout_redirect_uri={}",
         crate::web::urlencode(POST_LOGOUT)
     );
     assert_eq!(
         send(get(&unverified, None)).await,
-        refusal_page("a post_logout_redirect_uri needs an id_token_hint.")
+        refusal_page("a post_logout_redirect_uri needs an id_token_hint or a client_id.")
     );
     assert_eq!(
         send(get("id_token_hint=junk", None)).await,
@@ -1829,7 +1994,8 @@ async fn the_logout_migration_runs_on_a_fresh_sqlite_database() {
             "oauth_state",
             "accepted_at",
             "created_at",
-            "expires_at"
+            "expires_at",
+            "hinted"
         ]
     );
 }

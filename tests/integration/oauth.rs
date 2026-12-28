@@ -301,13 +301,12 @@ fn extract_input_value(html: &str, name: &str) -> Option<String> {
 // --- groups claim tests ----------------------------------------------------
 
 #[tokio::test]
-async fn groups_only_emits_active_org_slugs() {
+async fn groups_come_from_the_claim_org_alone() {
     assert!(portal_reachable().await);
 
     let user = register_test_user("grp-active").await;
     let (client_id, client_secret, redirect_uri) =
         oauth_create_test_client(&["openid", "groups"]).await;
-    // Only an operator-written client may pin an org other than its own.
     set_client_metadata_owner(&client_id, "admin", "default");
 
     let org_id = uuid::Uuid::new_v4().to_string();
@@ -316,12 +315,13 @@ async fn groups_only_emits_active_org_slugs() {
     seed_org_membership(&org_id, &user.identity_id, "member");
     seed_team(&team_id, &org_id, "Platform", "platform", None);
     add_team_member(&team_id, &user.identity_id);
+    set_client_claim_org(&client_id, &org_id);
 
     let auth_url = oauth_auth_url(
         &client_id,
         &redirect_uri,
         "openid groups",
-        &format!("&organization_id={org_id}"),
+        "&organization_id=default",
     );
     let (consent_challenge, csrf, _body) = drive_to_consent(&user.client, &auth_url).await;
     let code = consent_accept_chase_code(
@@ -341,7 +341,7 @@ async fn groups_only_emits_active_org_slugs() {
     assert_eq!(
         groups,
         &[serde_json::json!("platform")],
-        "groups should contain exactly the active org's team slug"
+        "groups should contain exactly the claim org's team slug"
     );
 
     delete_team(&team_id);

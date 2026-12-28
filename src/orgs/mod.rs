@@ -34,8 +34,8 @@ pub use db::{
     MemberWrite, Membership, Org, OrgInvite, SlugTaken, count_members, count_orgs,
     create_org_with_owner, delete_org, fetch_invite, find_member, insert_invite, is_reserved_slug,
     list_member_profiles, list_memberships, list_memberships_limited, list_org_invites,
-    list_owners, org_by_id, org_by_slug, remove_member, set_member_hidden, set_member_visibility,
-    slugify, suggest_slug, update_branding, update_role,
+    list_owners, org_by_id, org_by_slug, remove_member, rename_org, set_member_hidden,
+    set_member_visibility, slugify, suggest_slug, update_branding, update_role,
 };
 
 /// Stable PK of the seeded "Default" org. Matches the migration's INSERT.

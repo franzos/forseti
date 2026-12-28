@@ -18,8 +18,13 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new().route("/.well-known/forseti-configuration", get(configuration))
 }
 
+/// Forseti's issuer identifier for `[self].url`: the document's `issuer` and the `iss` of its webhook SETs.
+pub(crate) fn issuer(self_url: &str) -> &str {
+    self_url.trim_end_matches('/')
+}
+
 async fn configuration(State(state): State<AppState>) -> Response {
-    let base = state.cfg.self_.url.trim_end_matches('/');
+    let base = issuer(&state.cfg.self_.url);
     let body = json!({
         "issuer": base,
         "forseti_version": FORSETI_VERSION,

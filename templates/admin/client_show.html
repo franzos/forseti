@@ -64,6 +64,12 @@
     </div>
   {% endif %}
 
+  {% if grants_outdated %}
+    <div class="bg-error-container border border-error rounded-xl px-4 py-3 mb-stack-lg" role="alert">
+      <p class="font-body-md text-body-md text-on-error-container">{{ chrome.t("admin-client-grants-outdated") }}</p>
+    </div>
+  {% endif %}
+
   {% match secret_revealed %}
   {% when Some with (secret) %}
   <div class="bg-tertiary-container border border-tertiary rounded-xl p-4 mb-stack-lg">
@@ -254,6 +260,14 @@
         {{ scope }}
       </dd>
     </div>
+    {% if let Some(claim_org) = self.claim_org() %}
+      <div class="sm:col-span-2">
+        <dt class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-field-claim-org") }}</dt>
+        <dd class="font-body-md text-body-md text-on-surface mt-1">
+          {{ claim_org }}
+        </dd>
+      </div>
+    {% endif %}
     <div class="sm:col-span-2">
       <dt class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-field-redirect-uris") }}</dt>
       <dd class="font-body-md text-body-md text-on-surface mt-1 font-mono">
@@ -456,6 +470,7 @@
              value="{{ scope }}"
              class="font-body-md text-body-md bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-2 font-mono">
     </label>
+    {% include "admin/_claim_org_select.html" %}
     <label class="flex flex-col gap-1">
       <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-redirect-uris") }}</span>
       <textarea name="redirect_uris"
