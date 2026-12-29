@@ -4,11 +4,11 @@
 //! mutation logic. All prompts/echo go through [`MenuIo`] so the whole loop
 //! is scriptable under test.
 //!
-//! `[c]heck`/`[i]nit`/`[s]tatus` delegate to `check::check`/`init::init`/
-//! `check::status`, which print via `println!`/`eprintln!` straight to the
-//! process's real stdout/stderr rather than through `MenuIo::output`. In
+//! `[c]heck`/`[s]tatus` delegate to `check::check`/`check::status`, which
+//! print via `println!`/`eprintln!` straight to the process's real
+//! stdout/stderr rather than through `MenuIo::output`. In
 //! production that's the same stream either way; under test it means those
-//! three actions aren't capturable through the scripted `MenuIo` buffer (not
+//! two actions aren't capturable through the scripted `MenuIo` buffer (not
 //! exercised by this module's tests as a result).
 
 use std::cell::RefCell;
@@ -20,14 +20,13 @@ use std::rc::Rc;
 use serde_json::Value;
 use toml_edit::DocumentMut;
 
-use crate::cli::{CheckArgs, InitArgs, PathArgs};
+use crate::cli::{CheckArgs, PathArgs};
 
 use super::catalog::{self, Setting, SettingStatus};
 use super::check::{
     self, DEFAULT_HYDRA, DEFAULT_KRATOS, ENV_HYDRA, ENV_KRATOS, load_forseti_toml,
     resolve_config_path, resolve_forseti_toml_path, state_marker,
 };
-use super::init;
 use super::io::{SecretSource, read_secret, resolve_target};
 use super::modify::{self, AppleCreds, LineSource, ModifyCtx, OidcEnableInput};
 use super::yamlutil::{dig_str, load_yaml};
@@ -102,7 +101,7 @@ impl MenuIo {
 // ---------------------------------------------------------------------------
 // `Stdout` guards a single process-wide, non-reentrant `Mutex`. A held
 // `StdoutLock` would deadlock the instant a delegated action locks the same
-// stream again on this thread (`check::check`/`init::init`/`check::status`
+// stream again on this thread (`check::check`/`check::status`
 // print via `println!`/`eprintln!`). This wrapper locks fresh per call and
 // drops immediately after, so nothing is held open across a delegated call —
 // the underlying buffer is the same process-wide one, so no data is lost.
@@ -182,7 +181,7 @@ pub(crate) fn run_menu(io: &mut MenuIo, paths: &PathArgs) -> i32 {
             forseti_doc.is_some(),
         );
         render_settings(io, &statuses);
-        let _ = writeln!(io.output, "\n[c] check  [i] init  [s] status  [q] quit");
+        let _ = writeln!(io.output, "\n[c] check  [s] status  [q] quit");
 
         let Some(cmd) = prompt(io, None) else {
             return 0; // EOF
@@ -194,25 +193,9 @@ pub(crate) fn run_menu(io: &mut MenuIo, paths: &PathArgs) -> i32 {
         if cmd.eq_ignore_ascii_case("c") {
             check::check(&CheckArgs {
                 paths: paths.clone(),
+                standalone: false,
+                env_file: Vec::new(),
                 strict: false,
-            });
-            continue;
-        }
-        if cmd.eq_ignore_ascii_case("i") {
-            init::init(&InitArgs {
-                forseti_url: None,
-                kratos_public_url: None,
-                kratos_admin_url: None,
-                hydra_public_url: None,
-                hydra_admin_url: None,
-                kratos_db_dsn: None,
-                hydra_db_dsn: None,
-                smtp_uri: None,
-                smtp_from_address: None,
-                smtp_from_name: None,
-                kratos_out: kratos_path.display().to_string(),
-                hydra_out: hydra_path.display().to_string(),
-                force: false,
             });
             continue;
         }
@@ -728,7 +711,7 @@ mod tests {
     fn scripted_github_enable_writes_provider() {
         let dir = unique_tmp_dir("github-enable");
         std::fs::create_dir_all(&dir).unwrap();
-        let (k, h, _) = init::render_configs(&init::InitInputs::default());
+        let (k, h) = crate::init::fixtures::rendered(&[]);
         let kratos = dir.join("kratos.yml");
         let hydra = dir.join("hydra.yml");
         std::fs::write(&kratos, &k).unwrap();
@@ -773,7 +756,7 @@ mod tests {
     fn scripted_rotate_kratos_secrets_renders_confirm_before_blocking() {
         let dir = unique_tmp_dir("rotate-kratos");
         std::fs::create_dir_all(&dir).unwrap();
-        let (k, h, _) = init::render_configs(&init::InitInputs::default());
+        let (k, h) = crate::init::fixtures::rendered(&[]);
         let kratos = dir.join("kratos.yml");
         let hydra = dir.join("hydra.yml");
         std::fs::write(&kratos, &k).unwrap();

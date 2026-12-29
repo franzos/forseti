@@ -1,0 +1,42 @@
+[Unit]
+Description=Forseti identity provider
+Documentation=https://github.com/franzos/forseti
+Wants=network-online.target
+After=network-online.target postgresql.service
+
+[Service]
+User=forseti
+Group=forseti
+Environment=FORSETI_CONFIG_PATH=/etc/forseti/config.toml
+EnvironmentFile=-/etc/forseti/forseti.env
+ExecStart=/usr/bin/forseti
+WorkingDirectory=/var/lib/forseti
+StateDirectory=forseti
+StateDirectoryMode=0750
+UMask=0077
+Restart=on-failure
+RestartSec=5
+# Requests and webhook deliveries in flight get time to finish.
+TimeoutStopSec=60
+
+CapabilityBoundingSet=
+LockPersonality=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

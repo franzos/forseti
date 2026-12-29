@@ -189,6 +189,30 @@ jobs:
         if: always()
         run: make stack-down COMPOSE="docker compose"
 
+  # What `forseti-config init` writes, in the real images behind deploy/compose's Caddy.
+  boot:
+    name: boot init output
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          key: boot
+
+      - name: Build both editions into small images
+        run: |
+          for edition in "setup identity-ory,oauth-ory" "setup-standalone identity-native,oauth-native"; do
+            read -r tag features <<<"$edition"
+            cargo build --locked -p forseti -p forseti-config --no-default-features --features "$features"
+            mkdir -p "target/boot/$tag"
+            cp target/debug/forseti target/debug/forseti-config "target/boot/$tag/"
+            docker build -t "localhost/forseti:$tag" -f tests/boot/Dockerfile "target/boot/$tag"
+          done
+
+      - name: Boot and drive them
+        run: make test-boot CONTAINER=docker COMPOSE="docker compose"
+
   e2e:
     name: playwright (unlicensed, ${{ matrix.features }})
     runs-on: ubuntu-latest

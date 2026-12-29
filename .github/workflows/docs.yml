@@ -6,6 +6,12 @@ on:
     paths:
       - 'docs/**'
       - '.github/workflows/docs.yml'
+  pull_request:
+    paths:
+      - 'docs/**'
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - '.github/workflows/docs.yml'
   workflow_dispatch:
 
 # Least-privilege for the build; the deploy job needs pages + id-token.
@@ -16,12 +22,14 @@ permissions:
 
 # Serialize deploys; don't cancel an in-flight one.
 concurrency:
-  group: pages
+  group: pages-${{ github.event_name == 'pull_request' && github.ref || 'deploy' }}
   cancel-in-progress: false
 
 env:
   MDBOOK_VERSION: v0.5.4
   MDBOOK_SHA256: 3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7
+  LYCHEE_VERSION: lychee-v0.25.0
+  LYCHEE_SHA256: 740b9737c542a8fb3f78e1c56542b72963b510c7183c2af15730d6f050d6481f
 
 jobs:
   build:
@@ -38,19 +46,36 @@ jobs:
           tar -xzf mdbook.tar.gz -C "$HOME/.bin"
           echo "$HOME/.bin" >> "$GITHUB_PATH"
 
+      - name: Install lychee
+        run: |
+          curl -fsSL -o lychee.tar.gz \
+            "https://github.com/lycheeverse/lychee/releases/download/${LYCHEE_VERSION}/lychee-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${LYCHEE_SHA256}  lychee.tar.gz" | sha256sum -c -
+          tar -xzf lychee.tar.gz --strip-components=1 -C "$HOME/.bin" lychee-x86_64-unknown-linux-gnu/lychee
+
       - name: Setup Pages
+        if: github.event_name != 'pull_request'
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
 
       - name: Build
         run: mdbook build docs
 
+      # Offline: files and anchors only. The book is linked under /forseti/, as on GitHub Pages.
+      - name: Check links
+        run: |
+          mkdir site && cp -r docs/book site/forseti
+          lychee --offline --include-fragments --no-progress --root-dir "$PWD/site" --exclude-path print.html 'site/forseti/**/*.html'
+          lychee --offline --include-fragments --no-progress README.md CONTRIBUTING.md 'docs/dev/*.md'
+
       - name: Upload artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: docs/book
 
   deploy:
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

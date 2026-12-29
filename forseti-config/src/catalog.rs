@@ -9,11 +9,14 @@ use serde_json::Value;
 use toml_edit::DocumentMut;
 
 use super::check::{
-    Finding, PLACEHOLDER_TOKENS, Severity, check_oidc_providers, extract_hook_token,
-    webhook_token_entries,
+    Finding, PLACEHOLDER_TOKENS, Severity, check_oidc_providers, collect_audit_hooks,
+    extract_hook_token, webhook_token_entries,
 };
 use super::init::is_dev_smtp;
 use super::io::fingerprint;
+use super::kratos_files::{
+    check_audit_templates, check_password_change_template, check_schemas, schema_urls,
+};
 use super::redact::redact_uri;
 use super::yamlutil::{dig, dig_str, is_placeholder, secret_entries};
 
@@ -30,28 +33,28 @@ pub(crate) const SETTINGS: &[Setting] = &[
         key: "oidc.google",
         group: "Sign-in providers",
         title: "Google sign-in",
-        description: "Registers Forseti as an upstream OIDC client of Google. Create an OAuth 2.0 Client ID at the Google Cloud console, set the authorized redirect URI to `https://<kratos-public-host>/self-service/methods/oidc/callback/google`, then paste the client ID and secret into `selfservice.methods.oidc.config.providers` in kratos.yml. `mapper_url` must point at a `file://` jsonnet mapper next to kratos.yml. Forseti's pinned mapper gates the `email` trait on `claims.email_verified` — a mapper that copies `email` without that gate lets anyone who controls an unverified alias claim the matching Forseti account — and carries Google's verification into Kratos for Gmail and Workspace (`hd`) addresses, so those users skip Forseti's own verification mail. Other addresses on a Google account were verified once at signup and are verified again through Forseti.",
+        description: "Registers Forseti as an upstream OIDC client of Google. Create an OAuth 2.0 Client ID at the Google Cloud console, set the authorized redirect URI to `<serve.public.base_url>/self-service/methods/oidc/callback/google`, then paste the client ID and secret into `selfservice.methods.oidc.config.providers` in kratos.yml. `mapper_url` must point at a `file://` jsonnet mapper next to kratos.yml. Forseti's pinned mapper gates the `email` trait on `claims.email_verified` — a mapper that copies `email` without that gate lets anyone who controls an unverified alias claim the matching Forseti account — and carries Google's verification into Kratos for Gmail and Workspace (`hd`) addresses, so those users skip Forseti's own verification mail. Other addresses on a Google account were verified once at signup and are verified again through Forseti.",
         targets: &["kratos.yml"],
     },
     Setting {
         key: "oidc.github",
         group: "Sign-in providers",
         title: "GitHub sign-in",
-        description: "Registers Forseti as an upstream OIDC client of GitHub. Create an OAuth App at github.com/settings/developers, set the callback URL to `https://<kratos-public-host>/self-service/methods/oidc/callback/github`, request the `user:email` scope so an email is returned at all, then paste the client ID and secret into kratos.yml. GitHub isn't an OIDC provider here: Kratos reads the account's primary address and its verified flag from the REST API. Forseti's pinned mapper gates the `email` trait on that flag but does not carry the verification into Kratos — GitHub users verify through Forseti's own flow before verified-only features open up.",
+        description: "Registers Forseti as an upstream OIDC client of GitHub. Create an OAuth App at github.com/settings/developers, set the callback URL to `<serve.public.base_url>/self-service/methods/oidc/callback/github`, request the `user:email` scope so an email is returned at all, then paste the client ID and secret into kratos.yml. GitHub isn't an OIDC provider here: Kratos reads the account's primary address and its verified flag from the REST API. Forseti's pinned mapper gates the `email` trait on that flag but does not carry the verification into Kratos — GitHub users verify through Forseti's own flow before verified-only features open up.",
         targets: &["kratos.yml"],
     },
     Setting {
         key: "oidc.microsoft",
         group: "Sign-in providers",
         title: "Microsoft sign-in",
-        description: "Registers Forseti as an upstream OIDC client of Microsoft Entra ID (Azure AD). Register an app at the Entra admin center, set the redirect URI to `https://<kratos-public-host>/self-service/methods/oidc/callback/microsoft`, then paste the client ID and secret into kratos.yml. `microsoft_tenant` must name a specific tenant ID: `common`, `organizations`, and `consumers` are all refused, since each accepts sign-in from tenants you don't control and Entra's `email` is a mutable directory attribute any tenant admin can point at any address (the nOAuth account-takeover class). Entra issues no `email_verified` claim at all, so Forseti never carries Microsoft verification into Kratos — those users register an email through Forseti and verify it there.",
+        description: "Registers Forseti as an upstream OIDC client of Microsoft Entra ID (Azure AD). Register an app at the Entra admin center, set the redirect URI to `<serve.public.base_url>/self-service/methods/oidc/callback/microsoft`, then paste the client ID and secret into kratos.yml. `microsoft_tenant` must name a specific tenant ID: `common`, `organizations`, and `consumers` are all refused, since each accepts sign-in from tenants you don't control and Entra's `email` is a mutable directory attribute any tenant admin can point at any address (the nOAuth account-takeover class). Entra issues no `email_verified` claim at all, so Forseti never carries Microsoft verification into Kratos — those users register an email through Forseti and verify it there.",
         targets: &["kratos.yml"],
     },
     Setting {
         key: "oidc.apple",
         group: "Sign-in providers",
         title: "Apple sign-in",
-        description: "Registers Forseti as an upstream OIDC client of Sign in with Apple. In the Apple Developer portal, enable Sign in with Apple on an App ID, create a Services ID (that string is the `client_id`, not the Team ID or Bundle ID), register `https://<kratos-public-host>/self-service/methods/oidc/callback/apple` as its return URL, then create a Sign in with Apple key and keep the `.p8`. Apple issues no client secret: Kratos signs one per handshake from `apple_team_id`, `apple_private_key_id`, and `apple_private_key`. The provider id must be exactly `apple` — Apple replies with `response_mode=form_post`, and Kratos only exempts that callback from CSRF for the `apple` id. Apple rejects localhost and plain-HTTP return URLs, so local testing needs a tunnel on a domain registered against the Services ID.",
+        description: "Registers Forseti as an upstream OIDC client of Sign in with Apple. In the Apple Developer portal, enable Sign in with Apple on an App ID, create a Services ID (that string is the `client_id`, not the Team ID or Bundle ID), register `<serve.public.base_url>/self-service/methods/oidc/callback/apple` as its return URL, then create a Sign in with Apple key and keep the `.p8`. Apple issues no client secret: Kratos signs one per handshake from `apple_team_id`, `apple_private_key_id`, and `apple_private_key`. The provider id must be exactly `apple` — Apple replies with `response_mode=form_post`, and Kratos only exempts that callback from CSRF for the `apple` id. Apple rejects localhost and plain-HTTP return URLs, so local testing needs a tunnel on a domain registered against the Services ID.",
         targets: &["kratos.yml"],
     },
     Setting {
@@ -81,6 +84,20 @@ pub(crate) const SETTINGS: &[Setting] = &[
         title: "Courier SMTP (mail delivery)",
         description: "`courier.smtp.connection_uri` is where Kratos sends recovery, verification, and (optionally) passwordless-code mail. The playground default points at a throwaway dev catcher (mailcrab/mailslurper) that never reaches a real inbox — self-service recovery and verification silently do nothing until this is pointed at a production SMTP provider. `from_address`/`from_name` are optional and, when set, are written alongside `connection_uri`.",
         targets: &["kratos.yml"],
+    },
+    Setting {
+        key: "kratos.identity-schema",
+        group: "Kratos files",
+        title: "Identity schema",
+        description: "The JSON schemas `identity.schemas` lists; `file://` ones are looked up in and below the directory kratos.yml is in. They are compared with the schema this release ships. A schema of your own is fine, unless it forbids additional traits and has no `preferred_language`: Kratos then rejects the language a user picks. For the shipped schema, run `forseti-config init` with --kratos-out and --hydra-out in an empty directory and copy only identity.schema.json over.",
+        targets: &["kratos.yml", "identity.schema.json"],
+    },
+    Setting {
+        key: "kratos.audit-hooks",
+        group: "Kratos files",
+        title: "Audit hooks and template",
+        description: "The `web_hook` entries that post to Forseti's `/internal/audit/kratos`, and the Jsonnet template in their `body`, compared with the one this release ships. A template of your own behind a `password.changed` hook has to send `kratos_session_id`: after a password change Forseti uses it to end the Kratos sessions, app sessions and grants of the user's other browsers. A `revoke_active_sessions` hook under `settings.after.password` ends only the Kratos sessions. For the shipped template, run `forseti-config init` with --kratos-out and --hydra-out in an empty directory and copy only audit_event.jsonnet over.",
+        targets: &["kratos.yml", "audit_event.jsonnet"],
     },
 ];
 
@@ -115,6 +132,8 @@ pub(crate) fn status_of(
                 "kratos.secrets" => kratos_secrets_status(kratos),
                 "hydra.system" => hydra_system_status(hydra),
                 "kratos.courier-smtp" => courier_smtp_status(kratos),
+                "kratos.identity-schema" => identity_schema_status(kratos, config_dir),
+                "kratos.audit-hooks" => audit_hooks_status(kratos, config_dir),
                 other => (
                     "missing".to_string(),
                     format!("no status probe wired up for `{other}`"),
@@ -376,6 +395,40 @@ fn courier_smtp_status(kratos: &Value) -> (String, String) {
     }
 }
 
+fn identity_schema_status(kratos: &Value, config_dir: &Path) -> (String, String) {
+    if schema_urls(kratos).is_empty() {
+        return ("missing".to_string(), "identity.schemas unset".to_string());
+    }
+    files_status(&check_schemas(kratos, config_dir))
+}
+
+fn audit_hooks_status(kratos: &Value, config_dir: &Path) -> (String, String) {
+    if collect_audit_hooks(kratos).is_empty() {
+        return (
+            "missing".to_string(),
+            "no web_hook posts to /internal/audit/kratos".to_string(),
+        );
+    }
+    let mut findings = check_audit_templates(kratos, config_dir);
+    findings.extend(check_password_change_template(kratos, config_dir));
+    files_status(&findings)
+}
+
+fn files_status(findings: &[Finding]) -> (String, String) {
+    if let Some(f) = findings.iter().find(|f| f.severity != Severity::Ok) {
+        return ("warn".to_string(), format!("{}: {}", f.key, f.current));
+    }
+    let detail = match findings {
+        [] => "configured; not a file:// or base64:// URL, so not compared".to_string(),
+        all => all
+            .iter()
+            .map(|f| f.current.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    ("ok".to_string(), detail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,8 +469,8 @@ oidc:
 "#;
 
     #[test]
-    fn status_of_reports_eight_settings() {
-        assert_eq!(SETTINGS.len(), 8);
+    fn status_of_reports_ten_settings() {
+        assert_eq!(SETTINGS.len(), 10);
     }
 
     #[test]
@@ -472,6 +525,26 @@ oidc:
         let hydra: Value = crate::yamlutil::parse_yaml("secrets: {}").unwrap();
         let statuses = status_of(&kratos, &hydra, None, Path::new("/nonexistent"));
         assert_eq!(find(&statuses, "audit.webhook-token").state, "missing");
+    }
+
+    #[test]
+    fn kratos_files_are_ok_only_when_the_check_is() {
+        let dir =
+            std::env::temp_dir().join(format!("forseti-catalog-files-{}", std::process::id()));
+        crate::init::fixtures::generate(&dir, &[]);
+        let kratos = crate::yamlutil::load_yaml(&dir.join("kratos.yml")).unwrap();
+        let states = |kratos: &Value| {
+            let statuses = status_of(kratos, &Value::Null, None, &dir);
+            ["kratos.identity-schema", "kratos.audit-hooks"]
+                .map(|key| find(&statuses, key).state.clone())
+        };
+        assert_eq!(states(&kratos), ["ok", "ok"]);
+        assert_eq!(states(&Value::Null), ["missing", "missing"]);
+        for name in ["identity.schema.json", "audit_event.jsonnet"] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        assert_eq!(states(&kratos), ["warn", "warn"]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

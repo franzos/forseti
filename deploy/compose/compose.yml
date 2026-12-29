@@ -1,0 +1,154 @@
+name: forseti
+
+x-forseti-image: &forseti-image ${FORSETI_IMAGE:-ghcr.io/franzos/forseti:0.2.52}
+# Kratos and Forseti read files only their owner can open.
+x-run-as: &run-as "${RUN_UID:?set it in .env}:${RUN_GID:?set it in .env}"
+
+services:
+  # Writes config/: docker compose run --rm setup
+  setup:
+    image: *forseti-image
+    profiles: [setup]
+    user: *run-as
+    entrypoint: ["forseti-config"]
+    environment:
+      FORSETI_KRATOS_CONFIG: /config/kratos/kratos.yml
+      FORSETI_HYDRA_CONFIG: /config/hydra/hydra.yml
+      FORSETI_CONFIG_PATH: /config/forseti/config.toml
+    volumes:
+      - ./config:/config
+    command:
+      - init
+      - --forseti-url=https://${FORSETI_DOMAIN:?set it in .env}
+      - --kratos-public-url=https://${FORSETI_DOMAIN}/kratos
+      - --kratos-admin-url=http://kratos:4434
+      - --hydra-public-url=https://${FORSETI_DOMAIN}/hydra
+      - --hydra-admin-url=http://hydra:4445
+      - --kratos-db-dsn=postgres://kratos:${KRATOS_DB_PASSWORD}@postgres:5432/kratos?sslmode=disable
+      - --hydra-db-dsn=postgres://hydra:${HYDRA_DB_PASSWORD}@postgres:5432/hydra?sslmode=disable
+      - --forseti-db-url=postgres://forseti:${FORSETI_DB_PASSWORD}@postgres:5432/forseti
+      - --smtp-uri=${SMTP_URI:?set it in .env}
+      - --admin-email=${ADMIN_EMAIL:?set it in .env}
+      - --kratos-out=/config/kratos/kratos.yml
+      - --hydra-out=/config/hydra/hydra.yml
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+      KRATOS_DB_PASSWORD: ${KRATOS_DB_PASSWORD:?set it in .env}
+      HYDRA_DB_PASSWORD: ${HYDRA_DB_PASSWORD:?set it in .env}
+      FORSETI_DB_PASSWORD: ${FORSETI_DB_PASSWORD:?set it in .env}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - ./init-db.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    healthcheck:
+      # Over TCP: the first start runs init.sh on a server that only has a socket.
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  # Migrates on every start: podman-compose doesn't get along with one-shot migration services.
+  kratos:
+    image: oryd/kratos:v26.2.0
+    user: *run-as
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./config/kratos:/etc/config/kratos:ro
+    environment:
+      GOMEMLIMIT: 920MiB
+    mem_limit: 1g
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        kratos -c /etc/config/kratos/kratos.yml migrate sql -e --yes
+        exec kratos serve -c /etc/config/kratos/kratos.yml --watch-courier
+    restart: unless-stopped
+
+  hydra:
+    image: oryd/hydra:v26.2.0
+    user: *run-as
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./config/hydra:/etc/config/hydra:ro
+    environment:
+      GOMEMLIMIT: 920MiB
+    mem_limit: 1g
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        hydra migrate -c /etc/config/hydra/hydra.yml sql -e --yes
+        exec hydra serve -c /etc/config/hydra/hydra.yml all
+    restart: unless-stopped
+
+  forseti:
+    image: *forseti-image
+    user: *run-as
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kratos:
+        condition: service_started
+      hydra:
+        condition: service_started
+    environment:
+      FORSETI_CONFIG_PATH: /etc/forseti/config.toml
+    volumes:
+      # The directory, not the file: forseti-config replaces the file when it edits it.
+      - ./config/forseti:/etc/forseti:ro
+      - ./data/forseti:/app/data
+    healthcheck:
+      test: ["CMD", "forseti", "healthcheck"]
+      interval: 10s
+      timeout: 6s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
+    # Requests and webhook deliveries in flight get time to finish.
+    stop_grace_period: 60s
+    restart: unless-stopped
+
+  caddy:
+    build:
+      context: .
+      dockerfile: caddy.Dockerfile
+    depends_on:
+      forseti:
+        condition: service_healthy
+    environment:
+      FORSETI_DOMAIN: ${FORSETI_DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      default:
+        aliases:
+          # Forseti calls Kratos under its public URL.
+          - ${FORSETI_DOMAIN}
+    restart: unless-stopped
+
+networks:
+  default:
+    # Without it, Docker relays IPv6 visitors from one IPv4 address and they share a rate limit.
+    enable_ipv6: true
+    ipam:
+      config:
+        # Docker before 27 picks no IPv6 subnet by itself.
+        - subnet: fd6f:7273:6574:6900::/64
+
+volumes:
+  postgres:
+  caddy-data:
+  caddy-config:

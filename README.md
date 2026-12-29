@@ -36,7 +36,7 @@ Because it's backed by software the giants scale with — OpenAI self-hosts Ory 
 | 🛠️ **Admin console** | Manage identities, sessions, and OAuth2 clients; a resource registry for the audiences consent may grant; append-only audit log; live status dashboard. |
 | 🏢 **Organizations** | Multi-tenant orgs with members, invites, per-org theming (brand colours, a preset, and an uploaded logo — the authenticated app is white-labelled by the active org), and per-org OIDC claims. Each org runs **internal** (invite-only) or **external** — a public self-serve signup page at `/o/{slug}` — plus optional email-domain auto-join for workforce orgs. |
 | 📊 **Observability** *(licensed)* | Prometheus `/metrics` on the internal listener, token-gated: HTTP request counts and latency plus a couple of bridged operational gauges. [Setup →](docs/commercial/observability.md) |
-| 🐧 **Linux host auth** *(preview)* | Back your Linux logins off the identity store: NSS `passwd`/`group` + per-user SSH-key distribution, interactive `ssh`/console login via the OAuth Device Authorization Grant (RFC 8628), and offline passphrase login when the server's unreachable. [Setup →](docs/operator-guide.md#linux-authentication) |
+| 🐧 **Linux host auth** *(preview)* | Back your Linux logins off the identity store: NSS `passwd`/`group` + per-user SSH-key distribution, interactive `ssh`/console login via the OAuth Device Authorization Grant (RFC 8628), and offline passphrase login when the server's unreachable. [Setup →](docs/operator-guide-linux.md) |
 | 🌍 **Ten languages** | UI translated into English, German, French, Spanish, Italian, Portuguese, Russian, Thai, Chinese, and Arabic (RTL-aware), including Kratos's own error messages. A footer switcher sets the language; otherwise it follows the browser's `Accept-Language`. |
 | 🌗 **Light & dark** | A built-in theme toggle (light / dark / follow-system) across every page. |
 | 🛡️ **Production-minded** | CSRF on every form, signed cookies, rate-limited public endpoints, and an account-deletion webhook saga with retries. |
@@ -74,7 +74,7 @@ A CIMD client's consent screen leads with the **host** of its metadata URL (`cla
 
 Your side is two endpoints and a header: an RFC 9728 metadata document, `WWW-Authenticate` on the 401, and local JWT validation against Hydra's JWKS.
 
-Two limits: tokens are bearer-only, no DPoP yet, and clients that speak only DCR — Cursor, as of mid-2026 — won't connect until they ship CIMD. Details in the [integration guide](docs/integration-guide.md#protecting-an-mcp-server); the operator checklist is in the [operator guide](docs/operator-guide.md#mcp-support).
+Two limits: tokens are bearer-only, no DPoP yet, and clients that speak only DCR — Cursor, as of mid-2026 — won't connect until they ship CIMD. Details in the [integration guide](docs/integration-guide.md#protecting-an-mcp-server); the operator checklist is in the [operator guide](docs/operator-guide-mcp.md#mcp-support).
 
 ## Organization claims over OIDC
 
@@ -133,40 +133,33 @@ Legend: **✓** built-in · **◐** partial / via add-on / consumes-not-serves �
 
 ## Quickstart
 
-Every [release](https://github.com/franzos/forseti/releases/latest) carries tarballs for x86_64 and aarch64 Linux (glibc), `.deb` and `.rpm` packages for x86_64, and a container image, each in [two builds](#two-builds-with-ory-or-standalone). This is the one with Ory; standalone is [further down](#standalone).
+Every [release](https://github.com/franzos/forseti/releases/latest) comes in [two builds](#two-builds-with-ory-or-standalone). This is the one with Ory; standalone is [further down](#standalone).
+
+### With Kratos and Hydra
+
+A compose file under [`deploy/compose/`](deploy/compose/) runs the whole stack: Postgres, Kratos, Hydra, Forseti, and Caddy for TLS and rate limits. You need a server with ports 80 and 443, a DNS record, an SMTP relay, and Docker or rootful podman.
 
 ```bash
-curl -L -o forseti.tar.gz https://github.com/franzos/forseti/releases/latest/download/forseti-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf forseti.tar.gz
-cd forseti-x86_64-unknown-linux-gnu
-cp config.example.toml config.toml   # then edit it
-./forseti
+mkdir forseti && cd forseti
+curl -L https://github.com/franzos/forseti/archive/refs/heads/master.tar.gz \
+  | tar -xz --strip-components=3 forseti-master/deploy/compose
+mkdir -p config/kratos config/hydra config/forseti data/forseti
+cp .env.example .env                    # then fill it in
+docker compose run --rm setup           # writes the Kratos, Hydra and Forseti config
+docker compose up -d --build
 ```
 
-Debian, Ubuntu and the RPM distros install the same binaries to `/usr/bin/forseti` and `/usr/bin/forseti-config`, with the example config at `/usr/share/doc/forseti/config.example.toml`. Grab the file for the version you want from the release page, then:
+The [quickstart](docs/quickstart-ory.md) goes through each step, up to the first admin, backups and upgrades.
+
+If you already run Kratos and Hydra, take Forseti on its own: tarballs for x86_64 and aarch64 Linux (glibc), `.deb` and `.rpm` packages for x86_64 with a systemd unit, or the [container image](https://github.com/franzos/forseti/pkgs/container/forseti).
 
 ```bash
 sudo apt install ./forseti_0.2.45-1_amd64.deb      # Debian, Ubuntu
 sudo dnf install ./forseti-0.2.45-1.x86_64.rpm     # Fedora, RHEL, openSUSE
-
-sudo mkdir -p /etc/forseti
-sudo cp /usr/share/doc/forseti/config.example.toml /etc/forseti/config.toml   # then edit it
-FORSETI_CONFIG_PATH=/etc/forseti/config.toml forseti
-```
-
-Or pull the [container image](https://github.com/franzos/forseti/pkgs/container/forseti) from the GitHub Container Registry:
-
-```bash
 podman pull ghcr.io/franzos/forseti:latest
-podman run --rm -p 3000:3000 \
-  -v ./config.toml:/app/config.toml:ro \
-  -v forseti-data:/app/data \
-  ghcr.io/franzos/forseti:latest
 ```
 
-In the image only `/app/data` is writable, so keep the volume and set `[database].url = "sqlite://data/forseti.db"` (or a Postgres URL) in `config.toml`.
-
-All of these need a reachable Kratos and Hydra - see the [operator guide](docs/operator-guide.md). The binary reads `./config.toml` (override with `FORSETI_CONFIG_PATH`); web assets, translations and database migrations are compiled into it, so there is nothing else to deploy alongside. Next to it sits `forseti-config`, which lints and edits the Kratos, Hydra and Forseti config files; in the container image run it with `--entrypoint forseti-config`.
+`forseti-config init` writes matching config files for all three, and `forseti-config check` tells you what an existing `kratos.yml` and `hydra.yml` are missing; both are described in the [Kratos guide](docs/operator-guide-kratos.md#config-cli). Forseti reads `./config.toml` (override with `FORSETI_CONFIG_PATH`); web assets, translations and database migrations are compiled in, so there's nothing else to deploy alongside. In the container image only `/app/data` is writable, and `forseti-config` runs with `--entrypoint forseti-config`.
 
 ### Standalone
 
@@ -184,7 +177,7 @@ sudo dnf install ./forseti-standalone-0.2.45-1.x86_64.rpm     # Fedora, RHEL, op
 podman pull ghcr.io/franzos/forseti:standalone
 ```
 
-There's no Kratos or Hydra to set up, but it won't boot on the example config as it is: it needs a cookie secret and a working mailer, and the first admin registers through the browser. The [standalone quickstart](docs/standalone.md) has the config and the steps. The `forseti` and `forseti-standalone` packages install the same paths, so it's one or the other on a host. `forseti --version` tells you which build a binary is.
+There's no Kratos or Hydra to set up. `forseti-config init --standalone` writes the config; it needs your URL, a working mailer and the admin's address, and the first admin registers through the browser. The [standalone quickstart](docs/standalone.md) has the steps. The `forseti` and `forseti-standalone` packages install the same paths, so it's one or the other on a host. `forseti --version` tells you which build a binary is.
 
 > **Runtime note:** the binary links dynamically against `libpq` (the Postgres client). On a bare host install `libpq5` (Debian/Ubuntu) or `libpq` (most other distros); the container image already includes it. SQLite is bundled, so it needs nothing extra.
 
@@ -260,15 +253,18 @@ The diagram shows the build with Ory. On the standalone build the Kratos and Hyd
 Full documentation is published at **<https://franzos.github.io/forseti/>**.
 
 - [User guide](docs/user-guide.md) — for people using an account: signing in, registration, recovery, MFA, account settings
-- [Operator guide](docs/operator-guide.md) — deployment topology, shared config, Hydra, secrets, backups
-- [Standalone quickstart](docs/standalone.md) - installing Forseti standalone, the settings it needs, and the first admin
+- [Quickstart with Kratos and Hydra](docs/quickstart-ory.md) - the whole stack from one compose file, up to the first admin
+- [Standalone quickstart](docs/standalone.md) - installing Forseti standalone and the first admin
+- [Operator guide](docs/operator-guide.md) — deployment topology, admin access, Hydra, secrets, backups
+- [Configuration reference](docs/operator-guide-configuration.md) - every section of `config.toml`
+- [MCP](docs/operator-guide-mcp.md) - Hydra as the authorization server for MCP servers
 - [Operator guide — identity: Kratos](docs/operator-guide-kratos.md) — Kratos config, 2FA enforcement, the `forseti-config` verbs
 - [Operator guide — identity: native](docs/operator-guide-native.md) — building the native backend, upstream providers, sessions, mail
 - [Operator guide - OAuth: built in](docs/operator-guide-native-oauth.md) - the build without Hydra: issuer, signing key and its rotation, clients, CIMD, device sign-in, logout, tokens, what isn't served
 - [Operator guide — reverse proxy](docs/operator-guide-proxy.md) — proxy topology, cookies, CSRF, CORS
 - [Integration guide](docs/integration-guide.md) — consuming Forseti as an OIDC provider
 - [Protecting an MCP server](docs/integration-guide.md#protecting-an-mcp-server) — CIMD onboarding, the resource registry, token validation, and what your MCP server has to implement
-- [Linux authentication](docs/operator-guide.md#linux-authentication) — enroll hosts, provision POSIX accounts + SSH keys, PAM device-auth login, and offline access (preview)
+- [Linux authentication](docs/operator-guide-linux.md) — enroll hosts, provision POSIX accounts + SSH keys, PAM device-auth login, and offline access (preview)
 - [Commercial features](docs/commercial/) — licensing model, plus the [Organizations](docs/commercial/organizations.md), [Enterprise SAML SSO](docs/commercial/saml.md), and [Observability](docs/commercial/observability.md) guides
 
 ## License

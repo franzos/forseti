@@ -2,7 +2,7 @@
 
 For application developers integrating with an `forseti` deployment (e.g. `accounts.example.com`) as an OIDC Provider for single sign-on.
 
-For operators deploying `forseti` itself, see [`operator-guide.md`](./operator-guide.md). For project status, see [`../README.md`](../README.md).
+For operators deploying `forseti` itself, see [`operator-guide.md`](./operator-guide.md). For project status, see [`../README.md`](https://github.com/franzos/forseti/blob/master/README.md).
 
 ## What this is
 
@@ -807,8 +807,6 @@ Implementation notes:
 - Return 200 on success, 400 on any validation failure. The spec discourages 5xx for validation errors.
 - Cache JWKS but be prepared to refetch on `kid` miss; Hydra rotates signing keys.
 
-See the [README's Logout integration section](../README.md#logout-integration) for the original short-form summary.
-
 ## AAL step-up
 
 When your app exposes operations that warrant a second factor (delete account, change billing, manage API keys), force a step-up at the OIDC layer:
@@ -1108,7 +1106,7 @@ Verification checklist:
 
 1. **Signature** — verify against Hydra's JWKS (`<issuer>/.well-known/jwks.json`). Cache the keyset with a ~24h TTL; refetch on unknown `kid`.
 2. **`iss`** — equals the `issuer` configured in `hydra.yml` (`urls.self.issuer`). Pin this value; don't trust the JWT body to tell you who signed it.
-3. **`aud`** — contains your MCP server URL (the audience bound at consent from your registry row; see [Audience binding](./operator-guide.md#audience-binding-rfc-8707-resource-and-hydras-non-standard-audience) in the operator guide).
+3. **`aud`** — contains your MCP server URL (the audience bound at consent from your registry row; see [Audience binding](./operator-guide-mcp.md#audience-binding-rfc-8707-resource-and-hydras-non-standard-audience) in the operator guide).
 4. **`exp`** — not in the past (with a few seconds of clock skew).
 5. **Scopes** — cover what the tool requires. Mind the spelling: Hydra emits the granted scopes as a **`scp` claim holding a JSON array**, not RFC 9068's space-delimited `scope` string. Accept either name in either shape, or every scoped tool 403s while the token looks valid.
 
@@ -1467,11 +1465,11 @@ Create the teams in that org (Organizations, then Teams) and a matching role per
 
 Operators can register additional scopes when creating the client. Use them for app-specific permission grants (e.g. `formshive:forms:read`, `formshive:mcp:write`).
 
-Custom scope semantics are opaque to Hydra and Forseti — they appear in the issued access token's `scope` claim, and your resource server is responsible for enforcing them. Document the meaning of each custom scope on your side; the consent screen shows them with whatever description the operator configured under `[oauth.scope_descriptions]` in Forseti config (see [operator-guide.md](./operator-guide.md#oauthscope_descriptions)).
+Custom scope semantics are opaque to Hydra and Forseti — they appear in the issued access token's `scope` claim, and your resource server is responsible for enforcing them. Document the meaning of each custom scope on your side; the consent screen shows them with whatever description the operator configured under `[oauth.scope_descriptions]` in Forseti config (see [operator-guide.md](./operator-guide-configuration.md#oauthscope_descriptions)).
 
 ## Further reading
 
-- [`../README.md`](../README.md) — project overview, includes the original Logout integration summary
+- [`../README.md`](https://github.com/franzos/forseti/blob/master/README.md) — project overview, includes the original Logout integration summary
 - [`operator-guide.md`](./operator-guide.md) — operator-side configuration
 - [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html)
 - [OpenID Connect Back-Channel Logout 1.0](https://openid.net/specs/openid-connect-backchannel-1_0.html)

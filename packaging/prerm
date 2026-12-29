@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+# deb passes `remove`, rpm the number of versions left; an upgrade is neither `remove` nor 0.
+case "$1" in
+    remove | 0) ;;
+    *) exit 0 ;;
+esac
+
+if [ -d /run/systemd/system ]; then
+    systemctl disable --now forseti.service || true
+fi

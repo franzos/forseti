@@ -1,0 +1,47 @@
+dsn: "postgres://h:secret@db:5432/hydra"
+
+serve:
+  cookies:
+    same_site_mode: Lax
+
+urls:
+  self:
+    issuer: "https://accounts.example.com/hydra"
+  consent: "https://accounts.example.com/oauth/consent"
+  login:   "https://accounts.example.com/oauth/login"
+  logout:  "https://accounts.example.com/oauth/logout"
+  error: "https://accounts.example.com/error"
+  post_logout_redirect: "https://accounts.example.com/signed-out"
+  registration: "https://accounts.example.com/oauth/register"
+
+secrets:
+  system:
+    - "fake-hydra-system-00000000000000"
+  cookie:
+    - "fake-hydra-cookie-00000000000000"
+
+oidc:
+  subject_identifiers:
+    supported_types: [pairwise, public]
+    pairwise:
+      salt: "fake-hydra-pairwise-000000000000"
+
+  dynamic_client_registration:
+    enabled: false
+
+webfinger:
+  oidc_discovery:
+    supported_scope: [email, profile, org, orgs, groups, extended_profile]
+    supported_claims: [sub, iss, aud, exp, iat, auth_time, nonce, acr, amr, sid, email, email_verified, name, given_name, family_name, picture, website, preferred_username, locale, updated_at, org, orgs, groups, bio, pronouns, links]
+
+oauth2:
+  expose_internal_errors: false
+  pkce:
+    enforced_for_public_clients: true
+
+strategies:
+  access_token: jwt
+  scope: exact
+
+ttl:
+  access_token: 5m

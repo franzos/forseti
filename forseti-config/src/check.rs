@@ -8,9 +8,12 @@ use crate::cli::{CheckArgs, PathArgs};
 use forseti_common::{WEBHOOK_TOKEN_MIN_LEN, looks_like_production};
 
 use super::catalog;
+use super::envfile::{self, Vars};
 use super::init::is_dev_smtp;
 use super::io::fingerprint;
+use super::kratos_files::check_kratos_files;
 use super::redact::{is_secret, redact_uri};
+use super::required::{check_required, has_ory_section};
 use super::yamlutil::{
     dig, dig_bool, dig_str, is_placeholder, load_yaml, parse_toml, secret_entries,
 };
@@ -138,12 +141,56 @@ fn has_hook(hooks: &[Value], name: &str) -> bool {
     hooks.iter().any(|h| dig_str(h, &["hook"]) == Some(name))
 }
 
-fn has_audit_hook(hooks: &[Value], action: &str) -> bool {
+/// The `config` of an audit `web_hook` entry.
+fn audit_hook_config(hook: &Value) -> Option<&Value> {
+    (dig_str(hook, &["hook"]) == Some("web_hook"))
+        .then(|| hook.get("config"))
+        .flatten()
+        .filter(|config| is_audit_hook(config))
+}
+
+/// Every audit `web_hook`'s `config` with its path, in document order.
+pub(crate) fn collect_audit_hooks(root: &Value) -> Vec<(String, &Value)> {
+    let mut out = Vec::new();
+    walk_nodes(root, &mut String::new(), &mut |path, node| {
+        if let Some(config) = audit_hook_config(node) {
+            out.push((format!("{path}.config"), config));
+        }
+    });
+    out
+}
+
+fn audit_hooks_for<'a>(hooks: &'a [Value], action: &str) -> impl Iterator<Item = &'a Value> {
     hooks
         .iter()
-        .filter(|h| dig_str(h, &["hook"]) == Some("web_hook"))
-        .filter_map(|h| audit_hook_url(h.get("config")?))
-        .any(|url| url.query_pairs().any(|(k, v)| k == "action" && v == action))
+        .filter_map(audit_hook_config)
+        .filter(move |config| reports_action(config, action))
+}
+
+/// Whether an audit hook's URL names `action`.
+pub(crate) fn reports_action(config: &Value, action: &str) -> bool {
+    audit_hook_url(config)
+        .is_some_and(|url| url.query_pairs().any(|(k, v)| k == "action" && v == action))
+}
+
+/// Whether the audit receiver finds a bearer token on this hook's requests.
+pub(crate) fn sends_bearer_token(config: &Value) -> bool {
+    let is_authorization = |name: &str| name.eq_ignore_ascii_case("authorization");
+    let auth = |key| dig_str(config, &["auth", "config", key]);
+    let api_key = auth("value").filter(|_| {
+        dig_str(config, &["auth", "type"]) == Some("api_key")
+            && auth("name").is_some_and(is_authorization)
+            && auth("in") != Some("cookie")
+    });
+    let headers = config.get("headers").and_then(Value::as_object);
+    headers
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| is_authorization(name))
+        .filter_map(|(_, value)| value.as_str())
+        .chain(api_key)
+        .filter_map(|value| value.split_once(' '))
+        .any(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty())
 }
 
 fn login_after_has_hook(root: &Value, method: &str, hook: &str) -> bool {
@@ -269,6 +316,7 @@ pub(crate) fn check_kratos(root: &Value) -> Vec<Finding> {
 
     findings.extend(check_recovery_hooks(root));
     findings.extend(check_password_change_hooks(root));
+    findings.extend(check_audit_hooks_present(root));
     findings.extend(check_secret_lists(root, false));
     findings.extend(check_flow_hooks(root));
     findings.extend(check_hook_tokens(root));
@@ -312,7 +360,7 @@ pub(crate) fn check_hydra(root: &Value) -> Vec<Finding> {
         }
     }
 
-    // Error, signed-out and `prompt=create` landings: unset means Hydra's
+    // Error, signed-out, `prompt=create` and device landings: unset means Hydra's
     // unbranded fallback pages. They belong on the same origin as urls.login.
     let forseti_origin = dig_str(root, &["urls", "login"])
         .and_then(|u| url::Url::parse(u).ok())
@@ -321,6 +369,8 @@ pub(crate) fn check_hydra(root: &Value) -> Vec<Finding> {
         ("error", "/error"),
         ("post_logout_redirect", "/signed-out"),
         ("registration", "/oauth/register"),
+        ("device.verification", "/oauth/device"),
+        ("device.success", "/oauth/device/done"),
     ] {
         let key = format!("urls.{endpoint}");
         let recommended = format!("Forseti's {target}");
@@ -328,7 +378,8 @@ pub(crate) fn check_hydra(root: &Value) -> Vec<Finding> {
             forseti_origin.is_none()
                 || url::Url::parse(u).ok().map(|p| p.origin()) == forseti_origin
         };
-        findings.push(match dig_str(root, &["urls", endpoint]) {
+        let path: Vec<&str> = key.split('.').collect();
+        findings.push(match dig_str(root, &path) {
             Some(u) if !is_placeholder(u) && same_origin(u) => Finding::ok(&key, u),
             Some(u) if !is_placeholder(u) => Finding::warn(
                 &key,
@@ -464,26 +515,33 @@ pub(crate) fn placeholder_findings(root: &Value, already: &[Finding]) -> Vec<Fin
 
 /// Walk every string and number in a YAML document, building dotted paths.
 pub(crate) fn walk_yaml(value: &Value, path: &mut String, emit: &mut impl FnMut(&str, &str)) {
-    match value {
+    walk_nodes(value, path, &mut |path, node| match node {
         Value::String(s) => emit(path, s),
         Value::Number(n) => emit(path, &n.to_string()),
+        _ => {}
+    });
+}
+
+/// Visit every node of a YAML document, parents first, with its dotted path.
+fn walk_nodes<'a>(value: &'a Value, path: &mut String, visit: &mut impl FnMut(&str, &'a Value)) {
+    visit(path, value);
+    let base = path.len();
+    match value {
         Value::Object(map) => {
             for (k, v) in map {
-                let base = path.len();
                 if !path.is_empty() {
                     path.push('.');
                 }
                 path.push_str(k);
-                walk_yaml(v, path, emit);
+                walk_nodes(v, path, visit);
                 path.truncate(base);
             }
         }
         Value::Array(seq) => {
             for (i, v) in seq.iter().enumerate() {
-                let base = path.len();
                 use std::fmt::Write as _;
                 let _ = write!(path, "[{i}]");
-                walk_yaml(v, path, emit);
+                walk_nodes(v, path, visit);
                 path.truncate(base);
             }
         }
@@ -869,23 +927,50 @@ pub(crate) fn check_recovery_hooks(root: &Value) -> Vec<Finding> {
     }
 }
 
-pub(crate) fn check_password_change_hooks(root: &Value) -> Vec<Finding> {
+pub(crate) const PASSWORD_CHANGE_HOOKS: &str = "selfservice.flows.settings.after.password.hooks";
+
+fn password_enabled(root: &Value) -> bool {
     // Kratos enables the password method when the key is absent.
-    if dig_bool(root, &["selfservice", "methods", "password", "enabled"]) == Some(false) {
+    dig_bool(root, &["selfservice", "methods", "password", "enabled"]) != Some(false)
+}
+
+/// The `password.changed` audit hooks, when only their template can end the
+/// user's other sessions.
+pub(crate) fn password_change_audit_hooks(root: &Value) -> Vec<&Value> {
+    let hooks = effective_after_hooks(root, "settings", "password");
+    if !password_enabled(root) || has_hook(hooks, "revoke_active_sessions") {
         return Vec::new();
     }
-    let key = "selfservice.flows.settings.after.password.hooks";
+    audit_hooks_for(hooks, "password.changed").collect()
+}
+
+/// No finding when it depends on the audit template, which `kratos_files` reads.
+pub(crate) fn check_password_change_hooks(root: &Value) -> Vec<Finding> {
+    if !password_enabled(root) || !password_change_audit_hooks(root).is_empty() {
+        return Vec::new();
+    }
     let hooks = effective_after_hooks(root, "settings", "password");
-    if has_hook(hooks, "revoke_active_sessions") || has_audit_hook(hooks, "password.changed") {
-        vec![Finding::ok(key, "<ends other sessions>")]
+    if has_hook(hooks, "revoke_active_sessions") {
+        vec![Finding::ok(PASSWORD_CHANGE_HOOKS, "<ends other sessions>")]
     } else {
         vec![Finding::warn(
-            key,
+            PASSWORD_CHANGE_HOOKS,
             "<no hook ends other sessions>",
             "`revoke_active_sessions` or a `password.changed` audit web_hook",
             "a password change leaves the user's other sessions signed in, including those of whoever knew the old password. A method's own list replaces the flow-wide one, so repeat the flow-wide hooks there.",
         )]
     }
+}
+
+fn check_audit_hooks_present(root: &Value) -> Option<Finding> {
+    collect_audit_hooks(root).is_empty().then(|| {
+        Finding::warn(
+            "selfservice.flows",
+            "<no audit web_hook>",
+            "web_hooks to Forseti's /internal/audit/kratos (Audit logging in docs/operator-guide-kratos.md)",
+            "sign-ins, registrations and account changes in Kratos don't reach Forseti's audit log.",
+        )
+    })
 }
 
 pub(crate) fn check_flow_hooks(root: &Value) -> Vec<Finding> {
@@ -910,7 +995,10 @@ pub(crate) fn check_flow_hooks(root: &Value) -> Vec<Finding> {
     }
 
     let key = "selfservice.flows.login.after.oidc.hooks";
-    if has_audit_hook(effective_after_hooks(root, "login", "oidc"), "auth.login") {
+    if audit_hooks_for(effective_after_hooks(root, "login", "oidc"), "auth.login")
+        .next()
+        .is_some()
+    {
         findings.push(Finding::ok(key, "<configured>"));
     } else {
         findings.push(Finding::warn(
@@ -938,58 +1026,33 @@ pub(crate) struct HookToken<'a> {
 /// auth or `headers`, in document order. Path strings match `walk_yaml`'s
 /// convention exactly so a FAIL emitted here suppresses the generic
 /// placeholder scan's duplicate at the same scalar.
-pub(crate) fn collect_hook_tokens(root: &Value) -> Vec<HookToken<'_>> {
+pub(crate) fn collect_hook_tokens<'a>(root: &'a Value) -> Vec<HookToken<'a>> {
     let mut out = Vec::new();
-    let mut path = String::new();
-    walk_hook_tokens(root, &mut path, &mut out);
-    out
-}
-
-fn walk_hook_tokens<'a>(value: &'a Value, path: &mut String, out: &mut Vec<HookToken<'a>>) {
-    match value {
-        Value::Object(map) => {
-            let mut found = Vec::new();
-            if dig_str(value, &["auth", "type"]) == Some("api_key")
-                && dig_str(value, &["auth", "config", "name"]) == Some("Authorization")
-                && let Some(v) = dig_str(value, &["auth", "config", "value"])
-            {
-                found.push(("auth.config.value".to_string(), v));
-            }
-            let headers = value.get("headers").and_then(Value::as_object);
-            for (name, v) in headers.into_iter().flatten() {
-                if name.eq_ignore_ascii_case("authorization")
-                    && let Some(v) = v.as_str()
-                {
-                    found.push((format!("headers.{name}"), v));
-                }
-            }
-            let dot = if path.is_empty() { "" } else { "." };
-            out.extend(found.into_iter().map(|(key, v)| HookToken {
+    walk_nodes(root, &mut String::new(), &mut |path, node| {
+        let dot = if path.is_empty() { "" } else { "." };
+        let mut push = |key: &str, v: &'a str| {
+            out.push(HookToken {
                 path: format!("{path}{dot}{key}"),
                 token: v.strip_prefix("Bearer ").unwrap_or(v),
-                config: value,
-            }));
-            for (k, v) in map {
-                let base = path.len();
-                if !path.is_empty() {
-                    path.push('.');
-                }
-                path.push_str(k);
-                walk_hook_tokens(v, path, out);
-                path.truncate(base);
+                config: node,
+            });
+        };
+        if dig_str(node, &["auth", "type"]) == Some("api_key")
+            && dig_str(node, &["auth", "config", "name"]) == Some("Authorization")
+            && let Some(v) = dig_str(node, &["auth", "config", "value"])
+        {
+            push("auth.config.value", v);
+        }
+        let headers = node.get("headers").and_then(Value::as_object);
+        for (name, v) in headers.into_iter().flatten() {
+            if name.eq_ignore_ascii_case("authorization")
+                && let Some(v) = v.as_str()
+            {
+                push(&format!("headers.{name}"), v);
             }
         }
-        Value::Array(seq) => {
-            for (i, v) in seq.iter().enumerate() {
-                let base = path.len();
-                use std::fmt::Write as _;
-                let _ = write!(path, "[{i}]");
-                walk_hook_tokens(v, path, out);
-                path.truncate(base);
-            }
-        }
-        _ => {}
-    }
+    });
+    out
 }
 
 /// The first audit hook's bearer token in document order, with the `Bearer `
@@ -1024,7 +1087,7 @@ pub(crate) fn check_hook_tokens(root: &Value) -> Vec<Finding> {
 // ---------------------------------------------------------------------------
 
 /// `[audit].webhook_token` as written in `config.toml` — either a bare
-/// string or an array (the rotation accept-list form).
+/// string or an array (the rotation accept-list form). An empty string is unset.
 pub(crate) fn webhook_token_entries(doc: &DocumentMut) -> Vec<String> {
     let Some(item) = doc
         .get("audit")
@@ -1033,7 +1096,11 @@ pub(crate) fn webhook_token_entries(doc: &DocumentMut) -> Vec<String> {
         return Vec::new();
     };
     if let Some(s) = item.as_str() {
-        return vec![s.to_string()];
+        return if s.is_empty() {
+            Vec::new()
+        } else {
+            vec![s.to_string()]
+        };
     }
     if let Some(arr) = item.as_array() {
         return arr
@@ -1054,7 +1121,8 @@ pub(crate) fn load_forseti_toml(path: &Path) -> anyhow::Result<DocumentMut> {
 /// `[audit].webhook_token` accept list. FAILs on a mismatch (the receiver
 /// will 401 every Kratos event), WARNs when the accept list has more than
 /// one entry (a rotation left mid-flight). No findings when kratos.yml has
-/// no audit `web_hook` to compare against — nothing to cross-check.
+/// no audit `web_hook` to compare against — nothing to cross-check — or when
+/// the list is empty, which `check_required` reports.
 pub(crate) fn check_forseti_crosslink(kratos: &Value, doc: &DocumentMut) -> Vec<Finding> {
     let mut findings = Vec::new();
     let entries = webhook_token_entries(doc);
@@ -1063,13 +1131,9 @@ pub(crate) fn check_forseti_crosslink(kratos: &Value, doc: &DocumentMut) -> Vec<
     };
 
     if entries.is_empty() {
-        findings.push(Finding::fail(
-            "audit.webhook_token",
-            "<unset>",
-            "matching kratos.yml's web_hook Authorization value",
-            "the audit receiver's accept list is empty; every Kratos webhook call will 401.",
-        ));
-    } else if !entries.iter().any(|t| t == &hook_token) {
+        return findings;
+    }
+    if !entries.iter().any(|t| t == &hook_token) {
         findings.push(Finding::fail(
             "audit.webhook_token",
             "<kratos hook token not in accept list>",
@@ -1110,7 +1174,7 @@ const FORSETI_SECRET_KEYS: &[&str] = &[
 ];
 
 /// FAIL on any secret-shaped value in `config.toml` that is still a
-/// placeholder. The YAML scan covers Kratos and Hydra; this covers Forseti's
+/// placeholder, and on any other that contains `CHANGEME`. The YAML scan covers Kratos and Hydra; this covers Forseti's
 /// own file, which is where `config.ci.toml`'s `...-change-me` literals live
 /// — committed, and easy to carry into a real deployment by accident.
 pub(crate) fn check_forseti_placeholders(doc: &DocumentMut) -> Vec<Finding> {
@@ -1122,18 +1186,32 @@ pub(crate) fn check_forseti_placeholders(doc: &DocumentMut) -> Vec<Finding> {
             .next()
             .map(|seg| seg.split('[').next().unwrap_or(seg))
             .unwrap_or_default();
-        if !FORSETI_SECRET_KEYS.contains(&last) {
+        // Empty means unset for these two, and `check_required` reports that.
+        if value.trim().is_empty()
+            && ["audit.webhook_token", "security.cookie_secret"].contains(&path)
+        {
             return;
         }
         // FAIL only: several of these keys already get an `[ OK ]` line from a
         // more specific check (the webhook-token crosslink, for one), and two
         // OK lines for one key reads like a bug.
-        if is_placeholder(value) {
+        if FORSETI_SECRET_KEYS.contains(&last) && is_placeholder(value) {
             findings.push(Finding::fail(
                 path,
                 "<placeholder>",
                 "a real secret",
                 "a placeholder secret shipped in config.toml — anyone reading the repo knows it.",
+            ));
+        } else if value.to_ascii_uppercase().contains("CHANGEME") {
+            findings.push(Finding::fail(
+                path,
+                if is_secret(path, value) {
+                    "<placeholder>"
+                } else {
+                    value
+                },
+                "a real value",
+                "unfilled placeholder left by `forseti-config init` — supply a real value.",
             ));
         }
     });
@@ -1185,7 +1263,7 @@ pub(crate) fn check_forseti_webhook_length(doc: &DocumentMut) -> Vec<Finding> {
 }
 
 /// `[self].url`, or a non-production default when it is missing.
-fn forseti_self_url(doc: &DocumentMut) -> &str {
+pub(crate) fn forseti_self_url(doc: &DocumentMut) -> &str {
     doc.get("self")
         .and_then(|s| s.get("url"))
         .and_then(|u| u.as_str())
@@ -1397,7 +1475,23 @@ fn resolve_axes(paths: &PathArgs) -> (Resolved, Resolved) {
     )
 }
 
+/// What `check` was told about the deployment, beyond the files' paths.
+#[derive(Default)]
+struct Deployment {
+    /// `--env-file`'s variables; `None` without the flag.
+    env: Option<Vars>,
+    standalone: bool,
+    strict: bool,
+}
+
 pub(crate) fn check(args: &CheckArgs) -> i32 {
+    let env = match envfile::load(&args.env_file) {
+        Ok(vars) => (!args.env_file.is_empty()).then_some(vars),
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            return 1;
+        }
+    };
     let (kratos, hydra) = resolve_axes(&args.paths);
     let forseti_toml = resolve_forseti_toml_path(args.paths.forseti_config.as_deref());
     run_check(
@@ -1405,9 +1499,36 @@ pub(crate) fn check(args: &CheckArgs) -> i32 {
         kratos,
         hydra,
         forseti_toml.as_deref(),
-        args.strict,
+        &Deployment {
+            env,
+            standalone: args.standalone,
+            strict: args.strict,
+        },
     )
     .unwrap_or(1)
+}
+
+fn check_forseti(doc: &DocumentMut, ory_files: bool, on: &Deployment) -> Vec<Finding> {
+    let mut findings = check_forseti_placeholders(doc);
+    if on.standalone {
+        // Accepted and ignored there, so one file can serve every build.
+        findings.retain(|f| {
+            f.key != "audit.webhook_token"
+                && !f.key.starts_with("audit.webhook_token[")
+                && !f.key.starts_with("kratos.")
+                && !f.key.starts_with("hydra.")
+        });
+    }
+    findings.extend(check_forseti_cimd_private_targets(doc));
+    if !on.standalone {
+        findings.extend(check_forseti_webhook_length(doc));
+        findings.extend(check_forseti_hydra_public_url(doc));
+    }
+    let complete = on.standalone || on.env.is_some();
+    if complete || ory_files || has_ory_section(doc) {
+        findings.extend(check_required(doc, on.standalone, complete));
+    }
+    findings
 }
 
 fn run_check(
@@ -1415,39 +1536,73 @@ fn run_check(
     kratos: Resolved,
     hydra: Resolved,
     forseti_toml: Option<&Path>,
-    strict: bool,
+    on: &Deployment,
 ) -> std::io::Result<i32> {
     let mut total_warn = 0usize;
     let mut total_fail = 0usize;
-    let no_files = forseti_toml.is_none() && kratos.is_err() && hydra.is_err();
+    let ory_files = kratos.is_ok() || hydra.is_ok();
+    // Forseti also boots on environment variables alone.
+    let check_forseti_config = forseti_toml.is_some() || on.standalone || on.env.is_some();
+    let no_files = !check_forseti_config && !ory_files;
 
-    let forseti_doc = match forseti_toml {
-        Some(p) => {
-            writeln!(out, "== Forseti config ({}) ==", p.display())?;
-            let doc = match load_forseti_toml(p) {
-                Ok(doc) => {
-                    let mut findings = check_forseti_placeholders(&doc);
-                    findings.extend(check_forseti_webhook_length(&doc));
-                    findings.extend(check_forseti_cimd_private_targets(&doc));
-                    findings.extend(check_forseti_hydra_public_url(&doc));
-                    write_findings(out, &findings, &mut total_warn, &mut total_fail)?;
-                    Some(doc)
+    let mut forseti_doc = None;
+    if check_forseti_config {
+        let env = if on.env.is_some() {
+            ", with --env-file"
+        } else {
+            ""
+        };
+        let loaded = match forseti_toml {
+            Some(p) => {
+                writeln!(out, "== Forseti config ({}{env}) ==", p.display())?;
+                load_forseti_toml(p)
+            }
+            None => {
+                writeln!(out, "== Forseti config (no config.toml{env}) ==")?;
+                writeln!(
+                    out,
+                    "  {NOT_IN_USE} No config.toml found. Pass --forseti-config <path> or set \
+                     $FORSETI_CONFIG_PATH."
+                )?;
+                Ok(DocumentMut::new())
+            }
+        };
+        match loaded {
+            Ok(mut doc) => {
+                if let Some(vars) = &on.env {
+                    envfile::overlay(&mut doc, vars);
                 }
-                Err(e) => {
-                    total_fail += 1;
+                let findings = check_forseti(&doc, ory_files, on);
+                write_findings(out, &findings, &mut total_warn, &mut total_fail)?;
+                if !on.standalone && !ory_files && !has_ory_section(&doc) {
+                    let skipped = if on.env.is_some() {
+                        ""
+                    } else {
+                        "required keys not checked: "
+                    };
                     writeln!(
                         out,
-                        "  {} could not read/parse: {e}",
-                        Severity::Fail.marker()
+                        "  {NOT_IN_USE} {skipped}there is no [kratos] or [hydra] section. If this \
+                         is the standalone build's config, pass --standalone."
                     )?;
-                    None
                 }
-            };
-            writeln!(out)?;
-            doc
+                forseti_doc = Some(doc);
+            }
+            Err(e) => {
+                total_fail += 1;
+                writeln!(
+                    out,
+                    "  {} could not read/parse: {e}",
+                    Severity::Fail.marker()
+                )?;
+            }
         }
-        None => None,
-    };
+        writeln!(out)?;
+    }
+
+    if on.standalone {
+        return summarize(out, total_warn, total_fail, on.strict);
+    }
 
     for (label, resolved, checker) in [
         ("Kratos", kratos, check_kratos as fn(&Value) -> Vec<Finding>),
@@ -1472,6 +1627,7 @@ fn run_check(
                         .parent()
                         .filter(|p| !p.as_os_str().is_empty())
                         .unwrap_or_else(|| Path::new("."));
+                    findings.extend(check_kratos_files(&root, config_dir));
                     findings.extend(check_oidc_providers(&root, config_dir));
                     if let Some(doc) = &forseti_doc {
                         findings.extend(check_forseti_crosslink(&root, doc));
@@ -1500,8 +1656,12 @@ fn run_check(
         return Ok(2);
     }
 
-    writeln!(out, "Summary: {total_fail} FAIL, {total_warn} WARN")?;
-    Ok(i32::from(total_fail > 0 || (strict && total_warn > 0)))
+    summarize(out, total_warn, total_fail, on.strict)
+}
+
+fn summarize(out: &mut impl Write, warn: usize, fail: usize, strict: bool) -> std::io::Result<i32> {
+    writeln!(out, "Summary: {fail} FAIL, {warn} WARN")?;
+    Ok(i32::from(fail > 0 || (strict && warn > 0)))
 }
 
 pub(crate) fn state_marker(state: &str) -> &'static str {
@@ -1757,31 +1917,31 @@ selfservice:
         assert_eq!(severity_of(&findings, PK_HOOK_KEY), Some(Severity::Ok));
     }
 
-    const PW_CHANGE_HOOK_KEY: &str = "selfservice.flows.settings.after.password.hooks";
+    const PW_CHANGE_HOOK_KEY: &str = PASSWORD_CHANGE_HOOKS;
 
     #[test]
     fn a_password_change_that_ends_no_sessions_is_warn() {
         for (after, expected) in [
-            ("{}", Severity::Warn),
+            ("{}", Some(Severity::Warn)),
             (
                 "{password: {hooks: [{hook: revoke_active_sessions}]}}",
-                Severity::Ok,
+                Some(Severity::Ok),
             ),
             (
                 "{password: {hooks: [{hook: web_hook, config: {url: 'http://forseti:8081/internal/audit/kratos?action=password.changed'}}]}}",
-                Severity::Ok,
+                None,
             ),
             (
                 "{hooks: [{hook: web_hook, config: {url: 'http://forseti:8081/internal/audit/kratos?action=password.changed'}}]}",
-                Severity::Ok,
+                None,
             ),
             (
                 "{password: {hooks: [{hook: web_hook, config: {url: 'http://forseti:8081/internal/audit/kratos?action=profile.updated'}}]}}",
-                Severity::Warn,
+                Some(Severity::Warn),
             ),
             (
                 "{password: {hooks: [{hook: web_hook, config: {url: 'https://crm.example.com/hook?action=password.changed'}}]}}",
-                Severity::Warn,
+                Some(Severity::Warn),
             ),
         ] {
             let v = parse(&format!(
@@ -1790,7 +1950,7 @@ selfservice:
             let findings = check_kratos(&v);
             assert_eq!(
                 severity_of(&findings, PW_CHANGE_HOOK_KEY),
-                Some(expected),
+                expected,
                 "{after}"
             );
         }
@@ -2073,8 +2233,8 @@ webhook_token = "0f3b8c1d9a2e4f7b6c5d8e9a0b1c2d3e"
             let path = write_forseti_toml(
                 label,
                 &format!(
-                    "[self]\nurl = \"https://id.example.com\"\n\n[hydra]\n\
-                     public_url = \"{public}\"\nissuer = \"https://id.example.com/hydra\"\n"
+                    "{COMPLETE}\n[hydra]\npublic_url = \"{public}\"\n\
+                     admin_url = \"http://hydra:4445\"\nissuer = \"https://id.example.com/hydra\"\n"
                 ),
             );
             let (code, out) = run_check_captured(
@@ -2220,6 +2380,8 @@ oidc:
             "urls.error",
             "urls.post_logout_redirect",
             "urls.registration",
+            "urls.device.verification",
+            "urls.device.success",
             "webfinger.oidc_discovery.supported_scope",
         ] {
             assert_eq!(severity_of(&findings, key), Some(Severity::Warn), "{key}");
@@ -2232,6 +2394,9 @@ urls:
   error: https://id.example.com/error
   post_logout_redirect: https://elsewhere.example.com/
   registration: https://id.example.com/oauth/register
+  device:
+    verification: https://id.example.com/oauth/device
+    success: https://elsewhere.example.com/oauth/device/done
 webfinger:
   oidc_discovery:
     supported_scope: [email, profile]
@@ -2243,9 +2408,12 @@ webfinger:
             Some(Severity::Ok)
         );
         assert_eq!(
-            severity_of(&findings, "urls.post_logout_redirect"),
-            Some(Severity::Warn)
+            severity_of(&findings, "urls.device.verification"),
+            Some(Severity::Ok)
         );
+        for key in ["urls.post_logout_redirect", "urls.device.success"] {
+            assert_eq!(severity_of(&findings, key), Some(Severity::Warn), "{key}");
+        }
         assert_eq!(
             severity_of(&findings, "webfinger.oidc_discovery.supported_scope"),
             Some(Severity::Ok)
@@ -2388,6 +2556,9 @@ selfservice:
         password:
           hooks:
             - hook: require_verified_address
+            - hook: web_hook
+              config:
+                url: http://forseti:8081/internal/audit/kratos?action=auth.login
         passkey:
           hooks:
             - hook: require_verified_address
@@ -2668,9 +2839,184 @@ secrets:
         hydra: Resolved,
         forseti_toml: Option<&Path>,
     ) -> (i32, String) {
+        run_check_on(kratos, hydra, forseti_toml, &Deployment::default())
+    }
+
+    fn run_check_on(
+        kratos: Resolved,
+        hydra: Resolved,
+        forseti_toml: Option<&Path>,
+        on: &Deployment,
+    ) -> (i32, String) {
         let mut out = Vec::new();
-        let code = run_check(&mut out, kratos, hydra, forseti_toml, false).expect("write to vec");
+        let code = run_check(&mut out, kratos, hydra, forseti_toml, on).expect("write to vec");
         (code, String::from_utf8(out).expect("utf-8 output"))
+    }
+
+    const TOKEN: &str = "0f3b8c1d9a2e4f7b6c5d8e9a0b1c2d3e";
+
+    /// What the Ory build needs on a production URL, without `[hydra]`.
+    const COMPLETE: &str = "[self]\nurl = \"https://id.example.com\"\n[brand]\n\
+         [kratos]\npublic_url = \"https://id.example.com/kratos\"\nadmin_url = \"http://kratos:4434\"\n\
+         [audit]\nwebhook_token = \"0f3b8c1d9a2e4f7b6c5d8e9a0b1c2d3e\"\n\
+         [security]\ncookie_secret = \"0f3b8c1d9a2e4f7b6c5d8e9a0b1c2d3e0f3b8c1d9a2e4f7b6c5d8e9a0b1c2d3e\"\n";
+
+    /// A generated set whose `config.toml` has no webhook token, and that token.
+    fn set_without_token(label: &str) -> (PathBuf, String) {
+        let dir = unique_tmp_dir(label);
+        std::fs::remove_dir_all(&dir).ok();
+        crate::init::fixtures::generate(&dir, &[]);
+        let path = dir.join("config.toml");
+        let mut doc = load_forseti_toml(&path).unwrap();
+        let token = webhook_token_entries(&doc).remove(0);
+        doc["audit"]
+            .as_table_like_mut()
+            .unwrap()
+            .remove("webhook_token");
+        std::fs::write(&path, doc.to_string()).unwrap();
+        (dir, token)
+    }
+
+    #[test]
+    fn a_token_from_the_env_file_satisfies_the_crosslink() {
+        let (dir, token) = set_without_token("env-token");
+        let run = |value: Option<&str>| {
+            let file = |name: &str| Ok((dir.join(name), String::new()));
+            let var = |v: &str| {
+                vec![(
+                    "FORSETI_AUDIT__WEBHOOK_TOKEN".to_string(),
+                    v.replace("TOKEN", &token),
+                )]
+            };
+            let on = Deployment {
+                env: value.map(var),
+                ..Deployment::default()
+            };
+            let (code, out) = run_check_on(
+                file("kratos.yml"),
+                file("hydra.yml"),
+                Some(&dir.join("config.toml")),
+                &on,
+            );
+            assert!(!out.contains(&token), "{out}");
+            (code, out)
+        };
+        for (value, code, expected) in [
+            (None, 0, "[WARN] audit.webhook_token = <unset>"),
+            (Some("TOKEN"), 0, "Summary: 0 FAIL, 0 WARN"),
+            (Some("[\"TOKEN\"]"), 0, "Summary: 0 FAIL, 0 WARN"),
+            (
+                Some("[\"TOKEN\", \"0f3b8c1d9a2e4f7b6c5d8e9a0b1c2d3e\"]"),
+                0,
+                "[WARN] audit.webhook_token.rotation = <2 entries>",
+            ),
+            (Some(""), 1, "[FAIL] audit.webhook_token = <unset>"),
+            (
+                Some(TOKEN),
+                1,
+                "[FAIL] audit.webhook_token = <kratos hook token not in accept list>",
+            ),
+        ] {
+            let (got, out) = run(value);
+            assert_eq!(got, code, "{value:?}: {out}");
+            assert!(out.contains(expected), "{value:?}: {out}");
+        }
+        assert!(run(None).1.contains("--env-file"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn standalone_reads_neither_ory_file_and_fails_on_missing_keys() {
+        let path = write_forseti_toml("standalone-empty", "");
+        let on = Deployment {
+            standalone: true,
+            ..Deployment::default()
+        };
+        for config in [Some(path.as_path()), None] {
+            let missing = || Ok((PathBuf::from("/does/not/exist.yml"), String::new()));
+            let (code, out) = run_check_on(missing(), missing(), config, &on);
+            assert_eq!(code, 1, "{out}");
+            assert!(out.contains("Summary: 5 FAIL, 0 WARN"), "{out}");
+            assert!(!out.contains("== Kratos"), "{out}");
+            assert_eq!(out.contains("No config.toml found"), config.is_none());
+        }
+    }
+
+    #[test]
+    fn a_config_without_ory_sections_or_files_gets_the_standalone_hint() {
+        let path = write_forseti_toml("hint", "[self]\nurl = \"http://localhost:8080\"\n");
+        let kratos = || absent("Kratos", "--kratos", ENV_KRATOS);
+        let hydra = || absent("Hydra", "--hydra", ENV_HYDRA);
+        let (code, out) = run_check_captured(kratos(), hydra(), Some(&path));
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            out.contains("pass --standalone") && !out.contains("brand.name"),
+            "{out}"
+        );
+
+        let env = Deployment {
+            env: Some(Vars::new()),
+            ..Default::default()
+        };
+        for toml in [Some(path.as_path()), None] {
+            let (code, out) = run_check_on(kratos(), hydra(), toml, &env);
+            assert_eq!(code, 1, "{out}");
+            assert!(
+                out.contains("pass --standalone") && out.contains("[FAIL] kratos.public_url"),
+                "{out}"
+            );
+        }
+
+        std::fs::write(&path, "[kratos]\n").unwrap();
+        let (code, out) = run_check_captured(kratos(), hydra(), Some(&path));
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            !out.contains("pass --standalone") && out.contains("[WARN] brand.name"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn standalone_ignores_placeholders_only_the_ory_build_reads() {
+        let on = Deployment {
+            standalone: true,
+            ..Default::default()
+        };
+        let keys = |toml: &str| -> Vec<String> {
+            check_forseti(&toml.parse().unwrap(), false, &on)
+                .into_iter()
+                .filter(|f| f.current.contains("CHANGEME") || f.current == "<placeholder>")
+                .map(|f| f.key)
+                .collect()
+        };
+        let ignored = "[audit]\nwebhook_token = [\"CHANGEME_A\"]\n[kratos]\npublic_url = \"CHANGEME_K\"\n[hydra]\nadmin_url = \"CHANGEME_H\"\n";
+        assert_eq!(keys(ignored), [""; 0]);
+        assert_eq!(
+            keys(&format!(
+                "{ignored}[email]\nhost = \"CHANGEME_SMTP_HOST\"\n"
+            )),
+            ["email.host"]
+        );
+    }
+
+    #[test]
+    fn a_changeme_value_in_forseti_toml_is_fail_without_showing_a_secret() {
+        let doc: DocumentMut =
+            "[email]\nhost = \"CHANGEME_SMTP_HOST\"\npass = \"pl4nted-changeme\"\n\
+             [admin]\nallowed_emails = [\"CHANGEME_ADMIN_EMAIL\"]\n\
+             [database]\nurl = \"postgres://f:pl4nted-CHANGEME@db/f\"\n"
+                .parse()
+                .unwrap();
+        let findings = check_forseti_placeholders(&doc);
+        for key in [
+            "email.host",
+            "email.pass",
+            "admin.allowed_emails[0]",
+            "database.url",
+        ] {
+            assert_eq!(severity_of(&findings, key), Some(Severity::Fail), "{key}");
+        }
+        assert!(!format!("{findings:?}").contains("pl4nted"));
     }
 
     #[test]

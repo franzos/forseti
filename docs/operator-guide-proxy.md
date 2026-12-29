@@ -1,5 +1,7 @@
 # Proxy Layout
 
+The [quickstart's compose file](./quickstart-ory.md) sets up Example (1) with Caddy. This page is for a proxy you already run: the shapes to choose from, what they mean for cookies and CORS, and haproxy sketches.
+
 ## Shape sketches
 
 ### Example (1) — single host, path-prefixed upstreams
@@ -34,7 +36,7 @@ Kratos                   (server-to-server from Forseti; browser hits webauthn.j
 
 Proxy must rewrite `/hydra/*` and `/kratos/*` to the upstream root path — Hydra and Kratos do not honour subpath mounting ([hydra#352](https://github.com/ory/hydra/issues/352), [kratos#1152](https://github.com/ory/kratos/issues/1152)).
 
-**Issuer fronting (CIMD / MCP).** The two path-insertion well-known URLs and `/oauth2/authorize` carry no `/hydra/` prefix, so a `path_beg /hydra/` ACL naturally leaves them on the Forseti backend — which is exactly right: Forseti serves the augmented discovery document (`client_id_metadata_document_supported: true`, `authorization_endpoint` → the shim, no `registration_endpoint`) and the CIMD shim there. Do not add ACLs that capture them for Hydra. `{issuer}/.well-known/openid-configuration` (`/hydra/.well-known/openid-configuration`) is where OIDC clients look (OIDC Discovery 1.0 §4), so route it to Forseti's `/.well-known/openid-configuration/hydra` as well (the `set-path` rule in the sketch below). Otherwise those clients get Hydra's raw document, without `idp_hints_supported` and with capabilities Forseti doesn't accept. Set `[hydra].issuer = "https://accounts.example.com/hydra"` in Forseti's config so those routes mount under the right path segment, and point `[hydra].public_url` at Hydra directly (`http://hydra:4444` on the container network). Forseti builds the augmented document from Hydra's own, fetched from `public_url`. If that URL goes through the proxy, the rewrite hands the fetch back to Forseti, which recurses until it runs out of file descriptors. Alternative for single-binary deployments without haproxy: set `[hydra].front_proxy = true` and Forseti itself reverse-proxies `/hydra/{path}` to Hydra (cookie-preserving, non-redirect-following); with haproxy in place, leave it `false`. See [Fronting the issuer](./operator-guide.md#fronting-the-issuer-front-proxy-vs-haproxy) in the operator guide.
+**Issuer fronting (CIMD / MCP).** The two path-insertion well-known URLs and `/oauth2/authorize` carry no `/hydra/` prefix, so a `path_beg /hydra/` ACL naturally leaves them on the Forseti backend — which is exactly right: Forseti serves the augmented discovery document (`client_id_metadata_document_supported: true`, `authorization_endpoint` → the shim, no `registration_endpoint`) and the CIMD shim there. Do not add ACLs that capture them for Hydra. `{issuer}/.well-known/openid-configuration` (`/hydra/.well-known/openid-configuration`) is where OIDC clients look (OIDC Discovery 1.0 §4), so route it to Forseti's `/.well-known/openid-configuration/hydra` as well (the `set-path` rule in the sketch below). Otherwise those clients get Hydra's raw document, without `idp_hints_supported` and with capabilities Forseti doesn't accept. Set `[hydra].issuer = "https://accounts.example.com/hydra"` in Forseti's config so those routes mount under the right path segment, and point `[hydra].public_url` at Hydra directly (`http://hydra:4444` on the container network). Forseti builds the augmented document from Hydra's own, fetched from `public_url`. If that URL goes through the proxy, the rewrite hands the fetch back to Forseti, which recurses until it runs out of file descriptors. Alternative for single-binary deployments without haproxy: set `[hydra].front_proxy = true` and Forseti itself reverse-proxies `/hydra/{path}` to Hydra (cookie-preserving, non-redirect-following). Behind a haproxy that routes `/hydra/` itself the setting is redundant but harmless, and `forseti-config init` turns it on for this shape. See [Fronting the issuer](./operator-guide-mcp.md#fronting-the-issuer-front-proxy-vs-haproxy) in the operator guide.
 
 ### Example (2) — Forseti at root, Hydra/Kratos on subdomains
 
@@ -61,7 +63,7 @@ kratos.accounts.example.com    (server-to-server from Forseti; browser hits weba
   /...
 ```
 
-No path rewrites. Each upstream serves at its own root. Wildcard TLS cert (`*.accounts.example.com`) covers all three names. Stackpit and Sortello can't receive [account deletion notices](./operator-guide.md#account-deletion-notices) in this shape or the next one, because they look for Forseti at the issuer's origin.
+No path rewrites. Each upstream serves at its own root. Wildcard TLS cert (`*.accounts.example.com`) covers all three names. Stackpit and Sortello can't receive [account deletion notices](./operator-guide-configuration.md#account-deletion-notices) in this shape or the next one, because they look for Forseti at the issuer's origin.
 
 ### Example (3) — single host, distinct ports
 
@@ -82,7 +84,7 @@ TL;DR: ship Shape (1), reserve (2) for when you outgrow it, do not ship (3).
 | # | Topology                                  | Feasible per Ory docs? | Cookie mode | CORS mode | Verdict |
 |---|-------------------------------------------|------------------------|-------------|-----------|---------|
 | 1 | Single host, path-prefixed                | Yes — explicitly endorsed by Hydra's prod guide (Kong `strip_request_path=true` + `preserve_host=true`) | Same-origin. Cookies default to host-only on `accounts.example.com`. `SameSite=Lax`. No `Domain=` needed. CSRF "just works" | Not required for browsers (everything is same-origin). Hydra `allowed_cors_origins` only needed for RP-side token/userinfo XHR | **Production-recommended** |
-| 2 | Forseti at root, Hydra/Kratos on subdomains | Yes — matches the canonical `accounts.example.com` / `oauth2.example.com` examples | Cross-subdomain. Top-level navigation flows still work with `SameSite=Lax`; avoid widening with `cookies.domain` unless you have a reason | Required if Forseti ever calls Kratos/Hydra from the browser. Kratos `cors.allowed_origins` and Hydra global CORS must include `https://accounts.example.com` | **Workable** |
+| 2 | Forseti at root, Hydra/Kratos on subdomains | Yes — matches the canonical `accounts.example.com` / `oauth2.example.com` examples | Cross-subdomain. Top-level navigation flows still work with `SameSite=Lax`; Kratos needs `cookies.domain`, so its `__Host-` session cookie name is out | Required if Forseti ever calls Kratos/Hydra from the browser. Kratos `cors.allowed_origins` and Hydra global CORS must include `https://accounts.example.com` | **Workable** |
 | 3 | Single host, distinct ports               | Technically works (Kratos docs: "HTTP Cookies ignore ports") but no Ory example uses this shape and Hydra's CSRF debug guide flags host/port inconsistency | Cookies shared across ports — but browsers treat `:443` and `:8443` as different *origins* (origin = scheme + host + port), so XHR between them is cross-origin | Same-origin per spec only when scheme+host+port match — any browser-side call needs full CORS, defeating the point | **Don't ship** |
 
 ### Shape (1) details
@@ -132,10 +134,7 @@ Per the Hydra CSRF debug doc, path rewrites in proxies can interfere with cookie
 
 **Feasibility.** This is the canonical Ory example shape (`accounts.example.com` for Kratos, `oauth2.example.com` for Hydra). Both deploy guides use it verbatim. Fully supported.
 
-**Cookies & CSRF.** Three eTLD+1 siblings sharing `accounts.example.com` as parent. To make Forseti's session cookie reachable when Hydra's consent endpoint redirects back, two options:
-
-1. **Host-only cookies, redirect-based flows.** Each service sets its own host-only cookie. Cross-subdomain hops are top-level navigations, so `SameSite=Lax` allows the cookies on the GET that lands at each upstream. **Right answer.**
-2. **`cookies.domain=accounts.example.com` on Hydra and Kratos.** Per the Kratos multi-domain doc: *"Subdomains can set HTTP Cookies for parent domains."* Don't do this unless you have a concrete reason — widens scope unnecessarily and collides if Forseti cookie names overlap. It also rules out the `__Host-` session cookie names: a browser drops a `__Host-` cookie that carries a `Domain`.
+**Cookies & CSRF.** Forseti and Hydra work with host-only cookies: the hops between them are top-level navigations, and `SameSite=Lax` lets the cookies through. Kratos needs more. Forseti forwards the browser's cookies to Kratos, so the browser has to send Kratos's session and CSRF cookies to Forseti's host as well. Set `cookies.domain` in `kratos.yml` to the parent domain both share, `accounts.example.com` in this shape, and remove `session.cookie.name` if it's the `__Host-` name, since a browser drops a `__Host-` cookie that carries a `Domain`. Every host below that domain can then read both cookies. Leave the domain unset on Hydra. See [Cookie domain](./operator-guide-kratos.md#cookie-domain).
 
 The Kratos multi-domain doc also notes:
 
@@ -188,7 +187,7 @@ Fine — it's a navigation, not an XHR. Token/userinfo CORS is per-client via `a
 
 **And keep the listener unreachable except through that proxy.** Forseti has no trusted-proxy allowlist: whoever opens the TCP connection is treated as the last proxy. A caller who reaches the listener directly appends nothing, so their own header is the whole chain and they pick both the client IP written to the audit log and the key for every per-IP rate-limit bucket; rotating the value per request gives them an unlimited supply of fresh buckets, leaving only the global limits in the way. So the flag is only safe while Forseti's own listener refuses direct connections — bind it to loopback or a private interface, or firewall the port to the proxy's address. Leave `trust_forwarded_for = false` (the default) until that holds.
 
-**Throttle password logins at the proxy.** The login form posts straight to Kratos, so none of Forseti's limiters see it, and Kratos has no brute-force protection of its own. Cap `POST /kratos/self-service/login` per client IP at the proxy, as the Shape (1) sketch does. The same sketch answers `/kratos/admin/*` with a 404: Kratos's public port redirects admin paths to its internal admin URL, which leaks that hostname.
+**Throttle password logins and mail at the proxy.** The Kratos forms post straight to Kratos, so none of Forseti's limiters see them, and Kratos limits neither password attempts nor the mail its forms send. Cap submits to `/kratos/self-service/login` per client IP at the proxy, as the Shape (1) sketch does, and those to `/kratos/self-service/recovery`, `verification`, `registration` and `settings` as well. Count every method there, not only `POST`: Kratos sends a verification mail for a `GET` submit too. The same sketch answers `/kratos/admin/*` with a 404: Kratos's public port redirects admin paths to its internal admin URL, which leaks that hostname.
 
 **Cap request bodies in front of Kratos and Hydra.** Neither limits what a caller makes it allocate: Kratos v26.2.0 compares a submitted password with the email before it checks the length, which takes about 8 bytes times the length of one times the length of the other, and Hydra parses a client assertion of up to 10 MB. The sketches allow 24 KB on Kratos and 64 KB on Hydra, which leaves room for passkeys and client assertions with post-quantum signatures. haproxy sees the size of a body without `Content-Length` only as far as it has buffered it, so on Kratos, which only browsers send bodies to, any method but `GET` and `OPTIONS` without the header gets a 411, and Hydra takes them up to 10 KB with at most 3 KB of headers, because an HTTP/2 client may leave the header out. Without the 431 rule large headers fill the buffer and hide the size of the body. Give both containers a memory limit as well, for example `mem_limit: 1g` with `GOMEMLIMIT=920MiB`.
 
@@ -241,6 +240,10 @@ frontend fe_accounts
     acl is_login_submit path,url_dec -m beg /kratos/self-service/login
     http-request track-sc1 src table st_login if is_login_submit METH_POST
     http-request deny deny_status 429 if is_login_submit METH_POST { sc1_http_req_rate(st_login) gt 10 }
+    # These forms send mail to an address the caller picks, on GET as well as POST; 20 submissions per IP per 10 minutes.
+    acl is_mail_submit path,url_dec -m str /kratos/self-service/recovery /kratos/self-service/verification /kratos/self-service/registration /kratos/self-service/settings
+    http-request track-sc2 src table st_mail if is_mail_submit
+    http-request deny deny_status 429 if is_mail_submit { sc2_http_req_rate(st_mail) gt 20 }
 
     # Body caps, see "Cap request bodies" above. The order matters.
     acl has_length req.hdr(content-length) -m found
@@ -267,6 +270,9 @@ frontend fe_accounts
 
 backend st_login
     stick-table type ip size 100k expire 10m store http_req_rate(1m)
+
+backend st_mail
+    stick-table type ip size 100k expire 10m store http_req_rate(10m)
 
 backend be_forseti
     server forseti 127.0.0.1:3000 check
@@ -467,7 +473,7 @@ origin, so nothing the client does afterwards is governed by the policy. A
 stale `[hydra].issuer` still shows up as a sign-in page that "does nothing" —
 the browser blocks the hop into Hydra while the server logs it cleanly; see
 the operator guide's
-[CSP `form-action` requirement](./operator-guide.md#fronting-the-issuer-front-proxy-vs-haproxy).
+[CSP `form-action` requirement](./operator-guide-mcp.md#fronting-the-issuer-front-proxy-vs-haproxy).
 
 If you layer additional directives at the proxy, they must allow Forseti's
 inline `<head>` scripts: a pre-paint theme resolver (reads the saved

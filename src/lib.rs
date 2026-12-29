@@ -34,6 +34,7 @@ mod flow_json;
 mod flow_view;
 mod format;
 mod handoff;
+mod healthcheck;
 #[cfg(feature = "oauth-ory")]
 mod hydra_front;
 mod i18n;
@@ -100,6 +101,12 @@ pub async fn run_cli() -> anyhow::Result<ExitCode> {
     }
     match cmd {
         None => app::run().await.map(|()| ExitCode::SUCCESS),
+        Some(Cmd::Healthcheck) => {
+            let cfg = config::AppConfig::load()?;
+            let code = healthcheck::cli(&cfg).await;
+            // A plain return waits at runtime shutdown for a DNS lookup that outlives the timeout.
+            std::process::exit(code)
+        }
         Some(Cmd::AuditPrune) => {
             let cfg = config::AppConfig::load()?;
             let db = bootstrap_db(&cfg).await?;

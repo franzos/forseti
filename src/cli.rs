@@ -34,6 +34,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Cmd {
+    /// Exit 0 if the server answers on [self].bind and, on Ory builds, Kratos and Hydra report ready; otherwise print one line per failure and exit 1. Takes at most 5 seconds and opens no database
+    Healthcheck,
     /// Delete audit-log rows older than [audit].audit_retention_days
     AuditPrune,
     /// Delete identities whose addresses are all unverified and older than [identity].unverified_ttl_days
@@ -95,6 +97,13 @@ mod tests {
     #[test]
     fn unknown_subcommand_errors() {
         assert!(Cli::try_parse_from(["forseti", "confi-check"]).is_err());
+    }
+
+    #[test]
+    fn healthcheck_takes_no_arguments() {
+        let parsed = Cli::try_parse_from(["forseti", "healthcheck"]).map(|c| c.cmd);
+        assert!(matches!(parsed, Ok(Some(Cmd::Healthcheck))));
+        assert!(Cli::try_parse_from(["forseti", "healthcheck", "x"]).is_err());
     }
 
     #[test]

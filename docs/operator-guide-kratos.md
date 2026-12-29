@@ -110,11 +110,11 @@ This is the subtle part. Get the recovery model wrong and you'll lock users out 
 
 **Removing a password.** When a password is known or suspected to be compromised, **Remove password** on `/admin/identities/{id}` takes it away; it shows while the identity has a password. Kratos also keeps an empty `password` credential on accounts that only sign in by provider; those don't get the button. After a confirm page Forseti revokes every session of the identity (`DELETE /admin/identities/{id}/sessions`), deletes the credential (`DELETE /admin/identities/{id}/credentials/password`), and revokes the sessions again. It then ends the identity's OAuth sessions, which sends the apps their back-channel logout, and revokes their grants, so the user signs in to each app again. When the first revoke fails nothing is deleted, so a retry runs the whole removal; when a later step fails the password is gone, the flash says some sessions could not be ended, and the audit row carries `sessions_revoked: false` or `op_sessions_revoked: false`. Kratos refuses to remove the last first factor: an identity whose only sign-in method is the password answers 400, and Forseti shows Kratos's reason, "You cannot remove the last first factor credential." The Kratos sessions were revoked before that delete, so the identity is signed out of Forseti either way; its app sessions and grants stay, and its password still works. For that account, disable the identity, or have the user set a new password through email recovery or an admin recovery code. Kratos sends no mail about the removal. The audit row is `admin.identity.password_removed` (critical) with `removed: ["password"]`; a refused or failed removal writes the same row marked failed, with the error. The native build removes the last password too (see [Removing a password](./operator-guide-native.md#removing-a-password)).
 
-**Disabling an identity.** Disable on `/admin/identities/{id}` sets the identity `inactive` in Kratos, revokes all of its Kratos sessions (`DELETE /admin/identities/{id}/sessions`) and ends its OAuth sessions. It also disables the identity's [POSIX account](./operator-guide.md#provisioning-an-account), so its SSH keys and logins stop resolving, and the audit row carries `posix_account_disabled`; an SSH session that is already open stays open. Enabling it again restores none of this, and the flash says when a Linux account stays disabled. An identity disabled directly in Kratos keeps its Linux account. When the session revoke fails, the flash says some sessions could not be ended and the `admin.identity.disabled` audit row carries `sessions_revoked: false`.
+**Disabling an identity.** Disable on `/admin/identities/{id}` sets the identity `inactive` in Kratos, revokes all of its Kratos sessions (`DELETE /admin/identities/{id}/sessions`) and ends its OAuth sessions. It also disables the identity's [POSIX account](./operator-guide-linux.md#provisioning-an-account), so its SSH keys and logins stop resolving, and the audit row carries `posix_account_disabled`; an SSH session that is already open stays open. Enabling it again restores none of this, and the flash says when a Linux account stays disabled. An identity disabled directly in Kratos keeps its Linux account. When the session revoke fails, the flash says some sessions could not be ended and the `admin.identity.disabled` audit row carries `sessions_revoked: false`.
 
 ## Config CLI
 
-Ory build only: `forseti-config` has nothing to lint for the native build, since its identity settings live in `config.toml` under `[identity]`.
+For Forseti standalone, `forseti-config` writes and checks `config.toml` (`init --standalone`, `check --standalone`); the rest of this section is about the Kratos and Hydra files.
 
 Forseti's 2FA enforcement lives entirely in Kratos config, and Kratos won't tell you over the wire whether you got it right. So Forseti ships a second binary, `forseti-config`, that works on the config *files* directly: no DB, no running server, no Ory clients. Its subcommands are pure file operations. The release tarball, the deb and rpm packages and the container image carry it next to `forseti`. `forseti-config check` and `forseti-config init` are below; see [Managing configuration with forseti-config](#managing-configuration-with-forseti-config) for the rest: enabling/disabling OIDC providers, rotating secrets, SMTP, backups.
 
@@ -126,6 +126,8 @@ Lints an existing Kratos + Hydra config against Forseti's recommendations and pr
 
 ```bash
 forseti-config check                                   # uses the discovery order below
+forseti-config check --env-file /etc/forseti/forseti.env # config.toml keys that live in the environment
+forseti-config check --standalone                      # config.toml of the standalone build only
 forseti-config check --kratos /etc/kratos/kratos.yml --hydra /etc/hydra/hydra.yml
 forseti-config check --strict                          # also fail the run on WARN, not just FAIL
 ```
@@ -149,7 +151,11 @@ Each line is `[ OK ]` / `[WARN]` / `[FAIL]` followed by the key path, the curren
 - run: forseti-config check --kratos kratos.yml --hydra hydra.yml
 ```
 
-The headline checks are the two 2FA knobs from the section above: `selfservice.flows.settings.required_aal` at anything other than `highest_available` is a **FAIL** (it's the factor-removal bypass), and `session.whoami.required_aal` not at `highest_available` is a **WARN**. It also covers recovery codes (`lookup_secret`), WebAuthn-as-second-factor (`passwordless: false`), self-service recovery, the `revoke_active_sessions` recovery hook (a **WARN** when present, see [Configuration rationale](#configuration-rationale)), a password change that ends no other sessions (a **WARN**), a non-placeholder SMTP URI, and the Kratos/Hydra secrets (presence, no obvious placeholders, and `secrets.cipher` being exactly 32 chars). `secrets.pagination`, which encrypts Kratos's pagination tokens, is a **WARN** when it is unset, shorter than 16 characters or a placeholder, since Kratos then falls back to a built-in default; `forseti-config init` generates one. In `config.toml` a `[hydra].public_url` with the origin of `[self].url` is a **WARN**, because Forseti's own requests to Hydra then go back through the proxy and can loop. On top of those specific checks it scans both files recursively and **FAILs** on any leftover `CHANGEME_*` placeholder (naming the dotted key path) — so a half-filled `forseti-config init` output can't pass.
+The headline checks are the two 2FA knobs from the section above: `selfservice.flows.settings.required_aal` at anything other than `highest_available` is a **FAIL** (it's the factor-removal bypass), and `session.whoami.required_aal` not at `highest_available` is a **WARN**. It also covers recovery codes (`lookup_secret`), WebAuthn-as-second-factor (`passwordless: false`), self-service recovery, the `revoke_active_sessions` recovery hook (a **WARN** when present, see [Configuration rationale](#configuration-rationale)), a password change that ends no other sessions (a **WARN**), a `kratos.yml` without any audit webhook, or with one that can't work (a **WARN**; it doesn't notice when only some of the webhooks are missing), a non-placeholder SMTP URI, and the Kratos/Hydra secrets (presence, no obvious placeholders, and `secrets.cipher` being exactly 32 chars). `secrets.pagination`, which encrypts Kratos's pagination tokens, is a **WARN** when it is unset, shorter than 16 characters or a placeholder, since Kratos then falls back to a built-in default; `forseti-config init` generates one. In `config.toml` a `[hydra].public_url` with the origin of `[self].url` is a **WARN**, because Forseti's own requests to Hydra then go back through the proxy and can loop. On top of those specific checks it scans both files recursively and **FAILs** on any leftover `CHANGEME_*` placeholder (naming the dotted key path) — so a half-filled `forseti-config init` output can't pass.
+
+**Files beside `kratos.yml`.** The identity schema and the audit template are compared with the ones this release ships, `base64://` bodies included. A missing file, or a body from an earlier release, is a **WARN** that names what it lacks. A file of your own is fine as long as it has what Forseti needs: `kratos_session_id` in the template a `password.changed` hook uses, and `preferred_language` in a schema that forbids other traits.
+
+**Keys in the environment.** `check` doesn't read its own environment, because it often runs in CI or on another host. Pass the file the deployment uses with `--env-file` (repeatable; the format is one `KEY=VALUE` per line) and its `FORSETI_*` values replace those in `config.toml`. Without it, a key Forseti needs but `config.toml` lacks is a **WARN**; with `--env-file` or `--standalone` it's a **FAIL**, and one run lists them all.
 
 For flow hooks the linter follows Kratos's own rule: the flow-wide `after.hooks` list runs only when the method has no hooks of its own. A flow-wide `require_verified_address` next to an `after.password.hooks` that doesn't repeat it is therefore a **FAIL**. With `oidc` enabled, registration without the `session` hook and login without an audit `web_hook` for `auth.login` are each a **WARN**: the first leaves a new user without a session, the second keeps provider sign-ins out of the audit log. Kratos refuses the `session` hook on login; it issues that session itself.
 
@@ -157,7 +163,7 @@ Running it against the playground reference config as-is (`forseti-config check 
 
 ### `forseti-config init`
 
-Generates a recommended Kratos + Hydra config from the known-good reference, with your URLs/DSN/SMTP substituted in and fresh secrets minted from a CSPRNG. The security recommendations are baked in regardless of input — both `required_aal` knobs at `highest_available`, recovery codes on, WebAuthn as a second factor, TOTP on, recovery enabled.
+Writes the complete set a new installation needs, with your values and generated secrets: `kratos.yml`, `hydra.yml` and `config.toml`, plus `identity.schema.json` and `audit_event.jsonnet` beside `kratos.yml`. Both `required_aal` knobs are at `highest_available`, recovery codes, TOTP, WebAuthn as a second factor and passkeys are on, and every audit webhook is wired up. The [Quickstart with Kratos and Hydra](./quickstart-ory.md) runs it for you.
 
 ```bash
 forseti-config init \
@@ -169,29 +175,62 @@ forseti-config init \
   --kratos-db-dsn 'postgres://kratos:...@db/kratos' \
   --hydra-db-dsn  'postgres://hydra:...@db/hydra' \
   --smtp-uri      'smtps://user:pass@smtp.example.com:465' \
-  --smtp-from-address 'no-reply@example.com' \
-  --smtp-from-name    'Example Accounts' \
-  --kratos-out kratos.yml --hydra-out hydra.yml
+  --forseti-db-url 'postgres://forseti:...@db/forseti' \
+  --admin-email you@example.com \
+  --kratos-out kratos/kratos.yml --hydra-out hydra/hydra.yml --forseti-out config.toml
 ```
 
-It refuses to clobber an existing file unless you pass `--force`. Anything you don't supply via a flag is written as a loud `CHANGEME_*` placeholder, and the command prints exactly which ones are still outstanding — so a half-filled config can't masquerade as complete. `forseti-config check` then **FAILs on any leftover `CHANGEME_*`**, anywhere in either file. The WebAuthn `rp.id` is derived from the host of `--forseti-url` (e.g. `accounts.example.com`), which is correct for a single-host deployment; narrow it to a registrable parent domain by hand if you serve several subdomains. With `--forseti-url` absent it stays `CHANGEME_RP_ID` and `forseti-config check` FAILs on it like any other placeholder. `--smtp-from-address` / `--smtp-from-name` are optional and, when supplied, are written under `courier.smtp` in `kratos.yml` alongside `connection_uri`.
+`forseti-config init --help` lists every flag. The ones that need a decision:
 
-The generated files carry no comments — `forseti-config init` and the other `forseti-config` subcommands round-trip these files through a YAML parser, which would silently drop any comments on the next parse/write, so keeping prose in the file would be misleading. See [Configuration rationale](#configuration-rationale) for why each baked-in recommendation is set the way it is. After writing, run the linter over what it produced to confirm the round-trip:
+| Flag | Default | When to set it |
+|---|---|---|
+| `--forseti-internal-url` | `http://forseti:8081` | Forseti's internal listener as Kratos reaches it, for the audit webhooks. A loopback address here also binds both of Forseti's listeners to loopback. |
+| `--listen` | port 3000 | Overrides `[self].bind`. |
+| `--kratos-config-dir` | `/etc/config/kratos` | The directory Kratos sees its files in, for installs without containers. |
+| `--hydra-internal-url` | host of `--hydra-admin-url`, port 4444 | Hydra's public API as Forseti reaches it, not through the proxy. |
+| `--forseti-out` | `--forseti-config` or `$FORSETI_CONFIG_PATH`, else `config.toml` beside `--kratos-out` | Where `config.toml` goes. |
 
-> **`--force` is a full regeneration, not a merge.** Re-running `forseti-config init --force` against an existing `kratos.yml`/`hydra.yml` does not patch the file: it renders a brand-new pair from scratch, with fresh CSPRNG secrets throughout (cookie/cipher/pagination/system secrets, and Hydra's pairwise salt). Any OIDC providers you'd enabled with `forseti-config oidc enable`, any flow hooks, and any rotation history (accept-lists from a prior `forseti-config rotate webhook-token`, multi-entry secret lists) are gone, overwritten with the from-scratch template. Only reach for `--force` on a config you're deliberately starting over; otherwise use the targeted `forseti-config` subcommands below to change one thing at a time.
+One `--smtp-uri` fills Kratos's courier and Forseti's `[email]`. It needs a port, because Kratos has no default for it, and the host can't be an IPv6 address. The from address is `no-reply@` the host of `--forseti-url` unless you pass `--smtp-from-address`.
+
+An https `--forseti-url` means a proxy in front, so `init` turns on `[proxy].trust_forwarded_for` and uses the `__Host-` session cookie names. `[hydra].front_proxy` is on when the Hydra public URL is the Forseti URL plus `/hydra`. The WebAuthn and passkey `rp.id` is the host of `--forseti-url`; narrow it to a registrable parent domain by hand if you serve several subdomains.
+
+A value you don't supply is written as a `CHANGEME_*` placeholder and listed at the end, and `forseti-config check` FAILs on any that is left.
+
+**Existing files.** `init` refuses to run when `kratos.yml` or `hydra.yml` exists. An existing `config.toml`, schema or audit template is kept, even with `--force`, and the webhooks use the audit token that `config.toml` already has.
+
+> **`--force` is a full regeneration, not a merge.** It writes `kratos.yml` and `hydra.yml` from scratch, with new secrets throughout: Kratos can't decrypt what it stored under the old `secrets.cipher`, Hydra can't read its signing keys, and every pairwise `sub` changes. Sign-in providers, hooks of your own and rotation history are gone too. Use it only on an installation you're starting over; otherwise change one thing at a time with the subcommands below.
+
+**Who reads the files.** The three config files hold secrets and are written `0600`. Kratos has to be able to read `kratos.yml` and the two files beside it, Hydra `hydra.yml`, Forseti `config.toml`. The Ory images run as a user of their own and can't open files that belong to you, so run the containers as the files' owner (`--user "$(id -u):$(id -g)"`, or `user:` in compose), or hand each file to the user its service runs as.
+
+Run the linter over the result. It's clean when every value was supplied:
 
 ```bash
-forseti-config init ... --kratos-out kratos.yml --hydra-out hydra.yml
-forseti-config check --kratos kratos.yml --hydra hydra.yml   # should be 0 FAIL, 0 WARN
+forseti-config check --strict --kratos kratos/kratos.yml --hydra hydra/hydra.yml --forseti-config config.toml
 ```
 
-`init` doesn't write Forseti's `config.toml`. As a next step it prints what to set there: `[hydra].public_url` to Hydra's own address, for example `http://hydra:4444`, and `[hydra].issuer` to the public issuer URL in the generated `hydra.yml`.
+The generated files carry no comments, since every later `forseti-config` edit rewrites them through a parser that drops them. The reasons for each setting are in [Configuration rationale](#configuration-rationale).
 
-A note on the generated secrets: they're embedded directly in the files and grant full session/token control, so treat the output the way you'd treat any secret material — review it, lock down the file permissions, and don't commit it.
+### Upgrading
+
+Forseti's own database migrates when it starts. The Kratos and Hydra files are yours, and a release that expects something new in them says so in the changelog, in a line that starts with "Ory files changed". After every upgrade:
+
+1. Run the new release's `forseti-config check` over your files. It names a schema or audit template from an earlier release, a `kratos.yml` without audit webhooks, and settings that no longer match. It doesn't compare the webhooks one by one.
+2. For an outdated schema or template, generate a fresh set in an empty directory and copy only the file `check` named:
+
+   ```bash
+   mkdir fresh && forseti-config init --kratos-out fresh/kratos.yml --hydra-out fresh/hydra.yml --forseti-out fresh/config.toml
+   cp fresh/audit_event.jsonnet /path/to/your/kratos/
+   ```
+
+   Never run `init --force` over the live files for this; see above.
+3. For hooks or settings, compare your files with the generated `kratos.yml` and `hydra.yml` and take over what's missing, with your own webhook token and URLs. `grep -o 'action=[a-z._]*' kratos.yml | sort | uniq -c` lists the webhooks of a file.
+4. Delete `fresh/`; it holds secrets nobody uses. Restart Kratos when the schema or template changed, then run `check` again.
+
+If you edited the schema, compare it with the shipped one by hand: `check` only looks for the traits Forseti needs.
 
 ## Configuration rationale
 
-Why `forseti-config init`'s baked-in recommendations are set the way they are. This used to live as inline comments in the generated `kratos.yml` / `hydra.yml`, but those files are CLI-owned artifacts that round-trip through a YAML parser on every later `forseti-config` subcommand, which drops comments on write — so the prose moved here instead.
+Why `forseti-config init` sets what it sets. The generated files carry no comments, so the reasons are here.
 
 **Kratos `session.whoami.required_aal: highest_available`.** `highest_available` forces any identity with a second factor enrolled to complete AAL2 before `whoami` returns a session — Kratos answers 403, which Forseti maps to a `/login?aal=aal2` step-up. Settings also requires AAL2 (see below) so an AAL1 session (password-only login, or an email-recovery session) can't strip a second factor and defeat 2FA. Lost-device users step up with a `lookup_secret` recovery code (which satisfies AAL2) to manage their factors.
 
@@ -205,7 +244,7 @@ Why `forseti-config init`'s baked-in recommendations are set the way they are. T
 
 **Hydra `urls.self.issuer`.** The issuer must be reachable under the same hostname from both the browser and any resource servers so the `iss` claim in id_tokens validates everywhere.
 
-**Hydra `oidc.dynamic_client_registration: enabled: false`.** Dynamic Client Registration (RFC 7591) is retired: no anonymous registration surface, no `registration_endpoint` anywhere, and Hydra's RFC 7592 `/oauth2/register/{id}` management endpoints die with it. MCP clients self-identify via [CIMD](./operator-guide.md#cimd-zero-config-client-onboarding) instead; everything else is pre-registered through the admin UI. Do not set `webfinger.oidc_discovery.client_registration_url` either.
+**Hydra `oidc.dynamic_client_registration: enabled: false`.** Dynamic Client Registration (RFC 7591) is retired: no anonymous registration surface, no `registration_endpoint` anywhere, and Hydra's RFC 7592 `/oauth2/register/{id}` management endpoints die with it. MCP clients self-identify via [CIMD](./operator-guide-mcp.md#cimd-zero-config-client-onboarding) instead; everything else is pre-registered through the admin UI. Do not set `webfinger.oidc_discovery.client_registration_url` either.
 
 **Hydra `oauth2.pkce.enforced_for_public_clients: true`.** MCP 2026-07-28 requires PKCE with S256 for public clients.
 
@@ -215,7 +254,7 @@ Why `forseti-config init`'s baked-in recommendations are set the way they are. T
 
 ## Managing configuration with forseti-config
 
-Ory build only, like the rest of the `config` surface.
+Everything here edits the Kratos and Hydra files, so it's for the Ory build.
 
 `forseti-config check` and `forseti-config init` cover linting and first-time generation. Once a deployment is live, day-2 operations (turning on a sign-in provider, rotating a secret, restoring from a backup) go through the rest of the `forseti-config` surface. Like `forseti-config check`/`forseti-config init`, every subcommand here is a pure file operation: no DB, no running Forseti process, no live Kratos/Hydra API calls beyond a couple of best-effort read-only probes (counting affected identities/clients before a destructive change, when an admin URL is configured).
 
@@ -239,7 +278,7 @@ Bare `forseti-config` (no subcommand) drops into an interactive menu when stdin 
 | `forseti-config prune webhook-token` | Drop the old webhook token once every service has reloaded |
 | `forseti-config prune kratos-secrets [--cookie \| --cipher]` | Drop old Kratos secrets |
 | `forseti-config restore [--from <unix-secs>]` | Restore a file from its `.bak.<ts>` ring |
-| `forseti-config smtp set (--uri-env/-file/-stdin) [--from-address] [--from-name]` | Set Kratos courier SMTP |
+| `forseti-config smtp set (--uri-env/-file/-stdin) [--from-address] [--from-name]` | Set Kratos courier SMTP. Forseti's own mailer is `[email]` in `config.toml` |
 
 Global flags, valid on every `forseti-config` subcommand: `--kratos`/`--hydra` (aliases `--kratos-config`/`--hydra-config`, same discovery order as `forseti-config check`), `--forseti-config` (path to `config.toml`; falls back to `$FORSETI_CONFIG_PATH` or the dev default), `--dry-run`, `--yes` (skip confirmation prompts), `--follow-symlink` (operate on a symlinked target instead of refusing it).
 
@@ -261,7 +300,7 @@ If the target mapper file already exists with content that doesn't match Forseti
 
 **Hooks.** `enable` writes `after.oidc` hooks only for a flow that runs none for `oidc`, neither its own nor flow-wide ones. Registration gets `session` and a copy of your audit `web_hook` with `action=identity.created`, login a copy with `action=auth.login`. Hooks you configured stay as they are, and `forseti-config check` WARNs when they lack `session` on registration or the `auth.login` webhook on login. The receiver records only the action names it knows: `login.oidc` and `registration.oidc`, which `oidc enable` wrote up to v0.2.49, are answered with 204 and dropped, so change them to `auth.login` and `identity.created` by hand.
 
-**The audit gap.** `forseti-config init`-generated `kratos.yml` files carry no audit `web_hook` nodes at all (see [Audit logging](./operator-guide.md#audit-logging): the reference playground has them, a from-scratch `forseti-config init` doesn't). `oidc enable` looks for an audit `web_hook` on another flow to copy; when it finds none, it still enables the provider but prints a loud warning that OIDC sign-ins won't reach the audit log until a webhook is wired up by hand. This is a known, documented gap, not a bug: wiring one up requires an audit-endpoint URL and bearer token that only the operator knows.
+**Without an audit webhook to copy**, `enable` still adds the provider, but prints a warning that sign-ins through it won't reach the audit log. `init` output has the webhooks; a `kratos.yml` written by hand may not. See [Audit logging](./operator-guide.md#audit-logging).
 
 `forseti-config oidc disable <id>` removes the provider block (and, best-effort, reports how many existing identities look like they signed in through it, when an admin URL is configured: this is advisory, not a block on proceeding).
 
@@ -273,7 +312,7 @@ If the target mapper file already exists with content that doesn't match Forseti
 2. Restart Forseti (it doesn't hot-reload `config.toml`). Kratos hot-reloads its config file on its own, so no Kratos restart is needed once `kratos.yml` is written.
 3. Once you're satisfied every event source is using the new token, `forseti-config prune webhook-token` drops the old entry from the accept-list back to a single value. `forseti-config check`/`status` report the rotation as pending for as long as the accept-list has more than one entry.
 
-If the current token is a placeholder (`CHANGEME_*`) or unset, there's nothing live to protect a rotation window for, so rotation happens in one pass with no accept-list staging.
+If the current token is a placeholder (`CHANGEME_*`, `change-me-*` or the playground's) or unset, there's nothing live to protect, so both files get the new token in one pass, with no accept-list to prune afterwards.
 
 **`$FORSETI_AUDIT__WEBHOOK_TOKEN` shadowing.** Figment layers env vars over `config.toml` at boot. If that env var is set, it overrides whatever `[audit].webhook_token` this command writes, and Forseti won't see the accept-list until the env var is unset (or updated to match). The command detects a set env var and warns; it can't fix it for you, since unsetting an operator's environment isn't something a config-file tool should touch.
 
@@ -307,14 +346,19 @@ Every mutating subcommand accepts `--dry-run`: it computes and prints the same r
 
 ### Offline schema validation
 
-`forseti-config check` lints Forseti's own recommendations, but it's not a substitute for validating that a hand-edited or CLI-generated `kratos.yml` actually parses as valid Kratos config. Kratos ships its own schema validator; run it offline against the pinned image version (see `infra/docker-compose.yml`) without standing up the full stack:
+`forseti-config check` lints what Forseti needs; it doesn't tell you whether Kratos accepts the file. Kratos has no command for that (`kratos validate` only knows identities), but it checks `kratos.yml` against its own schema whenever it starts, and exits naming the offending key. So try an edited file on a throwaway container before you restart the real one:
 
 ```bash
-podman run --rm -v <dir-containing-kratos.yml>:/etc/config/kratos oryd/kratos:v26.2.0 \
-  validate config /etc/config/kratos/kratos.yml
+podman run --rm --user "$(id -u):$(id -g)" --userns=keep-id -e DSN=memory \
+  -v <dir-containing-kratos.yml>:/etc/config/kratos:ro oryd/kratos:v26.2.0 \
+  serve -c /etc/config/kratos/kratos.yml
 ```
 
-(substitute `docker` if that's your runtime). **Single-file bind mounts don't see atomic writes.** `forseti-config`'s writes are temp-file-plus-rename (so a crash mid-write never corrupts the target), which replaces the file's inode. Docker/Podman bind-mounting a *single file* (`-v ./kratos.yml:/etc/config/kratos/kratos.yml`) binds to that specific inode at container-start time: a rename on the host is invisible to the container until it's restarted. So a config CLI write can silently not take effect from the container's point of view even though the file on the host disk is correct. Bind-mount the containing *directory* instead (as the playground `docker-compose.yml` does: `./kratos:/etc/config/kratos`), which doesn't have this problem, or restart the container after every config write if you must bind-mount a single file.
+It prints `Starting the public httpd` when the file is fine; stop it with Ctrl-C. With Docker, leave out `--userns=keep-id`.
+
+#### Bind mounts
+
+**Single-file bind mounts don't see atomic writes.** `forseti-config`'s writes are temp-file-plus-rename (so a crash mid-write never corrupts the target), which replaces the file's inode. Docker/Podman bind-mounting a *single file* (`-v ./kratos.yml:/etc/config/kratos/kratos.yml`) binds to that specific inode at container-start time: a rename on the host is invisible to the container until it's restarted. So a config CLI write can silently not take effect from the container's point of view even though the file on the host disk is correct. Bind-mount the containing *directory* instead (as the playground `docker-compose.yml` does: `./kratos:/etc/config/kratos`), which doesn't have this problem, or restart the container after every config write if you must bind-mount a single file.
 
 ## Kratos configuration
 
@@ -419,7 +463,7 @@ Upstream OIDC providers (Google, GitHub, Microsoft, Apple). Operators register o
 Worked example for Google, via the CLI:
 
 1. Go to <https://console.cloud.google.com/apis/credentials> and create an OAuth 2.0 Client ID.
-2. Authorized redirect URI: `https://accounts.example.com/self-service/methods/oidc/callback/google`. Substitute `accounts.example.com` for your Kratos public hostname: the path is fixed by Kratos.
+2. Authorized redirect URI: `https://accounts.example.com/kratos/self-service/methods/oidc/callback/google`. That is `serve.public.base_url` from `kratos.yml` plus a path fixed by Kratos; with Kratos on its own subdomain there is no `/kratos`.
 3. Capture the client ID and client secret.
 4. `forseti-config oidc enable google --client-id <id> --client-secret-env GOOGLE_CLIENT_SECRET` (export the secret into that env var first, or use `--client-secret-file`/`--client-secret-stdin`; omit the flag entirely and the CLI prompts, masked, on a TTY). This writes the `providers` entry into `kratos.yml` and drops the reviewed mapper jsonnet next to it.
 
@@ -467,7 +511,7 @@ Apple is the one provider that doesn't fit that shape. Worked example:
 
 1. In the [Apple Developer portal](https://developer.apple.com/account/resources/identifiers/list), enable **Sign in with Apple** on an App ID.
 2. Create a **Services ID**. That string (e.g. `com.example.accounts.service`) is the `client_id` — not the Team ID, not the Bundle ID.
-3. Configure the Services ID's domain and return URL: `https://accounts.example.com/self-service/methods/oidc/callback/apple`. Apple rejects `localhost` and plain HTTP, so testing against a dev box needs a tunnel on a domain registered here.
+3. Configure the Services ID's domain and return URL: `https://accounts.example.com/kratos/self-service/methods/oidc/callback/apple`, built like Google's. Apple rejects `localhost` and plain HTTP, so testing against a dev box needs a tunnel on a domain registered here.
 4. Create a **Sign in with Apple** key, download the `.p8` (Apple lets you download it once), and note the Key ID and your Team ID.
 5. `forseti-config oidc enable apple --client-id com.example.accounts.service --apple-team-id ABCDE12345 --apple-key-id XYZ9876543 --apple-private-key-file ./AuthKey_XYZ9876543.p8`
 
@@ -587,7 +631,7 @@ serve:
 
 ### Identity schema
 
-The schema declares which traits an identity has (email, name, optional WebAuthn handles). Schemas are referenced by URL or file path. Place the schema file alongside `kratos.yml`:
+The schema declares which traits an identity has (email, name, optional WebAuthn handles). Schemas are referenced by URL or file path. `forseti-config init` writes the shipped one beside `kratos.yml`:
 
 ```yaml
 identity:
@@ -647,11 +691,11 @@ Gotchas that apply to both builds, such as issuer URL changes, are in the operat
 
 ### Cookie domain
 
-In the playground all services bind to `127.0.0.1` so cookies are port-agnostic and the browser sends Kratos's session cookie back to Forseti at `:3000` without further scoping. In production:
+With Kratos under Forseti's own host name (`https://accounts.example.com/kratos`), leave every cookie domain unset. This is what `forseti-config init` and the [quickstart](./quickstart-ory.md) set up.
 
-- Kratos must serve from a hostname that shares a parent domain with Forseti. `accounts.example.com` (Forseti) and `kratos.example.com` (Kratos public) share `.example.com`, so Kratos can issue a cookie scoped to `.example.com` that both hostnames see.
-- Forseti still calls Kratos's *admin* API on an internal hostname (e.g. `kratos.internal:4434`) for server-side operations. That call does not need cookie scoping.
-- The browser must reach Kratos's *public* API on a publicly-resolvable hostname for cookie scoping to work. Path-rewriting Kratos behind Forseti's hostname is possible but adds complexity; a separate hostname is simpler.
+With Kratos on a host of its own, such as `kratos.example.com`, Forseti has to see Kratos's cookies too: it forwards the browser's cookies to Kratos, which wants the CSRF cookie as well as the session cookie. Set `cookies.domain` in `kratos.yml` to a parent domain both hosts share, `example.com` here, and remove `session.cookie.name` if it's the `__Host-` name, because browsers drop a `__Host-` cookie that has a domain. `session.cookie.domain` alone isn't enough, since it doesn't cover the CSRF cookie. Every host below that domain can then read both cookies, which is the reason to prefer the single host.
+
+Forseti calls Kratos's admin API on an internal address either way.
 
 ### CORS
 
@@ -710,10 +754,8 @@ selfservice:
 
 The `session` hook auto-logs the new user in so they land on the dashboard rather than getting bounced to `/login`. **Email verification is not enforced here by default** — the dashboard's verification banner prompts the user to verify at their leisure, and operators don't gate features on the verified flag. This is the consumer-SaaS default (Notion, Linear, etc.).
 
-If your product requires verified email **before** any dashboard access (typical for fintech, healthcare, B2B with PII), add `{ hook: show_verification_ui }` after the `session` hook in each method. Kratos will then redirect to `/verification` after registration and only let the user proceed when the email is confirmed:
+`{ hook: show_verification_ui }` after the `session` hook sends a new user straight to the verification screen. `forseti-config init` sets it for every method. It isn't a gate: the session already exists, and the user can leave the screen and use the dashboard. What an unverified address can't do is sign in again with `require_verified_address` on login (also from `init`), open `/admin`, or use verified-only features.
 
 ```yaml
 password:    { hooks: [{ hook: session }, { hook: show_verification_ui }] }
 ```
-
-Mirror the playground config in `infra/kratos/kratos.yml`.

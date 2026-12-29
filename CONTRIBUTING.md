@@ -47,6 +47,7 @@ No CLA, no signed paperwork. The sign-off is the agreement.
 - `make check` (clippy -D warnings) must pass.
 - Integration tests (`make test-integration`) must pass for changes that touch flows, handlers, or the DB layer. Tests drive a live Kratos/Hydra playground — don't mock them.
 - Schema changes need parallel migrations under `migrations/sqlite/` AND `migrations/postgres/` plus a regenerated `src/schema.rs`.
+- A change to `infra/kratos/`, `infra/hydra/` or the files in `forseti-config/assets/` that operators have to follow gets an "Ory files changed" line in the changelog of its release. When a body in `assets/` changes, the fingerprint of the old one goes into the superseded list in `forseti-config/src/pinned.rs`, with what it lacks.
 - Audit metadata never carries credentials, tokens, or recovery codes; rely on `SafeMetadata` to enforce that.
 - Code comments default to none. If the *why* is non-obvious (hidden constraint, subtle invariant, workaround), one short line is fine.
 

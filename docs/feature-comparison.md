@@ -19,7 +19,7 @@ This page lists the known differences. When a gap closes, its row changes in the
 | Mail templates | Kratos's Go template overrides, and HTTP delivery | HTML plus text in the recipient's language; minijinja overrides per kind and locale in `[identity].mail_template_dir`; no HTTP delivery |
 | Closing self-registration | Kratos's `selfservice.flows.registration.enabled`; `[identity].registration_enabled` has no effect | `[identity].registration_enabled = false`; org landing, join and invite pages offer sign-in only |
 | Flow audit events | Kratos webhooks to the internal listener, with a health card on `/admin/status` | Written directly, with IP and user agent |
-| `forseti-config` | Lints and edits `config.toml`, `kratos.yml` and `hydra.yml` | `check` for `config.toml` only |
+| `forseti-config` | Lints and edits `config.toml`, `kratos.yml` and `hydra.yml` | `init --standalone` and `check --standalone` for `config.toml` |
 | CLI commands only on this build | none | `rotate-oauth-key`, `remove-oauth-key`, `reseal` |
 | Moving to the other build | No import | No import |
 

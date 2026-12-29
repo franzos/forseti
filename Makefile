@@ -23,7 +23,7 @@ endif
 	stack-reset stack-logs seed-admin seed-admin-native seed-admin-native-oauth \
 	seed-admin-kratos-native-oauth \
 	e2e e2e-native e2e-native-oauth e2e-expired e2e-licensed e2e-licensed-native e2e-trace license-fixtures \
-	test-linux-host linux-test-seed linux-test-unseed linux-test-build conformance
+	test-linux-host linux-test-seed linux-test-unseed linux-test-build conformance test-boot
 
 # Compose engine. Defaults to podman-compose for local GUIX dev; CI overrides
 # with `COMPOSE="docker compose"`.
@@ -116,6 +116,10 @@ run-kratos-native-oauth: ## Run the portal (debug) with Kratos identity and the 
 conformance: ## OpenID conformance plans against a fully native Forseti (PLANS="basic config", KEEP=1; see tests/conformance/README.md)
 	cargo build $(ALL_NATIVE_FEATURES) --example seed_conformance_native
 	CONTAINER="$(CONTAINER)" $(CONFORMANCE_RUN)
+
+# Images: tests/boot/Dockerfile around the binaries of each edition, tagged as run.sh expects.
+test-boot: ## Boot what `forseti-config init` writes with deploy/compose, then sign up, sign in and change a password
+	CONTAINER="$(CONTAINER)" COMPOSE="$(COMPOSE)" tests/boot/run.sh
 
 # cargo-fuzz needs nightly, which Guix doesn't ship; run it in a container.
 # FUZZ_SECS bounds the run; TARGET is any name under fuzz/fuzz_targets.

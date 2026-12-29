@@ -71,7 +71,7 @@ pub enum DbPool {
 impl DbPool {
     /// Initialise a pool from `[database]` config. Picks the backend from the
     /// URL scheme. Sqlite URLs may use a `sqlite://` prefix or a raw path; both work.
-    /// A missing sqlite file is created (server boot on a fresh deployment).
+    /// A missing sqlite file is created, with its directory (server boot on a fresh deployment).
     pub fn init(cfg: &DatabaseConfig) -> anyhow::Result<Self> {
         Self::init_inner(cfg, true)
     }
@@ -87,7 +87,10 @@ impl DbPool {
         match cfg.backend() {
             DatabaseBackend::Sqlite => {
                 let path = sqlite_path(&cfg.url);
-                if !create_missing {
+                if create_missing {
+                    #[cfg(unix)]
+                    create_sqlite_dir(&path)?;
+                } else {
                     require_existing_sqlite(&path)?;
                 }
                 #[cfg(unix)]
@@ -302,6 +305,27 @@ macro_rules! serialized_txn {
     }};
 }
 
+/// Create the missing directories above the db file, `0700`.
+#[cfg(unix)]
+fn create_sqlite_dir(path: &str) -> anyhow::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    // In a `file:` URI the text before the last slash is no directory name.
+    if path.starts_with("file:") {
+        return Ok(());
+    }
+    let Some(parent) = std::path::Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    else {
+        return Ok(());
+    };
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .map_err(|e| anyhow::anyhow!("create directory {parent:?} for the sqlite db: {e}"))
+}
+
 /// The sqlite file holds secrets (transient secret_reveals payloads, invite
 /// tokens, audit log), so it must not be world-readable. Pre-create the db
 /// file `0600` when missing — sqlite gives `-wal`/`-shm` the same mode as the
@@ -514,6 +538,51 @@ mod tests {
                 .execute(c)
                 .unwrap();
         }};
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_server_creates_a_missing_sqlite_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("forseti-db-dir-{}", uuid::Uuid::new_v4()));
+        let cfg = |path: &str| DatabaseConfig {
+            url: format!("sqlite://{path}"),
+            ..Default::default()
+        };
+        let file = cfg(dir.join("a/data/forseti.db").to_str().unwrap());
+
+        let err = DbPool::init_existing(&file).err().expect("refused");
+        assert!(err.to_string().contains("database not found"), "{err}");
+        assert!(!dir.exists());
+
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        DbPool::init(&file).unwrap().ping().await.unwrap();
+        let mode = |rel: &str| {
+            let meta = std::fs::metadata(dir.join(rel)).unwrap();
+            meta.permissions().mode() & 0o777
+        };
+        assert_eq!(mode(""), 0o755);
+        assert_eq!(mode("a"), 0o700);
+        assert_eq!(mode("a/data"), 0o700);
+        assert_eq!(mode("a/data/forseti.db"), 0o600);
+        DbPool::init_existing(&file).unwrap().ping().await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        DbPool::init(&cfg(":memory:"))
+            .unwrap()
+            .ping()
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_paths_without_a_directory_create_none() {
+        for path in [":memory:", "forseti.db", "", "file:no-such-dir/x.db"] {
+            create_sqlite_dir(path).unwrap();
+        }
+        assert!(!std::path::Path::new("file:no-such-dir").exists());
     }
 
     #[test]

@@ -1,0 +1,40 @@
+# Test additions to deploy/compose/compose.yml: a mail sink, a throwaway CA and a client.
+services:
+  mail:
+    image: marlonb/mailcrab:v1.11.0
+
+  # Rootless podman can't set memory limits without a delegated cgroup.
+  kratos:
+    mem_limit: !reset null
+    environment:
+      # The breached-password lookup goes to the internet.
+      SELFSERVICE_METHODS_PASSWORD_CONFIG_HAVEIBEENPWNED_ENABLED: "false"
+  hydra:
+    mem_limit: !reset null
+
+  forseti:
+    environment:
+      SSL_CERT_FILE: /ca.pem
+    # Podman runs the first check only after the start period.
+    healthcheck:
+      start_period: 3s
+    volumes:
+      - ./tls/ca.pem:/ca.pem:ro
+
+  caddy:
+    image: ${CADDY_IMAGE:-localhost/forseti-boot-caddy}
+    ports: !reset []
+    volumes:
+      - ./tls:/etc/caddy/site.d:ro
+
+  client:
+    image: python:3.13-alpine
+    profiles: [client]
+    environment:
+      FORSETI_URL: https://${FORSETI_DOMAIN}
+      SSL_CERT_FILE: /ca.pem
+      PYTHONDONTWRITEBYTECODE: 1
+    volumes:
+      - ./tls/ca.pem:/ca.pem:ro
+      - ./client.py:/client.py:ro
+    entrypoint: ["python3", "/client.py"]

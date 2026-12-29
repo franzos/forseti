@@ -2,6 +2,9 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
+/// Where the Kratos container mounts its config directory.
+pub const DEFAULT_KRATOS_CONFIG_DIR: &str = "/etc/config/kratos";
+
 #[derive(Parser)]
 #[command(
     name = "forseti-config",
@@ -56,8 +59,8 @@ pub enum ConfigCmd {
     },
     /// Lint the config files for misconfiguration, placeholders and weak secrets
     Check(CheckArgs),
-    /// Generate a fresh kratos.yml and hydra.yml with CSPRNG secrets
-    Init(InitArgs),
+    /// Generate kratos.yml, hydra.yml and config.toml, or with --standalone config.toml, with CSPRNG secrets
+    Init(Box<InitArgs>),
     /// Enable or disable a social sign-in provider
     Oidc {
         #[command(subcommand)]
@@ -90,6 +93,17 @@ pub enum ConfigCmd {
 pub struct CheckArgs {
     #[command(flatten)]
     pub paths: PathArgs,
+    /// Check config.toml for the standalone build that runs without Kratos and Hydra; their files
+    /// are not read
+    #[arg(long)]
+    pub standalone: bool,
+    /// Lay the FORSETI_* variables in this file over config.toml, as Forseti does at boot;
+    /// repeatable, a later file wins. Format: KEY=VALUE lines and comment lines, with an optional
+    /// leading `export` and one pair of quotes around the value; no comments after a value, escapes,
+    /// interpolation or multi-line values. check never reads FORSETI_* settings from its own
+    /// environment
+    #[arg(long, value_name = "FILE")]
+    pub env_file: Vec<PathBuf>,
     /// Exit non-zero on warnings, not just failures
     #[arg(long)]
     pub strict: bool,
@@ -97,18 +111,50 @@ pub struct CheckArgs {
 
 #[derive(Args)]
 pub struct InitArgs {
-    /// Public base URL Forseti is served at; also the WebAuthn rp.id host
+    /// Write only config.toml, for the standalone build that runs without Kratos and Hydra
+    #[arg(
+        long,
+        requires = "forseti_url",
+        conflicts_with_all = [
+            "forseti_internal_url",
+            "kratos_public_url",
+            "kratos_admin_url",
+            "kratos_config_dir",
+            "kratos_db_dsn",
+            "kratos_out",
+            "hydra_public_url",
+            "hydra_internal_url",
+            "hydra_admin_url",
+            "hydra_db_dsn",
+            "hydra_out",
+        ]
+    )]
+    pub standalone: bool,
+    /// Public base URL Forseti is served at; its host is also the WebAuthn and passkey rp.id
     #[arg(long)]
     pub forseti_url: Option<String>,
+    /// Forseti's internal listener as Kratos reaches it, for the audit webhooks
+    #[arg(long, default_value = "http://forseti:8081")]
+    pub forseti_internal_url: String,
+    /// Address Forseti's public listener binds to [default: port 3000, on loopback with --standalone
+    /// or when --forseti-internal-url is a loopback address, otherwise on all interfaces]
+    #[arg(long)]
+    pub listen: Option<String>,
     /// Kratos public API base URL
     #[arg(long)]
     pub kratos_public_url: Option<String>,
     /// Kratos admin API base URL
     #[arg(long)]
     pub kratos_admin_url: Option<String>,
-    /// Hydra public API base URL
+    /// Directory Kratos sees kratos.yml, the identity schema and the audit template in
+    #[arg(long, default_value = DEFAULT_KRATOS_CONFIG_DIR)]
+    pub kratos_config_dir: String,
+    /// Hydra public API base URL, the issuer
     #[arg(long)]
     pub hydra_public_url: Option<String>,
+    /// Hydra public API as Forseti reaches it [default: the host of --hydra-admin-url, port 4444]
+    #[arg(long)]
+    pub hydra_internal_url: Option<String>,
     /// Hydra admin API base URL
     #[arg(long)]
     pub hydra_admin_url: Option<String>,
@@ -118,24 +164,50 @@ pub struct InitArgs {
     /// Hydra database DSN
     #[arg(long)]
     pub hydra_db_dsn: Option<String>,
-    /// SMTP connection URI Kratos sends mail through
+    /// Forseti database URL, sqlite:// or postgres:// [default: sqlite://./forseti.db, with
+    /// --standalone sqlite://data/forseti.db]
+    #[arg(long)]
+    pub forseti_db_url: Option<String>,
+    /// SMTP connection URI for mail from Forseti and, unless --standalone, Kratos
     #[arg(long)]
     pub smtp_uri: Option<String>,
-    /// From address on Kratos's outgoing mail
+    /// From address on outgoing mail [default: no-reply@ the host of --forseti-url]
     #[arg(long)]
     pub smtp_from_address: Option<String>,
-    /// From name on Kratos's outgoing mail
+    /// From name on outgoing mail
     #[arg(long)]
     pub smtp_from_name: Option<String>,
-    /// Where to write the generated Kratos config
+    /// Name Forseti shows on its pages
+    #[arg(long, default_value = "Forseti")]
+    pub brand_name: String,
+    /// Email address allowed into /admin
+    #[arg(long)]
+    pub admin_email: Option<String>,
+    /// Where to write the generated Kratos config; the identity schema and audit template go beside it
     #[arg(long, default_value = "kratos.yml")]
     pub kratos_out: String,
     /// Where to write the generated Hydra config
     #[arg(long, default_value = "hydra.yml")]
     pub hydra_out: String,
-    /// Overwrite the output files if they already exist
+    /// Where to write Forseti's config; an existing file is kept [default: --forseti-config or
+    /// $FORSETI_CONFIG_PATH, else config.toml beside --kratos-out]
+    #[arg(long)]
+    pub forseti_out: Option<PathBuf>,
+    /// Overwrite existing Kratos and Hydra configs
     #[arg(long)]
     pub force: bool,
+}
+
+#[cfg(test)]
+impl InitArgs {
+    pub(crate) fn from_flags(flags: &[&str]) -> Self {
+        let argv = ["forseti-config", "init"].iter().chain(flags);
+        match Cli::try_parse_from(argv).map(|cli| cli.cmd) {
+            Ok(Some(ConfigCmd::Init(args))) => *args,
+            Ok(_) => panic!("not an init command"),
+            Err(e) => panic!("{e}"),
+        }
+    }
 }
 
 #[derive(Clone, Args)]
@@ -268,6 +340,46 @@ pub enum SmtpCmd {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn standalone_refuses_every_kratos_and_hydra_flag() {
+        use clap::CommandFactory as _;
+        let parse = |flags: &[&str]| {
+            let base = ["forseti-config", "init", "--standalone"];
+            Cli::try_parse_from(base.iter().chain(flags)).map_err(|e| e.kind())
+        };
+        let url = "--forseti-url=https://a.example";
+        assert!(parse(&[url, "--force", "--listen=0.0.0.0:3000"]).is_ok());
+        assert_eq!(
+            parse(&[]).err(),
+            Some(clap::error::ErrorKind::MissingRequiredArgument)
+        );
+
+        let command = Cli::command();
+        let ory: Vec<_> = command
+            .find_subcommand("init")
+            .unwrap()
+            .get_arguments()
+            .filter(|arg| {
+                let id = arg.get_id().as_str();
+                id.starts_with("kratos_")
+                    || id.starts_with("hydra_")
+                    || id == "forseti_internal_url"
+            })
+            .collect();
+        assert_eq!(ory.len(), 11);
+        for arg in ory {
+            // The default spelled out is still a flag the operator passed.
+            let default = arg.get_default_values().first();
+            let value = default.map_or("x", |v| v.to_str().unwrap());
+            let flag = format!("--{}={value}", arg.get_long().unwrap());
+            assert_eq!(
+                parse(&[url, &flag]).err(),
+                Some(clap::error::ErrorKind::ArgumentConflict),
+                "{flag}"
+            );
+        }
+    }
 
     #[test]
     fn check_accepts_documented_spellings() {

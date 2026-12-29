@@ -63,13 +63,13 @@ Linux authentication is a hybrid: the capability is free, and a license raises o
 - **Resolution is never gated.** Whatever your license state, an already-provisioned account keeps resolving — a lapsed or missing license can stop you *adding* accounts but can never lock an existing user out of a machine. In the 30-day grace window after expiry, the cap falls back to the free tier for *new* provisioning and for re-enabling a disabled account (consistent with grace being read-only), while existing accounts keep working. Disabling an account is never limited.
 - **Team-scoped host access needs Organizations.** A host always belongs to one org and can resolve that org as a whole on Linux auth alone. Scoping a host to specific **teams** within the org (finer-grained host access) requires the **Organizations** feature — it's part of the multi-org capability, not Linux auth on its own. Membership is resolved live at request time; there is no group-mirroring step.
 
-The operator-facing how-to (enrolling hosts, provisioning accounts, the seat cap in practice) is in the [operator guide → Linux authentication](../operator-guide.md#linux-authentication).
+The operator-facing how-to (enrolling hosts, provisioning accounts, the seat cap in practice) is in the [operator guide → Linux authentication](../operator-guide-linux.md#linux-authentication).
 
 ## The licensing split
 
 Forseti is dual-licensed:
 
-- The **OSS core** — everything that runs Forseti as a single-tenant portal — is **AGPL-3.0-or-later**. See [`LICENSE`](../../LICENSE).
-- The **commercial gate** — the code that enforces the paid feature flags — is the proprietary, source-available **Forseti Commercial License 1.0**. See [`LICENSE-COMMERCIAL`](../../LICENSE-COMMERCIAL).
+- The **OSS core** — everything that runs Forseti as a single-tenant portal — is **AGPL-3.0-or-later**. See [`LICENSE`](https://github.com/franzos/forseti/blob/master/LICENSE).
+- The **commercial gate** — the code that enforces the paid feature flags — is the proprietary, source-available **Forseti Commercial License 1.0**. See [`LICENSE-COMMERCIAL`](https://github.com/franzos/forseti/blob/master/LICENSE-COMMERCIAL).
 
-The gate is source-available so you can audit exactly what it does (it's an offline signature check, nothing more), but it isn't AGPL — running the paid features requires a license. The README's [License section](../../README.md#license) is the canonical statement.
+The gate is source-available so you can audit exactly what it does (it's an offline signature check, nothing more), but it isn't AGPL — running the paid features requires a license. The README's [License section](https://github.com/franzos/forseti/blob/master/README.md#license) is the canonical statement.

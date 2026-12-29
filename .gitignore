@@ -61,3 +61,8 @@ fuzz/target/
 fuzz/corpus/
 fuzz/artifacts/
 fuzz/coverage/
+
+# What an install under deploy/compose/ keeps next to compose.yml: secrets and state.
+/deploy/compose/.env
+/deploy/compose/config/
+/deploy/compose/data/

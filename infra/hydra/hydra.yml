@@ -77,12 +77,12 @@ oauth2:
 # Access tokens are JWTs by default. Resource servers (MCP servers,
 # downstream APIs) validate locally against Hydra's JWKS — no admin-API
 # reach-through, no introspection round-trip. This is the documented
-# default in `docs/integration-guide.md` and `docs/operator-guide.md`.
+# default in `docs/integration-guide.md` and `docs/operator-guide-mcp.md`.
 #
 # If you'd rather have immediate revocation (opaque tokens validated via
 # introspection), flip this to `opaque` AND ensure every RS has a route
 # to Hydra's admin API on :4445 — that endpoint is private and MUST NOT
-# be exposed publicly. See operator-guide.md for the tradeoff.
+# be exposed publicly. See docs/operator-guide-mcp.md for the tradeoff.
 strategies:
   access_token: jwt
   # RFC 6749 scopes are opaque strings; wildcard would let `*` match others.

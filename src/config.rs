@@ -744,7 +744,7 @@ pub struct DatabaseConfig {
     #[serde(default = "default_database_url")]
     pub url: String,
     /// Operator opt-out for the boot-time migration run. Set to `true` (env:
-    /// `FORSETI_DATABASE__SKIP_MIGRATIONS=1`) when schema changes are gated
+    /// `FORSETI_DATABASE__SKIP_MIGRATIONS=true`) when schema changes are gated
     /// through a deploy pipeline rather than the running binary.
     #[serde(default)]
     pub skip_migrations: bool,
@@ -1967,11 +1967,7 @@ impl AppConfig {
         if explicit.is_some() && !std::path::Path::new(&path).is_file() {
             anyhow::bail!("FORSETI_CONFIG_PATH is set to {path:?}, which is not a readable file");
         }
-        let mut cfg: AppConfig = Figment::new()
-            .merge(Toml::file(&path))
-            .merge(Env::prefixed("FORSETI_").split("__"))
-            .extract()
-            .with_context(|| format!("loading config from {path}"))?;
+        let mut cfg = Self::extract(&path, Env::prefixed("FORSETI_").split("__"))?;
         let unknown = unknown_top_level_keys(Toml::file(&path));
         if !unknown.is_empty() {
             tracing::warn!(
@@ -1985,6 +1981,24 @@ impl AppConfig {
         cfg.validate_email()?;
         cfg.legal.validate()?;
         Ok(cfg)
+    }
+
+    fn extract(path: &str, env: impl figment::Provider) -> anyhow::Result<Self> {
+        Figment::new()
+            .merge(Toml::file(path))
+            .merge(env)
+            .extract()
+            .with_context(|| {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                // `Toml::file` searches the parent directories too.
+                if cwd.ancestors().any(|dir| dir.join(path).is_file()) {
+                    return format!("loading config from {path}");
+                }
+                format!(
+                    "no config file at {} or in a parent directory; set FORSETI_CONFIG_PATH to one, or create one with `forseti-config init`",
+                    cwd.join(path).display()
+                )
+            })
     }
 
     /// Fail fast on a mis-wired `[email]` section. polymail already rejects
@@ -2840,6 +2854,56 @@ mod tests {
             Some(&["user:email".to_string()][..])
         );
         assert!(IdentityConfig::default().oidc_providers.is_empty());
+    }
+
+    // --- AppConfig::extract --------------------------------------------
+
+    const REQUIRED_KEYS: &str = r#"
+        [kratos]
+        public_url = "http://kratos:4433"
+        admin_url = "http://kratos:4434"
+        [hydra]
+        public_url = "http://hydra:4444"
+        admin_url = "http://hydra:4445"
+        [self]
+        url = "http://localhost:3000"
+        [brand]
+        name = "Test"
+    "#;
+
+    fn scratch_path() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("forseti-config-{}.toml", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn a_missing_config_file_is_named_with_the_ways_out() {
+        let path = scratch_path();
+        let path = path.to_str().unwrap();
+        let err = AppConfig::extract(path, Toml::string("")).unwrap_err();
+        let context = err.to_string();
+        for part in [path, "FORSETI_CONFIG_PATH", "forseti-config init"] {
+            assert!(context.contains(part), "{part} not in: {context}");
+        }
+        assert!(format!("{err:#}").contains("missing field"));
+    }
+
+    #[test]
+    fn the_environment_alone_is_a_complete_config() {
+        let path = scratch_path();
+        let cfg = AppConfig::extract(path.to_str().unwrap(), Toml::string(REQUIRED_KEYS)).unwrap();
+        assert_eq!(cfg.brand.name, "Test");
+    }
+
+    #[test]
+    fn an_incomplete_config_file_is_not_reported_as_missing() {
+        let path = scratch_path();
+        std::fs::write(&path, "[brand]\nname = \"Test\"\n").unwrap();
+        let err = AppConfig::extract(path.to_str().unwrap(), Toml::string("")).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            err.to_string(),
+            format!("loading config from {}", path.display())
+        );
     }
 
     // --- WebhookTokens -------------------------------------------------

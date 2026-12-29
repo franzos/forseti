@@ -8,13 +8,17 @@
 
 # Operating
 
-- [Operator guide](./operator-guide.md)
 - [Comparing the builds](./feature-comparison.md)
-- [Standalone quickstart](./standalone.md)
+- [Quickstart: Kratos and Hydra](./quickstart-ory.md)
+- [Quickstart: standalone](./standalone.md)
+- [Operator guide](./operator-guide.md)
+- [Configuration reference](./operator-guide-configuration.md)
 - [Identity: Kratos](./operator-guide-kratos.md)
 - [Identity: native](./operator-guide-native.md)
 - [OAuth: built in](./operator-guide-native-oauth.md)
 - [Reverse proxy](./operator-guide-proxy.md)
+- [MCP](./operator-guide-mcp.md)
+- [Linux authentication](./operator-guide-linux.md)
 
 # Integrating
 

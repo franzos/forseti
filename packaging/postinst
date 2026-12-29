@@ -1,0 +1,25 @@
+#!/bin/sh
+set -e
+
+# deb passes `configure` and the version it replaces, rpm the number of installed versions.
+case "$1" in
+    configure) upgrade="$2" ;;
+    1) upgrade="" ;;
+    [2-9]*) upgrade=yes ;;
+    *) exit 0 ;;
+esac
+
+getent group forseti >/dev/null || groupadd --system forseti
+getent passwd forseti >/dev/null || useradd --system --gid forseti \
+    --home-dir /var/lib/forseti --no-create-home --shell /usr/sbin/nologin forseti
+
+for dir in /etc/forseti /var/lib/forseti; do
+    [ -d "$dir" ] || install -d -o forseti -g forseti -m 0750 "$dir"
+done
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    if [ -n "$upgrade" ]; then
+        systemctl try-restart forseti.service || true
+    fi
+fi

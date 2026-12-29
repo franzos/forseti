@@ -24,6 +24,8 @@ serde_json = { version = "1", features = ["preserve_order"] }
 serde-saphyr = "2"
 # Format-preserving reads of Forseti's config.toml.
 toml_edit = "0.25"
+# The server's own parser for `FORSETI_*` values, for `check --env-file`.
+figment = { version = "0.10", features = ["parse-value"] }
 # Best-effort Kratos/Hydra admin API counts; no cookie jar.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 # Installed as the process-default provider in `main` so reqwest offers X25519MLKEM768 first.
@@ -32,7 +34,11 @@ url = "2"
 rand = "0.10"
 sha2 = "0.11"
 hex = "0.4"
+base64 = "0.23"
 # Masked TTY prompts for secrets that come from no flag.
 rpassword = "7"
 # Unified diffs for the redacted modify preview.
 similar = "3"
+
+[dev-dependencies]
+figment = { version = "0.10", features = ["toml", "env"] }

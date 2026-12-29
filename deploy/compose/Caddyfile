@@ -1,0 +1,68 @@
+http://{$FORSETI_DOMAIN} {
+	# A credential sent in clear is refused, not redirected: a redirect would hide the leak.
+	@clear {
+		not {
+			method GET HEAD
+			not header Authorization *
+		}
+	}
+	route {
+		respond @clear 403
+		redir https://{$FORSETI_DOMAIN}{uri} permanent
+	}
+}
+
+{$FORSETI_DOMAIN} {
+	# Extra configuration for this site, such as its own `tls` directive.
+	import site.d/*.caddy
+
+	header Strict-Transport-Security "max-age=31536000"
+
+	handle /kratos/* {
+		# Caddy matches the decoded path, so an encoded admin path ends in the 404 too.
+		@public path /kratos/self-service/* /kratos/sessions /kratos/sessions/* /kratos/schemas /kratos/schemas/* /kratos/.well-known/*
+		handle @public {
+			request_body {
+				max_size 24KiB
+			}
+			route {
+				# Kratos limits neither password attempts nor the mail these forms send.
+				# Submits go to these exact paths, and some work with GET as well as POST.
+				# The key is the client's IPv4 address or its IPv6 /64, which one host usually holds.
+				rate_limit {
+					zone login {
+						match {
+							path /kratos/self-service/login /kratos/self-service/login/
+						}
+						key {http.request.remote.host/32,64}
+						events 10
+						window 1m
+					}
+					zone mail {
+						match {
+							path /kratos/self-service/recovery /kratos/self-service/recovery/
+							path /kratos/self-service/verification /kratos/self-service/verification/
+							path /kratos/self-service/registration /kratos/self-service/registration/
+							path /kratos/self-service/settings /kratos/self-service/settings/
+						}
+						key {http.request.remote.host/32,64}
+						events 20
+						window 10m
+					}
+				}
+				uri strip_prefix /kratos
+				reverse_proxy kratos:4433
+			}
+		}
+		handle {
+			respond 404
+		}
+	}
+
+	handle {
+		request_body /hydra/* {
+			max_size 64KiB
+		}
+		reverse_proxy forseti:3000
+	}
+}

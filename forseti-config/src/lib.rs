@@ -5,11 +5,17 @@
 mod catalog;
 mod check;
 mod cli;
+mod envfile;
 mod init;
 mod io;
+mod kratos_files;
 mod menu;
 mod modify;
+mod pinned;
+#[cfg(test)]
+mod playground;
 mod redact;
+mod required;
 mod yamlutil;
 
 pub use yamlutil::{parse_yaml, to_yaml, yaml_scalar};
@@ -28,7 +34,7 @@ pub async fn run() -> i32 {
     let Cli { cmd, paths } = Cli::parse();
     match cmd {
         Some(ConfigCmd::Check(args)) => check::check(&args),
-        Some(ConfigCmd::Init(args)) => init::init(&args),
+        Some(ConfigCmd::Init(args)) => init::init(&args, &paths),
         Some(ConfigCmd::Status { json }) => check::status(&paths, json),
         Some(ConfigCmd::Oidc { cmd }) => modify::run_oidc(cmd, &paths).await,
         Some(ConfigCmd::Rotate {

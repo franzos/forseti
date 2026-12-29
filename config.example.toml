@@ -1,6 +1,7 @@
 # Forseti — example configuration.
 #
-# Copy to `config.toml` (gitignored) and adjust for your deployment.
+# A reference for every key. For a working `config.toml` with generated secrets,
+# run `forseti-config init` (or `init --standalone`) instead of copying this file.
 # Every value is overridable via env var with the `FORSETI_` prefix and a
 # double-underscore section separator, e.g. `FORSETI_KRATOS__PUBLIC_URL`.
 #

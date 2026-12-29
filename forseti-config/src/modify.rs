@@ -14,21 +14,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value};
 use toml_edit::DocumentMut;
 
-use crate::cli::{AppleKeySourceArgs, OidcCmd, PathArgs, SecretSourceArgs, SmtpCmd};
+use crate::cli::{
+    AppleKeySourceArgs, DEFAULT_KRATOS_CONFIG_DIR, OidcCmd, PathArgs, SecretSourceArgs, SmtpCmd,
+};
 
 use super::check::{
     DEFAULT_FORSETI_TOML, DEFAULT_HYDRA, DEFAULT_KRATOS, ENV_HYDRA, ENV_KRATOS, Finding,
     PLACEHOLDER_TOKENS, Severity, check_hydra, check_kratos, check_oidc_providers,
-    collect_hook_tokens, effective_after_hooks, extract_hook_token, is_audit_hook,
-    resolve_config_path, resolve_forseti_toml_path, webhook_token_entries,
+    collect_audit_hooks, collect_hook_tokens, effective_after_hooks, extract_hook_token,
+    is_audit_hook, resolve_config_path, resolve_forseti_toml_path, webhook_token_entries,
 };
 use super::io::{
     Attrs, SecretSource, Target, atomic_write, backup, check_replaceable, fingerprint,
     is_git_tracked, list_backups, lock_config_dir, read_secret, resolve_target, write_with,
 };
+use super::kratos_files::locate;
 use super::redact::{Format, redact_uri, redacted_diff};
 use super::yamlutil::{
-    dig, dig_mut, dig_mut_or_insert, dig_str, load_yaml, parse_toml, random_secret,
+    dig, dig_mut, dig_mut_or_insert, dig_str, is_placeholder, load_yaml, parse_toml, random_secret,
     reject_control_chars, secret_entries,
 };
 
@@ -283,22 +286,44 @@ fn string_seq(items: &[&str]) -> Value {
     )
 }
 
-/// The first audit `{hook: web_hook, config: {...}}` node's `config` mapping,
-/// cloned. Init-generated configs may carry no audit web_hooks at all, so this
-/// is optional (callers fall back to a bare `session` hook).
-fn first_web_hook_config(v: &Value) -> Option<Value> {
-    match v {
-        Value::Object(map) => {
-            if dig_str(v, &["hook"]) == Some("web_hook")
-                && let Some(cfg) = v.get("config").filter(|c| is_audit_hook(c))
-            {
-                return Some(cfg.clone());
-            }
-            map.iter().find_map(|(_, val)| first_web_hook_config(val))
-        }
-        Value::Array(seq) => seq.iter().find_map(first_web_hook_config),
-        _ => None,
-    }
+/// `config_dir`, where `kratos.yml` lives on disk, as Kratos sees it: a `file://`
+/// URL without a trailing slash, read off a schema that sits in or below it.
+fn kratos_side_dir(root: &Value, config_dir: &Path) -> String {
+    dig(root, &["identity", "schemas"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|schema| dig_str(schema, &["url"]))
+        .find_map(|url| {
+            let file = locate(url.strip_prefix("file://")?, config_dir);
+            let tail = file.strip_prefix(config_dir).ok()?.to_str()?;
+            let dir = url.strip_suffix(tail)?.strip_suffix('/')?;
+            file.is_file().then(|| dir.to_string())
+        })
+        .unwrap_or_else(|| format!("file://{DEFAULT_KRATOS_CONFIG_DIR}"))
+}
+
+/// Where the provider sends the browser back to; the base stays a key name when
+/// `kratos.yml` doesn't set it.
+fn oidc_callback_url(root: &Value, provider: &str) -> String {
+    let base = [
+        &[
+            "selfservice",
+            "methods",
+            "oidc",
+            "config",
+            "base_redirect_uri",
+        ][..],
+        &["serve", "public", "base_url"],
+    ]
+    .iter()
+    .find_map(|path| dig_str(root, path))
+    .filter(|base| !is_placeholder(base))
+    .unwrap_or("<serve.public.base_url>");
+    format!(
+        "{}/self-service/methods/oidc/callback/{provider}",
+        base.trim_end_matches('/')
+    )
 }
 
 /// A copy of an audit `web_hook` whose URL names another `action`.
@@ -477,7 +502,9 @@ fn apply_oidc_enable(
         providers_seq.push(mapping(fields));
     }
 
-    let template = first_web_hook_config(root);
+    let template = collect_audit_hooks(root)
+        .first()
+        .map(|(_, config)| (*config).clone());
     let used_fallback = template.is_none();
     if effective_after_hooks(root, "registration", "oidc").is_empty() {
         let mut hooks = vec![mapping(vec![("hook", Value::String("session".into()))])];
@@ -980,7 +1007,11 @@ pub(crate) fn oidc_enable(ctx: &mut ModifyCtx, input: OidcEnableInput) -> anyhow
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
     let mapper_file = config_dir.join(format!("oidc.{}.jsonnet", input.provider));
-    let mapper_url = format!("file:///etc/config/kratos/oidc.{}.jsonnet", input.provider);
+    let mapper_url = format!(
+        "{}/oidc.{}.jsonnet",
+        kratos_side_dir(&root, &config_dir),
+        input.provider
+    );
 
     // Kept so a failed kratos.yml write doesn't leave a regenerated mapper
     // behind: Kratos would pick the new body up on its next read even though
@@ -1000,6 +1031,12 @@ pub(crate) fn oidc_enable(ctx: &mut ModifyCtx, input: OidcEnableInput) -> anyhow
                  docs/operator-guide-kratos.md."
             )?;
         }
+
+        writeln!(
+            ctx.out,
+            "note: register {} as the redirect URI at the provider.",
+            oidc_callback_url(&root, &input.provider)
+        )?;
 
         if carries_verification(&input.provider) {
             writeln!(
@@ -1041,9 +1078,9 @@ pub(crate) fn oidc_enable(ctx: &mut ModifyCtx, input: OidcEnableInput) -> anyhow
         if input.provider == "apple" {
             writeln!(
                 ctx.out,
-                "note: register `https://<kratos-public-host>/self-service/methods/oidc/callback/\
-                 apple` as the return URL on the Services ID. Apple rejects localhost and \
-                 non-HTTPS return URLs, so local testing needs a tunnel on a registered domain."
+                "note: the redirect URI goes on the Services ID as its return URL. Apple rejects \
+                 localhost and non-HTTPS return URLs, so local testing needs a tunnel on a \
+                 registered domain."
             )?;
             writeln!(
                 ctx.out,
@@ -1205,6 +1242,12 @@ fn warn_env_shadow(ctx: &mut ModifyCtx, toml_path: &Path) -> anyhow::Result<()> 
             "warning: $FORSETI_AUDIT__WEBHOOK_TOKEN is set; it overrides [audit].webhook_token \
              at boot, so Forseti won't see the accept list this command writes until it's unset."
         )?;
+    } else {
+        writeln!(
+            ctx.out,
+            "note: FORSETI_AUDIT__WEBHOOK_TOKEN in Forseti's own environment overrides \
+             [audit].webhook_token; if it is set there, change it there too."
+        )?;
     }
     if let Some(env_path) = std::env::var_os("FORSETI_CONFIG_PATH")
         && Path::new(&env_path) != toml_path
@@ -1276,9 +1319,8 @@ fn warn_leftover_hooks(
 
 /// `config rotate webhook-token`. New token = `random_secret(48)`; the
 /// "current" token comes from kratos.yml's first `web_hook` when one exists,
-/// else (a kratos.yml with no audit hooks at all — every `forseti-config init`
-/// output) from config.toml's own accept list, so the command still has
-/// something to rotate.
+/// else (a kratos.yml with no audit hooks at all) from config.toml's own
+/// accept list, so the command still has something to rotate.
 ///
 /// A placeholder/unset current token is replaced in one pass (both files, no
 /// staged accept list — there's no live secret to protect a rotation window
@@ -1948,6 +1990,11 @@ pub(crate) fn smtp_set(
     let mut root: Value = crate::yamlutil::parse_yaml(&old_text)
         .map_err(|e| anyhow::anyhow!("{}: invalid YAML: {e}", ctx.kratos.path.display()))?;
 
+    writeln!(
+        ctx.out,
+        "note: this changes only the mail Kratos sends; Forseti's own is set in config.toml's \
+         [email]."
+    )?;
     if let Some(u) = &uri {
         writeln!(
             ctx.out,
@@ -2591,13 +2638,12 @@ pub(crate) fn run_restore(paths: &PathArgs, from: Option<String>) -> i32 {
 mod tests {
     use super::*;
     use crate::check::check_secret_lists;
-    use crate::init::{InitInputs, render_configs};
+    use crate::init::fixtures::{generate, rendered, strict_check};
     use crate::yamlutil::{dig, dig_bool};
     use std::path::PathBuf;
 
     fn render_default_kratos() -> Value {
-        let (k, _, _) = render_configs(&InitInputs::default());
-        crate::yamlutil::parse_yaml(&k).expect("kratos yaml parses")
+        crate::yamlutil::parse_yaml(&rendered(&[]).0).expect("kratos yaml parses")
     }
 
     fn playground_kratos() -> Value {
@@ -2653,18 +2699,17 @@ mod tests {
 
     #[test]
     fn enable_github_shapes_the_yaml() {
-        // render_default_kratos ships no web_hook, so this exercises the
-        // no-audit-hook fallback: registration keeps `session`, login gets no
-        // `after.oidc` node at all (Kratos's login flow doesn't accept the
-        // `session` hook).
-        let mut root = render_default_kratos();
+        // The fixture has no web_hook, so this exercises the no-audit-hook
+        // fallback: registration keeps `session`, login gets no `after.oidc`
+        // node at all (Kratos's login flow doesn't accept the `session` hook).
+        let mut root = crate::yamlutil::parse_yaml(&kratos_good_fixture()).unwrap();
         let used_fallback = apply_oidc_enable(
             &mut root,
             &enable_input("github", None),
             "file:///etc/config/kratos/oidc.github.jsonnet",
         )
         .unwrap();
-        assert!(used_fallback, "default kratos.yml has no web_hook template");
+        assert!(used_fallback, "the fixture has no web_hook template");
 
         assert_eq!(
             dig_bool(&root, &["selfservice", "methods", "oidc", "enabled"]),
@@ -3111,44 +3156,168 @@ scope: [openid, email]
     #[test]
     fn init_then_oidc_enable_passes_check() {
         let dir = unique_tmp_dir("init-then-enable");
-        std::fs::create_dir_all(&dir).unwrap();
         let kratos = dir.join("kratos.yml");
         let hydra = dir.join("hydra.yml");
-        let some = |s: &str| Some(s.to_string());
-        let code = crate::init::init(&crate::cli::InitArgs {
-            forseti_url: some("https://accounts.example.com"),
-            kratos_public_url: some("https://accounts.example.com/kratos"),
-            kratos_admin_url: some("http://kratos:4434"),
-            hydra_public_url: some("https://accounts.example.com/hydra"),
-            hydra_admin_url: some("http://hydra:4445"),
-            kratos_db_dsn: some("postgres://k:secret@db:5432/kratos"),
-            hydra_db_dsn: some("postgres://h:secret@db:5432/hydra"),
-            smtp_uri: some("smtps://user:pass@smtp.example.com:465"),
-            smtp_from_address: None,
-            smtp_from_name: None,
-            kratos_out: kratos.to_str().unwrap().to_string(),
-            hydra_out: hydra.to_str().unwrap().to_string(),
-            force: true,
-        });
-        assert_eq!(code, 0);
+        generate(&dir, &["--kratos-config-dir", "/srv/x"]);
 
         let (mut ctx, buf) = captured_ctx(kratos.clone(), hydra.clone(), false, true);
         let code = oidc_enable(&mut ctx, enable_input("google", None)).unwrap();
         assert_eq!(code, 0, "{}", captured_text(&buf));
-        let code = crate::check::check(&crate::cli::CheckArgs {
-            paths: PathArgs {
-                kratos: Some(kratos),
-                hydra: Some(hydra),
-                forseti_config: None,
-                dry_run: false,
-                yes: false,
-                follow_symlink: false,
-            },
-            strict: false,
-        });
-        assert_eq!(code, 0);
+        let root = load_yaml(&kratos).unwrap();
+        assert_eq!(
+            dig_str(first_provider(&root), &["mapper_url"]),
+            Some("file:///srv/x/oidc.google.jsonnet")
+        );
+        for flow in ["login", "registration"] {
+            assert!(
+                after_hooks(&root, flow)
+                    .iter()
+                    .any(|h| h.get("config").is_some_and(is_audit_hook)),
+                "{flow}"
+            );
+        }
+        assert_eq!(strict_check(&dir), 0);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_mapper_directory_follows_the_identity_schema() {
+        let dir = unique_tmp_dir("mapper-dir");
+        std::fs::create_dir_all(dir.join("schemas")).unwrap();
+        std::fs::write(dir.join("s.json"), "{}").unwrap();
+        std::fs::write(dir.join("schemas/user.json"), "{}").unwrap();
+        std::fs::write(dir.join("schemas/both.json"), "{}").unwrap();
+        std::fs::write(dir.join("both.json"), "{}").unwrap();
+        for (schemas, expected) in [
+            ("[{id: a, url: 'file:///srv/x/s.json'}]", "file:///srv/x"),
+            (
+                "[{id: a, url: 'base64://e30='}, {id: b, url: 'file:///srv/y/s.json'}]",
+                "file:///srv/y",
+            ),
+            (
+                "[{id: a, url: 'file:///etc/config/kratos/schemas/user.json'}]",
+                "file:///etc/config/kratos",
+            ),
+            (
+                "[{id: a, url: 'file:///srv/x/schemas/both.json'}]",
+                "file:///srv/x",
+            ),
+            (
+                "[{id: a, url: 'https://example.com/s.json'}]",
+                "file:///etc/config/kratos",
+            ),
+            ("[]", "file:///etc/config/kratos"),
+        ] {
+            let root =
+                crate::yamlutil::parse_yaml(&format!("identity: {{schemas: {schemas}}}")).unwrap();
+            assert_eq!(kratos_side_dir(&root, &dir), expected, "{schemas}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rotate_webhook_token_works_on_a_generated_set() {
+        let dir = unique_tmp_dir("rotate-generated");
+        generate(&dir, &[]);
+        let (kratos, toml) = (dir.join("kratos.yml"), dir.join("config.toml"));
+        let old = toml_webhook_array(&std::fs::read_to_string(&toml).unwrap());
+
+        let (mut ctx, buf) = rotate_ctx(kratos.clone(), toml.clone(), true);
+        assert_eq!(
+            rotate_webhook_token(&mut ctx, false).unwrap(),
+            0,
+            "{}",
+            captured_text(&buf)
+        );
+
+        let accepted = toml_webhook_array(&std::fs::read_to_string(&toml).unwrap());
+        assert_eq!(accepted.len(), 2);
+        assert_eq!(accepted[1], old[0]);
+        let hooks = std::fs::read_to_string(&kratos).unwrap();
+        assert_eq!(hooks.matches(accepted[0].as_str()).count(), 13);
+        assert!(!hooks.contains(&old[0]));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rotate_and_smtp_set_name_the_setting_they_leave_alone() {
+        let dir = unique_tmp_dir("other-half");
+        generate(&dir, &[]);
+        let (mut ctx, buf) = rotate_ctx(dir.join("kratos.yml"), dir.join("config.toml"), true);
+        ctx.dry_run = true;
+        rotate_webhook_token(&mut ctx, false).unwrap();
+        smtp_set(&mut ctx, None, Some("a@example.com".into()), None).unwrap();
+        let out = captured_text(&buf);
+        for note in ["FORSETI_AUDIT__WEBHOOK_TOKEN", "config.toml's [email]"] {
+            let lines = out.lines().filter(|l| l.contains(note)).count();
+            assert_eq!(lines, 1, "{note}: {out}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_edit_of_a_lone_kratos_yml_ignores_the_files_it_points_at() {
+        let dir = unique_tmp_dir("rotate-lone");
+        generate(&dir, &[]);
+        for name in ["identity.schema.json", "audit_event.jsonnet"] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        let (mut ctx, buf) = rotate_ctx(dir.join("kratos.yml"), dir.join("config.toml"), true);
+        assert_eq!(rotate_webhook_token(&mut ctx, false).unwrap(), 0);
+        let out = captured_text(&buf);
+        assert!(out.contains("no new FAILs"), "{out}");
+        assert!(!out.contains("[WARN]"), "{out}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn oidc_enable_prints_the_callback_url_of_every_provider() {
+        let dir = unique_tmp_dir("callback-url");
+        generate(&dir, &[]);
+        for input in [
+            enable_input("google", None),
+            enable_input("github", None),
+            enable_input("microsoft", Some("11111111-2222-3333-4444-555555555555")),
+            apple_input(TEST_P8),
+        ] {
+            let url = format!(
+                "https://accounts.example.com/kratos/self-service/methods/oidc/callback/{}",
+                input.provider
+            );
+            let (mut ctx, buf) = rotate_ctx(dir.join("kratos.yml"), dir.join("config.toml"), true);
+            ctx.dry_run = true;
+            assert_eq!(oidc_enable(&mut ctx, input).unwrap(), 0);
+            let out = captured_text(&buf);
+            assert!(out.contains(&format!("register {url} as")), "{out}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_callback_base_is_what_kratos_uses() {
+        for (yaml, base) in [
+            (
+                "serve: {public: {base_url: 'https://k.example.com'}}",
+                "https://k.example.com",
+            ),
+            (
+                "{serve: {public: {base_url: 'https://k.example.com/'}}, selfservice: {methods: {oidc: {config: {base_redirect_uri: 'https://id.example.com/'}}}}}",
+                "https://id.example.com",
+            ),
+            (
+                "serve: {public: {base_url: CHANGEME_KRATOS_PUBLIC_URL/}}",
+                "<serve.public.base_url>",
+            ),
+            ("{}", "<serve.public.base_url>"),
+        ] {
+            let root = crate::yamlutil::parse_yaml(yaml).unwrap();
+            assert_eq!(
+                oidc_callback_url(&root, "google"),
+                format!("{base}/self-service/methods/oidc/callback/google")
+            );
+        }
     }
 
     #[test]
@@ -3674,7 +3843,7 @@ scope: [openid, email]
     async fn enable_fallback_warns_and_login_gets_no_after_oidc() {
         let dir = unique_tmp_dir("fallback-warn");
         std::fs::create_dir_all(&dir).unwrap();
-        let (k, _, _) = render_configs(&InitInputs::default());
+        let k = kratos_good_fixture();
         let kratos_path = dir.join("kratos.yml");
         std::fs::write(&kratos_path, &k).unwrap();
 
@@ -3728,7 +3897,7 @@ scope: [openid, email]
     fn microsoft_common_tenant_leaves_no_mapper_file() {
         let dir = unique_tmp_dir("common-tenant-no-mapper");
         std::fs::create_dir_all(&dir).unwrap();
-        let (k, _, _) = render_configs(&InitInputs::default());
+        let (k, _) = rendered(&[]);
         let kratos_path = dir.join("kratos.yml");
         std::fs::write(&kratos_path, &k).unwrap();
         let mapper_path = dir.join("oidc.microsoft.jsonnet");
@@ -3948,7 +4117,7 @@ extra:
 
     #[test]
     fn rewrite_hook_tokens_on_hookless_kratos_is_a_noop() {
-        let mut root = render_default_kratos();
+        let mut root = crate::yamlutil::parse_yaml(&kratos_good_fixture()).unwrap();
         assert_eq!(rewrite_hook_tokens(&mut root, "whatever"), 0);
     }
 
@@ -4188,7 +4357,7 @@ extra:
         std::fs::create_dir_all(&dir).unwrap();
         let kratos_path = dir.join("kratos.yml");
         let toml_path = dir.join("config.toml");
-        let (k, _, _) = render_configs(&InitInputs::default());
+        let k = kratos_good_fixture();
         std::fs::write(&kratos_path, &k).unwrap();
         std::fs::write(&toml_path, config_toml_with("\"existing-real-token\"")).unwrap();
         let kratos_before = std::fs::read_to_string(&kratos_path).unwrap();
@@ -4223,7 +4392,7 @@ extra:
         std::fs::create_dir_all(&dir).unwrap();
         let kratos_path = dir.join("kratos.yml");
         let toml_path = dir.join("config.toml");
-        let (k, _, _) = render_configs(&InitInputs::default());
+        let k = kratos_good_fixture();
         std::fs::write(&kratos_path, &k).unwrap();
         std::fs::write(&toml_path, config_toml_with("\"\"")).unwrap();
 
@@ -4287,7 +4456,7 @@ extra:
         std::fs::create_dir_all(&dir).unwrap();
         let kratos_path = dir.join("kratos.yml");
         let toml_path = dir.join("config.toml");
-        let (k, _, _) = render_configs(&InitInputs::default());
+        let k = kratos_good_fixture();
         std::fs::write(&kratos_path, &k).unwrap();
         std::fs::write(&toml_path, config_toml_with("[\"T2\", \"T1\"]")).unwrap();
 
@@ -4302,7 +4471,7 @@ extra:
         std::fs::create_dir_all(&dir).unwrap();
         let kratos_path = dir.join("kratos.yml");
         let toml_path = dir.join("config.toml");
-        let (k, _, _) = render_configs(&InitInputs::default());
+        let k = kratos_good_fixture();
         std::fs::write(&kratos_path, &k).unwrap();
         std::fs::write(&toml_path, config_toml_with("\"only-one\"")).unwrap();
         let before = std::fs::read_to_string(&toml_path).unwrap();
@@ -4401,8 +4570,7 @@ extra:
     /// A `check_kratos`-clean fixture (mirrors `check.rs`'s
     /// `good_kratos_has_no_warn_or_fail`): rotate/prune tests assert `code ==
     /// 0`, so any FAIL findings here would be noise unrelated to the secret
-    /// being exercised, not `render_configs(&InitInputs::default())`'s
-    /// CHANGEME placeholders.
+    /// being exercised. It has no audit `web_hook` either.
     fn kratos_good_fixture() -> String {
         format!(
             r#"session:

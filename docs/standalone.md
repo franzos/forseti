@@ -2,7 +2,7 @@
 
 For operators installing Forseti standalone: the build with the native identity backend and the built-in OAuth server, so there's no Kratos and no Hydra to run. It takes a fresh install to a first admin sign-in. What this build does differently from the one with Ory is in [Comparing the builds](./feature-comparison.md).
 
-The short version: install it, set five things in `config.toml` (the URL, a cookie secret, the brand name, a mailer, the admin's address), start it, then register the admin and enrol a second factor.
+The short version: install it, let `forseti-config init --standalone` write `config.toml`, start it, then register the admin and enrol a second factor.
 
 ## Install
 
@@ -14,7 +14,7 @@ tar -xzf forseti.tar.gz
 cd forseti-standalone-x86_64-unknown-linux-gnu
 ```
 
-The packages install `/usr/bin/forseti` and `/usr/bin/forseti-config`, with the example config at `/usr/share/doc/forseti/config.example.toml`. They conflict with the `forseti` package, which installs the same paths:
+The packages install `/usr/bin/forseti`, `/usr/bin/forseti-config` and a systemd unit, `forseti.service`, and create a `forseti` user with `/etc/forseti` and `/var/lib/forseti`. The unit is installed but not enabled. They conflict with the `forseti` package, which installs the same paths:
 
 ```bash
 sudo apt install ./forseti-standalone_0.2.45-1_amd64.deb      # Debian, Ubuntu
@@ -25,15 +25,6 @@ The container image is a tag of the same repository:
 
 ```bash
 podman pull ghcr.io/franzos/forseti:standalone         # or :0.2.45-standalone
-```
-
-In the image only `/app/data` is writable. Mount a volume there and add `[database]` with `url = "sqlite://data/forseti.db"` (or a Postgres URL) to the config below:
-
-```bash
-podman run -d --name forseti -p 3000:3000 \
-  -v ./config.toml:/app/config.toml:ro \
-  -v forseti-data:/app/data \
-  ghcr.io/franzos/forseti:standalone
 ```
 
 Check which build you have:
@@ -47,46 +38,65 @@ The binary links dynamically against `libpq`; on a bare host install `libpq5` (D
 
 ## Configure
 
-Forseti reads `./config.toml`, or the file `FORSETI_CONFIG_PATH` names. This is enough to start:
+`forseti-config init --standalone` writes a complete `config.toml` with generated secrets, readable only by the user who runs it. It never overwrites an existing one.
 
-```toml
-[self]
-url = "https://accounts.example.com"
-
-[security]
-cookie_secret = "<output of: openssl rand -hex 32>"
-
-[brand]
-name = "Example"
-
-[email]
-enabled = true
-from_address = "noreply@example.com"
-provider = "smtp"
-host = "smtp.example.com"
-port = 587
-tls = "start_tls"
-user = "noreply@example.com"
-pass = ""                        # set FORSETI_EMAIL__PASS instead
-
-[admin]
-allowed_emails = ["you@example.com"]
+```bash
+./forseti-config init --standalone \
+  --forseti-url https://accounts.example.com \
+  --smtp-uri 'smtp://noreply%40example.com:password@smtp.example.com:587' \
+  --admin-email you@example.com
 ```
 
-- **`[self].url`** is where browsers reach Forseti, and it's the OAuth issuer: a bare `http` or `https` origin with no path. Every token carries it as `iss`, so treat it as fixed once clients are registered.
-- **`[security].cookie_secret`** is required and is key material: it encrypts stored TOTP secrets and seals the token signing key. Back it up with the database. Losing it is described in [`cookie_secret` is key material](./operator-guide-native.md#cookie_secret-is-key-material).
-- **`[brand]`** is required for its `name`, which every page shows. Logo and colours are optional; see [`[brand]`](./operator-guide.md#brand).
-- **`[email]`** is required with `enabled = true`: verification and recovery codes go out by mail, and without them nobody can finish registering. The other providers (`lettermint`, `postmark`, `sendgrid`) are in the [operator guide](./operator-guide.md#email).
-- **`[admin].allowed_emails`** lists who may open `/admin`. With the list empty, nobody can.
+From the tarball it's `./forseti-config`; the package puts it on the `PATH`. There, run it as the service user: `sudo -u forseti forseti-config init --standalone ... --forseti-out /etc/forseti/config.toml`. A value you leave out becomes a `CHANGEME_*` placeholder, and the command lists it. This checks the file, and lists every missing key at once:
 
-Forseti writes two things to its working directory: the database, SQLite at `./forseti.db` by default, and `data/webhook-signing-key.pem`, generated on first boot. Start it from a directory its user can write to, and back both up. Set `[database].url` for another path or for Postgres; see [`[database]`](./operator-guide.md#database). `config.example.toml` documents every other key; its `[kratos]` and `[hydra]` sections are not read on this build.
+```bash
+./forseti-config check --standalone --forseti-config config.toml
+```
+
+What it writes, and what to know about each section:
+
+- **`[self].url`** is where browsers reach Forseti, and it's the OAuth issuer: a bare `http` or `https` origin with no path. Every token carries it as `iss`, so treat it as fixed once clients are registered. `[self].bind` is `127.0.0.1:3000` unless you pass `--listen`.
+- **`[proxy]`** is there when the URL is https, because Forseti serves plain HTTP and needs a [reverse proxy](./operator-guide-proxy.md) for TLS. `trust_forwarded_for = true` makes the proxy's `X-Forwarded-For` the client address, so only the proxy may reach Forseti's port; see [`[proxy]`](./operator-guide-configuration.md#proxy--reverse-proxy-trust).
+- **`[security].cookie_secret`** is key material: it encrypts stored TOTP secrets and seals the token signing key. Back it up with the database. Losing it is described in [`cookie_secret` is key material](./operator-guide-native.md#cookie_secret-is-key-material).
+- **`[brand].name`** is on every page; `--brand-name` sets it. Logo and colours are optional; see [`[brand]`](./operator-guide-configuration.md#brand).
+- **`[email]`** is required: verification and recovery codes go out by mail, and without them nobody can finish registering. The other providers (`lettermint`, `postmark`, `sendgrid`) are in the [configuration reference](./operator-guide-configuration.md#email).
+- **`[admin].allowed_emails`** lists who may open `/admin`. With the list empty, nobody can.
+- **`[database].url`** is `sqlite://data/forseti.db`, relative to the working directory. `data/` also gets `webhook-signing-key.pem` on the first start, so there's one directory to back up. `--forseti-db-url` takes Postgres; see [`[database]`](./operator-guide-configuration.md#database).
+
+Forseti reads `./config.toml`, or the file `FORSETI_CONFIG_PATH` names. `config.example.toml` documents every other key; its `[kratos]` and `[hydra]` sections are not read on this build.
 
 ## Start it and register the first admin
 
+From the tarball, in a directory your user can write to:
+
 ```bash
-./forseti                                              # tarball, reads ./config.toml
-FORSETI_CONFIG_PATH=/etc/forseti/config.toml forseti   # package
+./forseti
 ```
+
+With the package:
+
+```bash
+sudo systemctl enable --now forseti
+sudo -u forseti FORSETI_CONFIG_PATH=/etc/forseti/config.toml forseti healthcheck && echo ok
+```
+
+The unit reads `/etc/forseti/config.toml` and keeps its data in `/var/lib/forseti`. Environment overrides go into `/etc/forseti/forseti.env`, one `FORSETI_<SECTION>__<KEY>=value` per line. A package upgrade restarts the service only if it's running, and removing the package leaves `/etc/forseti` and `/var/lib/forseti` in place.
+
+With the container image, run `init` and the server as the owner of the files, and keep `data` on a bind mount; only `/app/data` is writable in the image:
+
+```bash
+mkdir data
+podman run --rm --user "$(id -u):$(id -g)" --userns=keep-id -v "$PWD:/out" \
+  --entrypoint forseti-config ghcr.io/franzos/forseti:standalone \
+  init --standalone --forseti-out /out/config.toml --listen 0.0.0.0:3000 \
+  --forseti-url https://accounts.example.com --admin-email you@example.com \
+  --smtp-uri 'smtp://noreply%40example.com:password@smtp.example.com:587'
+podman run -d --name forseti --user "$(id -u):$(id -g)" --userns=keep-id \
+  -p 127.0.0.1:3000:3000 -v ./config.toml:/app/config.toml:ro -v ./data:/app/data \
+  ghcr.io/franzos/forseti:standalone
+```
+
+With Docker, leave out `--userns=keep-id`. `--listen 0.0.0.0:3000` is needed inside a container; publishing the port on `127.0.0.1` keeps it out of reach for everyone but the proxy.
 
 There's no command that seeds an admin. The first admin registers like anyone else:
 

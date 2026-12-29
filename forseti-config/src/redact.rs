@@ -136,6 +136,19 @@ fn add_needles(out: &mut Vec<Needle>, secret: &str) {
     );
 }
 
+/// Percent-decode one URI component.
+pub(crate) fn percent_decode(component: &str) -> String {
+    // `form_urlencoded` gives these three a meaning a URI component doesn't.
+    let literal = component
+        .replace('+', "%2B")
+        .replace('&', "%26")
+        .replace('=', "%3D");
+    url::form_urlencoded::parse(literal.as_bytes())
+        .map(|(k, _)| k.into_owned())
+        .next()
+        .unwrap_or_default()
+}
+
 /// The password of a URI or `user:pass@host` string, as written and percent-decoded.
 fn uri_passwords(value: &str) -> Vec<String> {
     let rest = value.split_once("://").map_or(value, |(_, rest)| rest);
@@ -145,17 +158,7 @@ fn uri_passwords(value: &str) -> Vec<String> {
     else {
         return Vec::new();
     };
-    // `form_urlencoded` gives these three a meaning a password doesn't.
-    let literal = password
-        .replace('+', "%2B")
-        .replace('&', "%26")
-        .replace('=', "%3D");
-    let decoded = url::form_urlencoded::parse(literal.as_bytes())
-        .map(|(k, _)| k.into_owned())
-        .next();
-    std::iter::once(password.to_string())
-        .chain(decoded)
-        .collect()
+    vec![password.to_string(), percent_decode(password)]
 }
 
 fn needles(leaves: &[(String, String)]) -> Vec<Needle> {

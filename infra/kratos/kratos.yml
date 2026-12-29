@@ -396,3 +396,4 @@ identity:
 courier:
   smtp:
     connection_uri: smtp://mailslurper:1025/?disable_starttls=true
+    from_address: no-reply@localhost

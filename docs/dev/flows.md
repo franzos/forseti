@@ -1888,7 +1888,7 @@ sequenceDiagram
 Code references:
 
 - Forseti's login+consent handlers are unchanged for MCP — `src/oauth/login.rs:32` and `src/oauth/consent.rs:118`. The audience decision is the consent-time resolution documented in the [Consent](#consent) section (`resolve_granted_audience`, `src/oauth/consent.rs:1098`, fed by `resource_registry::list_enabled`).
-- The Hydra config that makes this work (PKCE enforcement, DCR off) is in `infra/hydra/hydra.yml`. See [`operator-guide.md#mcp-support`](../operator-guide.md#mcp-support).
+- The Hydra config that makes this work (PKCE enforcement, DCR off) is in `infra/hydra/hydra.yml`. See [`operator-guide-mcp.md#mcp-support`](../operator-guide-mcp.md#mcp-support).
 - The admin UI's MCP preset (pre-registered non-CIMD clients) lives in `src/admin/clients/` — `Preset::Mcp`.
 
 Edge cases worth knowing:
@@ -2899,7 +2899,7 @@ sequenceDiagram
 On the account page (`/admin/posix/{id}`): add/remove SSH keys (served to
 sshd's `AuthorizedKeysCommand` by the resolver), disable/enable (disabling
 frees a seat; identifiers are retained), and delete. See the operator guide's
-[Provisioning an account](../operator-guide.md#provisioning-an-account) for
+[Provisioning an account](../operator-guide-linux.md#provisioning-an-account) for
 the operator-facing walkthrough.
 
 ### Audit Log

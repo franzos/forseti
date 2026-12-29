@@ -1,0 +1,130 @@
+version: v1.3.0
+
+dsn: "postgres://k:secret@db:5432/kratos"
+
+session:
+  whoami:
+    required_aal: highest_available
+
+serve:
+  public:
+    base_url: "https://accounts.example.com/kratos/"
+    cors:
+      enabled: true
+      allowed_origins:
+        - "https://accounts.example.com"
+      allowed_methods: [POST, GET, PUT, PATCH, DELETE]
+      allowed_headers: [Authorization, Cookie, Content-Type]
+      exposed_headers: [Content-Type, Set-Cookie]
+  admin:
+    base_url: "http://kratos:4434/"
+
+selfservice:
+  default_browser_return_url: "https://accounts.example.com/"
+  allowed_return_urls:
+    - "https://accounts.example.com"
+
+  methods:
+    password:
+      enabled: true
+    link:
+      enabled: true
+      config:
+        lifespan: 15m
+    totp:
+      enabled: true
+      config:
+        issuer: forseti
+    lookup_secret:
+      enabled: true
+    webauthn:
+      enabled: true
+      config:
+        passwordless: false
+        rp:
+          id: "accounts.example.com"
+          display_name: forseti
+          origins:
+            - "https://accounts.example.com"
+
+  flows:
+    error:
+      ui_url: "https://accounts.example.com/error"
+
+    settings:
+      ui_url: "https://accounts.example.com/settings"
+      privileged_session_max_age: 15m
+      required_aal: highest_available
+      after:
+        password:
+          hooks:
+            - hook: revoke_active_sessions
+
+    recovery:
+      enabled: true
+      ui_url: "https://accounts.example.com/recovery"
+      after:
+        default_browser_return_url: "https://accounts.example.com/"
+
+    verification:
+      enabled: true
+      ui_url: "https://accounts.example.com/verification"
+      after:
+        default_browser_return_url: "https://accounts.example.com/"
+
+    logout:
+      after:
+        default_browser_return_url: "https://accounts.example.com/login"
+
+    login:
+      ui_url: "https://accounts.example.com/login"
+      lifespan: 10m
+      after:
+        password:
+          hooks:
+            - hook: require_verified_address
+        passkey:
+          hooks:
+            - hook: require_verified_address
+
+    registration:
+      lifespan: 10m
+      ui_url: "https://accounts.example.com/registration"
+      after:
+        password:
+          hooks:
+            - hook: session
+            - hook: show_verification_ui
+
+log:
+  level: info
+  format: text
+  leak_sensitive_values: false
+
+secrets:
+  cookie:
+    - "fake-kratos-cookie-0000000000000"
+  cipher:
+    - "fake-kratos-cipher-0000000000000"
+  pagination:
+    - "fake-kratos-pagination-000000000"
+
+ciphers:
+  algorithm: xchacha20-poly1305
+
+hashers:
+  algorithm: bcrypt
+  bcrypt:
+    cost: 12
+
+identity:
+  default_schema_id: default
+  schemas:
+    - id: default
+      url: file:///etc/config/kratos/identity.schema.json
+
+courier:
+  smtp:
+    connection_uri: "smtps://user:pass@smtp.example.com:465"
+    from_address: "no-reply@accounts.example.com"
+    from_name: "Forseti"

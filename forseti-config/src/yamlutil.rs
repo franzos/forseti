@@ -99,7 +99,7 @@ pub(crate) fn load_yaml(path: &Path) -> anyhow::Result<Value> {
 /// Quote an operator value as a safe single-line YAML double-quoted scalar so
 /// it can't break out of scalar position and inject sibling keys. Hand-rolled
 /// because the serializer emits a multi-line block scalar for newline-bearing
-/// strings, which would be invalid inline; `validate_inputs` rejects those
+/// strings, which would be invalid inline; `init` rejects those
 /// anyway, but the escaping keeps this robust on its own.
 pub fn yaml_scalar(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -143,6 +143,11 @@ pub(crate) fn random_secret(len: usize) -> String {
         .take(len)
         .map(char::from)
         .collect()
+}
+
+/// 256 CSPRNG bits as hex, the form `[security].cookie_secret` takes.
+pub(crate) fn random_hex_secret() -> String {
+    hex::encode(rand::random::<[u8; 32]>())
 }
 
 #[cfg(test)]
