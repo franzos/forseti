@@ -1,6 +1,6 @@
 name: forseti
 
-x-forseti-image: &forseti-image ${FORSETI_IMAGE:-ghcr.io/franzos/forseti:0.2.52}
+x-forseti-image: &forseti-image ${FORSETI_IMAGE:-ghcr.io/franzos/forseti:0.2.53}
 # Kratos and Forseti read files only their owner can open.
 x-run-as: &run-as "${RUN_UID:?set it in .env}:${RUN_GID:?set it in .env}"
 

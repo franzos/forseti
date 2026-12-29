@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.2.53] - 2026-12-29
+
+### Upgrade notes
+- Run `forseti-config check` over your Kratos and Hydra files; it finds outdated ones
+- `check --strict` can fail on the new warnings
+- Limit `GET` as well as `POST` on Kratos's mail forms at your proxy, see the proxy guide
+
+### Added
+- Compose file for Forseti, Kratos, Hydra, Postgres and Caddy, with a quickstart
+- `forseti-config init` also writes `config.toml`, the identity schema and the audit template
+- `forseti-config init --standalone`
+- `forseti-config check` finds outdated schemas and audit templates, and missing audit webhooks
+- `forseti-config check` lists every missing required key of `config.toml`
+- `forseti-config check --env-file` and `--standalone`
+- `forseti healthcheck`
+- deb and rpm: systemd unit and `forseti` user
+
+### Changed
+- `forseti-config init` turns on passkeys, mailed codes and every audit webhook
+- `forseti-config oidc enable` prints the callback URL
+- Operator guide: configuration, MCP and Linux authentication have their own pages
+
+### Fixed
+- `forseti-config init` output didn't boot
+- `forseti-config check` failed on a webhook token set through the environment
+- A missing `config.toml` was reported as a missing field
+- SQLite: the server creates the database's directory
+- Kratos guide: cookie domain, `validate config` and `SKIP_MIGRATIONS` were wrong
+
 ## [0.2.52] - 2026-12-28
 
 ### Upgrade notes
