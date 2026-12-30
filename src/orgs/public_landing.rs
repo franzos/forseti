@@ -140,7 +140,7 @@ async fn resolve(
             let org_name = pb.name.clone();
             let is_signup_org = parse_access_mode(&pb.access_mode).is_external();
             let chrome = theme_chrome_for_org(chrome, brand, &pb);
-            let cookie = set_brand_hint(cookie_secret, slug, secure);
+            let cookie = set_brand_hint(cookie_secret, slug, "/registration", secure);
             (chrome, Some(org_name), Some(cookie), is_signup_org)
         }
         Ok(None) => (chrome, None, None, false),

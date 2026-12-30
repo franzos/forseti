@@ -95,6 +95,7 @@ struct ClientShowTemplate {
     /// Native OAuth only: the registered `request_uris`, one per line.
     request_uris: String,
     skip_consent: bool,
+    skip_username_prompt: bool,
     /// Selected grant types (for the embedded edit form's checkbox state).
     grant_types_selected: Vec<String>,
     /// Audience allow-list, newline-joined for the textarea.
@@ -337,6 +338,7 @@ fn build_show_view(
         })
         .unwrap_or_default();
     let skip_consent = client.skip_consent.unwrap_or(false);
+    let skip_username_prompt = client.skips_username_prompt();
     let grant_types_selected = client.grant_types.clone().unwrap_or_default();
     // One URI per line, matching the textarea format the edit form posts.
     let audience = client.audience.clone().unwrap_or_default().join("\n");
@@ -402,6 +404,7 @@ fn build_show_view(
         jwks_uri,
         request_uris,
         skip_consent,
+        skip_username_prompt,
         grant_types_selected,
         audience,
         token_lifespans: lifespans_text(&client),

@@ -714,6 +714,17 @@ pub struct PublicBranding {
     pub access_mode: String,
 }
 
+/// [`public_branding_by_id`] of the org [`org_by_ref`] resolves `raw` to.
+pub async fn public_branding_by_ref(
+    db: &DbPool,
+    raw: &str,
+) -> anyhow::Result<Option<PublicBranding>> {
+    match org_by_ref(db, raw).await? {
+        Some(org) => public_branding_by_id(db, &org.id).await,
+        None => Ok(None),
+    }
+}
+
 pub async fn public_branding_by_id(
     db: &DbPool,
     id: &str,

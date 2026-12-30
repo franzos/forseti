@@ -193,6 +193,7 @@ admin-client-field-audience = Список разрешённых аудитор
 admin-client-field-audience-hint-short = По одному на строку. Клиент может запрашивать только зарегистрированные здесь значения аудитории.
 admin-client-field-require-pkce = Требовать PKCE (информационно)
 admin-client-field-skip-consent = Доверенный клиент (пропускать экран согласия)
+admin-client-field-skip-username-prompt = Не запрашивать имя пользователя у новых пользователей
 admin-client-field-webhook-url = URL веб-хука удаления аккаунта
 admin-client-action-cancel = Отмена
 

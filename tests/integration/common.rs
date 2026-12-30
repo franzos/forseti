@@ -1682,6 +1682,16 @@ pub fn open_org_signup(org_id: &str) {
         .unwrap_or_else(|e| panic!("open org signup: {e}"));
 }
 
+/// Set an org's primary colour and whether its branding is public.
+pub fn set_org_public_branding(org_id: &str, primary: &str, public: bool) {
+    forseti_db_conn()
+        .execute(
+            "UPDATE organizations SET brand_primary = ?2, public_login_enabled = ?3 WHERE id = ?1",
+            params![org_id, primary, i32::from(public)],
+        )
+        .unwrap_or_else(|e| panic!("set org branding: {e}"));
+}
+
 /// Delete an org plus its membership rows (test cleanup for [`seed_organization`]).
 pub fn delete_organization(id: &str) {
     let conn = forseti_db_conn();

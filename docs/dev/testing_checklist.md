@@ -280,14 +280,15 @@ These are the classic spec-violation bugs custom IdPs ship. Drive each via Chrom
 The playground's `playground` provider signs in at the mock on `:8092` (any username).
 
 - [ ] Discovery lists `idp_hints_supported: [{"id": "playground", "name": "Playground"}]`, the same ids as the provider buttons on `/login`
-- [ ] Signed out, `/oauth2/authorize?...&idp_hint=playground` → one "Continuing to Playground" page that submits itself → the mock's sign-in page; no Forseti sign-in page in between
+- [ ] Signed out, `/oauth2/authorize?...&idp_hint=playground` → the mock's sign-in page; no Forseti sign-in page in between. Ory build: one "Continuing to Playground" page that submits itself first; native build: no Forseti page at all, and Back returns to the app
 - [ ] Completing the mock sign-in returns to the app (consent first for an unvouched client)
-- [ ] Same with JavaScript disabled: the page shows a "Sign in with Playground" button that does the same
-- [ ] `prompt=create&idp_hint=playground` → hand-off from `/registration`
+- [ ] Ory build, same with JavaScript disabled: the page shows a "Sign in with Playground" button that does the same
+- [ ] `prompt=create&idp_hint=playground` → the same from the sign-up flow
+- [ ] "Use a different account" on the consent screen of an `idp_hint` request → the normal sign-in page, not the provider
 - [ ] `idp_hint=nope` → normal sign-in page; the Forseti log has `idp_hint not in cached provider list` and `idp_hint not offered by this flow; showing sign-in`
 - [ ] Signed in, `idp_hint=playground` → straight to consent or the app, the mock never loads
 - [ ] `acr_values=aal2` or `prompt=login` with a session and `idp_hint=playground` → the usual step-up / re-auth page, no hand-off
-- [ ] A custom provider without `[security].extra_form_action` stays on the hand-off page (CSP `form-action` violation in the console)
+- [ ] Ory build: a custom provider without `[security].extra_form_action` stays on the hand-off page (CSP `form-action` violation in the console)
 
 ## 6. Organizations (commercial-gated, OSS Default works)
 

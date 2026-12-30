@@ -117,24 +117,25 @@ pub fn theme_chrome_for_org(
     }
 }
 
-/// Look up `org_id`'s public branding and apply it to `chrome`, falling back
-/// to the global theme when absent, unknown, or not opted in (enabled).
-/// Shared by `/login` and `/oauth/consent` so both fail safe identically;
-/// the gated reader is the only source of truth for opt-in.
-pub async fn theme_chrome_for_org_id(
+/// Look up the public branding of `org`, an id or a slug, and apply it to
+/// `chrome`, falling back to the global theme when absent, unknown, or not
+/// opted in (enabled). Shared by the sign-in pages and `/oauth/consent` so they
+/// fail safe identically; the gated reader is the only source of truth for
+/// opt-in.
+pub async fn theme_chrome_for_org_ref(
     db: &crate::db::DbPool,
     brand: &crate::config::BrandConfig,
     chrome: crate::page_chrome::PageChrome,
-    org_id: Option<&str>,
+    org: Option<&str>,
 ) -> crate::page_chrome::PageChrome {
-    let Some(org_id) = org_id.filter(|id| !id.is_empty()) else {
+    let Some(org) = org.filter(|o| !o.is_empty()) else {
         return chrome;
     };
-    match crate::orgs::db::public_branding_by_id(db, org_id).await {
+    match crate::orgs::db::public_branding_by_ref(db, org).await {
         Ok(Some(pb)) => theme_chrome_for_org(chrome, brand, &pb),
         Ok(None) => chrome,
         Err(e) => {
-            tracing::warn!(error = ?e, organization_id = org_id, "theming: public_branding_by_id failed; using global theme");
+            tracing::warn!(error = ?e, organization_id = org, "theming: public_branding_by_ref failed; using global theme");
             chrome
         }
     }

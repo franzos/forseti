@@ -9,26 +9,27 @@ const BRAND_HINT_COOKIE: &str = "forseti_brand_hint";
 const BRAND_HINT_SALT: &[u8] = b"forseti::brand_hint::v1";
 const BRAND_HINT_TTL_SECS: u64 = 600;
 
-fn codec<'a>(secure: bool) -> SignedCookie<'a> {
+fn codec(path: &str, secure: bool) -> SignedCookie<'_> {
     SignedCookie {
         name: BRAND_HINT_COOKIE,
         salt: BRAND_HINT_SALT,
         ttl_secs: BRAND_HINT_TTL_SECS,
         secure,
-        path: "/registration",
+        path,
     }
 }
 
-/// Build a `Set-Cookie` header value hinting `slug` as the org to theme registration for.
-pub fn set_brand_hint(secret: &Secrets, slug: &str, secure: bool) -> String {
-    let c = codec(secure);
-    let encoded = c.encode(secret, slug.as_bytes(), unix_seconds_now());
+/// Build a `Set-Cookie` header value hinting `org`, an id or a slug, as the one to theme `path` for.
+pub fn set_brand_hint(secret: &Secrets, org: &str, path: &str, secure: bool) -> String {
+    let c = codec(path, secure);
+    let encoded = c.encode(secret, org.as_bytes(), unix_seconds_now());
     c.set_header(&encoded)
 }
 
-/// Read + verify the brand-hint cookie. `None` on any failure.
-pub fn read_brand_hint(headers: &HeaderMap, secret: &Secrets) -> Option<String> {
-    let payload = codec(false).decode(secret, headers, unix_seconds_now())?;
+/// Read + verify the brand-hint cookie set for `path`, which its signature covers. `None` on any
+/// failure.
+pub fn read_brand_hint(headers: &HeaderMap, secret: &Secrets, path: &str) -> Option<String> {
+    let payload = codec(path, false).decode(secret, headers, unix_seconds_now())?;
     String::from_utf8(payload).ok()
 }
 
@@ -57,31 +58,32 @@ mod tests {
 
     #[test]
     fn round_trip_returns_slug() {
-        let sc = set_brand_hint(&secret(), "acme-corp", false);
+        let sc = set_brand_hint(&secret(), "acme-corp", "/registration", false);
         let value = cookie_value_from_set_cookie(&sc);
         let headers = headers_with_brand_hint(&value);
         assert_eq!(
-            read_brand_hint(&headers, &secret()).as_deref(),
+            read_brand_hint(&headers, &secret(), "/registration").as_deref(),
             Some("acme-corp")
         );
+        assert_eq!(read_brand_hint(&headers, &secret(), "/login"), None);
     }
 
     #[test]
     fn tampered_mac_returns_none() {
-        let sc = set_brand_hint(&secret(), "acme-corp", false);
+        let sc = set_brand_hint(&secret(), "acme-corp", "/registration", false);
         let value = cookie_value_from_set_cookie(&sc);
         let mut bytes = value.into_bytes();
         let last = bytes.len() - 1;
         bytes[last] = if bytes[last] == b'0' { b'1' } else { b'0' };
         let tampered = String::from_utf8(bytes).unwrap();
         let headers = headers_with_brand_hint(&tampered);
-        assert!(read_brand_hint(&headers, &secret()).is_none());
+        assert!(read_brand_hint(&headers, &secret(), "/registration").is_none());
     }
 
     #[test]
     fn missing_cookie_returns_none() {
         let headers = HeaderMap::new();
-        assert!(read_brand_hint(&headers, &secret()).is_none());
+        assert!(read_brand_hint(&headers, &secret(), "/registration").is_none());
     }
 
     #[test]
@@ -89,24 +91,32 @@ mod tests {
         let sc = set_brand_hint(
             &crate::secrets::Secrets::single(b"secret-a"),
             "acme-corp",
+            "/registration",
             false,
         );
         let value = cookie_value_from_set_cookie(&sc);
         let headers = headers_with_brand_hint(&value);
-        assert!(read_brand_hint(&headers, &crate::secrets::Secrets::single(b"secret-b")).is_none());
+        assert!(
+            read_brand_hint(
+                &headers,
+                &crate::secrets::Secrets::single(b"secret-b"),
+                "/registration"
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn set_cookie_scoped_to_registration_path() {
-        let sc = set_brand_hint(&secret(), "acme-corp", false);
+        let sc = set_brand_hint(&secret(), "acme-corp", "/registration", false);
         assert!(sc.contains("Path=/registration"));
     }
 
     #[test]
     fn set_cookie_secure_flag_respected() {
-        let sc = set_brand_hint(&secret(), "acme-corp", true);
+        let sc = set_brand_hint(&secret(), "acme-corp", "/registration", true);
         assert!(sc.contains("Secure"));
-        let sc_plain = set_brand_hint(&secret(), "acme-corp", false);
+        let sc_plain = set_brand_hint(&secret(), "acme-corp", "/registration", false);
         assert!(!sc_plain.contains("Secure"));
     }
 }

@@ -263,6 +263,7 @@ Your app is an OAuth2 client of Hydra. Forseti operator registers it; you tell t
 - **Backchannel logout URI** — server-to-server endpoint Hydra POSTs to when the user signs out elsewhere. See [Logout](#logout).
 - **Post-logout redirect URI(s)** — where Hydra sends the user after RP-initiated logout. `http` only on `localhost`, `127.0.0.1` or `[::1]`, as for redirect URIs.
 - **`skip_consent: true`** — first-party apps where the operator pre-authorizes consent. Forseti skips the consent screen entirely, except on a device flow, where the user always sees it. On the built-in server, which reads the `claims` parameter, a `claims` request (OIDC Core sections 3.1.2.4 and 5.5) is granted without a screen as well, and it releases only the claims it names: an RP that wants `email_verified` names it beside `email`. (This is a top-level client field, not a `metadata` key.) On the Hydra build, a user's first `prompt=none` request to the client answers `consent_required`, since Hydra skips consent only on a remembered one; the first interactive authorization remembers it.
+- **`metadata.forseti.skip_username_prompt: true`** — new users go on to your app without being asked to choose a username first. For apps that don't need `preferred_username`; without the prompt the claim is missing until the user sets one in their profile.
 - **`metadata.forseti.account_deletion_url`** — HTTPS webhook target Forseti POSTs to when one of your users self-deletes. See [Account deletion webhooks](#account-deletion-webhooks).
 - **Audience** — restrict tokens to a specific resource server `aud`.
 - **Custom scopes** — app-specific permission grants beyond the standard OIDC set.
@@ -845,7 +846,7 @@ https://hydra.example.com/oauth2/auth
   &idp_hint=github
 ```
 
-A user without a Forseti session skips Forseti's sign-in page: they see a short "Continuing to GitHub" page that submits itself, then land on GitHub. `prompt=create&idp_hint=github` does the same from the sign-up flow. The name is Forseti's own, modelled on Keycloak's `kc_idp_hint`; there's no standard OIDC parameter for this.
+A user without a Forseti session skips Forseti's sign-in page. With the native identity backend they are redirected straight to GitHub; with Kratos they see a short "Continuing to GitHub" page that submits itself first. `prompt=create&idp_hint=github` does the same from the sign-up flow. The name is Forseti's own, modelled on Keycloak's `kc_idp_hint`; there's no standard OIDC parameter for this.
 
 The hint is ignored, and the user gets the usual pages, when:
 
@@ -853,6 +854,10 @@ The hint is ignored, and the user gets the usual pages, when:
 - the request is a re-authentication (`prompt=login` with a session, `max_age`) or an AAL2 step-up, so a known user is never sent upstream to sign in as someone else;
 - `prompt=none` is set (no page is ever shown);
 - the provider isn't enabled. The user sees Forseti's normal sign-in page and Forseti logs a warning.
+
+Start the request from a link or a script. If a form on your page starts it and your page sends a `form-action` policy, browsers check every redirect against that policy, so it has to list the provider's origin too.
+
+The user can still see a Forseti page on the way back: the consent screen (unless your client has `skip_consent`), the username prompt when you request `profile` (unless it has `skip_username_prompt`), the verification page when you request `email` and the provider's address doesn't count as verified, and the sign-in page when the address already belongs to an account that isn't linked to the provider.
 
 Which ids are valid? Forseti lists them in its OpenID discovery document:
 
@@ -1416,6 +1421,8 @@ What happens next depends on the signed-in subject's membership in the pinned or
 3. **Not a member, and the org is private (invite-only) or the reference doesn't resolve**: the pin is silently ignored, no error UX, no interstitial, login proceeds with no `org`/`groups` claim for that org. Placement into a private org still only happens via invite acceptance or domain auto-join, unaffected by this parameter.
 
 For a client with one org selected, the pin affects the user's active org and the join prompt but not the claims. To get `groups` from another org, ask the operator to select that org for your client.
+
+**Branding.** The sign-in, sign-up, recovery and verification pages of the request wear the theme and logo of the org you name, if its owner turned branding on, whether or not the user is a member. An internal org with branding on changes only the look for everyone who isn't a member of it. On the Hydra build the parameter has to be in the query; inside a request object it isn't read.
 
 **When to pin, and when not to.** The pin sets the user's active org, can trigger the join interstitial, and sets the singular `org` claim of a client with all orgs selected. It does **not** narrow the plural `orgs` claim, which always carries the user's full membership list. So the pin is the right tool for a **single-tenant** app, or an app deployed once per tenant, where every login should be scoped to one org and new users funneled into it. It is the **wrong** tool for a **multi-tenant** app that reads the full `orgs` list and manages org context itself (its own org switcher, per-workspace routing, and so on): there the pin does nothing useful for the app (the app derives memberships from the full `orgs` claim and picks the active org its own way), and it actively adds friction, since every user who is not already a member of the pinned org sees a one-time "Join `<Org>`?" prompt on login, and if they accept, they are moved out of their Default org. Such apps should omit `organization_id` and consume the `orgs` list. If you build a client library or SDK that sets this parameter, default it to unset and document it as a single-tenant knob.
 

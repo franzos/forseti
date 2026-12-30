@@ -141,6 +141,8 @@ struct InitQuery {
     aal: Option<String>,
     #[serde(default, deserialize_with = "crate::web::deserialize_bool_str")]
     refresh: Option<bool>,
+    /// Provider an anonymous sign-in or sign-up goes straight on to.
+    idp_hint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -206,7 +208,24 @@ async fn init(
         .init_flow(kind, params, &csrf_token, &cookie, &req)
         .await
     {
-        Ok(InitOutcome::Created(id)) => Redirect::to(&page_url(kind, &id)).into_response(),
+        Ok(InitOutcome::Created(id)) => {
+            let anonymous = matches!(kind, FlowKind::Login | FlowKind::Registration)
+                && !params.aal2
+                && !params.refresh;
+            let hint = query
+                .idp_hint
+                .as_deref()
+                .and_then(crate::auth::idp_hint::parse)
+                .filter(|_| anonymous);
+            let outcome = match hint {
+                Some(provider) => state.identity.hinted_hop(&id, provider).await,
+                None => Ok(SubmitOutcome::Page),
+            };
+            match outcome {
+                Ok(outcome) => respond(&state, &req.locale, kind, &id, outcome),
+                Err(e) => failure(&state, &req.locale, &e),
+            }
+        }
         Ok(InitOutcome::Redirect(to)) => Redirect::to(&to).into_response(),
         Ok(InitOutcome::Refused(refusal)) => {
             crate::auth::error::hook_refusal_page(&state, &req.locale, &refusal)
@@ -4594,6 +4613,86 @@ mod tests {
             "choose_method",
             "the flow is not spent"
         );
+    }
+
+    #[tokio::test]
+    async fn an_idp_hint_goes_from_init_to_the_provider_and_signs_in() {
+        let stub = OidcStub::start().await;
+        let app = stub_app(&stub, false).await;
+        linked_user(&app, "linked@x.test", true).await;
+        for kind in ["login", "registration"] {
+            let resp = app
+                .get(&format!("/{kind}?return_to=%2Fsettings&idp_hint=stub"), "")
+                .await;
+            let init = location(&resp);
+            let init = &init[init.find("/self-service/").expect("the init route")..];
+            assert_eq!(
+                init,
+                format!("/self-service/{kind}/browser?return_to=%2Fsettings&idp_hint=stub")
+            );
+            let resp = app.get(init, "").await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            let cookies: Vec<String> = set_cookies(&resp)
+                .iter()
+                .map(|c| c.split(';').next().unwrap().to_string())
+                .collect();
+            let hop = Hop {
+                flow: String::new(),
+                provider: "stub".to_string(),
+                cookie: cookies.join("; "),
+                authorize: url::Url::parse(&location(&resp)).expect("a redirect to the provider"),
+                set_cookie: String::new(),
+            };
+            assert!(hop.authorize.as_str().starts_with(&stub.issuer), "{kind}");
+            let back = stub_callback(&app, &stub, &hop, serde_json::json!({})).await;
+            assert_eq!(location(&back), "/settings", "{kind}");
+            assert!(
+                set_cookies(&back)
+                    .iter()
+                    .any(|c| c.starts_with("forseti_session=")),
+                "{kind}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idp_hint_that_does_not_apply_shows_the_page() {
+        let stub = OidcStub::start().await;
+        let app = stub_app(&stub, false).await;
+        for (kind, query) in [
+            ("login", "idp_hint=nope"),
+            ("login", "idp_hint=s%20tub"),
+            ("login", "idp_hint=stub&aal=aal2"),
+            ("login", "idp_hint=stub&refresh=true"),
+            ("recovery", "idp_hint=stub"),
+        ] {
+            let resp = app
+                .get(&format!("/self-service/{kind}/browser?{query}"), "")
+                .await;
+            assert!(
+                location(&resp).starts_with(&format!("/{kind}?flow=")),
+                "{kind} {query}: {}",
+                location(&resp)
+            );
+            assert!(
+                set_cookies(&resp)
+                    .iter()
+                    .all(|c| !c.starts_with(STATE_COOKIE)),
+                "{kind} {query}"
+            );
+        }
+        assert_eq!(stub.discovery_fetches(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_idp_hint_to_an_unreachable_provider_ends_on_the_page_with_an_error() {
+        let app = app_with_providers().await;
+        let resp = app
+            .get("/self-service/login/browser?idp_hint=playground", "")
+            .await;
+        let to = location(&resp);
+        let id = to.strip_prefix("/login?flow=").expect("the flow's page");
+        assert_eq!(flow_messages(&app, id).await, [9_000_002]);
     }
 
     #[tokio::test]

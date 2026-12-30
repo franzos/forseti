@@ -2,10 +2,13 @@
 //! verification, logout, and the `/error` landing page.
 
 use axum::Router;
+use axum::http::HeaderMap;
 use axum::routing::{get, post};
 
 use crate::backend::OAuthBackend;
+use crate::backend::oauth::LoginRequest;
 use crate::config::{AuthConfig, ProxyConfig};
+use crate::page_chrome::PageChrome;
 use crate::rate_limit;
 use crate::state::AppState;
 
@@ -151,24 +154,49 @@ pub(crate) fn restart_return_to<'a>(
     query.or_else(|| gone.filter(|rt| crate::web::safe_return_to(cfg, rt) == *rt))
 }
 
-/// The app a login or registration flow continues to, named on the card so
-/// the user knows where they are signing in. `client_name` is whatever the
-/// registrant chose, so Forseti's own sign-in page names only operator-vouched
-/// clients and org-vouched ones of the Default org; the rest stay generic.
-pub(crate) async fn continuing_app_name(
+/// The authorization request a sign-in page continues to; `None` for a sign-in
+/// to Forseti itself.
+pub(crate) async fn continuing_request(
     state: &AppState,
     return_to: Option<&str>,
-) -> Option<String> {
+) -> Option<LoginRequest> {
     let challenge = login_challenge_in(&state.cfg, return_to?)?;
-    let req = state.oauth.get_login_request(&challenge).await.ok()?;
-    let client = req.client;
+    state.oauth.get_login_request(&challenge).await.ok()
+}
+
+/// The app `request` signs in to, named on the card so the user knows where
+/// they are signing in. `client_name` is whatever the registrant chose, so
+/// Forseti's own sign-in page names only operator-vouched clients and
+/// org-vouched ones of the Default org; the rest stay generic.
+pub(crate) async fn continuing_app_name(
+    state: &AppState,
+    request: Option<&LoginRequest>,
+) -> Option<String> {
+    let client = &request?.client;
     let row = crate::oauth_client_metadata::get(&state.db, client.client_id.as_deref()?)
         .await
         .ok()??;
     if !names_on_card(&row) {
         return None;
     }
-    client.client_name.filter(|n| !n.trim().is_empty())
+    client.client_name.clone().filter(|n| !n.trim().is_empty())
+}
+
+/// `chrome` in the branding of the org `request` names, or, without a request,
+/// of the one in the brand-hint cookie of `page`.
+pub(crate) async fn themed(
+    state: &AppState,
+    headers: &HeaderMap,
+    chrome: PageChrome,
+    request: Option<&LoginRequest>,
+    page: &str,
+) -> PageChrome {
+    let org = match request {
+        Some(req) => crate::oauth::login::parse_organization_id_param(&req.request_url),
+        None => crate::theming::brand_hint::read_brand_hint(headers, &state.cookie_secret, page),
+    };
+    crate::theming::theme_chrome_for_org_ref(&state.db, &state.cfg.brand, chrome, org.as_deref())
+        .await
 }
 
 fn names_on_card(row: &crate::oauth_client_metadata::Row) -> bool {

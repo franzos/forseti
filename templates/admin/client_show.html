@@ -351,6 +351,16 @@
       </dd>
     </div>
     <div>
+      <dt class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-field-skip-username-prompt") }}</dt>
+      <dd class="font-body-md text-body-md text-on-surface mt-1">
+        {% if skip_username_prompt %}
+          {{ chrome.t("admin-client-bool-yes") }}
+        {% else %}
+          {{ chrome.t("admin-client-bool-no") }}
+        {% endif %}
+      </dd>
+    </div>
+    <div>
       <dt class="font-label-sm text-label-sm text-on-surface-variant">{{ chrome.t("admin-client-config-created") }}</dt>
       <dd class="font-body-md text-body-md text-on-surface mt-1">
         {{ row.created_at }}
@@ -598,6 +608,12 @@
              name="skip_consent"
              {% if skip_consent %}checked{% endif %}>
       <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-skip-consent") }}</span>
+    </label>
+    <label class="flex items-center gap-2">
+      <input type="checkbox"
+             name="skip_username_prompt"
+             {% if skip_username_prompt %}checked{% endif %}>
+      <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-skip-username-prompt") }}</span>
     </label>
     <label class="flex flex-col gap-1">
       <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-webhook-url") }}</span>

@@ -7,7 +7,7 @@
 
 use serde::Deserialize;
 
-use crate::backend::oauth::{LIFESPAN_FIELDS, OAuthClient};
+use crate::backend::oauth::{LIFESPAN_FIELDS, OAuthClient, SKIP_USERNAME_PROMPT};
 use crate::oauth::client_keys;
 
 /// The client field that picks the signing algorithm of the client's tokens on native OAuth.
@@ -189,6 +189,9 @@ pub(crate) struct ClientForm {
     pub(super) require_pkce: Option<String>,
     #[serde(default)]
     pub(super) skip_consent: Option<String>,
+    /// `client.metadata.forseti.skip_username_prompt`.
+    #[serde(default)]
+    pub(super) skip_username_prompt: Option<String>,
     /// `client.metadata.forseti.account_deletion_url`. Empty string clears it.
     #[serde(default)]
     pub(super) account_deletion_url: String,
@@ -212,6 +215,13 @@ impl ClientForm {
 
     pub(super) fn skip_consent_flag(&self) -> bool {
         matches!(self.skip_consent.as_deref(), Some("on") | Some("true"))
+    }
+
+    pub(super) fn skip_username_prompt_flag(&self) -> bool {
+        matches!(
+            self.skip_username_prompt.as_deref(),
+            Some("on") | Some("true")
+        )
     }
 
     pub(super) fn backchannel_logout_session_required_flag(&self) -> bool {
@@ -410,6 +420,10 @@ impl ClientForm {
                 "require_pkce".to_string(),
                 serde_json::Value::Bool(require_pkce_input),
             );
+            forseti_obj.insert(
+                SKIP_USERNAME_PROMPT.to_string(),
+                serde_json::Value::Bool(self.skip_username_prompt_flag()),
+            );
             // Empty input means a legacy client without a preset: don't
             // fabricate one, and don't wipe a previously stamped value.
             if !client_type_input.is_empty() {
@@ -450,11 +464,23 @@ mod tests {
             token_lifespans: String::new(),
             require_pkce: None,
             skip_consent: None,
+            skip_username_prompt: None,
             account_deletion_url: String::new(),
             claim_org: String::new(),
             client_type: String::new(),
             template: String::new(),
         }
+    }
+
+    #[test]
+    fn the_username_prompt_checkbox_is_saved_both_ways() {
+        let mut f = form("");
+        f.skip_username_prompt = Some("on".to_string());
+        let on = f.to_oauth2_client(None).ok().unwrap();
+        assert!(on.skips_username_prompt());
+        let off = form("").to_oauth2_client(Some(on)).ok().unwrap();
+        assert!(!off.skips_username_prompt());
+        assert!(!OAuthClient::default().skips_username_prompt());
     }
 
     fn with_lifespans(fields: &[(&str, &str)]) -> OAuthClient {

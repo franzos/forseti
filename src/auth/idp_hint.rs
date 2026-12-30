@@ -1,14 +1,22 @@
 //! `idp_hint`: an RP names the upstream provider on the authorization request,
-//! and an anonymous user goes straight to it instead of Forseti's chooser.
+//! and an anonymous user goes straight to it instead of Forseti's chooser. The
+//! native build redirects from its flow-init route; Kratos only takes a form
+//! POST from the browser, so the Ory build hands off through a page.
 
+#[cfg(feature = "identity-ory")]
 use askama::Template;
+#[cfg(feature = "identity-ory")]
 use axum::http::{HeaderMap, HeaderValue, header};
+#[cfg(feature = "identity-ory")]
 use axum::response::Response;
 
+#[cfg(feature = "identity-ory")]
 use crate::flow_view::Flow;
+#[cfg(feature = "identity-ory")]
 use crate::page_chrome::PageChrome;
 
 /// One-shot cookie carrying the hint across Kratos's flow-init hop.
+#[cfg(feature = "identity-ory")]
 pub(crate) const COOKIE: &str = "forseti_idp_hint";
 
 const MAX_LEN: usize = 64;
@@ -22,7 +30,30 @@ pub(crate) fn parse(raw: &str) -> Option<&str> {
     ok.then_some(raw)
 }
 
+/// The query's hint, unless it starts a step-up (`aal`) or re-auth
+/// (`refresh`): those keep their own pages.
+fn usable(query: &crate::FlowQuery) -> Option<&str> {
+    let step_up_or_reauth =
+        query.aal.as_deref().is_some_and(|a| !a.is_empty()) || query.refresh == Some(true);
+    query
+        .idp_hint
+        .as_deref()
+        .and_then(parse)
+        .filter(|_| !step_up_or_reauth)
+}
+
+/// `init_url` with the query's hint, for the native flow-init route.
+#[cfg(feature = "identity-native")]
+pub(crate) fn with_hint(init_url: String, query: &crate::FlowQuery) -> String {
+    let Some(hint) = usable(query) else {
+        return init_url;
+    };
+    let sep = if init_url.contains('?') { '&' } else { '?' };
+    format!("{init_url}{sep}idp_hint={hint}")
+}
+
 /// The hint a [`COOKIE`] carried, decoded and re-validated.
+#[cfg(feature = "identity-ory")]
 pub(crate) fn decode_cookie(raw: &str) -> Option<String> {
     let decoded = percent_encoding::percent_decode_str(raw)
         .decode_utf8()
@@ -31,33 +62,31 @@ pub(crate) fn decode_cookie(raw: &str) -> Option<String> {
 }
 
 /// `Set-Cookie` carrying the query's `idp_hint` across the Kratos init hop
-/// at `path`. Without a usable hint (none, or a step-up `aal` or re-auth
-/// `refresh`, which keep their own pages) a leftover cookie is cleared, so it
+/// at `path`. Without a [`usable`] hint a leftover cookie is cleared, so it
 /// can't hand off a flow the user started without one.
+#[cfg(feature = "identity-ory")]
 pub(crate) fn init_cookie(
     query: &crate::FlowQuery,
     headers: &HeaderMap,
     path: &str,
     secure: bool,
 ) -> Option<String> {
-    let step_up_or_reauth =
-        query.aal.as_deref().is_some_and(|a| !a.is_empty()) || query.refresh == Some(true);
-    match query.idp_hint.as_deref().and_then(parse) {
-        Some(hint) if !step_up_or_reauth => {
-            Some(crate::auth::hint_cookie(COOKIE, path, Some(hint), secure))
-        }
-        _ => crate::cookies::read_cookie(headers, COOKIE)
+    match usable(query) {
+        Some(hint) => Some(crate::auth::hint_cookie(COOKIE, path, Some(hint), secure)),
+        None => crate::cookies::read_cookie(headers, COOKIE)
             .map(|_| crate::auth::hint_cookie(COOKIE, path, None, secure)),
     }
 }
 
 /// The hint this render acts on: the query's, else the one the init-hop
 /// cookie carried. `cookie_present` says whether the cookie needs clearing.
+#[cfg(feature = "identity-ory")]
 pub(crate) struct Requested {
-    pub(crate) hint: Option<String>,
+    hint: Option<String>,
     cookie_present: bool,
 }
 
+#[cfg(feature = "identity-ory")]
 impl Requested {
     pub(crate) fn from_request(headers: &HeaderMap, query_hint: Option<&str>) -> Self {
         let cookie = crate::cookies::read_cookie(headers, COOKIE);
@@ -69,6 +98,12 @@ impl Requested {
             hint,
             cookie_present: cookie.is_some(),
         }
+    }
+
+    /// The hand-off page when `flow` offers the hinted provider.
+    pub(crate) fn handoff(&self, chrome: &PageChrome, flow: &Flow) -> Option<Response> {
+        let provider = matching_provider(flow, self.hint.as_deref())?;
+        Some(render_handoff(chrome, flow, &provider))
     }
 
     /// Clears the one-shot cookie, so a failed provider round-trip lands on
@@ -85,7 +120,8 @@ impl Requested {
 
 /// The provider to hand off to: `hint`, when this flow offers it. Never for
 /// an AAL2 step-up or a refresh, whose known user must not be sent upstream.
-pub(crate) fn matching_provider(flow: &Flow, hint: Option<&str>) -> Option<String> {
+#[cfg(feature = "identity-ory")]
+fn matching_provider(flow: &Flow, hint: Option<&str>) -> Option<String> {
     let hint = hint?;
     let step_up = flow.requested_aal.as_deref() == Some("aal2");
     if step_up || flow.refresh {
@@ -99,10 +135,11 @@ pub(crate) fn matching_provider(flow: &Flow, hint: Option<&str>) -> Option<Strin
     }
 }
 
+#[cfg(feature = "identity-ory")]
 #[derive(Template)]
 #[template(path = "idp_handoff.html")]
-struct HandoffTemplate {
-    chrome: PageChrome,
+struct HandoffTemplate<'a> {
+    chrome: &'a PageChrome,
     form_action: String,
     form_method: String,
     /// The flow's hidden inputs (`csrf_token` among them).
@@ -113,7 +150,8 @@ struct HandoffTemplate {
 
 /// Auto-submitting page that POSTs the flow's OIDC form for `provider`
 /// straight at Kratos.
-pub(crate) fn render_handoff(chrome: PageChrome, flow: &Flow, provider: &str) -> Response {
+#[cfg(feature = "identity-ory")]
+fn render_handoff(chrome: &PageChrome, flow: &Flow, provider: &str) -> Response {
     let hidden = ["default", "oidc"]
         .into_iter()
         .flat_map(|group| flow.inputs(group))
@@ -135,9 +173,13 @@ pub(crate) fn render_handoff(chrome: PageChrome, flow: &Flow, provider: &str) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{Requested, decode_cookie, init_cookie, matching_provider, parse, render_handoff};
+    use super::{parse, usable};
 
-    fn query(idp_hint: Option<&str>, aal: Option<&str>, refresh: Option<bool>) -> crate::FlowQuery {
+    pub(super) fn query(
+        idp_hint: Option<&str>,
+        aal: Option<&str>,
+        refresh: Option<bool>,
+    ) -> crate::FlowQuery {
         crate::FlowQuery {
             flow: None,
             return_to: None,
@@ -148,6 +190,53 @@ mod tests {
             idp_hint: idp_hint.map(str::to_string),
         }
     }
+
+    #[test]
+    fn parse_accepts_provider_ids() {
+        for id in ["github", "playground", "a.b_c-1", "G", &"x".repeat(64)] {
+            assert_eq!(parse(id), Some(id));
+        }
+    }
+
+    #[test]
+    fn parse_rejects_bad_ids() {
+        for id in ["", &"x".repeat(65), "git hub", "a/b", "é", "a;b", "a%20"] {
+            assert_eq!(parse(id), None, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn a_hint_is_unusable_for_a_step_up_or_re_auth() {
+        for (q, want) in [
+            (query(Some("gh"), None, None), Some("gh")),
+            (query(Some("gh"), Some(""), Some(false)), Some("gh")),
+            (query(Some("gh"), Some("aal2"), None), None),
+            (query(Some("gh"), None, Some(true)), None),
+            (query(Some("g h"), None, None), None),
+            (query(None, None, None), None),
+        ] {
+            assert_eq!(usable(&q), want);
+        }
+    }
+
+    #[cfg(feature = "identity-native")]
+    #[test]
+    fn the_init_url_carries_a_usable_hint() {
+        use super::with_hint;
+        let q = query(Some("gh"), None, None);
+        assert_eq!(with_hint("/i".into(), &q), "/i?idp_hint=gh");
+        assert_eq!(
+            with_hint("/i?return_to=%2F".into(), &q),
+            "/i?return_to=%2F&idp_hint=gh"
+        );
+        assert_eq!(with_hint("/i".into(), &query(None, None, None)), "/i");
+    }
+}
+
+#[cfg(all(test, feature = "identity-ory"))]
+mod handoff_tests {
+    use super::tests::query;
+    use super::{Requested, decode_cookie, init_cookie, matching_provider, render_handoff};
 
     #[test]
     fn init_cookie_carries_a_valid_hint() {
@@ -206,20 +295,6 @@ mod tests {
             true,
         );
         assert!(set.unwrap().starts_with("forseti_idp_hint=playground;"));
-    }
-
-    #[test]
-    fn parse_accepts_provider_ids() {
-        for id in ["github", "playground", "a.b_c-1", "G", &"x".repeat(64)] {
-            assert_eq!(parse(id), Some(id));
-        }
-    }
-
-    #[test]
-    fn parse_rejects_bad_ids() {
-        for id in ["", &"x".repeat(65), "git hub", "a/b", "é", "a;b", "a%20"] {
-            assert_eq!(parse(id), None, "{id:?}");
-        }
     }
 
     #[test]
@@ -305,7 +380,7 @@ mod tests {
 
     #[tokio::test]
     async fn handoff_renders_the_kratos_form() {
-        let resp = render_handoff(chrome(), &flow("aal1", false), "playground");
+        let resp = render_handoff(&chrome(), &flow("aal1", false), "playground");
         assert_eq!(
             resp.headers()[axum::http::header::CACHE_CONTROL],
             "no-store"

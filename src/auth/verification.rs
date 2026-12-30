@@ -79,6 +79,14 @@ pub(crate) async fn verification(
                     .into_response();
                 }
             }
+            let request = crate::auth::continuing_request(
+                &state,
+                query.return_to.as_deref().or(flow.return_to.as_deref()),
+            )
+            .await;
+            let chrome =
+                crate::auth::themed(&state, &headers, chrome, request.as_ref(), "/verification")
+                    .await;
             render_verification(
                 &state.cfg,
                 chrome,

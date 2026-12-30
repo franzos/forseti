@@ -193,6 +193,7 @@ admin-client-field-audience = Liste d'autorisation d'audience
 admin-client-field-audience-hint-short = Une par ligne. Un client ne peut demander que les valeurs d'audience enregistrées ici.
 admin-client-field-require-pkce = Exiger PKCE (informatif)
 admin-client-field-skip-consent = Client de confiance (ignorer l'écran de consentement)
+admin-client-field-skip-username-prompt = Ne pas demander de nom d'utilisateur aux nouveaux utilisateurs
 admin-client-field-webhook-url = URL de webhook de suppression de compte
 admin-client-action-cancel = Annuler
 

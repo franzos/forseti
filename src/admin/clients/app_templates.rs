@@ -43,6 +43,9 @@ pub(super) struct AppTemplate {
     /// Hydra-generated, so this happens via a follow-up update.
     pub(super) self_audience: bool,
     pub(super) account_deletion_url: Option<&'static str>,
+    /// Whether new users are asked for a username on the way in; off for apps that don't use
+    /// `preferred_username` or do as well without it.
+    pub(super) username_prompt: bool,
     /// Operator guidance banner on the form (PROVIDER_NAME, version notes).
     pub(super) note: Option<&'static str>,
     /// Caveat for apps that support back-channel logout but need extra setup.
@@ -105,6 +108,7 @@ impl AppTemplate {
             audience: &["stackpit-web"],
             self_audience: false,
             account_deletion_url: Some("https://YOUR_DOMAIN/web/auth/account-deletion"),
+            username_prompt: false,
             note: Some(
                 "Set web_audience = \"stackpit-web\" under [auth.oauth] in Stackpit; it must match the audience allow-list below.",
             ),
@@ -129,6 +133,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: true,
             account_deletion_url: Some("https://YOUR_DOMAIN/v1/auth/oidc/account-deletion-webhook"),
+            username_prompt: false,
             note: Some(
                 "Formshive sends audience=<client_id> on the auth request — Forseti adds this client's ID to the audience allow-list automatically on creation.",
             ),
@@ -155,6 +160,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: Some("https://YOUR_DOMAIN/auth/account-deletion"),
+            username_prompt: false,
             note: Some(
                 "SORTELLO_OIDC_SCOPES must include offline_access, otherwise Forseti issues no refresh token.",
             ),
@@ -179,6 +185,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: None,
             logout_note: None,
             post_create_note: None,
@@ -201,6 +208,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
                 "Add 'groups' to the scope if you map GitLab roles from a groups claim. It holds the team slugs of the organization selected on this form (Default unless changed), or organization-slug/team-slug with all organizations.",
             ),
@@ -227,6 +235,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
                 "Leave localpart_template out of Synapse's user_mapping_provider: Synapse then asks for the username at the first sign-in. With localpart_template: \"{{ user.preferred_username }}\", a user without a username at Forseti gets an error page instead. The back-channel URI only applies when backchannel_logout_enabled: true.",
             ),
@@ -256,6 +265,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
                 "For the user_oidc app (not oidc_login). Disable server-side encryption — it is incompatible with OIDC.",
             ),
@@ -282,6 +292,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: Some(
                 "Grafana requires an email claim. To sign users out of Forseti too, set signout_redirect_url in Grafana to the end-session endpoint from this client's page, followed by ?client_id=CLIENT_ID&post_logout_redirect_uri=https%3A%2F%2FYOUR_DOMAIN%2Flogin. With Ory Hydra, leave client_id out, add offline_access to the scope here and in Grafana, add refresh_token to the grant types and set use_refresh_token = true in Grafana; otherwise sign-out ends on an error page once Grafana's access token has expired.",
             ),
@@ -306,6 +317,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: Some(
                 "Add 'groups' to the scope for OAuth role management. The groups claim holds the team slugs of the organization selected on this form (Default unless changed), or organization-slug/team-slug with all organizations.",
             ),
@@ -332,6 +344,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: Some(
                 "Note the dot in /auth/oidc.callback. offline_access is required — Outline errors without refresh tokens.",
             ),
@@ -364,6 +377,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: Some(
                 "Three redirect URIs: web login, settings refresh, and the mobile relay. For native mobile via a custom scheme, Hydra must be configured to allow non-HTTPS redirects.",
             ),
@@ -388,6 +402,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some("The double auth/auth is intentional (Devise mount + strategy name)."),
             logout_note: None,
             post_create_note: None,
@@ -410,6 +425,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: Some(
                 "The 'groups' claim drives RBAC. It holds the team slugs of the organization selected on this form (Default unless changed), or organization-slug/team-slug with all organizations. The CLI needs a separate public client at http://localhost:8085/auth/callback.",
             ),
@@ -434,6 +450,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: Some(
                 "Configure Parseable with P_OIDC_ISSUER, P_OIDC_CLIENT_ID, P_OIDC_CLIENT_SECRET, and P_ORIGIN_URI; the redirect is <P_ORIGIN_URI>/api/v1/o/code. The 'groups' claim holds the team slugs of the organization selected on this form (Default unless changed), or organization-slug/team-slug with all organizations; create a role in Parseable with the same name for each value you want to grant.",
             ),
@@ -458,6 +475,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: Some(
                 "offline_access is needed for the Docker/Helm CLI secret to keep working past ID-token expiry. The groups claim holds the team slugs of the organization selected on this form (Default unless changed), or organization-slug/team-slug with all organizations.",
             ),
@@ -482,6 +500,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: None,
             logout_note: None,
             post_create_note: None,
@@ -504,6 +523,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: None,
             logout_note: None,
             post_create_note: None,
@@ -526,6 +546,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
                 "The redirect is Portainer's web UI base URL (no trailing slash, no callback path); it must match the Redirect URL field in Portainer's OAuth settings exactly. Portainer sends credentials in the request body (client_secret_post). 'groups' (team sync) holds the team slugs of the organization selected on this form (Default unless changed), or organization-slug/team-slug with all organizations.",
             ),
@@ -551,6 +572,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
                 "Redirect is the PVE web UI base (port 8006 by default; adjust if proxied on 443). Sources disagree on the trailing slash; if login fails with redirect_uri_mismatch, try adding one. 'groups' (permission sync) holds the team slugs of the organization selected on this form (Default unless changed), or organization-slug/team-slug with all organizations.",
             ),
@@ -576,6 +598,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
                 "Replace PROVIDER_NAME with the authentication-source name you set in Gitea (Site Admin → Authentication Sources). Set OPENID_CONNECT_SCOPES = profile email in app.ini: left empty, Gitea requests only `openid` and auto-registration never gets a username or email. The local username comes from `preferred_username`, which users set under Settings → Profile.",
             ),
@@ -600,6 +623,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
                 "Replace PROVIDER_NAME with the authentication-source name you set in Forgejo. Set OPENID_CONNECT_SCOPES = profile email in app.ini: left empty, Forgejo requests only `openid` and auto-registration never gets a username or email. The local username comes from `preferred_username`, which users set under Settings → Profile; without one Forgejo sends them to the account-linking page instead of registering them.",
             ),
@@ -624,6 +648,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: Some(
                 "Replace PROVIDER_NAME with your provider_id. The trailing slash is required.",
             ),
@@ -648,6 +673,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
                 "Replace PROVIDER_NAME with the (lowercased) provider key from auth.openid.providers in config.yml.",
             ),
@@ -672,8 +698,9 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
-                "Uses the third-party jellyfin-plugin-sso. Replace PROVIDER_NAME with the provider name set in the plugin (case-sensitive). The groups claim (for role mapping) holds the team slugs of the organization selected on this form (Default unless changed), or organization-slug/team-slug with all organizations.",
+                "Uses the third-party jellyfin-plugin-sso. Replace PROVIDER_NAME with the provider name set in the plugin (case-sensitive). The groups claim (for role mapping) holds the team slugs of the organization selected on this form (Default unless changed), or organization-slug/team-slug with all organizations. The plugin recognises users by their Forseti username, or by the subject ID without one, so a username set or changed after the first sign-in creates a second Jellyfin account.",
             ),
             logout_note: None,
             post_create_note: None,
@@ -696,6 +723,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
                 "This is the HedgeDoc 1.x path. HedgeDoc 2.x uses /api/private/auth/oidc/<name>/callback instead.",
             ),
@@ -721,6 +749,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: Some(
                 "Native SSO (free, unlike upstream Bitwarden) since v1.35.0 — set SSO_ENABLED=true. PKCE is on by default. Desktop/mobile clients also need the bitwarden://sso-callback scheme allow-listed; works cleanly only at the domain root.",
             ),
@@ -745,6 +774,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: Some(
                 "Core discourse-openid-connect plugin. Register the callback with NO trailing slash. Set the client id/secret + discovery URL in Discourse site settings.",
             ),
@@ -769,6 +799,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
                 "Replace PROVIDER_NAME with the `name` in your OAUTH_PROVIDERS entry (the path is hard-coded in Flask-AppBuilder). You usually need a custom SupersetSecurityManager oauth_user_info() to map claims and roles.",
             ),
@@ -796,8 +827,9 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
-                "OpenID Connect Generic plugin. The default callback carries a query string some IdPs reject — enable 'Alternate Redirect URI' in the plugin and use the second URL, then flush permalinks.",
+                "OpenID Connect Generic plugin. The default callback carries a query string some IdPs reject — enable 'Alternate Redirect URI' in the plugin and use the second URL, then flush permalinks. Sign-in fails for users without a Forseti username; set the plugin's Nickname Key to name to let them in.",
             ),
             logout_note: None,
             post_create_note: None,
@@ -820,6 +852,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: Some(
                 "Set enable-login-with-oidc plus PENPOT_OIDC_BASE_URI (with trailing slash) and PENPOT_PUBLIC_URI. Containerized setups may need manual endpoint overrides for internal-vs-browser hostnames.",
             ),
@@ -844,6 +877,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
                 "python-social-auth generic OIDC backend (REMOTE_AUTH_BACKEND = oidc). The trailing slash is required; the SSO button shows literally 'oidc'. Group sync needs a custom pipeline.",
             ),
@@ -869,6 +903,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
                 "oic-auth plugin. The callback path is fixed — match http/https exactly. Back-channel logout needs the separate oidc-backchannel-logout plugin (/oidc-backchannel/logout).",
             ),
@@ -893,6 +928,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
                 "Admin → Custom OAuth; replace PROVIDER_NAME with the (lowercased) unique name you give the service. Set the token + identity (userinfo) paths — an ID token alone isn't enough. Roles/groups need a claim mapping.",
             ),
@@ -917,6 +953,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: Some(
                 "Generic OAuth2 in the free CE (ENABLE_OAUTH). The trailing slash is required. Set OAUTH_ATTRIBUTE_MAP to map email or accounts get blank emails. Single global IdP.",
             ),
@@ -941,8 +978,9 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
-                "Set authMethod=openid with discovery. The ID token must be RS256. Heads-up: the first user to log in via OIDC becomes the irreversible server owner — log in as the intended owner first.",
+                "Set authMethod=openid with discovery. The ID token must be RS256. Heads-up: the first user to log in via OIDC becomes the irreversible server owner — log in as the intended owner first. Actual recognises users by their Forseti username, or by email without one, so a username set or changed after the first sign-in locks the user out or creates a second account.",
             ),
             logout_note: None,
             post_create_note: None,
@@ -968,6 +1006,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
                 "Register both the web callback and the mobile relay. The UserInfo signing algorithm must be unsigned ('none') or login fails. A groups claim for role mapping is optional.",
             ),
@@ -995,6 +1034,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
                 "The callback is /login (not a /callback route); register both /login and /login?direct=1 (logout). PKCE (S256) is required. Behind a proxy set --forwarded-allow-ips or the redirect reverts to http. This is the v2 config.",
             ),
@@ -1021,6 +1061,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: Some(
                 "LoginOIDC plugin. The callback is a query-string URL — strict setups need a web-server rewrite. provider=oidc is the default. No PKCE.",
             ),
@@ -1045,6 +1086,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: Some(
                 "Generic OIDC provider; the web origin is your base URL. For Keycloak 17+ the auto-discovered endpoints wrongly include /auth — override them. A groups + audience claim mapping drives RBAC.",
             ),
@@ -1072,6 +1114,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: Some(
                 "OIDC requires an OpenProject Enterprise license. Replace PROVIDER_NAME with your provider slug — the callback becomes e.g. /auth/oidc-keycloak/callback.",
             ),
@@ -1098,6 +1141,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: Some(
                 "OIDC requires a paid Plane tier (Pro/Business), configured via the God-Mode admin UI. The trailing slash on the callback is exact. Logout goes through the IdP end-session endpoint.",
             ),
@@ -1122,6 +1166,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
                 "Generic OIDC requires a paid Mattermost tier (Entry/Professional/Enterprise). The free GitLab connector won't work against Forseti — it expects GitLab's API shape, not OIDC. OIDC and LDAP are mutually exclusive in Mattermost.",
             ),
@@ -1146,6 +1191,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: true,
             note: Some(
                 "Proprietary, paid Data Center tier only. The native 'SSO for Atlassian Data Center' app uses the SAME callback for Jira, Confluence, Bitbucket and Bamboo. Reverse-proxy proxyName/proxyPort must match the base URL. Do NOT use the miniOrange /plugins/servlet/oauth/callback path.",
             ),
@@ -1171,6 +1217,7 @@ impl AppTemplate {
             audience: &[],
             self_audience: false,
             account_deletion_url: None,
+            username_prompt: false,
             note: Some(
                 "The callback is Tailscale's own and needs no editing. Forseti must be reachable from the public internet, and you must serve a WebFinger document on your email domain pointing at the issuer — see the operator guide. Free for up to three users; beyond that Tailscale gates custom OIDC behind a paid plan.",
             ),

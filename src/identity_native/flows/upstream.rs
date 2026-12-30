@@ -576,6 +576,26 @@ pub(in crate::identity_native) fn clear_state_cookie(secure: bool) -> String {
 }
 
 impl NativeBackend {
+    /// Send the flow `id`, which this request created, on to the provider its `idp_hint` names. A
+    /// provider that isn't configured leaves the browser on the flow's page.
+    pub(in crate::identity_native) async fn hinted_hop(
+        &self,
+        id: &str,
+        provider: &str,
+    ) -> Result<SubmitOutcome> {
+        if self.upstream.kind(provider).is_none() {
+            tracing::warn!(
+                hint = provider,
+                "idp_hint not offered by this flow; showing sign-in"
+            );
+            return Ok(SubmitOutcome::Page);
+        }
+        let Some(flow) = self.load_flow(id).await? else {
+            return Ok(SubmitOutcome::Page);
+        };
+        Ok(hop(self, flow, provider, false).await?.outcome)
+    }
+
     /// Whether `email` is on `[admin].allowed_emails`, as the admin gate or the store would
     /// match it.
     fn on_admin_allowlist(&self, email: &str) -> bool {

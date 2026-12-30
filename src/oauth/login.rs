@@ -219,7 +219,6 @@ pub(crate) async fn oauth_login(
                 "/login",
                 &self_login_url,
                 login_locale.language.as_str(),
-                req.request_url.as_str(),
                 login_hint(&req),
                 idp_hint.as_deref(),
             );
@@ -412,6 +411,7 @@ pub(crate) async fn oauth_login(
     // for one themselves. A skip is remembered for the account on this
     // browser, so the next app doesn't ask again.
     let skip_username = skipped_username_now
+        || req.client.skips_username_prompt()
         || crate::cookies::read_cookie(&headers_for_reauth, USERNAME_SKIPPED_COOKIE).as_deref()
             == Some(subject.as_str());
     if !skip_username
@@ -576,21 +576,14 @@ async fn idp_hint(state: &AppState, req: &LoginRequest) -> Option<String> {
 }
 
 /// Build the `/login` (or `/registration`) redirect for an anonymous visitor,
-/// forwarding `organization_id` (if present on the original `/oauth2/auth`
-/// request) so the page can theme itself from the org's public branding, an
-/// email `login_hint` to prefill, and the `idp_hint` to hand off to.
+/// forwarding an email `login_hint` to prefill and the `idp_hint` to hand off to.
 fn anonymous_login_redirect_url(
     page: &str,
     self_login_url: &str,
     lang: &str,
-    request_url: &str,
     login_hint: Option<&str>,
     idp_hint: Option<&str>,
 ) -> String {
-    let org_q = parse_organization_id_param(request_url)
-        .filter(|id: &String| !id.is_empty())
-        .map(|id| format!("&organization_id={}", crate::web::urlencode(&id)))
-        .unwrap_or_default();
     let hint_q = login_hint
         .map(|h| format!("&login_hint={}", crate::web::urlencode(h)))
         .unwrap_or_default();
@@ -598,10 +591,9 @@ fn anonymous_login_redirect_url(
         .map(|h| format!("&idp_hint={}", crate::web::urlencode(h)))
         .unwrap_or_default();
     format!(
-        "{page}?return_to={}&lang={}{}{}{}",
+        "{page}?return_to={}&lang={}{}{}",
         crate::web::urlencode(self_login_url),
         lang,
-        org_q,
         hint_q,
         idp_q,
     )
@@ -654,7 +646,6 @@ pub(crate) async fn oauth_register(
         "/registration",
         &self_login_url,
         locale.language.as_str(),
-        req.request_url.as_str(),
         login_hint(&req),
         idp_hint.as_deref(),
     ))
@@ -1053,29 +1044,11 @@ mod tests {
     }
 
     #[test]
-    fn anonymous_redirect_forwards_organization_id() {
-        let request_url =
-            "https://hydra.example.com/oauth2/auth?client_id=x&organization_id=acme-id";
-        let url = anonymous_login_redirect_url(
-            "/login",
-            "https://self/oauth/login",
-            "en",
-            request_url,
-            None,
-            None,
-        );
-        assert!(url.starts_with("/login?return_to="));
-        assert!(url.contains("organization_id=acme-id"));
-    }
-
-    #[test]
     fn anonymous_redirect_forwards_the_login_hint_to_either_page() {
-        let request_url = "https://hydra.example.com/oauth2/auth?client_id=x";
         let url = anonymous_login_redirect_url(
             "/registration",
             "https://self/oauth/login",
             "en",
-            request_url,
             Some("a+b@example.com"),
             None,
         );
@@ -1097,39 +1070,17 @@ mod tests {
 
     #[test]
     fn anonymous_redirect_forwards_the_idp_hint_only_when_given() {
-        let request_url = "https://hydra.example.com/oauth2/auth?client_id=x";
         let url = anonymous_login_redirect_url(
             "/login",
             "https://self/oauth/login",
             "en",
-            request_url,
             None,
             Some("playground"),
         );
         assert!(url.ends_with("&idp_hint=playground"));
-        let url = anonymous_login_redirect_url(
-            "/login",
-            "https://self/oauth/login",
-            "en",
-            request_url,
-            None,
-            None,
-        );
+        let url =
+            anonymous_login_redirect_url("/login", "https://self/oauth/login", "en", None, None);
         assert!(!url.contains("idp_hint"));
-    }
-
-    #[test]
-    fn anonymous_redirect_omits_organization_id_when_absent() {
-        let request_url = "https://hydra.example.com/oauth2/auth?client_id=x";
-        let url = anonymous_login_redirect_url(
-            "/login",
-            "https://self/oauth/login",
-            "en",
-            request_url,
-            None,
-            None,
-        );
-        assert!(!url.contains("organization_id"));
     }
 }
 

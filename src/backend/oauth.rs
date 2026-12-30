@@ -73,6 +73,19 @@ pub struct OAuthClient {
     pub extra: Map<String, Value>,
 }
 
+/// The `metadata.forseti` key of [`OAuthClient::skips_username_prompt`].
+pub(crate) const SKIP_USERNAME_PROMPT: &str = "skip_username_prompt";
+
+impl OAuthClient {
+    /// Whether new accounts go on to this client without being asked for a username.
+    pub(crate) fn skips_username_prompt(&self) -> bool {
+        self.metadata
+            .as_ref()
+            .and_then(|m| m.get("forseti")?.get(SKIP_USERNAME_PROMPT)?.as_bool())
+            .unwrap_or(false)
+    }
+}
+
 /// The OIDC parameters of an authorization request.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct OidcContext {

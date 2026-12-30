@@ -178,6 +178,7 @@ impl Flow {
 
     /// Upstream provider ids the flow offers: the `oidc` group's `provider`
     /// submit nodes, deduped in order.
+    #[cfg(any(feature = "identity-ory", test))]
     pub(crate) fn oidc_provider_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = Vec::new();
         for node in self.inputs("oidc") {

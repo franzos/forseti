@@ -193,6 +193,7 @@ admin-client-field-audience = รายการอนุญาต audience
 admin-client-field-audience-hint-short = หนึ่งรายการต่อบรรทัด ไคลเอนต์ขอได้เฉพาะค่า audience ที่ลงทะเบียนไว้ที่นี่
 admin-client-field-require-pkce = กำหนดให้ต้องใช้ PKCE (เพื่อเป็นข้อมูล)
 admin-client-field-skip-consent = ไคลเอนต์ที่เชื่อถือได้ (ข้ามหน้าจอให้ความยินยอม)
+admin-client-field-skip-username-prompt = ไม่ต้องขอชื่อผู้ใช้จากผู้ใช้ใหม่
 admin-client-field-webhook-url = URL webhook การลบบัญชี
 admin-client-action-cancel = ยกเลิก
 

@@ -289,6 +289,12 @@
              {% if skip_consent %}checked{% endif %}>
       <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-skip-consent") }}</span>
     </label>
+    <label class="flex items-center gap-2">
+      <input type="checkbox"
+             name="skip_username_prompt"
+             {% if skip_username_prompt %}checked{% endif %}>
+      <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-skip-username-prompt") }}</span>
+    </label>
 
     <label class="flex flex-col gap-1">
       <span class="font-label-md text-label-md text-on-surface">{{ chrome.t("admin-client-field-webhook-url") }}</span>

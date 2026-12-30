@@ -193,6 +193,7 @@ admin-client-field-audience = Audience 允许列表
 admin-client-field-audience-hint-short = 每行一条。客户端只能请求在此处注册的 audience 值。
 admin-client-field-require-pkce = 要求 PKCE（仅作说明）
 admin-client-field-skip-consent = 受信任客户端（跳过授权页面）
+admin-client-field-skip-username-prompt = 不要求新用户设置用户名
 admin-client-field-webhook-url = 账号删除 Webhook URL
 admin-client-action-cancel = 取消
 

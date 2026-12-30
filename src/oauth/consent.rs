@@ -409,13 +409,13 @@ pub(crate) async fn oauth_consent(
 
     // Theme from the active-org cookie, same source `finalize_consent` reads
     // for the `org` claim; falls back to the global theme when absent or the
-    // org hasn't opted in (enabled), gated by `public_branding_by_id`.
+    // org hasn't opted in (enabled), gated by `public_branding_by_ref`.
     let active_org_id = crate::orgs::cookie::read_active_org_cookie(
         &headers,
         &state.cookie_secret,
         state.cfg.orgs.active_org_cookie_ttl_seconds,
     );
-    let chrome = crate::theming::theme_chrome_for_org_id(
+    let chrome = crate::theming::theme_chrome_for_org_ref(
         &state.db,
         &state.cfg.brand,
         PageChrome::from_parts(
@@ -1042,7 +1042,7 @@ async fn switch_account(
     }
     let _ = audit::log(&state.db, ev).await;
 
-    match with_prompt_login(&request_url, login_hint) {
+    match with_prompt_login(&request_url, login_hint).and_then(|u| without_idp_hint(&u)) {
         Some(target) => Redirect::to(&target).into_response(),
         None => Redirect::to("/login").into_response(),
     }
@@ -1359,6 +1359,19 @@ pub(super) fn with_prompt_login(request_url: &str, login_hint: Option<&str>) -> 
             qp.append_pair("login_hint", hint);
         }
     }
+    Some(url.into())
+}
+
+/// `request_url` without `idp_hint`: the provider would sign the same account in again, and on the
+/// native build its origin would end a form submission `form-action` doesn't allow.
+fn without_idp_hint(request_url: &str) -> Option<String> {
+    let mut url = url::Url::parse(request_url).ok()?;
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| k != "idp_hint")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    url.query_pairs_mut().clear().extend_pairs(kept);
     Some(url.into())
 }
 
@@ -2983,6 +2996,15 @@ mod tests {
             let r = consent_policy(b(0), b(1), b(2), b(3), b(4), b(5));
             assert!(r.can_remember || !r.auto_grant, "{bits:06b}");
         }
+    }
+
+    #[test]
+    fn an_account_switch_drops_the_idp_hint_only() {
+        let out = super::without_idp_hint(
+            "https://h/oauth2/auth?client_id=x&idp_hint=google&state=a%26b",
+        )
+        .unwrap();
+        assert_eq!(out, "https://h/oauth2/auth?client_id=x&state=a%26b");
     }
 
     #[test]

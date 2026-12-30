@@ -58,7 +58,16 @@ pub(crate) async fn recovery(
             );
             Redirect::to(&init_url(return_to)).into_response()
         }
-        FlowOutcome::Ready(flow) => render_recovery(chrome, &flow, query.return_to.as_deref()),
+        FlowOutcome::Ready(flow) => {
+            let request = crate::auth::continuing_request(
+                &state,
+                query.return_to.as_deref().or(flow.return_to.as_deref()),
+            )
+            .await;
+            let chrome =
+                crate::auth::themed(&state, &headers, chrome, request.as_ref(), "/recovery").await;
+            render_recovery(chrome, &flow, query.return_to.as_deref())
+        }
         FlowOutcome::Error(e) => {
             tracing::error!(error = ?e, ?flow_id, "failed to fetch Kratos recovery flow");
             render_error_boundary(

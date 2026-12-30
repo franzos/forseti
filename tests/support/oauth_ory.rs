@@ -289,6 +289,26 @@ pub async fn oauth_set_client_skip_consent(client_id: &str, skip: bool) {
     );
 }
 
+/// Set a client's `metadata.forseti.skip_username_prompt`.
+pub async fn oauth_set_client_skip_username_prompt(client_id: &str, skip: bool) {
+    let patch = serde_json::json!([
+        { "op": "add", "path": "/metadata",
+          "value": { "forseti": { "skip_username_prompt": skip } } }
+    ]);
+    let res = browser_client()
+        .patch(format!("{HYDRA_ADMIN}/admin/clients/{client_id}"))
+        .json(&patch)
+        .send()
+        .await
+        .expect("patch hydra client metadata");
+    assert!(
+        res.status().is_success(),
+        "patch metadata: {} {}",
+        res.status(),
+        res.text().await.unwrap_or_default()
+    );
+}
+
 /// Create a public (`token_endpoint_auth_method: none`) client straight via
 /// Hydra's admin API, with a self-declared `audience` on the record and no
 /// Forseti involvement. Returns the Hydra-minted client_id.

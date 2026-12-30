@@ -609,6 +609,75 @@ async fn prompt_none_with_username_step_returns_interaction_required() {
 }
 
 #[tokio::test]
+async fn a_client_can_skip_the_username_step() {
+    assert!(portal_reachable().await);
+    let user = register_test_user_with_username_step("skip-username").await;
+    let (id, _secret, redirect) = oauth_create_test_client(&["openid", "profile"]).await;
+    let url = oauth_auth_url(&id, &redirect, "openid profile", "");
+
+    let (visited, _) = chase_all(&user.manual_client, &url).await;
+    assert_eq!(
+        visited.last().unwrap().path(),
+        "/onboarding/username",
+        "{visited:?}"
+    );
+
+    oauth_set_client_skip_username_prompt(&id, true).await;
+    let (visited, _) = chase_all(&user.manual_client, &url).await;
+    assert_eq!(
+        visited.last().unwrap().path(),
+        "/oauth/consent",
+        "{visited:?}"
+    );
+
+    oauth_delete_client(&id).await;
+    user.cleanup().await;
+}
+
+/// `organization_id`, an id or a slug, dresses the sign-in pages in the org's branding, but only
+/// for an org that opted in.
+#[tokio::test]
+async fn sign_in_pages_wear_the_requested_orgs_branding() {
+    assert!(portal_reachable().await);
+    const COLOUR: &str = "#c2185b";
+    let (id, _secret, redirect) = oauth_create_test_client(&["openid"]).await;
+    let org_id = uuid::Uuid::new_v4().to_string();
+    let slug = format!("brand-{}", &org_id[..8]);
+    seed_organization(&org_id, &slug, "Brand Org", "all");
+    let branded = async |extra: &str, path: &str| {
+        let (visited, body) =
+            chase_all(&manual_redirect_client(), &shim_url(&id, &redirect, extra)).await;
+        assert_eq!(visited.last().unwrap().path(), path, "{visited:?}");
+        body.contains(COLOUR)
+    };
+
+    set_org_public_branding(&org_id, COLOUR, false);
+    assert!(!branded(&format!("&organization_id={slug}"), "/login").await);
+
+    set_org_public_branding(&org_id, COLOUR, true);
+    for org in [&org_id, &slug] {
+        let q = format!("&organization_id={org}");
+        assert!(branded(&q, "/login").await, "{org}");
+        assert!(
+            branded(&format!("&prompt=create{q}"), "/registration").await,
+            "{org}"
+        );
+    }
+    assert!(!branded("", "/login").await);
+
+    // The sign-in link of the org's landing page has no authorization request.
+    let (_, landed) = chase_all(
+        &manual_redirect_client(),
+        &format!("{PORTAL}/login?organization_id={slug}"),
+    )
+    .await;
+    assert!(landed.contains(COLOUR));
+
+    delete_organization(&org_id);
+    oauth_delete_client(&id).await;
+}
+
+#[tokio::test]
 async fn prompt_none_unvouched_client_returns_consent_required() {
     assert!(portal_reachable().await);
     let user = register_test_user("prompt-none-consent").await;
@@ -1771,45 +1840,60 @@ async fn discovery_lists_idp_hints_supported() {
     );
 }
 
-#[tokio::test]
-async fn idp_hint_full_round_trip() {
-    assert!(portal_reachable().await);
-    let (id, secret, redirect) = oauth_create_test_client(&["openid"]).await;
-    let manual = manual_redirect_client();
-
-    let (visited, body) =
-        chase_all(&manual, &shim_url(&id, &redirect, "&idp_hint=playground")).await;
+/// Follow an `idp_hint` request to the upstream's sign-in: native redirects there, the Ory build
+/// goes through the hand-off page at `page`.
+async fn reach_upstream(manual: &reqwest::Client, url: &str, page: &str) -> reqwest::Url {
+    let (visited, body) = chase_all(manual, url).await;
     let last = visited.last().unwrap();
-    assert_eq!(last.path(), "/login", "{visited:?}");
-    assert!(
-        body.contains("id=\"idp-handoff\""),
-        "no hand-off page:\n{body}"
-    );
-
-    // The form-action allowlist must admit the upstream, or the browser drops the hop.
-    let csp = manual
-        .get(last.clone())
-        .send()
-        .await
-        .expect("re-render")
-        .headers()
-        .get("content-security-policy")
-        .and_then(|h| h.to_str().ok())
-        .map(str::to_string)
-        .expect("CSP");
-    let form_action = csp
-        .split(';')
-        .find(|d| d.trim_start().starts_with("form-action"))
-        .expect("form-action directive");
-    assert!(form_action.contains(MOCK_IDP_ORIGIN), "{form_action}");
-
-    let upstream = submit_handoff(&manual, last, &body).await;
+    let upstream = if is_native() {
+        assert!(
+            !visited
+                .iter()
+                .any(|u| u.query_pairs().any(|(k, _)| k == "flow")),
+            "no Forseti page in between: {visited:?}"
+        );
+        last.clone()
+    } else {
+        assert_eq!(last.path(), page, "{visited:?}");
+        // The form-action allowlist must admit the upstream, or the browser drops the hop.
+        let csp = manual
+            .get(last.clone())
+            .send()
+            .await
+            .expect("re-render")
+            .headers()
+            .get("content-security-policy")
+            .and_then(|h| h.to_str().ok())
+            .map(str::to_string)
+            .expect("CSP");
+        let form_action = csp
+            .split(';')
+            .find(|d| d.trim_start().starts_with("form-action"))
+            .expect("form-action directive");
+        assert!(form_action.contains(MOCK_IDP_ORIGIN), "{form_action}");
+        submit_handoff(manual, last, &body).await
+    };
     assert!(
         upstream
             .as_str()
             .starts_with(&format!("{MOCK_IDP_ORIGIN}/default/authorize")),
         "{upstream}"
     );
+    upstream
+}
+
+#[tokio::test]
+async fn idp_hint_full_round_trip() {
+    assert!(portal_reachable().await);
+    let (id, secret, redirect) = oauth_create_test_client(&["openid"]).await;
+    let manual = manual_redirect_client();
+
+    let upstream = reach_upstream(
+        &manual,
+        &shim_url(&id, &redirect, "&idp_hint=playground"),
+        "/login",
+    )
+    .await;
 
     // Sign in at the mock as a fresh subject; the identity is registered on the way back.
     let email = unique_email("idp-hint");
@@ -1870,27 +1954,12 @@ async fn idp_hint_with_prompt_create_hands_off_from_registration() {
     let (id, _secret, redirect) = oauth_create_test_client(&["openid"]).await;
     let manual = manual_redirect_client();
 
-    let (visited, body) = chase_all(
+    reach_upstream(
         &manual,
         &shim_url(&id, &redirect, "&prompt=create&idp_hint=playground"),
+        "/registration",
     )
     .await;
-    assert_eq!(
-        visited.last().unwrap().path(),
-        "/registration",
-        "{visited:?}"
-    );
-    assert!(
-        body.contains("id=\"idp-handoff\""),
-        "no hand-off page:\n{body}"
-    );
-    let upstream = submit_handoff(&manual, visited.last().unwrap(), &body).await;
-    assert!(
-        upstream
-            .as_str()
-            .starts_with(&format!("{MOCK_IDP_ORIGIN}/default/authorize")),
-        "{upstream}"
-    );
 
     oauth_delete_client(&id).await;
 }
@@ -1900,15 +1969,13 @@ async fn unknown_idp_hint_shows_normal_login() {
     assert!(portal_reachable().await);
     let (id, _secret, redirect) = oauth_create_test_client(&["openid"]).await;
 
-    let (_, known) = chase_all(
+    // Positive control: a known hint goes to the provider.
+    reach_upstream(
         &manual_redirect_client(),
         &shim_url(&id, &redirect, "&idp_hint=playground"),
+        "/login",
     )
     .await;
-    assert!(
-        known.contains("id=\"idp-handoff\""),
-        "positive control: a known hint hands off"
-    );
 
     let (visited, unknown) = chase_all(
         &manual_redirect_client(),

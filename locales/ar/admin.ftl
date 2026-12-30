@@ -193,6 +193,7 @@ admin-client-field-audience = قائمة السماح للجمهور
 admin-client-field-audience-hint-short = واحد في كل سطر. لا يستطيع العميل أن يطلب إلا قيم الجمهور المسجَّلة هنا.
 admin-client-field-require-pkce = يتطلب PKCE (للعلم)
 admin-client-field-skip-consent = عميل موثوق (تخطّي شاشة الموافقة)
+admin-client-field-skip-username-prompt = عدم طلب اسم مستخدم من المستخدمين الجدد
 admin-client-field-webhook-url = رابط خطاف حذف الحساب
 admin-client-action-cancel = إلغاء
 

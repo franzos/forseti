@@ -1460,7 +1460,9 @@ Behaviour:
    handler ever accepts the login, even when the RP didn't request `aal2`.
 6. Username step: when the RP asked for `profile`, the identity is new
    (created within the hour, `Session::is_new_account`) and has no handle,
-   302 to `/onboarding/username?return_to=<this login>` (`src/profiles/onboarding.rs`).
+   302 to `/onboarding/username?return_to=<this login>` (`src/profiles/onboarding.rs`),
+   unless the client has `metadata.forseti.skip_username_prompt`
+   (`OAuthClient::skips_username_prompt`).
    The page saves through the same `settings::profile::save_username` the
    profile page uses (validation, uniqueness, `profile.username_changed`
    audit); "Skip for now" returns with `skip_username=1`, which this handler
@@ -1508,8 +1510,23 @@ challenge that reaches it goes to `/registration` as above and ends on
 
 #### Upstream provider hand-off (`idp_hint`)
 
-`src/auth/idp_hint.rs`. A relying party names a Kratos OIDC provider id on
-the authorization request and an anonymous user goes straight to it.
+`src/auth/idp_hint.rs`. A relying party names an upstream provider id on
+the authorization request and an anonymous user goes straight to it. An account
+switch on the consent screen drops the hint (`without_idp_hint`,
+`src/oauth/consent.rs`), so the user gets the normal sign-in page.
+
+On the native build the `Init` arm of `/login` and `/registration` passes the
+hint on to `/self-service/{login,registration}/browser` (`idp_hint::with_hint`),
+and that route creates the flow and 303s to the provider
+(`NativeBackend::hinted_hop`, `src/identity_native/flows/upstream.rs`), so no
+Forseti page renders. A provider that isn't configured, `aal=aal2` or `refresh`
+leaves the browser on the flow's page, and so does a provider that can't be
+reached, with message `9000002`. The browser reaches the provider without a
+document in between, so no form of Forseti's may lead here while its submission
+is still being redirected.
+
+On the Ory build Kratos takes the provider choice only as a form POST from the
+browser, so a page hands off:
 
 1. `/oauth/login` (no session, after the `prompt=none` rejection) and
    `/oauth/register` forward `&idp_hint=` to `/login` or `/registration`.
@@ -1569,9 +1586,9 @@ and an empty one (retried after 30s) on a cold failure.
 `idp_hints_supported: [{id, name}]`, names from `oidc_providers::display_name`
 (a custom id gets its first letter capitalised), and leaves the key out when
 the list is empty. On the native build `probe_oidc_provider_ids` returns the
-`[[identity.oidc_providers]]` ids without a network call, and the hand-off
-page posts to Forseti's own flow, which hops to the provider (see
-[Upstream sign-in (native build)](#upstream-sign-in-native-build)).
+`[[identity.oidc_providers]]` ids without a network call; see
+[Upstream sign-in (native build)](#upstream-sign-in-native-build) for the
+provider round trip.
 
 ### Consent
 
@@ -2553,7 +2570,9 @@ Edit semantics: on update, an empty form field means "leave alone"
 (`parse_list` / `parse_string` in `ClientForm::to_oauth2_client`,
 `src/admin/clients/form.rs:231`). Without this, saving the show page after
 editing only the name would wipe `grant_types`, `scope`, etc.
-`skip_consent` is a checkbox — absence always means "off".
+`skip_consent` and `skip_username_prompt` are checkboxes — absence always means "off".
+The app templates (`AppTemplate::username_prompt`, `src/admin/clients/app_templates.rs`)
+tick the second for apps that don't use `preferred_username` or do as well without it.
 
 **Claim org** (`claim_org` on the form, `src/admin/clients/scope.rs`). The select (`claim_org_options`, `:193`) lists every org, Default first, plus "All organizations", and only for an operator on a `source = 'admin'` client (`may_set_claim_org`, `:181`). A new client starts with Default selected; an unconfirmed one gets an extra empty option, so an unrelated save keeps it unconfirmed. `claim_org_change` (`:235`) refuses a value posted by anyone else and an unknown org, and returns nothing for an unchanged value. On `update` the client is saved first, then `save_claim_org` (`:275`) stores and audits the value and `end_outdated_grants` (`:300`) ends the grants: by client on the built-in server, and on Hydra, which has no revoke by client, per subject for every identity plus the subjects in `app_authorizations` and `hydra_consent_grants`, 16 at a time, with one retry per failed subject. A failure renders "Client partly saved" and leaves `grants_outdated` set, which shows the warning on the client's page until another save ends all grants. No back-channel logout is sent. The list marks an unconfirmed client with `groups` or `org` in its scope (`claim_org_unconfirmed`, `src/admin/clients/projection.rs`).
 
@@ -3319,6 +3338,8 @@ flowchart TD
 ```
 
 ### `organization_id=<id>` auth-request parameter
+
+It also picks the branding of the sign-in, sign-up, recovery and verification pages: each resolves the login challenge in its flow's `return_to` (`auth::continuing_request`) and `auth::themed` applies the public branding of the org the request names, by id or slug. Without an authorization request `themed` uses the `forseti_brand_hint` cookie, which `/o/<slug>` sets for `/registration` and `/login?organization_id=` for `/login`.
 
 Downstream apps that want to pin a specific org on a re-authentication include `organization_id=<id>` on `/oauth2/auth`. Hydra surfaces the full original URL verbatim on `oauth2_login_request.request_url`; `crate::oauth::login::parse_organization_id_param` (`src/oauth/login.rs`) extracts it.
 

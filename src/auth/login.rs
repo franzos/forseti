@@ -17,6 +17,7 @@ use crate::flow_view::*;
 use crate::page_chrome::{Chrome, PageChrome};
 use crate::render::render;
 use crate::state::AppState;
+use crate::theming::brand_hint::set_brand_hint;
 use crate::{FlowQuery, render_error_boundary, safe_return_to};
 
 #[derive(Template)]
@@ -49,13 +50,6 @@ pub(crate) async fn login(
     session: OptionalSession,
     Chrome(chrome): Chrome,
 ) -> Response {
-    let chrome = crate::theming::theme_chrome_for_org_id(
-        &state.db,
-        &state.cfg.brand,
-        chrome,
-        query.organization_id.as_deref(),
-    )
-    .await;
     let cookie = cookies::cookie_header(&headers);
     let requested_aal = query.aal.as_deref().filter(|s| !s.is_empty());
     let refresh = matches!(query.refresh, Some(true));
@@ -113,7 +107,17 @@ pub(crate) async fn login(
             );
             // Native flows are bound to this browser's CSRF token; a new one would orphan them.
             #[cfg(feature = "identity-native")]
-            let mut resp = Redirect::to(&init_url(safe_return)).into_response();
+            let mut resp = Redirect::to(&crate::auth::idp_hint::with_hint(
+                init_url(safe_return),
+                &query,
+            ))
+            .into_response();
+            if let Some(org) = query.organization_id.as_deref().filter(|o| !o.is_empty()) {
+                crate::web::append_set_cookie(
+                    &mut resp,
+                    Some(set_brand_hint(&state.cookie_secret, org, "/login", secure)),
+                );
+            }
             // Kratos's init hop drops our query; the hint rides a cookie.
             if let Some(hint) = query_hint {
                 crate::web::append_set_cookie(
@@ -126,6 +130,7 @@ pub(crate) async fn login(
                     )),
                 );
             }
+            #[cfg(feature = "identity-ory")]
             crate::web::append_set_cookie(
                 &mut resp,
                 crate::auth::idp_hint::init_cookie(&query, &headers, "/login", secure),
@@ -133,27 +138,33 @@ pub(crate) async fn login(
             resp
         }
         FlowOutcome::Ready(flow) => {
-            let app = crate::auth::continuing_app_name(
+            let request = crate::auth::continuing_request(
                 &state,
                 query.return_to.as_deref().or(flow.return_to.as_deref()),
             )
             .await;
+            let app = crate::auth::continuing_app_name(&state, request.as_ref()).await;
+            let chrome =
+                crate::auth::themed(&state, &headers, chrome, request.as_ref(), "/login").await;
             let cookie_hint = cookies::read_cookie(&headers, LOGIN_HINT_COOKIE);
             let hint = query_hint.map(str::to_string).or_else(|| {
                 cookie_hint
                     .as_deref()
                     .and_then(crate::auth::decode_hint_cookie)
             });
+            #[cfg(feature = "identity-ory")]
             let idp =
                 crate::auth::idp_hint::Requested::from_request(&headers, query.idp_hint.as_deref());
             // A signed-in user is never sent upstream, whatever flow they hold.
-            let handoff = session
-                .ok()
-                .is_none()
-                .then(|| crate::auth::idp_hint::matching_provider(&flow, idp.hint.as_deref()))
-                .flatten();
+            #[cfg(feature = "identity-ory")]
+            let handoff = match session.ok() {
+                Some(_) => None,
+                None => idp.handoff(&chrome, &flow),
+            };
+            #[cfg(feature = "identity-native")]
+            let handoff: Option<Response> = None;
             let mut resp = match handoff {
-                Some(provider) => crate::auth::idp_hint::render_handoff(chrome, &flow, &provider),
+                Some(page) => page,
                 None => render_login(
                     chrome,
                     &flow,
@@ -163,6 +174,7 @@ pub(crate) async fn login(
                     state.identity.registration_enabled(),
                 ),
             };
+            #[cfg(feature = "identity-ory")]
             idp.clear_cookie(&mut resp, "/login", secure);
             if cookie_hint.is_some() {
                 crate::web::append_set_cookie(
@@ -263,7 +275,7 @@ mod tests {
     use crate::config::BrandConfig;
     use crate::db::DbPool;
     use crate::page_chrome::PageChrome;
-    use crate::theming::theme_chrome_for_org_id;
+    use crate::theming::theme_chrome_for_org_ref;
     use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 
     const TEST_MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations/sqlite");
@@ -314,7 +326,7 @@ mod tests {
     async fn absent_org_id_leaves_global_theme() {
         let db = test_pool().await;
         let default_css = chrome().theme_css_root;
-        let themed = theme_chrome_for_org_id(&db, &brand(), chrome(), None).await;
+        let themed = theme_chrome_for_org_ref(&db, &brand(), chrome(), None).await;
         assert_eq!(themed.theme_css_root, default_css);
     }
 
@@ -322,7 +334,7 @@ mod tests {
     async fn unknown_org_id_leaves_global_theme() {
         let db = test_pool().await;
         let default_css = chrome().theme_css_root;
-        let themed = theme_chrome_for_org_id(&db, &brand(), chrome(), Some("nope")).await;
+        let themed = theme_chrome_for_org_ref(&db, &brand(), chrome(), Some("nope")).await;
         assert_eq!(themed.theme_css_root, default_css);
     }
 
@@ -336,7 +348,7 @@ mod tests {
             .await
             .expect("update_theme");
         let default_css = chrome().theme_css_root;
-        let themed = theme_chrome_for_org_id(&db, &brand(), chrome(), Some("o1")).await;
+        let themed = theme_chrome_for_org_ref(&db, &brand(), chrome(), Some("o1")).await;
         assert_eq!(themed.theme_css_root, default_css);
     }
 
@@ -350,8 +362,10 @@ mod tests {
             .await
             .expect("update_theme");
 
-        let themed = theme_chrome_for_org_id(&db, &brand(), chrome(), Some("o1")).await;
-        assert!(themed.theme_css_root.contains("#123456"));
+        for org in ["o1", "acme"] {
+            let themed = theme_chrome_for_org_ref(&db, &brand(), chrome(), Some(org)).await;
+            assert!(themed.theme_css_root.contains("#123456"), "{org}");
+        }
     }
 
     fn render_with_message(id: u64) -> String {

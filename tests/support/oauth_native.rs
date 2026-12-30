@@ -274,6 +274,18 @@ pub async fn oauth_set_client_skip_consent(client_id: &str, skip: bool) {
     assert_eq!(changed, 1, "set skip_consent: no client {client_id}");
 }
 
+/// Set a client's `metadata.forseti.skip_username_prompt`.
+pub async fn oauth_set_client_skip_username_prompt(client_id: &str, skip: bool) {
+    let metadata = json!({ "forseti": { "skip_username_prompt": skip } }).to_string();
+    let changed = conn()
+        .execute(
+            "UPDATE oauth_clients SET metadata = ?2, updated_at = ?3 WHERE client_id = ?1",
+            params![client_id, metadata, now()],
+        )
+        .expect("set the client metadata");
+    assert_eq!(changed, 1, "set the client metadata: no client {client_id}");
+}
+
 /// Set a client's `frontchannel_logout_uri` and `frontchannel_logout_session_required`.
 pub async fn oauth_set_client_frontchannel(client_id: &str, uri: &str, session_required: bool) {
     let changed = conn()

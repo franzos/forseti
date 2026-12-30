@@ -81,6 +81,7 @@ struct ClientFormTemplate {
     /// Native OAuth only: one `request_uri` per line, as posted.
     request_uris: String,
     skip_consent: bool,
+    skip_username_prompt: bool,
     /// Whether the audience textarea is rendered. Set per preset; always
     /// shown on edit via the show page.
     audience_visible: bool,
@@ -174,6 +175,7 @@ impl ClientFormTemplate {
             jwks_uri: form.jwks_uri.clone(),
             request_uris: form.request_uris.clone(),
             skip_consent: form.skip_consent_flag(),
+            skip_username_prompt: form.skip_username_prompt_flag(),
             // Template flag is authoritative when a template is present;
             // otherwise a known preset honours its visibility default and an
             // unknown preset (legacy edit) renders the textarea.
@@ -236,6 +238,7 @@ fn seed_form_from_preset(preset: Preset) -> ClientForm {
         token_lifespans: String::new(),
         require_pkce: defaults.require_pkce.then(|| "on".to_string()),
         skip_consent: None,
+        skip_username_prompt: None,
         account_deletion_url: String::new(),
         claim_org: crate::orgs::DEFAULT_ORG_ID.to_string(),
         client_type: preset.slug().to_string(),
@@ -259,6 +262,7 @@ fn seed_form_from_template(t: &AppTemplate) -> ClientForm {
     form.backchannel_logout_uri = t.backchannel_logout_uri.unwrap_or_default().to_string();
     form.account_deletion_url = t.account_deletion_url.unwrap_or_default().to_string();
     form.audience = t.audience.join("\n");
+    form.skip_username_prompt = (!t.username_prompt).then(|| "on".to_string());
     form.template = t.slug.to_string();
     form
 }
@@ -629,6 +633,20 @@ mod template_seed_tests {
         assert!(form.grant_types.contains(&"authorization_code".to_string()));
         assert!(form.require_pkce.is_none());
         assert!(!form.grant_types.contains(&"refresh_token".to_string()));
+    }
+
+    #[test]
+    fn apps_that_need_a_username_keep_its_prompt() {
+        for t in AppTemplate::ALL {
+            let skips = seed_form_from_template(t).skip_username_prompt_flag();
+            assert_eq!(skips, !t.username_prompt, "{}", t.slug);
+        }
+        // Without a username these refuse the sign-in or later take the user for someone else.
+        for slug in ["wordpress", "actual_budget", "jellyfin"] {
+            let t = AppTemplate::from_slug(slug).unwrap();
+            assert!(t.username_prompt, "{slug}");
+        }
+        assert!(!seed_form_from_preset(Preset::WebApp).skip_username_prompt_flag());
     }
 
     #[test]

@@ -81,9 +81,8 @@ pub(crate) struct FlowQuery {
     /// `whoami` returns a session, else the user livelocks at `privileged_session_max_age`.
     #[serde(default, deserialize_with = "deserialize_bool_str")]
     pub(crate) refresh: Option<bool>,
-    /// Forwarded from `/oauth/login` (Hydra's `request_url`) so `/login` can
-    /// theme itself from the org's public branding; ignored by every other
-    /// consumer of `FlowQuery`.
+    /// Id or slug of the org whose public branding `/login` wears, from an
+    /// org's landing page; ignored by every other consumer of `FlowQuery`.
     pub(crate) organization_id: Option<String>,
     /// OIDC `login_hint` forwarded from `/oauth/login`; shown only when
     /// email-shaped ([`crate::auth::email_login_hint`]).
