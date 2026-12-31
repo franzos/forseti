@@ -52,7 +52,7 @@ auth-verification-back-to-sign-in = Retour à la connexion
 
 # Textes côté navigateur pour WebAuthn / clé d'accès (intégrés via des attributs de données dans webauthn_helper.html)
 auth-webauthn-no-support = Votre navigateur ne prend pas en charge WebAuthn / les clés d'accès.
-auth-passkey-needs-platform = La connexion par clé d'accès nécessite un authentifiant de plateforme sur cet appareil (Touch ID, Windows Hello, un appareil Android ou une clé d'accès synchronisée). Votre navigateur n'en a aucun de configuré.
+auth-passkey-needs-platform = La création d'une clé d'accès ici nécessite un appareil doté d'un authentifiant intégré (Touch ID, Windows Hello, un téléphone). Ouvrez cette page sur un tel appareil pour en créer une.
 auth-webauthn-err-not-allowed = La demande d'authentifiant a été annulée, a expiré, ou aucun authentifiant correspondant n'était disponible.
 auth-webauthn-err-security = Votre navigateur a refusé l'opération de sécurité. Vérifiez que le site est chargé depuis une origine de confiance et que l'identifiant enregistré correspond.
 auth-webauthn-err-invalid-state = Un authentifiant est déjà enregistré avec cet appareil. Essayez plutôt de vous connecter, ou utilisez un autre appareil.

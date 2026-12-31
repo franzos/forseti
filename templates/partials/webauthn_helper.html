@@ -1,20 +1,7 @@
-{# WebAuthn / passkey UX helper.
+{# WebAuthn / passkey UX helper, run after the page's `webauthn.js`.
 
-   This runs after Kratos's served `webauthn.js`. Two responsibilities:
-
-   1. **Platform-credential detection.** Some browsers (LibreWolf/Firefox on
-      Linux without TPM, older Android WebViews, etc.) advertise WebAuthn
-      support but lack any platform authenticator. Clicking a passkey
-      button there produces a silent DOMException. We detect this at page
-      load and disable any passkey trigger with an inline explanation,
-      rather than letting users hit a broken button.
-
-   2. **Runtime error surfacing.** Kratos's reference webauthn.js does
-      `.catch(err => console.error(err))` — failures are silent from the
-      user's POV. We override `console.error` (lightly) to forward
-      DOMException-shaped errors to a visible banner above the form. The
-      override preserves the original behaviour (logs still appear in
-      devtools); it just adds a user-visible signal.
+   1. Disables, with a note, the buttons that can't work in this browser.
+   2. Shows the browser errors `webauthn.js` only logs in a banner above the form.
 
    No-op when no passkey/webauthn buttons are present on the page. #}
 
@@ -68,27 +55,7 @@
     b.style.display = "";
   };
 
-  // -- 1. Platform-credential detection --------------------------------
-  const hasPubKey = !!window.PublicKeyCredential;
-  let hasPlatform = false;
-  if (hasPubKey && PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable) {
-    try {
-      hasPlatform = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
-    } catch (_) {
-      hasPlatform = false;
-    }
-  }
-
-  // Passkey buttons need a platform credential. WebAuthn (security key)
-  // buttons can use cross-platform authenticators (USB keys, etc.) so they
-  // only need `PublicKeyCredential` itself, not the platform check.
-  const passkeyButtons = triggers.filter(b =>
-    /oryPasskey/.test(b.getAttribute("onclick") || "")
-  );
-  const webauthnButtons = triggers.filter(b =>
-    /oryWebAuthn/.test(b.getAttribute("onclick") || "")
-  );
-
+  // -- 1. Buttons that can't work here --------------------------------
   const disable = (btn, message) => {
     btn.disabled = true;
     btn.classList.add("opacity-50", "cursor-not-allowed");
@@ -100,32 +67,46 @@
     btn.insertAdjacentElement("afterend", note);
   };
 
-  if (!hasPubKey) {
+  const demandsPlatform = (btn) => {
+    if (!/oryPasskey(Settings)?Registration/.test(btn.getAttribute("onclick") || "")) return false;
+    const data = btn.closest("form")?.querySelector('[name="passkey_create_data"]');
+    try {
+      const options = JSON.parse(data.value);
+      // Kratos wraps them in `credentialOptions` on registration only.
+      return (options.credentialOptions ?? options).publicKey
+        .authenticatorSelection?.authenticatorAttachment === "platform";
+    } catch (_) {
+      return false;
+    }
+  };
+
+  if (!window.PublicKeyCredential) {
     for (const b of triggers) disable(b, _wa.noSupport || "Your browser does not support WebAuthn / passkeys.");
   } else {
+    const restricted = triggers.filter(demandsPlatform);
+    let hasPlatform = false;
+    if (restricted.length > 0) {
+      try {
+        hasPlatform = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+      } catch (_) {}
+    }
     if (!hasPlatform) {
-      for (const b of passkeyButtons) {
+      for (const b of restricted) {
         disable(b, _wa.needsPlatform ||
-                   "Passkey sign-in needs a platform credential on this device " +
-                   "(Touch ID, Windows Hello, an Android device, or a synced passkey). " +
-                   "Your browser does not have one set up.");
+                   "Creating a passkey here needs a device with a built-in authenticator " +
+                   "(Touch ID, Windows Hello, a phone). Open this page on such a device to create one.");
       }
-      // WebAuthn buttons can still work via cross-platform authenticators
-      // (USB security key, etc.), so we leave them enabled. The runtime
-      // error banner will catch any actual failure.
     }
   }
 
   // -- 2. Runtime error banner ----------------------------------------
-  // Kratos's webauthn.js .catch handlers log to console.error. We forward
-  // DOMException-shaped errors into a visible banner. Non-DOMException
-  // logs pass through unchanged.
+  // Kratos logs a text before the error when a passkey sign-in fails.
   const origError = console.error;
   console.error = function (...args) {
-    const first = args[0];
-    if (first instanceof DOMException) {
+    const err = args.find((a) => a instanceof DOMException);
+    if (err) {
       let msg;
-      switch (first.name) {
+      switch (err.name) {
         case "NotAllowedError":
           msg = _wa.errNotAllowed || "The credential request was cancelled, timed out, or no matching credential was available.";
           break;
@@ -142,7 +123,7 @@
           msg = _wa.errAbort || "The credential request was aborted before it completed.";
           break;
         default:
-          msg = `${_wa.errGenericPrefix || "Authenticator error:"} ${first.message || first.name}.`;
+          msg = `${_wa.errGenericPrefix || "Authenticator error:"} ${err.message || err.name}.`;
       }
       // We don't know which form errored, so populate the first banner.
       const form = forms.values().next().value;

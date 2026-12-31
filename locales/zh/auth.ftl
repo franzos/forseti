@@ -52,7 +52,7 @@ auth-verification-back-to-sign-in = 返回登录
 
 # WebAuthn / passkey browser-side strings (embedded via data attributes in webauthn_helper.html)
 auth-webauthn-no-support = 你的浏览器不支持 WebAuthn / 通行密钥。
-auth-passkey-needs-platform = 通行密钥登录需要本设备上的平台凭据（Touch ID、Windows Hello、Android 设备或已同步的通行密钥）。你的浏览器尚未设置。
+auth-passkey-needs-platform = 在此创建通行密钥需要带内置身份验证器的设备（Touch ID、Windows Hello、手机）。请在这样的设备上打开本页进行创建。
 auth-webauthn-err-not-allowed = 凭据请求已取消、超时，或没有匹配的凭据可用。
 auth-webauthn-err-security = 你的浏览器拒绝了该安全操作。请检查站点是否通过受信任的来源加载，以及注册的标识符是否匹配。
 auth-webauthn-err-invalid-state = 此设备上已注册了一个凭据。请改为登录，或换一台设备。

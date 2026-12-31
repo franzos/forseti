@@ -52,7 +52,7 @@ auth-verification-back-to-sign-in = Voltar ao início de sessão
 
 # Strings de navegador para WebAuthn / chaves de acesso (incorporadas via atributos de dados em webauthn_helper.html)
 auth-webauthn-no-support = O seu navegador não suporta WebAuthn / chaves de acesso.
-auth-passkey-needs-platform = O início de sessão com chave de acesso requer uma credencial de plataforma neste dispositivo (Touch ID, Windows Hello, um dispositivo Android ou uma chave de acesso sincronizada). O seu navegador não tem nenhuma configurada.
+auth-passkey-needs-platform = Para criar aqui uma chave de acesso é necessário um dispositivo com um autenticador integrado (Touch ID, Windows Hello, um telemóvel). Abra esta página num dispositivo desses para criar uma.
 auth-webauthn-err-not-allowed = O pedido de credencial foi cancelado, expirou ou não havia nenhuma credencial correspondente disponível.
 auth-webauthn-err-security = O seu navegador recusou a operação de segurança. Verifique se o site é carregado a partir de uma origem fidedigna e se o identificador registado corresponde.
 auth-webauthn-err-invalid-state = Já existe uma credencial registada com este dispositivo. Experimente iniciar sessão ou utilize outro dispositivo.

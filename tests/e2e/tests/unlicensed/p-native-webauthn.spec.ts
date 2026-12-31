@@ -14,21 +14,21 @@ import { extractCode, waitForCodeMail } from '../../helpers/mailcrab';
 import { logout, registerUser, uniqueEmail } from '../../helpers/register';
 import {
   addPasskeyAuthenticator,
+  addRoamingPasskeyAuthenticator,
   addSecurityKeyAuthenticator,
   credentialCount,
+  platformAvailable,
   removeAuthenticator,
+  scriptReady,
+  signInWithPasskey,
 } from '../../helpers/webauthn';
 
 test.skip(!isNative, 'Forseti serves its own WebAuthn ceremonies only on the native build');
 
 const NEW_PASSWORD = 'Sup3rSecret-E2E-Passkey-Password!';
 
-async function scriptReady(page: Page, fn: string): Promise<void> {
-  await page.waitForFunction((name) => typeof (window as any)[name] === 'function', fn);
-}
-
-/** Sign up with a passkey on the attached platform authenticator and enter the mailed code. */
-async function signUpWithPasskey(page: Page, prefix: string): Promise<string> {
+/** Sign up with a passkey on the attached authenticator and enter the mailed code. */
+async function signUpWithPasskey(page: Page, prefix: string, platform = true): Promise<string> {
   const email = uniqueEmail(prefix);
   await page.goto('/registration');
   await page.locator('input[name="traits.email"]').fill(email);
@@ -39,6 +39,7 @@ async function signUpWithPasskey(page: Page, prefix: string): Promise<string> {
   const trigger = page.locator('button[name="passkey_register_trigger"]');
   await trigger.waitFor({ state: 'visible', timeout: 15_000 });
   await scriptReady(page, 'oryPasskeyRegistration');
+  expect(await platformAvailable(page)).toBe(platform);
   await expect(trigger).toBeEnabled();
   await trigger.click();
 
@@ -50,22 +51,24 @@ async function signUpWithPasskey(page: Page, prefix: string): Promise<string> {
   return email;
 }
 
-/** Sign in from a fresh login page through the passkey button. */
-async function signInWithPasskey(page: Page): Promise<void> {
-  await page.goto('/login');
-  const trigger = page.locator('button[name="passkey_login_trigger"]');
-  await scriptReady(page, 'oryPasskeyLogin');
-  await expect(trigger).toBeEnabled();
-  await trigger.click();
-  await page.waitForURL((u) => !u.pathname.startsWith('/login'), { timeout: 15_000 });
-}
-
 /** Submit the password step; the caller asserts where it lands. */
 async function submitPassword(page: Page, email: string, password: string): Promise<void> {
   await page.goto('/login');
   await page.locator('input[name="identifier"]').fill(email);
   await page.locator('input[name="password"]').fill(password);
   await page.locator('button[name="method"][value="password"]').click();
+}
+
+/** Add a passkey in /settings/2fa on the attached authenticator. */
+async function addPasskey(page: Page, platform = true): Promise<void> {
+  await page.goto('/settings/2fa');
+  await scriptReady(page, 'oryPasskeySettingsRegistration');
+  const trigger = page.locator('button[name="passkey_register_trigger"]');
+  await expect(trigger).toBeVisible();
+  expect(await platformAvailable(page)).toBe(platform);
+  await expect(trigger).toBeEnabled();
+  await trigger.click();
+  await expect(page.locator('button[name="passkey_remove"]')).toHaveCount(1, { timeout: 15_000 });
 }
 
 /** Add a security key in /settings/2fa on the attached USB authenticator. */
@@ -83,19 +86,13 @@ test('a passkey and a security key are added in /settings/2fa', async ({ page })
   const user = await registerUser(page, 'playwright-webauthn');
   await markEmailVerified(page.request, user.email);
 
-  // Passkey first: the platform authenticator must exist when the page loads.
+  // One authenticator at a time: with both attached the browser may pick the other.
   const platform = await addPasskeyAuthenticator(page);
-  await page.goto('/settings/2fa');
-  await scriptReady(page, 'oryPasskeySettingsRegistration');
-  const addPasskey = page.locator('button[name="passkey_register_trigger"]');
-  await expect(addPasskey).toBeEnabled();
-  await addPasskey.click();
-  await expect(page.locator('button[name="passkey_remove"]')).toHaveCount(1, { timeout: 15_000 });
+  await addPasskey(page);
   await expect(page).toHaveURL(/\/settings\/2fa/);
   expect(await credentialCount(platform)).toBe(1);
   await removeAuthenticator(platform);
 
-  // Then a USB key, alone, so the browser cannot hand the ceremony to the platform one.
   const usb = await addSecurityKeyAuthenticator(page);
   await addSecurityKey(page, 'Playwright key');
   expect(await credentialCount(usb)).toBe(1);
@@ -117,6 +114,27 @@ test('signs up with a passkey, verifies, signs out and signs in with it', async 
 
   await signInWithPasskey(page);
   expect(await liveSession(email)).toEqual({ aal: 'aal1', methods: ['passkey'] });
+});
+
+test('signs up and signs in with a passkey on a roaming authenticator', async ({ page }) => {
+  const roaming = await addRoamingPasskeyAuthenticator(page);
+  const email = await signUpWithPasskey(page, 'playwright-roaming-signup', false);
+  expect(await credentialCount(roaming)).toBe(1);
+
+  await logout(page);
+  expect(await liveSession(email)).toBeUndefined();
+
+  await signInWithPasskey(page, false);
+  expect(await liveSession(email)).toEqual({ aal: 'aal1', methods: ['passkey'] });
+});
+
+test('a password account adds a passkey on a roaming authenticator', async ({ page }) => {
+  const user = await registerUser(page, 'playwright-roaming-settings');
+  await markEmailVerified(page.request, user.email);
+
+  const roaming = await addRoamingPasskeyAuthenticator(page);
+  await addPasskey(page, false);
+  expect(await credentialCount(roaming)).toBe(1);
 });
 
 test('a password account signs in and passes AAL2 with its security key', async ({ page }) => {

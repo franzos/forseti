@@ -52,7 +52,7 @@ auth-verification-back-to-sign-in = Back to sign in
 
 # WebAuthn / passkey browser-side strings (embedded via data attributes in webauthn_helper.html)
 auth-webauthn-no-support = Your browser does not support WebAuthn / passkeys.
-auth-passkey-needs-platform = Passkey sign-in needs a platform credential on this device (Touch ID, Windows Hello, an Android device, or a synced passkey). Your browser does not have one set up.
+auth-passkey-needs-platform = Creating a passkey here needs a device with a built-in authenticator (Touch ID, Windows Hello, a phone). Open this page on such a device to create one.
 auth-webauthn-err-not-allowed = The credential request was cancelled, timed out, or no matching credential was available.
 auth-webauthn-err-security = Your browser refused the security operation. Check that the site is loaded over a trusted origin and the registered identifier matches.
 auth-webauthn-err-invalid-state = A credential is already registered with this device. Try signing in instead, or use a different device.

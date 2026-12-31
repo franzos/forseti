@@ -715,14 +715,15 @@ Kratos refuses to redirect to a `return_to` URL not in `selfservice.allowed_retu
 
 ### WebAuthn / passkey requirements
 
-Forseti supports both WebAuthn (typically as a second factor) and passkeys (passwordless first-factor sign-in) via Kratos's `webauthn` and `passkey` methods. End-user availability depends on browser + device support, which Forseti detects at page load:
+Forseti supports both WebAuthn (typically as a second factor) and passkeys (passwordless first-factor sign-in) via Kratos's `webauthn` and `passkey` methods. End-user availability depends on browser + device support, which Forseti checks at page load:
 
 - **WebAuthn buttons** ("Sign in with hardware key", "Add security key") need any FIDO2 authenticator — a USB security key, a platform credential, a Bluetooth/NFC device, or a software emulator. Most modern browsers on most devices satisfy this.
-- **Passkey buttons** ("Sign in with passkey", "Sign up with passkey") need a **platform credential** specifically: Touch ID, Face ID, Windows Hello, an Android device passkey, or a synced passkey from iCloud Keychain / Google Password Manager / 1Password / Bitwarden / etc. Kratos's passkey method hardcodes `authenticatorAttachment: "platform"` in the WebAuthn challenge to enforce this — cross-platform authenticators are explicitly rejected.
+- **Passkey sign-in** ("Sign in with passkey") works with any authenticator that holds the passkey: one built into the computer, a phone (QR code plus Bluetooth), or a USB key.
+- **Passkey creation** ("Sign up with passkey", and adding one under `/settings/2fa`) needs a **built-in authenticator**: Touch ID, Face ID, Windows Hello, or a phone's own. Kratos v26.2.0 sets `authenticatorAttachment: "platform"` in the creation options.
 
-When Forseti detects a missing platform credential (`PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()` returns `false`), it disables the passkey button and shows an inline explanation. WebAuthn buttons remain enabled because cross-platform authenticators are valid for them.
+Forseti reads the creation options. When they demand a platform authenticator and the browser reports none (`PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()` returns `false`), it disables the create button and shows a note. All other buttons are disabled only in a browser without WebAuthn support.
 
-For local development, the most common gotcha is **Linux + Firefox** without TPM or a browser-side passkey store — passkey sign-in won't work there. Workarounds:
+For local development, the most common gotcha is a computer without a built-in authenticator, such as **Linux without TPM**: you can sign in there with a phone or USB passkey, but not create one. Workarounds:
 
 - **Chrome DevTools virtual authenticator**: F12 → "..." menu → More tools → WebAuthn → "Enable virtual authenticator environment" → Add authenticator (transport: internal, residentKey: true).
 - **Firefox soft token**: `about:config` → `security.webauth.webauthn_enable_softtoken` = `true`, restart.
@@ -732,7 +733,7 @@ Also note: WebAuthn requires either HTTPS or the origin to be `localhost`. Bare-
 
 ### Silent failures from Kratos's helper
 
-Kratos's served `webauthn.js` swallows ceremony errors via `.catch(err => console.error(err))`, which means without intervention users see no feedback when a WebAuthn or passkey attempt fails. Forseti patches `console.error` at page load to forward DOMException-shaped errors into a visible banner above the form — see `templates/partials/webauthn_helper.html`. Operators forking the templates should preserve this helper.
+Kratos's served `webauthn.js` swallows ceremony errors via `.catch(err => console.error(err))`, which means without intervention users see no feedback when a WebAuthn or passkey attempt fails. Forseti patches `console.error` at page load and shows the first browser error (`DOMException`) among the logged values in a banner above the form — see `templates/partials/webauthn_helper.html`. Security-key errors don't go through the banner: Kratos reports those in an alert box of its own. Operators forking the templates should preserve this helper.
 
 ### Per-method registration hooks
 

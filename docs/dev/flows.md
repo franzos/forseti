@@ -55,8 +55,8 @@ Profile fields (`traits.email`, `traits.name.first`, `traits.name.last`) come ba
 
 If Kratos's `passkey` or `webauthn` method is enabled (it is — `infra/kratos/kratos.yml:41-57`), the flow JSON includes a `<script>` node pointing at `<kratos_public>/.well-known/ory/webauthn.js`. Forseti collects those via `Flow::webauthn_scripts` (`src/flow_view.rs:163`) and renders them verbatim, then includes `templates/partials/webauthn_helper.html` which:
 
-1. Detects missing platform authenticators and disables passkey buttons with an inline note.
-2. Surfaces `DOMException`s from Kratos's script into a visible banner above the form (Kratos's `webauthn.js` swallows them into `console.error`).
+1. Disables a passkey create button, with an inline note, when its creation options demand a platform authenticator and the browser reports none. Without WebAuthn support, it disables every passkey and security-key button.
+2. Surfaces the first `DOMException` among the values Kratos's script logs into a visible banner above the form (Kratos's `webauthn.js` swallows them into `console.error`).
 
 The trigger button's `onclick` comes straight from Kratos (`InputView::onclick`, `src/flow_view.rs:12`) — either a legacy literal JS string or the `onclickTrigger` enum mapped to `window.<name>(event)`.
 
@@ -150,7 +150,7 @@ Kratos's `selfservice.flows.login.after.{password,passkey}.hooks` (`infra/kratos
 
 #### Passkey / WebAuthn login
 
-Same shape as registration — the flow JSON contains the helper script node plus a trigger button whose `onclick` calls `window.oryPasskeyLogin()` / `window.oryWebAuthnLogin()`: `flow_json` builds the call from the node's `onclickTrigger` name and passes no arguments (`src/flow_json.rs:192`). The platform-credential check in `webauthn_helper.html` runs before the user can hit a broken button on a device without a platform authenticator.
+Same shape as registration — the flow JSON contains the helper script node plus a trigger button whose `onclick` calls `window.oryPasskeyLogin()` / `window.oryWebAuthnLogin()`: `flow_json` builds the call from the node's `onclickTrigger` name and passes no arguments (`src/flow_json.rs:192`). The buttons stay enabled without a platform authenticator, because a phone or a USB key can hold the passkey; `webauthn_helper.html` disables them only without WebAuthn support.
 
 #### OIDC login
 

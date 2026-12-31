@@ -52,7 +52,7 @@ auth-verification-back-to-sign-in = Zurück zur Anmeldung
 
 # WebAuthn / Passkey Browser-seitige Texte (eingebettet über Daten-Attribute in webauthn_helper.html)
 auth-webauthn-no-support = Ihr Browser unterstützt WebAuthn / Passkeys nicht.
-auth-passkey-needs-platform = Die Passkey-Anmeldung benötigt einen auf diesem Gerät gespeicherten Plattform-Passkey (Touch ID, Windows Hello, ein Android-Gerät oder ein synchronisierter Passkey). In Ihrem Browser ist keiner eingerichtet.
+auth-passkey-needs-platform = Um hier einen Passkey zu erstellen, ist ein Gerät mit integriertem Authentifikator erforderlich (Touch ID, Windows Hello, ein Smartphone). Öffnen Sie diese Seite auf einem solchen Gerät, um einen zu erstellen.
 auth-webauthn-err-not-allowed = Die Anfrage wurde abgebrochen, hat das Zeitlimit überschritten oder es waren keine passenden Anmeldedaten verfügbar.
 auth-webauthn-err-security = Ihr Browser hat den Sicherheitsvorgang abgelehnt. Stellen Sie sicher, dass die Seite über einen vertrauenswürdigen Ursprung geladen wird und der registrierte Bezeichner übereinstimmt.
 auth-webauthn-err-invalid-state = Auf diesem Gerät sind bereits Anmeldedaten registriert. Versuchen Sie sich stattdessen anzumelden oder verwenden Sie ein anderes Gerät.

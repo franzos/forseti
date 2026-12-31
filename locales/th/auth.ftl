@@ -52,7 +52,7 @@ auth-verification-back-to-sign-in = กลับไปยังหน้าเ�
 
 # ข้อความฝั่งเบราว์เซอร์สำหรับ WebAuthn / passkey (ฝังผ่าน data attribute ใน webauthn_helper.html)
 auth-webauthn-no-support = เบราว์เซอร์ของคุณไม่รองรับ WebAuthn / passkey
-auth-passkey-needs-platform = การเข้าสู่ระบบด้วย passkey ต้องมีข้อมูลรับรองระดับแพลตฟอร์มบนอุปกรณ์นี้ (Touch ID, Windows Hello, อุปกรณ์ Android หรือ passkey ที่ซิงค์ไว้) เบราว์เซอร์ของคุณยังไม่ได้ตั้งค่าไว้
+auth-passkey-needs-platform = การสร้าง passkey ที่นี่ต้องใช้อุปกรณ์ที่มีตัวยืนยันตัวตนในตัว (Touch ID, Windows Hello, โทรศัพท์) เปิดหน้านี้บนอุปกรณ์ดังกล่าวเพื่อสร้าง passkey
 auth-webauthn-err-not-allowed = คำขอข้อมูลรับรองถูกยกเลิก หมดเวลา หรือไม่มีข้อมูลรับรองที่ตรงกัน
 auth-webauthn-err-security = เบราว์เซอร์ของคุณปฏิเสธการดำเนินการด้านความปลอดภัย โปรดตรวจสอบว่าเว็บไซต์โหลดผ่านต้นทางที่เชื่อถือได้และตัวระบุที่ลงทะเบียนไว้ตรงกัน
 auth-webauthn-err-invalid-state = มีข้อมูลรับรองที่ลงทะเบียนไว้กับอุปกรณ์นี้แล้ว ลองเข้าสู่ระบบแทน หรือใช้อุปกรณ์อื่น

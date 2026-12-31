@@ -57,7 +57,7 @@ Run these first. If any of them fail, stop and triage before touching the browse
 - [ ] Validation errors (short password, taken email) render inline
 - [ ] "Unverified email" banner shows on dashboard
 - [ ] Audit row: `identity.created` (fired from Kratos webhook → `/internal/audit/kratos`)
-- [ ] Passkey/WebAuthn buttons render and `webauthn_helper.html` disables them on environments without a platform authenticator
+- [ ] Browser without a platform authenticator: "Sign in with passkey" works with a phone or USB passkey; on the Kratos build both create buttons (registration step 2 and `/settings/2fa`) are disabled with a note; a cancelled sign-in shows the error banner
 - [ ] Native build, `[self].url` on `https` or `http://localhost`: registration step 2 → "Sign up with passkey" creates the account without a password, signs the browser in and shows the verification screen; audit row `identity.created` with `method: passkey`
 - [ ] Native build: after verifying, sign out → "Sign in with passkey" on `/login` signs in without typing an address; audit row `auth.login` with `method: passkey`; before verifying, the same sign-in is refused with "Account not active yet"
 - [ ] Native build: account with a security key → password sign-in lands on the step-up, "Sign in with a hardware key" completes it; the step-up also takes a backup code

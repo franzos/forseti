@@ -272,7 +272,7 @@ A passkey sign-in does not satisfy AAL2: an account with TOTP or a security key 
 
 - Attestation is not checked (`none`), and there is no allow-list of authenticator models.
 - Forseti asks for a discoverable credential when a passkey is created but cannot check that the authenticator made one. A passkey that is not discoverable works for re-authentication, not for sign-in.
-- The passkey buttons are disabled in a browser that reports no platform authenticator, on both builds.
+- Passkeys work on a phone or a USB key whether or not the computer has a built-in authenticator. The buttons are disabled only in a browser without WebAuthn support.
 - There is no cap on the number of keys per account; changes are limited to 10 per 15 minutes.
 - A signature counter that does not advance is refused as a replay or a cloned key (`auth.login_failed`, reason `counter`). Authenticators that keep no counter (most synced passkeys) always report 0 and are accepted.
 

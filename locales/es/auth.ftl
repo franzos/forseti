@@ -52,7 +52,7 @@ auth-verification-back-to-sign-in = Volver al inicio de sesión
 
 # Textos del lado del navegador para WebAuthn / passkey (incrustados mediante atributos data en webauthn_helper.html)
 auth-webauthn-no-support = Su navegador no admite WebAuthn / passkeys.
-auth-passkey-needs-platform = El inicio de sesión con passkey necesita una credencial de plataforma en este dispositivo (Touch ID, Windows Hello, un dispositivo Android o un passkey sincronizado). Su navegador no tiene ninguna configurada.
+auth-passkey-needs-platform = Para crear un passkey aquí se necesita un dispositivo con autenticador integrado (Touch ID, Windows Hello, un teléfono). Abra esta página en un dispositivo así para crear uno.
 auth-webauthn-err-not-allowed = La solicitud de credencial se canceló, agotó el tiempo de espera o no había ninguna credencial coincidente disponible.
 auth-webauthn-err-security = Su navegador rechazó la operación de seguridad. Compruebe que el sitio se cargue desde un origen de confianza y que el identificador registrado coincida.
 auth-webauthn-err-invalid-state = Ya hay una credencial registrada con este dispositivo. Intente iniciar sesión en su lugar, o use un dispositivo diferente.

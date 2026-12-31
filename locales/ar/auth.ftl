@@ -52,7 +52,7 @@ auth-verification-back-to-sign-in = العودة إلى تسجيل الدخول
 
 # سلاسل جانب المتصفح لـ WebAuthn / مفاتيح المرور (مضمّنة عبر سمات البيانات في webauthn_helper.html)
 auth-webauthn-no-support = متصفحك لا يدعم WebAuthn / مفاتيح المرور.
-auth-passkey-needs-platform = يتطلب تسجيل الدخول بمفتاح المرور بيانات اعتماد منصّة على هذا الجهاز (Touch ID أو Windows Hello أو جهاز Android أو مفتاح مرور مُزامَن). متصفحك لا يملك واحدًا مُعدًّا.
+auth-passkey-needs-platform = يتطلب إنشاء مفتاح مرور هنا جهازًا بمصادِق مدمج (Touch ID أو Windows Hello أو هاتف). افتح هذه الصفحة على جهاز كهذا لإنشاء مفتاح.
 auth-webauthn-err-not-allowed = أُلغي طلب بيانات الاعتماد أو انتهت مهلته أو لم تتوفر بيانات اعتماد مطابقة.
 auth-webauthn-err-security = رفض متصفحك عملية الأمان. تأكد من تحميل الموقع عبر أصل موثوق ومن مطابقة المُعرّف المُسجَّل.
 auth-webauthn-err-invalid-state = توجد بيانات اعتماد مُسجَّلة بالفعل على هذا الجهاز. حاول تسجيل الدخول بدلًا من ذلك، أو استخدم جهازًا مختلفًا.
