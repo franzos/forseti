@@ -28,6 +28,8 @@ test('forgot-password recovery resets the password and signs back in', async ({
   // 2. Land on /recovery and submit the email. The portal proxies the
   //    code method's `email` input to Kratos which 303s back to
   //    /recovery?flow=<id> with the code input rendered.
+  // The registration mail carries a code too and can arrive after the sign-out.
+  await waitForCodeMail(request, email);
   const seen = await mailIds(request, email);
   await page.goto('/recovery');
   await page.locator('input[name="email"]').fill(email);
